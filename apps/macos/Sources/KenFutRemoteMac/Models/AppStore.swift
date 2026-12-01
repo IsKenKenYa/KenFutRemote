@@ -118,4 +118,13 @@ final class AppStore {
             activeSession = nil
         }
     }
+
+    func registerLanDirectDevice(_ device: DeviceItem) {
+        if let idx = ownedDevices.firstIndex(where: { $0.id == device.id }) {
+            ownedDevices[idx] = device
+        } else {
+            ownedDevices.append(device)
+        }
+        selectedDestination = .device(device.id)
+    }
 }

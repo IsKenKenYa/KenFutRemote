@@ -1,5 +1,6 @@
-//! Protocol contracts for stream diagnostics, hardware policy and Sidecar.
+//! Protocol contracts for LAN Direct, stream diagnostics, hardware policy and Sidecar.
 
+pub mod lan_direct;
 pub mod obfuscation;
 pub mod policy;
 pub mod sidecar;

@@ -1,7 +1,10 @@
-//! LAN Direct IP peer verification and local bootstrap passcodes.
+//! Offline LAN Direct IP bootstrap over QUIC and TLS 1.3.
+
+mod bootstrap;
+mod pin_store;
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ring::{digest, hmac, rand};
@@ -17,7 +20,13 @@ use rustls::{
 };
 use thiserror::Error;
 
-pub const LAN_DIRECT_PORT: u16 = 52_888;
+pub use bootstrap::{
+    LAN_DIRECT_ALPN, LanDirectHostProfile, LanDirectServerConfig, bootstrap_lan_direct,
+    serve_lan_direct,
+};
+pub use pin_store::{SpkiMismatch, TofuPinStore, parse_spki_fingerprint};
+
+pub const LAN_DIRECT_PORT: u16 = kfr_protocol::DEFAULT_LAN_DIRECT_PORT;
 pub type SpkiFingerprint = [u8; 32];
 
 /// Hashes the certificate's DER SubjectPublicKeyInfo, including its algorithm.
@@ -35,6 +44,7 @@ pub fn spki_sha256(certificate: &CertificateDer<'_>) -> Result<SpkiFingerprint, 
 pub struct LanDirect {
     endpoint: SocketAddr,
     pin: Mutex<Option<SpkiFingerprint>>,
+    mismatch: OnceLock<SpkiMismatch>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -47,6 +57,7 @@ impl LanDirect {
         Self {
             endpoint,
             pin: Mutex::new(stored_pin),
+            mismatch: OnceLock::new(),
             provider: Arc::new(rustls::crypto::ring::default_provider()),
         }
     }
@@ -73,6 +84,25 @@ impl LanDirect {
         config.resumption = Resumption::disabled();
         Ok(config)
     }
+
+    fn check_fingerprint(
+        &self,
+        expected: SpkiFingerprint,
+        presented: SpkiFingerprint,
+    ) -> Result<(), TlsError> {
+        if expected == presented {
+            return Ok(());
+        }
+        // Keep the local verification failure when Quinn translates it to an alert.
+        let _ = self.mismatch.set(SpkiMismatch {
+            endpoint: self.endpoint,
+            expected,
+            presented,
+        });
+        Err(TlsError::InvalidCertificate(
+            CertificateError::ApplicationVerificationFailure,
+        ))
+    }
 }
 
 impl ServerCertVerifier for LanDirect {
@@ -90,10 +120,8 @@ impl ServerCertVerifier for LanDirect {
             ));
         }
         let fingerprint = spki_sha256(end_entity)?;
-        if self.pin()?.is_some_and(|pin| pin != fingerprint) {
-            return Err(TlsError::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure,
-            ));
+        if let Some(pin) = self.pin()? {
+            self.check_fingerprint(pin, fingerprint)?;
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -126,11 +154,7 @@ impl ServerCertVerifier for LanDirect {
             .map_err(|_| TlsError::General("LAN Direct pin store unavailable".into()))?;
         // Recheck while holding the lock so simultaneous first connections
         // using different keys cannot both establish trust for one endpoint.
-        if *pin.get_or_insert(fingerprint) != fingerprint {
-            return Err(TlsError::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure,
-            ));
-        }
+        self.check_fingerprint(*pin.get_or_insert(fingerprint), fingerprint)?;
         Ok(proof)
     }
 
