@@ -1,0 +1,17 @@
+[package]
+name = "kfr-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared client session and native streaming core for KenFutRemote."
+
+[lib]
+name = "kfr_core"
+
+[dependencies]
+kfr-protocol.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+cc.workspace = true

@@ -1,0 +1,226 @@
+use std::env;
+use std::ffi::OsStr;
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, error::ErrorKind};
+use kfr_protocol::PROTOCOL_VERSION;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+#[derive(Debug, Parser)]
+#[command(version, about = "KenFutRemote command-line interface")]
+struct Cli {
+    /// Emit a JSON envelope for command results and argument errors.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Allow starting another remote session from within a remote session.
+    #[arg(long, global = true)]
+    allow_nested: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    Status,
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
+    Term,
+    McpObserve,
+}
+
+#[derive(Debug, Subcommand)]
+enum DeviceCommand {
+    List,
+    Connect { device_id: String },
+    Disconnect { device_id: String },
+}
+
+#[derive(Serialize)]
+struct Envelope {
+    success: bool,
+    data: Option<Value>,
+    error: Option<CommandError>,
+    timestamp: u64,
+}
+
+#[derive(Serialize)]
+struct CommandError {
+    code: &'static str,
+    message: &'static str,
+}
+
+impl Envelope {
+    fn new(result: Result<Value, CommandError>, timestamp: u64) -> Self {
+        match result {
+            Ok(data) => Self {
+                success: true,
+                data: Some(data),
+                error: None,
+                timestamp,
+            },
+            Err(error) => Self {
+                success: false,
+                data: None,
+                error: Some(error),
+                timestamp,
+            },
+        }
+    }
+}
+
+fn execute(cli: &Cli, in_mux: Option<&OsStr>) -> Result<Value, CommandError> {
+    let opens_session = matches!(
+        cli.command,
+        Command::Term
+            | Command::Device {
+                command: DeviceCommand::Connect { .. },
+            }
+    );
+    if opens_session && !cli.allow_nested && in_mux == Some(OsStr::new("1")) {
+        return Err(CommandError {
+            code: "nested_session",
+            message: "Nested remote sessions are disabled; use --allow-nested to override.",
+        });
+    }
+    match cli.command {
+        Command::Status => {
+            Ok(json!({"protocol_version": PROTOCOL_VERSION, "ipc_available": false}))
+        }
+        _ => Err(CommandError {
+            code: "not_implemented",
+            message: "This command requires local IPC, which is not wired up yet.",
+        }),
+    }
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn write_json(envelope: &Envelope) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, envelope)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn main() -> Result<ExitCode> {
+    let args: Vec<_> = env::args_os().collect();
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let json_requested = args
+                .iter()
+                .skip(1)
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "--json");
+            if json_requested
+                && !matches!(
+                    error.kind(),
+                    ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+                )
+            {
+                write_json(&Envelope::new(
+                    Err(CommandError {
+                        code: "invalid_arguments",
+                        message: "Invalid command arguments. See --help for usage.",
+                    }),
+                    unix_timestamp(),
+                ))?;
+                return Ok(ExitCode::from(2));
+            }
+            error.print()?;
+            return Ok(ExitCode::from(error.exit_code() as u8));
+        }
+    };
+    let in_mux = env::var_os("KFR_IN_MUX");
+    let envelope = Envelope::new(execute(&cli, in_mux.as_deref()), unix_timestamp());
+    if cli.json {
+        write_json(&envelope)?;
+    } else if let Some(error) = &envelope.error {
+        eprintln!("{}: {}", error.code, error.message);
+    } else {
+        println!("KenFutRemote protocol v{PROTOCOL_VERSION}; local IPC is unavailable.");
+    }
+    Ok(if envelope.success {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dispatch(args: &[&str], in_mux: Option<&str>) -> Envelope {
+        let cli =
+            Cli::try_parse_from(std::iter::once("kfr-cli").chain(args.iter().copied())).unwrap();
+        Envelope::new(execute(&cli, in_mux.map(OsStr::new)), 42)
+    }
+
+    #[test]
+    fn stable_json_envelope_has_all_fields_on_success_and_error() {
+        let success = serde_json::to_value(dispatch(&["status", "--json"], None)).unwrap();
+        assert_eq!(
+            success,
+            json!({
+                "success": true,
+                "data": {"protocol_version": PROTOCOL_VERSION, "ipc_available": false},
+                "error": null,
+                "timestamp": 42
+            })
+        );
+        let error = serde_json::to_value(dispatch(&["--json", "mcp-observe"], None)).unwrap();
+        assert_eq!(
+            error,
+            json!({
+                "success": false,
+                "data": null,
+                "error": {
+                    "code": "not_implemented",
+                    "message": "This command requires local IPC, which is not wired up yet."
+                },
+                "timestamp": 42
+            })
+        );
+    }
+
+    #[test]
+    fn only_session_entry_is_blocked_and_the_override_is_explicit() {
+        for command in [&["term"][..], &["device", "connect", "host"]] {
+            assert_eq!(
+                dispatch(command, Some("1")).error.unwrap().code,
+                "nested_session"
+            );
+            assert_eq!(
+                dispatch(command, Some("0")).error.unwrap().code,
+                "not_implemented"
+            );
+            let args = [command, &["--allow-nested"]].concat();
+            assert_eq!(
+                dispatch(&args, Some("1")).error.unwrap().code,
+                "not_implemented"
+            );
+        }
+        assert!(dispatch(&["status"], Some("1")).success);
+        for command in [
+            &["device", "list"][..],
+            &["device", "disconnect", "host"],
+            &["mcp-observe"],
+        ] {
+            assert_eq!(
+                dispatch(command, Some("1")).error.unwrap().code,
+                "not_implemented"
+            );
+        }
+    }
+}

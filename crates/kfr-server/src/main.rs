@@ -1,0 +1,137 @@
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, ValueEnum};
+use kfr_server::{
+    api, relay,
+    signal::{RelayTickets, SignalService},
+    storage::{ServerStorage, SqliteStorage},
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Mode {
+    All,
+    Signal,
+    Relay,
+}
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    #[arg(long, value_enum, default_value = "all")]
+    mode: Mode,
+    #[arg(long, default_value = "127.0.0.1:4432")]
+    api_bind: SocketAddr,
+    #[arg(long, default_value = "0.0.0.0:4433")]
+    relay_bind: SocketAddr,
+    #[arg(long, default_value = "sqlite://kfrs.db")]
+    database_url: String,
+    #[arg(long, env = "KFR_ADMIN_TOKEN", hide_env_values = true)]
+    admin_token: Option<String>,
+    /// Explicitly allow unauthenticated operator management routes on loopback only (dev only).
+    #[arg(long)]
+    allow_insecure_local_admin: bool,
+    #[arg(long)]
+    relay_cert: Option<PathBuf>,
+    #[arg(long)]
+    relay_key: Option<PathBuf>,
+    /// Print the selected services and exit without opening sockets or SQLite.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+fn relay_config(args: &Args) -> Result<quinn::ServerConfig> {
+    let cert = args
+        .relay_cert
+        .as_ref()
+        .context("live relay mode requires --relay-cert (PEM certificate chain)")?;
+    let key = args
+        .relay_key
+        .as_ref()
+        .context("live relay mode requires --relay-key (PEM private key)")?;
+    let cert = CertificateDer::pem_file_iter(cert)
+        .context("opening relay certificate chain")?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("reading relay certificate chain")?;
+    let key = PrivateKeyDer::from_pem_file(key).context("reading relay private key")?;
+    quinn::ServerConfig::with_single_cert(cert, key).context("configuring relay TLS identity")
+}
+
+async fn serve_api(
+    args: &Args,
+    storage: Arc<dyn ServerStorage>,
+    tickets: RelayTickets,
+) -> Result<()> {
+    let admin_token = args.admin_token.clone();
+    ensure!(
+        admin_token
+            .as_ref()
+            .is_none_or(|token| !token.trim().is_empty()),
+        "--admin-token must not be empty"
+    );
+    if admin_token.is_none() {
+        ensure!(
+            args.api_bind.ip().is_loopback() && args.allow_insecure_local_admin,
+            "management API requires --admin-token / KFR_ADMIN_TOKEN (or --allow-insecure-local-admin on loopback for dev)"
+        );
+        tracing::warn!(
+            "loopback management API has no operator token (--allow-insecure-local-admin); do NOT expose via reverse proxy"
+        );
+    }
+    let router = api::router(
+        storage.clone(),
+        SignalService::new(storage, tickets),
+        admin_token,
+    );
+    let listener = tokio::net::TcpListener::bind(args.api_bind)
+        .await
+        .context("binding HTTP API")?;
+    tracing::info!(addr = %listener.local_addr()?, "HTTP API listening");
+    axum::serve(listener, router)
+        .await
+        .context("serving HTTP API")
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    if args.dry_run {
+        println!(
+            "mode={:?} api_bind={} relay_bind={} (dry run)",
+            args.mode, args.api_bind, args.relay_bind
+        );
+        return Ok(());
+    }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let tickets = RelayTickets::new(args.mode == Mode::All);
+    match args.mode {
+        Mode::All => {
+            let config = relay_config(&args)?;
+            let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
+            storage.ensure_default_tenant().await?;
+            let storage_dyn: Arc<dyn ServerStorage> = storage;
+            tokio::try_join!(
+                serve_api(&args, storage_dyn.clone(), tickets.clone()),
+                relay::serve(args.relay_bind, config, tickets, Some(storage_dyn))
+            )?;
+        }
+        Mode::Signal => {
+            let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
+            storage.ensure_default_tenant().await?;
+            serve_api(&args, storage, tickets).await?;
+        }
+        Mode::Relay => {
+            let config = relay_config(&args)?;
+            tracing::warn!(
+                "standalone relay has no ticket issuer; use --mode all to relay sessions"
+            );
+            relay::serve(args.relay_bind, config, tickets, None).await?;
+        }
+    }
+    Ok(())
+}

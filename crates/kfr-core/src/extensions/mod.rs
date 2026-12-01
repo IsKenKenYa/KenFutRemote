@@ -1,0 +1,9 @@
+//! Reserved client extensions for M2 and later.
+
+pub mod clipboard;
+pub mod file_transfer;
+pub mod obfuscation;
+pub mod port_forward;
+pub mod telemetry;
+pub mod terminal;
+pub mod virtual_display;

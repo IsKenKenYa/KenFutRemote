@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kfr-protocol",
+    "crates/kfr-core",
+    "crates/kfr-server",
+    "crates/kfr-daemon",
+    "crates/kfr-cli",
+]
+exclude = [
+    "examples/d3d11-overlay",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/KenFutRemote/KenFutRemote"
+rust-version = "1.88"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+axum = "0.8"
+bytes = "1.11"
+cc = "1.2"
+clap = { version = "4.5", features = ["derive", "env"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate"] }
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+kfr-protocol = { path = "crates/kfr-protocol" }
+kfr-core = { path = "crates/kfr-core" }
