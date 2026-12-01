@@ -1,0 +1,692 @@
+{
+  "version": 2,
+  "skills": {
+    "adaptive": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "jetpack-compose/adaptive/SKILL.md",
+      "computedHash": "7519d3ff62439c00c1af253e0e5ebac2221947a95cc04cd495258be0017ca462"
+    },
+    "adopt-c-bounds-safety": {
+      "source": "IsKenKenYa/skills",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/IsKenKenYa/skills.git",
+      "commit": "7279ef27fa5f5a127e7e59e3af2dff413586b7a7",
+      "skillPath": "skills/apple/official/adopt-c-bounds-safety/SKILL.md",
+      "skillFolderHash": "44ea75ab3fd385f6693c91792bc7fddfd37db0de"
+    },
+    "agp-9-upgrade": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "build-system/agp/agp-9-upgrade/SKILL.md",
+      "computedHash": "5ea250405ef337c52af03b9342b90fd67a16683c1ea3ff1cc429c2156f926478"
+    },
+    "android-cli": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "devtools/android-cli/SKILL.md",
+      "computedHash": "8a982e9380aaa40ae06c955308c156942f4937071cd1e12c3d1cf2310d7c00c2"
+    },
+    "android-intent-security": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "security/android-intent-security/SKILL.md",
+      "computedHash": "41a3b30d26f74c13b6b0471eb750b7a866244a6bd2774e2af5ccbe1ae5cf385f"
+    },
+    "android-permissions-security": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "security/android-permissions-security/SKILL.md",
+      "computedHash": "eb407bbe35d8afe518f7d20d396f097f483657be22f836618169e24edd0712ed"
+    },
+    "android-profiler": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "profilers/android-profiler/SKILL.md",
+      "computedHash": "8dfcfca81310cb187fe61381d3c6f7933f5eb1915ce06a67707fbbb23f318fe1"
+    },
+    "anr-audit-and-fix": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "performance/anr-audit-and-fix/SKILL.md",
+      "computedHash": "ab13efcb3b7816b3a0bcbe54245383c85973c87173cb60f3087ee31f2619a54e"
+    },
+    "app-resizability": {
+      "source": "IsKenKenYa/skills",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/IsKenKenYa/skills.git",
+      "commit": "7279ef27fa5f5a127e7e59e3af2dff413586b7a7",
+      "skillPath": "skills/apple/official/app-resizability/SKILL.md",
+      "skillFolderHash": "1b90b3f2af1d2ba22f233d1304141484ad8130bf"
+    },
+    "appkit-interop": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-macos-apps/skills/appkit-interop/SKILL.md",
+      "computedHash": "9fb0dbb63d93078e77919fe7b381872a5f46642bd562de3be9c1db2e5dba07bb"
+    },
+    "arkui-imperative-node": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/arkui/arkui-imperative-node/SKILL.md",
+      "computedHash": "3601eeea2a7e265652218622093de7579ed60e920e867770c9914b651e08998b"
+    },
+    "arkui-ndk-ui-node-skill": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/arkui/arkui-ndk-ui-node-skill/SKILL.md",
+      "computedHash": "89f8566739601517f7abd22277cf32fa2ab222afacb6eac028c8647e09a97663"
+    },
+    "audit-xcode-security-settings": {
+      "source": "IsKenKenYa/skills",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/IsKenKenYa/skills.git",
+      "commit": "7279ef27fa5f5a127e7e59e3af2dff413586b7a7",
+      "skillPath": "skills/apple/official/audit-xcode-security-settings/SKILL.md",
+      "skillFolderHash": "fcd58b43a778591f654dae1ceda8ac8c25d0ddb7"
+    },
+    "build-run-debug": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-macos-apps/skills/build-run-debug/SKILL.md",
+      "computedHash": "b0916ed707228bfa66657c590f5106068b818c7cead664f37dc864df8e0d7b87"
+    },
+    "code-review": {
+      "source": "mattpocock/skills",
+      "commit": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
+      "sourceType": "github",
+      "skillPath": "skills/engineering/code-review/SKILL.md",
+      "computedHash": "ce86b40a3d1648a0018b712f0c70704e6c2316b2a9b9e915ab116916a31273dc",
+      "installMode": "copy"
+    },
+    "codebase-design": {
+      "source": "mattpocock/skills",
+      "commit": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
+      "sourceType": "github",
+      "skillPath": "skills/engineering/codebase-design/SKILL.md",
+      "computedHash": "d40f025dc1b0f2020663260f38f2bcb8d6ed3523afb11e5fda624b01238677e8",
+      "installMode": "copy"
+    },
+    "deveco-native-flow": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "04-tools/deveco/deveco-native-flow/SKILL.md",
+      "computedHash": "dc23812654aee10d2bc438bfd3d5b39467d77998db4ef35c3eafa6d9b86f327a"
+    },
+    "deveco-studio-codelinter": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "04-tools/deveco/deveco-studio-codelinter/SKILL.md",
+      "computedHash": "c79fae9d28838134c8830b735acc732fd305e064d25f4a384ee65ac863c48a78"
+    },
+    "deveco-studio-emulator": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "04-tools/deveco/deveco-studio-emulator/SKILL.md",
+      "computedHash": "c617972c2a3ff7fe7243b83a3a05fd51a517a51e00c759379fb3570db4a4913a"
+    },
+    "deveco-studio-hilog": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "04-tools/deveco/deveco-studio-hilog/SKILL.md",
+      "computedHash": "fb710594c2074d7eec1f70e20787b905f0e7c25f0325f98eb55d05c189273f77"
+    },
+    "deveco-studio-hvigor": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "04-tools/deveco/deveco-studio-hvigor/SKILL.md",
+      "computedHash": "5a6d685f890da4a1f93df56836106ebf616da3fec0e4966339f70774a75057d0"
+    },
+    "deveco-studio-verify": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "04-tools/deveco/deveco-studio-verify/SKILL.md",
+      "computedHash": "b5b9eb81efe7ff3cc3dd165c6162357c7ef8e9c5dbd644ab5c78d916c8c9482d"
+    },
+    "device-interaction": {
+      "source": "IsKenKenYa/skills",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/IsKenKenYa/skills.git",
+      "commit": "7279ef27fa5f5a127e7e59e3af2dff413586b7a7",
+      "skillPath": "skills/apple/official/device-interaction/SKILL.md",
+      "skillFolderHash": "313ac702331594247fd9bb86d743ba669205f37d"
+    },
+    "diagnosing-bugs": {
+      "source": "mattpocock/skills",
+      "commit": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
+      "sourceType": "github",
+      "skillPath": "skills/engineering/diagnosing-bugs/SKILL.md",
+      "computedHash": "87c78ae966e591f9ceb177789cc5cc9de69277cd26679ffd36ca5300f430d513",
+      "installMode": "copy"
+    },
+    "edge-to-edge": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "system/edge-to-edge/SKILL.md",
+      "computedHash": "954c391ab845f97ce160c04c3944d6c6da3c7ad0385970353b314ee2a3aabea2"
+    },
+    "grilling": {
+      "source": "mattpocock/skills",
+      "commit": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
+      "sourceType": "github",
+      "skillPath": "skills/productivity/grilling/SKILL.md",
+      "computedHash": "485451958784497cd4c4dbea13cb5bbb579da58fac0d0e45f3bcb310fab68ac7",
+      "installMode": "copy"
+    },
+    "handoff": {
+      "source": "mattpocock/skills",
+      "commit": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
+      "sourceType": "github",
+      "skillPath": "skills/productivity/handoff/SKILL.md",
+      "computedHash": "f60a2c3688379b7a306b3a7b8dd4120eab39da44c74fa2cb62d6424935f04aa7",
+      "installMode": "copy"
+    },
+    "harmonyos-memory-optimization-solution": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/performance/harmonyos-memory-optimization-solution/SKILL.md",
+      "computedHash": "6c3988b5c84654e597fadac7f762723eee128a386654700677528474b9a01dc5"
+    },
+    "hmos-appfreeze-analysis": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/stability/hmos-appfreeze-analysis/SKILL.md",
+      "computedHash": "0024f12dabff88f8cc43250302616390faae4299e393132a30efcca6cf01aad4"
+    },
+    "hmos-arkts-knowledge-retriever": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/arkts/hmos-arkts-knowledge-retriever/SKILL.md",
+      "computedHash": "bdc5dd0e7574277e7efdcea9561d6e0967edc1e69bc12db0cefd9c55f6d15ad6"
+    },
+    "hmos-arkts-syntax-checker": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/arkts/hmos-arkts-syntax-checker/SKILL.md",
+      "computedHash": "27a638e50ee3b5322b16057608f52c452223d9cd2abb7657bc638de65626e024"
+    },
+    "hmos-arkui-dark-light-adaptation": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/arkui/hmos-arkui-dark-light-adaptation/SKILL.md",
+      "computedHash": "a7da46d282b9679b10d7c8e35ccb421c4194a9cee169104f9c54ab67bb91be9e"
+    },
+    "hmos-arkui-develop-skill": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/arkui/hmos-arkui-develop-skill/SKILL.md",
+      "computedHash": "0ac1e5260d33c8b07037d8e07e5e76e38f7de659ade82201337dae04822956d0"
+    },
+    "hmos-arkui-knowledge-retriever": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/arkui/hmos-arkui-knowledge-retriever/SKILL.md",
+      "computedHash": "9a972d4c80afa76d6af7bd6c944118c5f0aac97662494e59ef134e38eeca8b92"
+    },
+    "hmos-arkui-mvvm-pattern": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/arkui/hmos-arkui-mvvm-pattern/SKILL.md",
+      "computedHash": "e348bb02d6387ac3a0b1b357aa3242207d4ba62461a15cfbfd877d89a888d6ca"
+    },
+    "hmos-arkui-performance-analysis": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/arkui/hmos-arkui-performance-analysis/SKILL.md",
+      "computedHash": "f5dcb542e3015d73d48e1a1e609da63caa1ffebf63dfb2fcd36e698b0476ee35"
+    },
+    "hmos-cppcrash-analysis": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/stability/hmos-cppcrash-analysis/SKILL.md",
+      "computedHash": "8b700aec46e8b24d5a94581c8a6f9b8a8acbaba33ddd6751f08e7ec2943d23e0"
+    },
+    "hmos-dfx-analyzer": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/stability/hmos-dfx-analyzer/SKILL.md",
+      "computedHash": "07b61564e889bb29c4e11f971e3a7b83e7f03a47e85aca2365885faf12ca486a"
+    },
+    "hmos-jscrash-analysis": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/stability/hmos-jscrash-analysis/SKILL.md",
+      "computedHash": "5cbcfb5f2d22fc01d333a9a1acdf3bbb49c3592386761e68bcc03894e8fad983"
+    },
+    "hmos-memleak-analysis": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/stability/hmos-memleak-analysis/SKILL.md",
+      "computedHash": "4e30c95216dfb6084202737486f47d4c68bf039144344630b9717c5484bd25b5"
+    },
+    "hmos-multidevice-avoid-areas": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/multi-device/hmos-multidevice-avoid-areas/SKILL.md",
+      "computedHash": "c0be7c9cfb394697a66f0208787bec5fd90f2229ece2de3837f6a4d476e601a0"
+    },
+    "hmos-multidevice-fold-state": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/multi-device/hmos-multidevice-fold-state/SKILL.md",
+      "computedHash": "c7da97d3b71b4fda825071607dfc358602a3ba397747abb84a16618f8babe0f9"
+    },
+    "hmos-multidevice-interaction-methods": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/multi-device/hmos-multidevice-interaction-methods/SKILL.md",
+      "computedHash": "5096c6e79a7946a3a3d473e51d828b18a3e78d0220a3a9247b47da436412d12a"
+    },
+    "hmos-multidevice-natural-orientation": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/multi-device/hmos-multidevice-natural-orientation/SKILL.md",
+      "computedHash": "407d876d6e37c8639083105012cc32803cb83826d31f91b95a9e51957bc24b5b"
+    },
+    "hmos-multidevice-screen-window-size": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/multi-device/hmos-multidevice-screen-window-size/SKILL.md",
+      "computedHash": "da232340728242bfe0e79283eb2c4627a06d479139cf6e49428657cb619b5ce7"
+    },
+    "hmos-native-memleak-analysis": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "06-solutions/stability/hmos-native-memleak-analysis/SKILL.md",
+      "computedHash": "d829a86308700d232b776f0dda14c782afcc2a4d5e0f32960a5893e9981682fc"
+    },
+    "hmos-one-sdk-skill": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/sdk/hmos-one-sdk-skill/SKILL.md",
+      "computedHash": "9a32993a9d8bc3855dfcaf2c87d9a618ece2d4969d727b264f2ad989f8e175db"
+    },
+    "hmos-window-hover-state": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/window/hmos-window-hover-state/SKILL.md",
+      "computedHash": "9bacbf89246b1ca6ddd4a5e8270a05611b6d36d4d126bed2f107ea6bad4590e0"
+    },
+    "hmos-window-immersive": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/window/hmos-window-immersive/SKILL.md",
+      "computedHash": "d98739bbe06e0451be29c0012ac9fc4cde089b6cd5acd6a56a90e5dc56228539"
+    },
+    "hmos-window-smart-orientation": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "02-development/window/hmos-window-smart-orientation/SKILL.md",
+      "computedHash": "846847c477d9bf95a0332e02d0dc564ef036542b438ec6d6dc8d23c0e54733c9"
+    },
+    "ios-debugger-agent": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-ios-apps/skills/ios-debugger-agent/SKILL.md",
+      "computedHash": "cb530508738a01e1c3746eeb159b286e12efb7d02482f0dec6df7683c9b3bc74"
+    },
+    "ios-ettrace-performance": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-ios-apps/skills/ios-ettrace-performance/SKILL.md",
+      "computedHash": "6d2659d22d4f9f3b050c2e3192e00aa78f063cad5d908e9bff3a6d411c6b2ebb"
+    },
+    "ios-memgraph-leaks": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-ios-apps/skills/ios-memgraph-leaks/SKILL.md",
+      "computedHash": "65a8744e42055184df9f10e4c2b4a7509d2c7d114f3a01d9d33318c39671aa04"
+    },
+    "ios-to-android": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "migration/ios-to-android/SKILL.md",
+      "computedHash": "54d46a3b0a613f4c342af283730c4b26005efbd7c1854294957855ad41988a07"
+    },
+    "jetpack-compose-performance": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "jetpack-compose/jetpack-compose-performance/SKILL.md",
+      "computedHash": "a66ab42a03f6b559bfd1c8325e242ff65d276c173a7ef8e889837c311d179d49"
+    },
+    "liquid-glass": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-macos-apps/skills/liquid-glass/SKILL.md",
+      "computedHash": "215274d911ed92bc7ff645003b6a21a94ac49149ef784dd4f311bce0b77835cf"
+    },
+    "mobile-android-design": {
+      "source": "wshobson/agents",
+      "commit": "42203085cfc5736204bf0f6d436dff7e1da0bf3f",
+      "sourceType": "github",
+      "skillPath": "plugins/ui-design/skills/mobile-android-design/SKILL.md",
+      "computedHash": "55efd53301a7dedb208b426587aa66672e3450449c59f4729340f5fa1b96f7ff",
+      "installMode": "copy"
+    },
+    "mobile-design": {
+      "source": "sickn33/agentic-awesome-skills",
+      "commit": "4a52ab5ef117bdce2c6ba8d87dd64df0c840dfea",
+      "sourceType": "github",
+      "skillPath": "skills/mobile-design/SKILL.md",
+      "computedHash": "7e24f39e43eb5d6da338a480adbe582a1a2c64c96780dcbf11134adeccdd8777",
+      "installMode": "copy"
+    },
+    "mobile-ios-design": {
+      "source": "wshobson/agents",
+      "commit": "42203085cfc5736204bf0f6d436dff7e1da0bf3f",
+      "sourceType": "github",
+      "skillPath": "plugins/ui-design/skills/mobile-ios-design/SKILL.md",
+      "computedHash": "5570323b61733522a95d857151be5114391694884c50ede155bdad620e018f20",
+      "installMode": "copy"
+    },
+    "mobile-security-coder": {
+      "source": "sickn33/agentic-awesome-skills",
+      "commit": "4a52ab5ef117bdce2c6ba8d87dd64df0c840dfea",
+      "sourceType": "github",
+      "skillPath": "skills/mobile-security-coder/SKILL.md",
+      "computedHash": "2f34a5446fd2160ecd8e086efe0f373cfe740e58e3c4c84b5714b584705c777b",
+      "installMode": "copy"
+    },
+    "modernize-tests": {
+      "source": "IsKenKenYa/skills",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/IsKenKenYa/skills.git",
+      "commit": "7279ef27fa5f5a127e7e59e3af2dff413586b7a7",
+      "skillPath": "skills/apple/official/modernize-tests/SKILL.md",
+      "skillFolderHash": "eb724fcc1dafeff3a6eafc756fdb9fa5e49cd666"
+    },
+    "native-analyse": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "04-tools/deveco/deveco-native-flow/references/native-analyse/SKILL.md",
+      "computedHash": "41be42bccba3aa126b66100e6e677773b810647e75931dabdb8cd0a1fa0c7f6e"
+    },
+    "native-build-fix": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "04-tools/deveco/deveco-native-flow/references/native-build-fix/SKILL.md",
+      "computedHash": "3ed237f53909e98b308e98c50e11a5b277a58c56613fb0198261653381c007f1"
+    },
+    "native-coding": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "04-tools/deveco/deveco-native-flow/references/native-coding/SKILL.md",
+      "computedHash": "2839f620d206e835b6ecd68b08e3e25e544f7d4ab90997f3e9e8bdca0c70d0ed"
+    },
+    "native-plan": {
+      "source": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "sourceUrl": "https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills.git",
+      "commit": "f55d842c21012444efecbe7b4f67c38c2a1a2a25",
+      "sourceType": "git",
+      "skillPath": "04-tools/deveco/deveco-native-flow/references/native-plan/SKILL.md",
+      "computedHash": "9a52e9713954e29550ed0320ca3b6a6abc8bf5641452916af960f5a7c6a9b33d"
+    },
+    "navigation-3": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "navigation/navigation-3/SKILL.md",
+      "computedHash": "ffcdc1382dd5ea750155cade0c9658c838bdaca6600c40dd879405ec97bfd329"
+    },
+    "navigation-event": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "navigation/navigation-event/SKILL.md",
+      "computedHash": "40c0d24c4d12f9bd4303830e2f28a46c51ffaf4748ea2b6585e44aa0cd22eea9"
+    },
+    "packaging-notarization": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-macos-apps/skills/packaging-notarization/SKILL.md",
+      "computedHash": "06c43a242c5fad10e1878bfe49d6f878a1c6e88b0f71fb5efd99fd0cdbf633a8"
+    },
+    "r8-analyzer": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "performance/r8-analyzer/SKILL.md",
+      "computedHash": "fbd0f9f9e434b0732302d0de0ba69606ef3a5806478d35aa128e09fe4828f276"
+    },
+    "signing-entitlements": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-macos-apps/skills/signing-entitlements/SKILL.md",
+      "computedHash": "7f44f0bf5a788853567a5b2e3685d108e977659111dd9667609eec09dd60bfa2"
+    },
+    "swift-concurrency": {
+      "source": "AvdLee/Swift-Concurrency-Agent-Skill",
+      "commit": "3b1580d8398e0b5408b3bf0bada0e941a1cfc642",
+      "sourceType": "github",
+      "skillPath": "skills/swift-concurrency/SKILL.md",
+      "computedHash": "7977e699ad9eae2cccdb8de7520b5fb7701ed01a6bde52d47263bc30dec09482"
+    },
+    "swiftpm-macos": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-macos-apps/skills/swiftpm-macos/SKILL.md",
+      "computedHash": "81f0bc0f18ab440959d0188efb816f57b866b969a5886be91e251b1144450c48"
+    },
+    "swiftui-liquid-glass": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-ios-apps/skills/swiftui-liquid-glass/SKILL.md",
+      "computedHash": "999620897dabd32288983c4121cbaafb56a253605e1033fb19e4ad705ae13de7"
+    },
+    "swiftui-patterns": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-macos-apps/skills/swiftui-patterns/SKILL.md",
+      "computedHash": "614038aef272a694afa925e06e0ae254b146a0fdae0fea9a7f039f6dc17b3f8a"
+    },
+    "swiftui-performance-audit": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-ios-apps/skills/swiftui-performance-audit/SKILL.md",
+      "computedHash": "7c25f4ab33216b77b2473b0d47ad255beb6c49e2787ee951b25e32e6acf528f3"
+    },
+    "swiftui-pro": {
+      "source": "twostraws/SwiftUI-Agent-Skill",
+      "commit": "f2920b63995263f57b3e198674e89a602efba6d2",
+      "sourceType": "github",
+      "skillPath": "swiftui-pro/SKILL.md",
+      "computedHash": "5ae476da16f2b0af60385b856cdcb121a4f4675ddc06c27e81259f12e987aeb1"
+    },
+    "swiftui-specialist": {
+      "source": "IsKenKenYa/skills",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/IsKenKenYa/skills.git",
+      "commit": "7279ef27fa5f5a127e7e59e3af2dff413586b7a7",
+      "skillPath": "skills/apple/official/swiftui-specialist/SKILL.md",
+      "skillFolderHash": "fd868908dfdc99655f4b28bd613f2b1164794055"
+    },
+    "swiftui-ui-patterns": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-ios-apps/skills/swiftui-ui-patterns/SKILL.md",
+      "computedHash": "87fe86ba9cecaa999ee0526e7abc40b034cecc3513d54f40d982e91d636a5938"
+    },
+    "swiftui-view-refactor": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-ios-apps/skills/swiftui-view-refactor/SKILL.md",
+      "computedHash": "631d4c9df70a263e2ee3b0bfcddc9caf5e204c4a6bff2604b0a43b9219bc5cee"
+    },
+    "swiftui-whats-new-27": {
+      "source": "IsKenKenYa/skills",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/IsKenKenYa/skills.git",
+      "commit": "7279ef27fa5f5a127e7e59e3af2dff413586b7a7",
+      "skillPath": "skills/apple/official/swiftui-whats-new-27/SKILL.md",
+      "skillFolderHash": "fd8c0e6bdef589e5c18d1fb727ea3c71a76a791e"
+    },
+    "tdd": {
+      "source": "mattpocock/skills",
+      "commit": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
+      "sourceType": "github",
+      "skillPath": "skills/engineering/tdd/SKILL.md",
+      "computedHash": "e3e0f78ff1c2d52ffefa0378baa1e80e129d359288cf9a56f4e59afcd2aac86c",
+      "installMode": "copy"
+    },
+    "telemetry": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-macos-apps/skills/telemetry/SKILL.md",
+      "computedHash": "62eaa8a2d5d72b1ba3b264fea948e30edc08af0043ac818473299bb7c91f49f0"
+    },
+    "test-triage": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-macos-apps/skills/test-triage/SKILL.md",
+      "computedHash": "9ac5e86695f0a985e9b955f4cb2344b72d14588047673c1157e0d81a39f214c2"
+    },
+    "testing-setup": {
+      "source": "android/skills",
+      "commit": "c72942584fff970dac86ced78b367fce0c441e52",
+      "sourceType": "github",
+      "skillPath": "testing/testing-setup/SKILL.md",
+      "computedHash": "a9e77fd6f6fb507018d97c3f80af5deaee792c02a19a1d1e56e5fb9bff33ebee"
+    },
+    "ui-skills": {
+      "source": "sickn33/agentic-awesome-skills",
+      "commit": "4a52ab5ef117bdce2c6ba8d87dd64df0c840dfea",
+      "sourceType": "github",
+      "skillPath": "skills/ui-skills/SKILL.md",
+      "computedHash": "a1932465ab7a803dd49a4f756133e57f2e17c1a7357bb297d9f40e0e769d6714",
+      "installMode": "copy"
+    },
+    "ui-ux-pro-max": {
+      "source": "nextlevelbuilder/ui-ux-pro-max-skill",
+      "ref": "main",
+      "commit": "6ec2bb58334ca3014573c4cbd4834ee3a40afd9d",
+      "sourceType": "github",
+      "skillPath": ".claude/skills/ui-ux-pro-max/SKILL.md",
+      "computedHash": "ecbf45740eab6a35db93506396f68969ad80e2615f24e3c767a4decc9430751c",
+      "installMode": "copy"
+    },
+    "ui-visual-validator": {
+      "source": "sickn33/agentic-awesome-skills",
+      "commit": "4a52ab5ef117bdce2c6ba8d87dd64df0c840dfea",
+      "sourceType": "github",
+      "skillPath": "skills/ui-visual-validator/SKILL.md",
+      "computedHash": "51a7da9890db80fbea035a9cb286792ff09beccd827ac2b11139d04200934763",
+      "installMode": "copy"
+    },
+    "view-refactor": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-macos-apps/skills/view-refactor/SKILL.md",
+      "computedHash": "5ffaee7c3fe8897ac20a0a4fb8ba05204ec9f333083a71c56bc385dbb5f55826"
+    },
+    "window-management": {
+      "source": "openai/plugins",
+      "commit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "sourceType": "github",
+      "skillPath": "plugins/build-macos-apps/skills/window-management/SKILL.md",
+      "computedHash": "68b6266074311f53f26c7546f390be6bd1241981ce7f22bfcc1b4308a23f702b"
+    },
+    "xctrace": {
+      "source": "IsKenKenYa/skills",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/IsKenKenYa/skills.git",
+      "commit": "7279ef27fa5f5a127e7e59e3af2dff413586b7a7",
+      "skillPath": "skills/apple/official/xctrace/SKILL.md",
+      "skillFolderHash": "dab2276470541af101a35a016a112a3652746477"
+    }
+  }
+}
