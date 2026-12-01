@@ -12,6 +12,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
@@ -67,6 +68,16 @@ public sealed partial class MainWindow : Window
 
         var appWindow = AppWindow;
         appWindow.Resize(new SizeInt32(1060, 680));
+        string icoPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
+        if (System.IO.File.Exists(icoPath))
+        {
+            appWindow.SetIcon(icoPath);
+        }
+        string svgPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "logo.svg");
+        if (System.IO.File.Exists(svgPath))
+        {
+            BrandLogoImage.Source = new SvgImageSource(new Uri(svgPath));
+        }
         if (AppWindowTitleBar.IsCustomizationSupported())
         {
             var tb = appWindow.TitleBar;

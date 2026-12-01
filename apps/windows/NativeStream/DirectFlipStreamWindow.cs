@@ -26,6 +26,9 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const uint WDA_NONE = 0x0;
     private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    private const uint IMAGE_ICON = 1;
+    private const uint LR_LOADFROMFILE = 0x0010;
+    private const uint LR_DEFAULTSIZE = 0x0040;
 
     private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
@@ -118,6 +121,9 @@ public sealed class DirectFlipStreamWindow : IDisposable
     [DllImport("user32.dll")]
     private static extern IntPtr LoadCursorW(IntPtr hInstance, IntPtr lpCursorName);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr LoadImageW(IntPtr hInst, string name, uint type, int cx, int cy, uint fuLoad);
+
     [DllImport("user32.dll")]
     private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
 
@@ -193,11 +199,17 @@ public sealed class DirectFlipStreamWindow : IDisposable
         {
             if (!_classRegistered)
             {
+                string icoPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
+                IntPtr hIcon = System.IO.File.Exists(icoPath)
+                    ? LoadImageW(IntPtr.Zero, icoPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+                    : IntPtr.Zero;
                 var wc = new WNDCLASSEXW
                 {
                     cbSize = (uint)Marshal.SizeOf<WNDCLASSEXW>(),
                     lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcKeepAlive),
                     hInstance = hInstance,
+                    hIcon = hIcon,
+                    hIconSm = hIcon,
                     hCursor = LoadCursorW(IntPtr.Zero, (IntPtr)32512), // IDC_ARROW
                     lpszClassName = ClassName,
                 };

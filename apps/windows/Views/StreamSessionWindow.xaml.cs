@@ -51,6 +51,11 @@ public sealed partial class StreamSessionWindow : Window
 
         Title = $"远控画面 — {session.Device.DisplayName}";
         AppWindow.Resize(new SizeInt32(1280, 760));
+        string icoPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
+        if (System.IO.File.Exists(icoPath))
+        {
+            AppWindow.SetIcon(icoPath);
+        }
 
         IntPtr hwnd = WindowNative.GetWindowHandle(this);
         int dark = 1;

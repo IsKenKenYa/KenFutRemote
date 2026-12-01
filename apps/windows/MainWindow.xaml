@@ -33,20 +33,12 @@
                     Spacing="8"
                     Margin="16,0,0,0"
                     VerticalAlignment="Center">
-                    <Border Width="18" Height="18" CornerRadius="5">
-                        <Border.Background>
-                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                                <GradientStop Color="#3B82F6" Offset="0" />
-                                <GradientStop Color="#1D4ED8" Offset="1" />
-                            </LinearGradientBrush>
-                        </Border.Background>
-                        <FontIcon
-                            Glyph="&#xE7F4;"
-                            FontSize="10"
-                            Foreground="White"
-                            HorizontalAlignment="Center"
-                            VerticalAlignment="Center" />
-                    </Border>
+                    <Image
+                        x:Name="BrandLogoImage"
+                        Width="22"
+                        Height="20"
+                        Stretch="Uniform"
+                        VerticalAlignment="Center" />
                     <TextBlock
                         Text="KenFutRemote"
                         FontSize="12.5"
