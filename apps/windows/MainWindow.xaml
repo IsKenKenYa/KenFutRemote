@@ -5,34 +5,264 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="KenFutRemote">
 
-    <NavigationView
-        x:Name="NavView"
-        IsBackButtonVisible="Collapsed"
-        IsSettingsVisible="False"
-        PaneDisplayMode="Left"
-        SelectionChanged="NavView_SelectionChanged">
+    <Window.SystemBackdrop>
+        <MicaBackdrop Kind="BaseAlt" />
+    </Window.SystemBackdrop>
 
-        <NavigationView.MenuItems>
-            <NavigationViewItem Content="My Devices" Tag="devices">
-                <NavigationViewItem.Icon>
-                    <FontIcon Glyph="&#xE7F4;" />
-                </NavigationViewItem.Icon>
-            </NavigationViewItem>
-            <NavigationViewItem Content="Shared With Me" Tag="shared">
-                <NavigationViewItem.Icon>
-                    <FontIcon Glyph="&#xE716;" />
-                </NavigationViewItem.Icon>
-            </NavigationViewItem>
-        </NavigationView.MenuItems>
+    <Grid RequestedTheme="Dark" Background="#1E1E1E">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="258" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
 
-        <NavigationView.FooterMenuItems>
-            <NavigationViewItem Content="Settings" Tag="settings">
-                <NavigationViewItem.Icon>
-                    <FontIcon Glyph="&#xE713;" />
-                </NavigationViewItem.Icon>
-            </NavigationViewItem>
-        </NavigationView.FooterMenuItems>
+        <!-- Full-Height Left Sidebar (matching macOS MainSidebarView.swift) -->
+        <Grid
+            Grid.Column="0"
+            Background="#212121"
+            BorderBrush="#303030"
+            BorderThickness="0,0,1,0">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="44" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
 
-        <Frame x:Name="ContentFrame" />
-    </NavigationView>
+            <!-- Top Drag Area (mirrors macOS traffic-light breathing space) -->
+            <Grid x:Name="SidebarDragBar" Grid.Row="0" Background="Transparent">
+                <StackPanel
+                    Orientation="Horizontal"
+                    Spacing="8"
+                    Margin="16,0,0,0"
+                    VerticalAlignment="Center">
+                    <Border Width="18" Height="18" CornerRadius="5">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                <GradientStop Color="#3B82F6" Offset="0" />
+                                <GradientStop Color="#1D4ED8" Offset="1" />
+                            </LinearGradientBrush>
+                        </Border.Background>
+                        <FontIcon
+                            Glyph="&#xE7F4;"
+                            FontSize="10"
+                            Foreground="White"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center" />
+                    </Border>
+                    <TextBlock
+                        Text="KenFutRemote"
+                        FontSize="12.5"
+                        FontWeight="SemiBold"
+                        Foreground="#D4D4D8"
+                        VerticalAlignment="Center" />
+                </StackPanel>
+            </Grid>
+
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                <StackPanel Spacing="18" Margin="12,4,12,20">
+
+                    <!-- Section 1: 我的设备 -->
+                    <StackPanel Spacing="4">
+                        <Button
+                            Click="OnToggleOwnedSection"
+                            HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Stretch"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="8,5">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon
+                                    Grid.Column="0"
+                                    Glyph="&#xE7F4;"
+                                    FontSize="13"
+                                    Foreground="#9CA3AF"
+                                    Margin="0,0,8,0" />
+                                <TextBlock
+                                    Grid.Column="1"
+                                    Text="我的设备"
+                                    FontSize="13"
+                                    FontWeight="SemiBold"
+                                    Foreground="#E4E4E7" />
+                                <FontIcon
+                                    x:Name="OwnedChevron"
+                                    Grid.Column="2"
+                                    Glyph="&#xE70E;"
+                                    FontSize="10"
+                                    Foreground="#71717A" />
+                            </Grid>
+                        </Button>
+                        <StackPanel x:Name="OwnedDevicesPanel" Spacing="2" />
+                    </StackPanel>
+
+                    <!-- Section 2: 好友共享 -->
+                    <StackPanel Spacing="4">
+                        <Button
+                            Click="OnToggleSharedSection"
+                            HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Stretch"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="8,5">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon
+                                    Grid.Column="0"
+                                    Glyph="&#xE716;"
+                                    FontSize="13"
+                                    Foreground="#9CA3AF"
+                                    Margin="0,0,8,0" />
+                                <TextBlock
+                                    Grid.Column="1"
+                                    Text="好友共享"
+                                    FontSize="13"
+                                    FontWeight="SemiBold"
+                                    Foreground="#E4E4E7" />
+                                <FontIcon
+                                    x:Name="SharedChevron"
+                                    Grid.Column="2"
+                                    Glyph="&#xE70E;"
+                                    FontSize="10"
+                                    Foreground="#71717A" />
+                            </Grid>
+                        </Button>
+                        <StackPanel x:Name="SharedDevicesPanel" Spacing="2" />
+                    </StackPanel>
+
+                    <!-- Section 3: 远程协助 -->
+                    <StackPanel Spacing="4">
+                        <Button
+                            Click="OnToggleAssistSection"
+                            HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Stretch"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="8,5">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon
+                                    Grid.Column="0"
+                                    Glyph="&#xE753;"
+                                    FontSize="13"
+                                    Foreground="#9CA3AF"
+                                    Margin="0,0,8,0" />
+                                <TextBlock
+                                    Grid.Column="1"
+                                    Text="远程协助"
+                                    FontSize="13"
+                                    FontWeight="SemiBold"
+                                    Foreground="#E4E4E7" />
+                                <FontIcon
+                                    x:Name="AssistChevron"
+                                    Grid.Column="2"
+                                    Glyph="&#xE70E;"
+                                    FontSize="10"
+                                    Foreground="#71717A" />
+                            </Grid>
+                        </Button>
+                        <StackPanel x:Name="AssistPanel" Spacing="2" />
+                    </StackPanel>
+
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- Right Main Stage -->
+        <Grid Grid.Column="1" Background="#252526">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!-- Top Header Bar (Device Status + Floating Pill Utility Group) -->
+            <Grid
+                x:Name="StageHeaderBar"
+                Grid.Row="0"
+                Padding="24,14,148,12"
+                BorderBrush="#333336"
+                BorderThickness="0,0,0,1"
+                Background="Transparent">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Left: [● 在线] DeviceName ... or Page Title -->
+                <StackPanel
+                    x:Name="HeaderLeftHost"
+                    Grid.Column="0"
+                    Orientation="Horizontal"
+                    Spacing="10"
+                    VerticalAlignment="Center" />
+
+                <!-- Middle: Draggable spacer -->
+                <Border x:Name="HeaderDragSpacer" Grid.Column="1" Background="Transparent" />
+
+                <!-- Right: Floating Pill Utility Group (4 icons, matching macOS) -->
+                <Border
+                    Grid.Column="2"
+                    CornerRadius="16"
+                    Background="#1C1C1E"
+                    BorderBrush="#38383A"
+                    BorderThickness="1"
+                    Padding="4,3"
+                    VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" Spacing="2">
+                        <Button
+                            Click="OnAllDevicesClick"
+                            ToolTipService.ToolTip="全部设备"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            CornerRadius="12"
+                            Padding="8,5">
+                            <FontIcon Glyph="&#xF0E2;" FontSize="13" Foreground="#D4D4D8" />
+                        </Button>
+                        <Button
+                            Click="OnSyncClick"
+                            ToolTipService.ToolTip="同步 kfr-server 设备"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            CornerRadius="12"
+                            Padding="8,5">
+                            <FontIcon Glyph="&#xE72C;" FontSize="13" Foreground="#D4D4D8" />
+                        </Button>
+                        <Button
+                            Click="OnGpuDiagnosticsClick"
+                            ToolTipService.ToolTip="硬件与 Intel 显卡诊断"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            CornerRadius="12"
+                            Padding="8,5">
+                            <FontIcon Glyph="&#xE950;" FontSize="13" Foreground="#60A5FA" />
+                        </Button>
+                        <Button
+                            Click="OnSettingsClick"
+                            ToolTipService.ToolTip="打开设置面板"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            CornerRadius="12"
+                            Padding="8,5">
+                            <FontIcon Glyph="&#xE700;" FontSize="13" Foreground="#D4D4D8" />
+                        </Button>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Scrollable Stage Content -->
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                <Grid x:Name="MainStageHost" Padding="28,22,28,28" MaxWidth="820" HorizontalAlignment="Stretch" />
+            </ScrollViewer>
+        </Grid>
+    </Grid>
 </Window>
