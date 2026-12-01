@@ -872,6 +872,8 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "kfr-protocol",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

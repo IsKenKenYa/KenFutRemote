@@ -42,6 +42,19 @@
       "note": "Legacy Intel iGPUs suffer high decode latency on HEVC/AV1 and lack hardware 4:4:4 decode."
     },
     {
+      "id": "win-intel-arc-qsv-full-av1-hevc444",
+      "role": "any",
+      "platform": "windows",
+      "gpu_regex": "(?i)Intel\\(R\\) Arc\\(TM\\)",
+      "os_version_regex": ".*",
+      "disable_codecs": [],
+      "disable_chroma_444": false,
+      "disable_hdr": false,
+      "max_fps": 165,
+      "reason": "HardwareProfileSupported",
+      "note": "Intel Arc discrete GPU (QSV + D3D11VA): full hardware H.264/HEVC/AV1 + HDR10 + DirectFlip; use HEVC for 4:4:4 (QSV lacks H.264/AV1 4:4:4, per Apollo display_vram.cpp)."
+    },
+    {
       "id": "win-amd-polaris-vega-no-av1",
       "role": "any",
       "platform": "windows",
