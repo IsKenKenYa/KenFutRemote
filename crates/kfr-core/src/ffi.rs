@@ -203,6 +203,10 @@ unsafe extern "C" {
     fn kfr_exchange_client_interface(abi_version: u32) -> *const KfrStreamApi;
 }
 
+pub(crate) unsafe fn exchange_raw_stream_interface(abi_version: u32) -> *const c_void {
+    unsafe { kfr_exchange_client_interface(abi_version).cast() }
+}
+
 fn invoke<C: StreamCallbacks>(context: *mut c_void, f: impl FnOnce(&C)) {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: All trampolines are private and registered with a live C context

@@ -8,9 +8,12 @@ description = "Shared client session and native streaming core for KenFutRemote.
 
 [lib]
 name = "kfr_core"
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 kfr-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]

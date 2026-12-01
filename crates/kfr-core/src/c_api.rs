@@ -1,0 +1,390 @@
+//! Shared C ABI exported by `kfr_core` (`kfr_core.dll` / `libkfr_core.dylib`)
+//! so thin native UI shells (`apps/windows` WinUI 3, `apps/macos` SwiftUI) share
+//! the exact same Rust `CoreController`, session state machine, MTU packet clamp,
+//! GPU policy evaluator, and `kfr_stream.h` interface exchange.
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::null_mut;
+use std::sync::Mutex;
+
+use kfr_protocol::PROTOCOL_VERSION;
+use kfr_protocol::auth::DevicePlatform;
+use kfr_protocol::signal::TransportTier;
+use kfr_protocol::stream::{
+    CaptureSettingRequest, ChromaFormat, ConnectOptions, FeatureManifest, VideoCodec,
+};
+use serde::Serialize;
+
+use crate::local_bridge::clamp_video_packet_size;
+use crate::policy::evaluate_default_policy;
+use crate::signaling::{ConnectCommand, CoreController, SessionEvent, SessionState};
+
+const CORE_ABI_VERSION: u32 = 1;
+
+pub struct KfrCoreControllerHandle {
+    inner: Mutex<CoreController>,
+}
+
+#[derive(Serialize)]
+struct SnapshotDto {
+    state: String,
+    transport_tier: Option<String>,
+    session_id: Option<String>,
+    target_device_id: Option<String>,
+    capture_settings: Option<CaptureSettingRequest>,
+}
+
+fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller passes a valid NUL-terminated UTF-8 C string for the duration of the call.
+    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+}
+
+fn to_owned_c_string(s: String) -> *mut c_char {
+    CString::new(s)
+        .map(CString::into_raw)
+        .unwrap_or_else(|_| null_mut())
+}
+
+fn decode_platform(code: u8) -> DevicePlatform {
+    match code {
+        0 => DevicePlatform::Windows,
+        1 => DevicePlatform::Macos,
+        2 => DevicePlatform::Linux,
+        3 => DevicePlatform::Ios,
+        4 => DevicePlatform::Android,
+        _ => DevicePlatform::Windows,
+    }
+}
+
+fn decode_tier(code: u8) -> TransportTier {
+    match code {
+        1 => TransportTier::L1DirectUdp,
+        2 => TransportTier::L2QuicRelay,
+        _ => TransportTier::L3Tls443Fallback,
+    }
+}
+
+fn decode_codec(code: u8) -> VideoCodec {
+    match code {
+        1 => VideoCodec::H264,
+        2 => VideoCodec::Hevc,
+        _ => VideoCodec::Av1,
+    }
+}
+
+fn decode_chroma(code: u8) -> ChromaFormat {
+    match code {
+        2 => ChromaFormat::Yuv444,
+        _ => ChromaFormat::Yuv420,
+    }
+}
+
+fn tier_name(tier: TransportTier) -> &'static str {
+    match tier {
+        TransportTier::L1DirectUdp => "l1_direct_udp",
+        TransportTier::L2QuicRelay => "l2_quic_relay",
+        TransportTier::L3Tls443Fallback => "l3_tls443_fallback",
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kfr_core_abi_version() -> u32 {
+    CORE_ABI_VERSION
+}
+
+/// Re-exports the native `kfr_stream.h` interface table from `kfr_core.dll` / `libkfr_core.dylib`.
+#[unsafe(no_mangle)]
+pub extern "C" fn kfr_core_exchange_stream_interface(abi_version: u32) -> *const c_void {
+    catch_unwind(|| unsafe { crate::ffi::exchange_raw_stream_interface(abi_version) })
+        .unwrap_or(std::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kfr_core_controller_create() -> *mut KfrCoreControllerHandle {
+    catch_unwind(|| {
+        Box::into_raw(Box::new(KfrCoreControllerHandle {
+            inner: Mutex::new(CoreController::new()),
+        }))
+    })
+    .unwrap_or_else(|_| null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_controller_destroy(handle: *mut KfrCoreControllerHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Handle was allocated by `kfr_core_controller_create` and is destroyed once.
+        unsafe { drop(Box::from_raw(handle)) };
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_controller_connect(
+    handle: *mut KfrCoreControllerHandle,
+    target_device_id: *const c_char,
+    session_id: *const c_char,
+    user_id: *const c_char,
+    client_device_id: *const c_char,
+    platform_code: u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(ctrl) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let (Some(target), Some(sid), Some(uid), Some(cid)) = (
+            cstr_to_str(target_device_id),
+            cstr_to_str(session_id),
+            cstr_to_str(user_id),
+            cstr_to_str(client_device_id),
+        ) else {
+            return -2;
+        };
+
+        let mut guard = match ctrl.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return -3,
+        };
+        let cmd = ConnectCommand {
+            target_device_id: target.to_owned(),
+            options: ConnectOptions {
+                protocol_version: PROTOCOL_VERSION,
+                session_id: sid.to_owned(),
+                client_user_id: uid.to_owned(),
+                client_device_id: cid.to_owned(),
+                client_platform: decode_platform(platform_code),
+                supported_codecs: vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+                feature_manifest: FeatureManifest::default(),
+            },
+        };
+        match guard.connect(cmd) {
+            Ok(()) => 0,
+            Err(_) => -4,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+/// Applies a transport/signaling lifecycle event to the Rust `Session` state machine.
+/// `event_code`: 1=Dialed, 2=Authorized, 3=RouteReady, 4=RouteFailed, 5=TransportClosed.
+/// `tier_code`: 1=L1DirectUdp, 2=L2QuicRelay, 3=L3Tls443Fallback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_controller_apply_event(
+    handle: *mut KfrCoreControllerHandle,
+    session_id: *const c_char,
+    event_code: u8,
+    tier_code: u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(ctrl) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let Some(sid) = cstr_to_str(session_id) else {
+            return -2;
+        };
+        let event = match event_code {
+            1 => SessionEvent::Dialed,
+            2 => SessionEvent::Authorized,
+            3 => SessionEvent::RouteReady(decode_tier(tier_code)),
+            4 => SessionEvent::RouteFailed(decode_tier(tier_code)),
+            5 => SessionEvent::TransportClosed,
+            _ => return -5,
+        };
+        let mut guard = match ctrl.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return -3,
+        };
+        match guard.apply_session_event(sid, event) {
+            Ok(()) => 0,
+            Err(_) => -4,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_controller_update_capture(
+    handle: *mut KfrCoreControllerHandle,
+    codec_code: u8,
+    width: u32,
+    height: u32,
+    fps: u16,
+    bitrate_kbps: u32,
+    chroma_code: u8,
+    hdr10: u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(ctrl) = (unsafe { handle.as_ref() }) else {
+            return -1;
+        };
+        let mut guard = match ctrl.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return -3,
+        };
+        let req = CaptureSettingRequest {
+            codec: decode_codec(codec_code),
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            chroma: decode_chroma(chroma_code),
+            hdr10: hdr10 != 0,
+        };
+        match guard.update_capture_settings(req) {
+            Ok(()) => 0,
+            Err(_) => -4,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_controller_disconnect(handle: *mut KfrCoreControllerHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(ctrl) = unsafe { handle.as_ref() }
+            && let Ok(mut guard) = ctrl.inner.lock()
+        {
+            guard.disconnect();
+        }
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_controller_snapshot_json(
+    handle: *mut KfrCoreControllerHandle,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(ctrl) = (unsafe { handle.as_ref() }) else {
+            return null_mut();
+        };
+        let Ok(guard) = ctrl.inner.lock() else {
+            return null_mut();
+        };
+        let snap = guard.session_snapshot();
+        let (state_str, tier_str) = match snap.state {
+            SessionState::Idle => ("Idle", None),
+            SessionState::Dialing => ("Dialing", None),
+            SessionState::Authorizing => ("Authorizing", None),
+            SessionState::SelectingRoute(t) => ("SelectingRoute", Some(tier_name(t).to_owned())),
+            SessionState::Streaming(t) => ("Streaming", Some(tier_name(t).to_owned())),
+            SessionState::Disconnected => ("Disconnected", None),
+        };
+        let dto = SnapshotDto {
+            state: state_str.to_owned(),
+            transport_tier: tier_str,
+            session_id: snap.session_id,
+            target_device_id: snap.target_device_id,
+            capture_settings: snap.capture_settings,
+        };
+        serde_json::to_string(&dto)
+            .map(to_owned_c_string)
+            .unwrap_or_else(|_| null_mut())
+    }))
+    .unwrap_or_else(|_| null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kfr_core_clamp_video_packet_size(tier_code: u8, requested_size: u16) -> u16 {
+    catch_unwind(|| clamp_video_packet_size(decode_tier(tier_code), requested_size))
+        .unwrap_or(requested_size)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_evaluate_gpu_policy_json(
+    role: *const c_char,
+    platform: *const c_char,
+    gpu_name: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let role_s = cstr_to_str(role).unwrap_or("client");
+        let plat_s = cstr_to_str(platform).unwrap_or("windows");
+        let gpu_s = cstr_to_str(gpu_name).unwrap_or("");
+        let verdict = evaluate_default_policy(role_s, plat_s, gpu_s);
+        serde_json::to_string(&verdict)
+            .map(to_owned_c_string)
+            .unwrap_or_else(|_| null_mut())
+    }))
+    .unwrap_or_else(|_| null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_string_free(ptr: *mut c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Pointer was returned by `CString::into_raw` from this module.
+        unsafe { drop(CString::from_raw(ptr)) };
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c_api_session_lifecycle_and_gpu_policy_round_trip() {
+        assert_eq!(kfr_core_abi_version(), 1);
+        assert!(!kfr_core_exchange_stream_interface(1).is_null());
+        assert_eq!(kfr_core_clamp_video_packet_size(2, 1400), 1024);
+        assert_eq!(kfr_core_clamp_video_packet_size(1, 1400), 1400);
+
+        let handle = kfr_core_controller_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            assert_eq!(
+                kfr_core_controller_connect(
+                    handle,
+                    c"local-this-windows".as_ptr(),
+                    c"sess-1".as_ptr(),
+                    c"local-user".as_ptr(),
+                    c"win-client".as_ptr(),
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                kfr_core_controller_apply_event(handle, c"sess-1".as_ptr(), 1, 1),
+                0
+            );
+            assert_eq!(
+                kfr_core_controller_apply_event(handle, c"sess-1".as_ptr(), 2, 1),
+                0
+            );
+            assert_eq!(
+                kfr_core_controller_apply_event(handle, c"sess-1".as_ptr(), 3, 1),
+                0
+            );
+            assert_eq!(
+                kfr_core_controller_update_capture(handle, 3, 2560, 1440, 120, 20_000, 1, 0),
+                0
+            );
+
+            let snap_ptr = kfr_core_controller_snapshot_json(handle);
+            assert!(!snap_ptr.is_null());
+            let snap_json = CStr::from_ptr(snap_ptr).to_str().unwrap();
+            assert!(snap_json.contains("\"state\":\"Streaming\""));
+            assert!(snap_json.contains("\"codec\":\"av1\""));
+            kfr_core_string_free(snap_ptr);
+
+            let policy_ptr = kfr_core_evaluate_gpu_policy_json(
+                c"client".as_ptr(),
+                c"windows".as_ptr(),
+                c"Intel(R) Arc(TM) B580 Graphics".as_ptr(),
+            );
+            assert!(!policy_ptr.is_null());
+            let policy_json = CStr::from_ptr(policy_ptr).to_str().unwrap();
+            assert!(policy_json.contains("win-intel-arc-qsv-full-av1-hevc444"));
+            kfr_core_string_free(policy_ptr);
+
+            kfr_core_controller_disconnect(handle);
+            kfr_core_controller_destroy(handle);
+        }
+    }
+}
