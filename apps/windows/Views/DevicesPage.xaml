@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="KenFutRemote.WinUI.Views.DevicesPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel Padding="24" Spacing="12">
+        <TextBlock Text="My Devices" Style="{ThemeResource TitleTextBlockStyle}" />
+        <TextBlock
+            Text="Sign in or start kfr-daemon on your Windows/macOS hosts to populate owned devices via kfr-core."
+            Style="{ThemeResource BodyTextBlockStyle}"
+            Opacity="0.75" />
+    </StackPanel>
+</Page>

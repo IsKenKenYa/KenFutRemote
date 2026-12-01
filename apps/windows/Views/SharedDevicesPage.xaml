@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="KenFutRemote.WinUI.Views.SharedDevicesPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel Padding="24" Spacing="12">
+        <TextBlock Text="Shared With Me" Style="{ThemeResource TitleTextBlockStyle}" />
+        <TextBlock
+            Text="Friend-shared devices with permission level (View Only / Control / Admin) and relay bitrate cap appear here."
+            Style="{ThemeResource BodyTextBlockStyle}"
+            Opacity="0.75" />
+    </StackPanel>
+</Page>
