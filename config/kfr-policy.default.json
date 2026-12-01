@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "description": "Default hardware capability and fallback policy table for KenFutRemote (evaluated in order; first matching rule applies per capability override).",
+  "rules": [
+    {
+      "id": "win-nvidia-kepler-maxwell-no-hevc-444",
+      "role": "host",
+      "platform": "windows",
+      "gpu_regex": "(?i)NVIDIA GeForce GTX (6[0-9]{2}|7[0-9]{2}|9[0-9]{2})",
+      "os_version_regex": ".*",
+      "disable_codecs": ["av1", "hevc"],
+      "disable_chroma_444": true,
+      "disable_hdr": true,
+      "max_fps": 60,
+      "reason": "HardwareProfileUnsupported",
+      "note": "Legacy Kepler/Maxwell GPUs lack reliable HEVC 4:4:4 / AV1 hardware encoding; force H.264 4:2:0."
+    },
+    {
+      "id": "win-nvidia-pascal-turing-no-av1-encode",
+      "role": "host",
+      "platform": "windows",
+      "gpu_regex": "(?i)NVIDIA GeForce (GTX 10[0-9]{2}|GTX 16[0-9]{2}|RTX 20[0-9]{2}|RTX 30[0-9]{2})",
+      "os_version_regex": ".*",
+      "disable_codecs": ["av1"],
+      "disable_chroma_444": false,
+      "disable_hdr": false,
+      "max_fps": 144,
+      "reason": "CodecNotSupportedByEncoder",
+      "note": "NVENC AV1 hardware encoding begins with Ada Lovelace (RTX 40 series)."
+    },
+    {
+      "id": "win-intel-legacy-hd-4000-5000",
+      "role": "client",
+      "platform": "windows",
+      "gpu_regex": "(?i)Intel\\(R\\) HD Graphics (4[0-9]{3}|5[0-9]{2,3})",
+      "os_version_regex": ".*",
+      "disable_codecs": ["av1", "hevc"],
+      "disable_chroma_444": true,
+      "disable_hdr": true,
+      "max_fps": 60,
+      "reason": "CodecNotSupportedByDecoder",
+      "note": "Legacy Intel iGPUs suffer high decode latency on HEVC/AV1 and lack hardware 4:4:4 decode."
+    },
+    {
+      "id": "win-amd-polaris-vega-no-av1",
+      "role": "any",
+      "platform": "windows",
+      "gpu_regex": "(?i)AMD Radeon.*(RX 4[0-9]{2}|RX 5[0-9]{2}|Vega)",
+      "os_version_regex": ".*",
+      "disable_codecs": ["av1"],
+      "disable_chroma_444": true,
+      "disable_hdr": false,
+      "max_fps": 120,
+      "reason": "HardwareProfileUnsupported",
+      "note": "Polaris/Vega hardware media engines do not support AV1 or 4:4:4 hardware acceleration."
+    },
+    {
+      "id": "macos-apple-silicon-m1-m2-no-hw-av1-decode",
+      "role": "client",
+      "platform": "macos",
+      "gpu_regex": "(?i)Apple M[12]( Pro| Max| Ultra)?$",
+      "os_version_regex": ".*",
+      "disable_codecs": ["av1"],
+      "disable_chroma_444": false,
+      "disable_hdr": false,
+      "max_fps": 120,
+      "reason": "CodecNotSupportedByDecoder",
+      "note": "Apple Silicon hardware AV1 decode was introduced with M3; prefer HEVC on M1/M2 to avoid CPU fallback."
+    }
+  ]
+}

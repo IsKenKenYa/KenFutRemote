@@ -1,0 +1,12 @@
+[package]
+name = "kfr-d3d11-overlay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6.2"
+sdl3 = { version = "0.23.0", features = ["build-from-source-static", "raw-window-handle"] }
+
+[build-dependencies]
+cmake = "0.1"

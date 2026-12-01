@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 144 144">
+  <defs>
+    <linearGradient id="gold" x1="100%" y1="25%" x2="0%" y2="60%">
+      <stop offset="0" stop-color="#FED71A"/>
+      <stop offset="1" stop-color="#FCA106"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="0%" y1="0%" x2="38%" y2="100%">
+      <stop offset="0" stop-color="#A4C6FF"/>
+      <stop offset=".36" stop-color="#699CFF"/>
+      <stop offset=".71" stop-color="#5579FF"/>
+      <stop offset="1" stop-color="#2B53CD"/>
+    </linearGradient>
+    <linearGradient id="tile" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset=".5" stop-color="#F3F7FF"/>
+      <stop offset="1" stop-color="#DCE8FA"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#B8CAE7"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="5" width="134" height="134" rx="31" fill="url(#tile)" stroke="url(#edge)" stroke-width="1.2"/>
+  <g fill="none" stroke-width="15" stroke-linecap="round" stroke-linejoin="round" transform="translate(11.52 11.52) scale(.84)">
+    <path d="M99 28 H37 Q18 28 18 47 V72 Q18 91 37 91 H48 L62 78" stroke="url(#blue)"/>
+    <path d="M99 28 H37 Q18 28 18 47 V72 Q18 91 37 91 H48 L62 78" stroke="url(#gold)" transform="rotate(180 72 72)"/>
+  </g>
+</svg>
