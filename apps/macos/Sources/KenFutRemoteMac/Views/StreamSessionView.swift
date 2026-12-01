@@ -7,6 +7,8 @@ import SwiftUI
 struct StreamSessionView: View {
     let session: ActiveStreamSession
     let permissions: MacPermissionsManager
+    let diagnostics: MacDiagnosticsManager
+    let rustCore: RustCoreDynamicClient?
     let onDisconnect: () -> Void
 
     @State private var renderController = StreamRenderController()
@@ -14,6 +16,7 @@ struct StreamSessionView: View {
     @State private var activeResolution: CaptureResolutionPreset
     @State private var activeTargetFps: Int
     @State private var filterMode: CaptureFilterMode = .sckWindowFilter
+    @State private var showTelemetryOsd: Bool = false
 
     @State private var measuredRenderFps: Double = 0
     @State private var measuredCaptureFps: Double = 0
@@ -34,10 +37,14 @@ struct StreamSessionView: View {
     init(
         session: ActiveStreamSession,
         permissions: MacPermissionsManager,
+        diagnostics: MacDiagnosticsManager,
+        rustCore: RustCoreDynamicClient? = nil,
         onDisconnect: @escaping () -> Void
     ) {
         self.session = session
         self.permissions = permissions
+        self.diagnostics = diagnostics
+        self.rustCore = rustCore
         self.onDisconnect = onDisconnect
         _activeResolution = State(initialValue: session.settings.captureResolution)
         _activeTargetFps = State(initialValue: session.settings.targetFps)
@@ -73,14 +80,40 @@ struct StreamSessionView: View {
                             captureHeight = stats.height
                             presentedFrames = stats.totalPresentedFrames
                             showNoFrameTimeoutHint = false
+                            let cause = Self.inferLoopbackJankCause(
+                                rustCore: rustCore,
+                                captureFps: measuredCaptureFps,
+                                renderFps: stats.fps,
+                                gpuMs: stats.gpuMs,
+                                encodeMs: stats.encodeMs,
+                                coalescedDrops: stats.coalescedDrops
+                            )
+                            diagnostics.recordPerfSample(
+                                renderFps: stats.fps,
+                                captureFps: measuredCaptureFps,
+                                gpuMs: stats.gpuMs,
+                                encodeMs: stats.encodeMs,
+                                width: stats.width,
+                                height: stats.height,
+                                pixelFormat: stats.pixelFormatLabel,
+                                jankCause: cause
+                            )
                         }
                     },
                     onError: { err in
                         Task { @MainActor in
                             captureError = err
+                            diagnostics.log(level: "ERROR", category: "metal", err)
                         }
                     }
                 )
+
+                if showTelemetryOsd {
+                    telemetryOsdPanel
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(14)
+                        .allowsHitTesting(false)
+                }
 
                 if let captureError {
                     diagnosticOverlay(
@@ -167,6 +200,13 @@ struct StreamSessionView: View {
             Spacer()
 
             if isLocalMacLoopback {
+                Button(showTelemetryOsd ? "隐藏 OSD" : "性能 OSD") {
+                    showTelemetryOsd.toggle()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("展开/收起详细性能与瓶颈归因面板（默认收起以保持无遮挡硬件直出）。")
+
                 Button(filterMode.shortLabel) {
                     filterMode = (filterMode == .fastDisplayDirect) ? .sckWindowFilter : .fastDisplayDirect
                 }
@@ -207,6 +247,72 @@ struct StreamSessionView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var telemetryOsdPanel: some View {
+        let jank = Self.inferLoopbackJankCause(
+            rustCore: rustCore,
+            captureFps: measuredCaptureFps,
+            renderFps: measuredRenderFps,
+            gpuMs: measuredGpuMs,
+            encodeMs: measuredEncodeMs,
+            coalescedDrops: coalescedDrops
+        )
+        let verdict = rustCore?.evaluateLocalGpuPolicy(role: "client")
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("KenFutRemote 性能归因 OSD")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+            Text(String(format: "Render %.1f FPS | Capture %.1f FPS | Display %.0f Hz", measuredRenderFps, measuredCaptureFps, displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps)))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.green)
+            Text(String(format: "GPU %.2f ms | CPU Submit %.2f ms | Coalesced Drops %d | Idle %.0f/s", measuredGpuMs, measuredEncodeMs, coalescedDrops, idleCallbacksPerSec))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.88))
+            Text("Surface: \(captureWidth)×\(captureHeight) \(pixelFormatLabel) | Primary Bottleneck: \(jank)")
+                .font(.caption2.monospaced())
+                .foregroundStyle(.cyan)
+            if let verdict {
+                Text("Rust Policy: \(verdict.matched_rule_id ?? "Default") (max \(verdict.max_fps) FPS)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+        }
+        .padding(10)
+        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private static func inferLoopbackJankCause(
+        rustCore: RustCoreDynamicClient?,
+        captureFps: Double,
+        renderFps: Double,
+        gpuMs: Double,
+        encodeMs: Double,
+        coalescedDrops: Int
+    ) -> String {
+        let isDegraded = coalescedDrops > 0 || gpuMs > 4.5 || (captureFps > 0 && captureFps < 50 && renderFps >= captureFps * 0.9)
+        guard isDegraded else { return "healthy" }
+
+        if let rustCore, rustCore.isLoaded {
+            let captureUs: UInt64 = captureFps > 0 && captureFps < 50 ? UInt64((1_000_000.0 / captureFps).rounded()) : 0
+            let renderUs = UInt64(max(0, gpuMs * 1000.0).rounded())
+            let encodeUs = UInt64(max(0, encodeMs * 1000.0).rounded())
+            if let classified = rustCore.classifyJank(
+                captureUs: captureUs,
+                encodeUs: encodeUs,
+                networkUs: 0,
+                jitterUs: 0,
+                decodeUs: 0,
+                renderUs: renderUs,
+                droppedBefore: UInt32(max(0, coalescedDrops))
+            ) {
+                return classified
+            }
+        }
+        if coalescedDrops > 4 { return "frame_loss" }
+        if gpuMs > 6.5 { return "render" }
+        if captureFps > 0 && captureFps < 50 && renderFps >= captureFps * 0.9 { return "capture" }
+        return "healthy"
     }
 
     private var waitingForFirstFrameOverlay: some View {
@@ -315,6 +421,7 @@ struct StreamSessionView: View {
             onError: { err in
                 Task { @MainActor in
                     captureError = err
+                    diagnostics.log(level: "ERROR", category: "capture", err)
                 }
             }
         )
@@ -338,6 +445,7 @@ struct StreamSessionView: View {
             }
         } catch {
             captureError = error.localizedDescription
+            diagnostics.log(level: "ERROR", category: "capture", error.localizedDescription)
         }
     }
 

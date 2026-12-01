@@ -1,4 +1,4 @@
-//! Reliable Sidecar contracts for lazy clipboard offers and resumable transfers.
+//! Reliable Sidecar contracts for clipboard, file transfer, terminal and TCP forwarding.
 
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +69,48 @@ pub struct FileTransferResume {
     pub bitmap: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalOpenRequest {
+    pub session_id: String,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default)]
+    pub allow_nested: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalResize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalOutput {
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalExit {
+    pub code: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForwardRule {
+    pub id: String,
+    pub local_bind: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForwardStatus {
+    pub id: String,
+    pub active: bool,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidecarCapability {
@@ -83,6 +125,72 @@ pub enum SidecarCapability {
 mod tests {
     use super::*;
     use serde_json::{from_value, json, to_value};
+
+    fn round_trip<T>(wire: serde_json::Value, expected: T)
+    where
+        T: serde::de::DeserializeOwned + Serialize + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(from_value::<T>(wire.clone()).unwrap(), expected);
+        assert_eq!(to_value(expected).unwrap(), wire);
+    }
+
+    #[test]
+    fn terminal_wire_preserves_binary_output_and_signed_exit_code() {
+        let request = TerminalOpenRequest {
+            session_id: "terminal-1".into(),
+            cols: 80,
+            rows: 24,
+            allow_nested: false,
+        };
+        assert_eq!(
+            from_value::<TerminalOpenRequest>(
+                json!({"session_id":"terminal-1","cols":80,"rows":24})
+            )
+            .unwrap(),
+            request
+        );
+        round_trip(
+            json!({"session_id":"terminal-1","cols":80,"rows":24,"allow_nested":false}),
+            request,
+        );
+        round_trip(
+            json!({"cols":120,"rows":40}),
+            TerminalResize {
+                cols: 120,
+                rows: 40,
+            },
+        );
+        round_trip(
+            json!({"data":[0,27,255]}),
+            TerminalOutput {
+                data: vec![0, 27, 255],
+            },
+        );
+        round_trip(json!({"code":-15}), TerminalExit { code: -15 });
+    }
+
+    #[test]
+    fn forwarding_wire_preserves_bind_target_counters_and_error() {
+        round_trip(
+            json!({"id":"ssh","local_bind":"[::1]:2222","remote_host":"host.test","remote_port":22}),
+            PortForwardRule {
+                id: "ssh".into(),
+                local_bind: "[::1]:2222".into(),
+                remote_host: "host.test".into(),
+                remote_port: 22,
+            },
+        );
+        round_trip(
+            json!({"id":"ssh","active":false,"bytes_tx":u64::MAX,"bytes_rx":42,"error":"closed"}),
+            PortForwardStatus {
+                id: "ssh".into(),
+                active: false,
+                bytes_tx: u64::MAX,
+                bytes_rx: 42,
+                error: Some("closed".into()),
+            },
+        );
+    }
 
     #[test]
     fn offer_contains_metadata_and_accepts_existing_descriptors() {

@@ -271,7 +271,8 @@ assertOk(maxBitrate == 50_000, "Expected enforced friend relay cap 50_000 kbps, 
 print("    PASS: Operator Auth (401), Multi-Tenant ACL, Ed25519 Challenge/Verify, Offer/Answer, Dual QUIC RelayTickets (cap=\(maxBitrate) kbps)")
 SWIFT
 
-echo "==> [4/5] Running macOS Metal NV12 (>=240 FPS) + VideoToolbox HEVC (500 Mbps / 240 FPS) hardware benchmarks"
+echo "==> [4/5] Building Release libkfr_core.dylib & running macOS Metal NV12 (>=240 FPS) + VideoToolbox HEVC (500 Mbps / 240 FPS) hardware benchmarks"
+cargo build --release -p kfr-core --lib --manifest-path "$repo_dir/Cargo.toml" --quiet
 swift test --package-path "$repo_dir/apps/macos"
 
 echo "==> [5/5] All simulated remote connection & hardware pipeline checks PASSED!"

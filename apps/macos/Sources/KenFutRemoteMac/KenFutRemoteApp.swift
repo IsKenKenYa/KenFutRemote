@@ -14,8 +14,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        .terminateNow
+        onWillTerminate?()
+        return .terminateNow
     }
+
+    var onWillTerminate: (@MainActor () -> Void)?
 }
 
 @main
@@ -26,13 +29,19 @@ struct KenFutRemoteApp: App {
     init() {
         let localMac = detectLocalMacDevice()
         let bridge = LocalKfrCoreBridge(localDevice: localMac)
-        _store = State(initialValue: AppStore(client: bridge))
+        let initializedStore = AppStore(client: bridge)
+        _store = State(initialValue: initializedStore)
     }
 
     var body: some Scene {
         WindowGroup("KenFutRemote") {
             MainSidebarView(store: store)
                 .frame(minWidth: 880, minHeight: 560)
+                .onAppear {
+                    appDelegate.onWillTerminate = { [store] in
+                        store.privacyScreen.deactivate()
+                    }
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1020, height: 660)
@@ -77,7 +86,12 @@ private struct StreamSessionWindowHost: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        StreamSessionView(session: session, permissions: store.permissions) {
+        StreamSessionView(
+            session: session,
+            permissions: store.permissions,
+            diagnostics: store.diagnostics,
+            rustCore: store.rustCore
+        ) {
             Task {
                 await store.disconnect(sessionId: session.id)
                 dismiss()

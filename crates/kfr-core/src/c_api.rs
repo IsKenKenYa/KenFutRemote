@@ -16,6 +16,10 @@ use kfr_protocol::stream::{
 };
 use serde::Serialize;
 
+use crate::diagnostics::redact_secrets;
+use crate::extensions::p2p::{PeerCandidate, rank_candidates};
+use crate::extensions::port_forward::{PortForwardError, validate_port};
+use crate::extensions::telemetry::{FrameLatencyBreakdown, JankCause, classify_jank_cause};
 use crate::local_bridge::clamp_video_packet_size;
 use crate::policy::evaluate_default_policy;
 use crate::signaling::{ConnectCommand, CoreController, SessionEvent, SessionState};
@@ -497,6 +501,86 @@ pub unsafe extern "C" fn kfr_core_evaluate_gpu_policy_json(
     .unwrap_or_else(|_| null_mut())
 }
 
+/// Returns redacted UTF-8 text or JSON. Free the result with kfr_core_string_free.
+///
+/// # Safety
+///
+/// A non-null input must be readable, NUL-terminated and immutable until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_diagnostics_redact_json(
+    input_utf8: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        // SAFETY: The caller supplies the allocation, termination and lifetime guarantees.
+        (unsafe { cstr_to_str(input_utf8) })
+            .map(redact_secrets)
+            .map_or_else(null_mut, to_owned_c_string)
+    })
+    .unwrap_or_else(|_| null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kfr_core_telemetry_classify_jank(
+    capture_us: u64,
+    encode_us: u64,
+    network_us: u64,
+    jitter_us: u64,
+    decode_us: u64,
+    render_us: u64,
+    dropped_before: u32,
+) -> u8 {
+    let breakdown = FrameLatencyBreakdown {
+        capture_us,
+        encode_us,
+        network_us,
+        jitter_us,
+        decode_us,
+        render_us,
+        ..Default::default()
+    };
+    match classify_jank_cause(&breakdown, dropped_before) {
+        JankCause::Capture => 0,
+        JankCause::Encode => 1,
+        JankCause::Transport => 2,
+        JankCause::Decode => 3,
+        JankCause::Render => 4,
+        JankCause::FrameLoss => 5,
+    }
+}
+
+/// Sorts a JSON array of peer candidates. Free the result with kfr_core_string_free.
+///
+/// # Safety
+///
+/// A non-null input must be readable, NUL-terminated and immutable until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_rank_candidates_json(
+    candidates_json: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        // SAFETY: The caller supplies the allocation, termination and lifetime guarantees.
+        let Some(input) = (unsafe { cstr_to_str(candidates_json) }) else {
+            return null_mut();
+        };
+        let Ok(mut candidates) = serde_json::from_str::<Vec<PeerCandidate>>(input) else {
+            return null_mut();
+        };
+        rank_candidates(&mut candidates);
+        serde_json::to_string(&candidates).map_or_else(|_| null_mut(), to_owned_c_string)
+    })
+    .unwrap_or_else(|_| null_mut())
+}
+
+/// Returns 0 for a valid port, -1 for zero and -2 for Apollo admin HTTPS.
+#[unsafe(no_mangle)]
+pub extern "C" fn kfr_core_port_forward_validate(remote_port: u16) -> i32 {
+    match validate_port(remote_port) {
+        Ok(()) => 0,
+        Err(PortForwardError::ForbiddenAdminPort) => -2,
+        Err(_) => -1,
+    }
+}
+
 /// # Safety
 ///
 /// A non-null pointer must come from this module and be freed only once.
@@ -514,6 +598,88 @@ pub unsafe extern "C" fn kfr_core_string_free(ptr: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_and_ranks_json_through_owned_c_strings() {
+        // SAFETY: The inputs are live C strings. Each non-null returned string is freed once.
+        unsafe {
+            let redacted = kfr_core_diagnostics_redact_json(
+                c"{\"password\":\"c-api-secret\",\"message\":\"Bearer c-api-token\",\"status\":\"ready\"}".as_ptr(),
+            );
+            assert!(!redacted.is_null());
+            let json: serde_json::Value =
+                serde_json::from_slice(CStr::from_ptr(redacted).to_bytes()).unwrap();
+            kfr_core_string_free(redacted);
+            assert_eq!(
+                json,
+                serde_json::json!({
+                    "message": "Bearer [REDACTED]",
+                    "password": "[REDACTED]",
+                    "status": "ready",
+                })
+            );
+
+            let ranked = kfr_core_rank_candidates_json(
+                c"[{\"kind\":\"tls443_fallback\",\"address\":\"8.8.8.8:443\"},{\"kind\":\"host\",\"address\":\"[2606:4700::1]:22\"},{\"kind\":\"host\",\"address\":\"100.64.0.1:22\"},{\"kind\":\"host\",\"address\":\"10.0.0.1:22\"}]".as_ptr(),
+            );
+            assert!(!ranked.is_null());
+            let candidates: Vec<PeerCandidate> =
+                serde_json::from_slice(CStr::from_ptr(ranked).to_bytes()).unwrap();
+            kfr_core_string_free(ranked);
+            assert_eq!(
+                candidates
+                    .iter()
+                    .map(|candidate| candidate.address)
+                    .collect::<Vec<_>>(),
+                [
+                    "10.0.0.1:22",
+                    "100.64.0.1:22",
+                    "[2606:4700::1]:22",
+                    "8.8.8.8:443"
+                ]
+                .map(|address| address.parse::<std::net::SocketAddr>().unwrap())
+            );
+
+            let empty = kfr_core_rank_candidates_json(c"[]".as_ptr());
+            assert!(!empty.is_null());
+            assert_eq!(CStr::from_ptr(empty), c"[]");
+            kfr_core_string_free(empty);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_c_inputs_and_keeps_scalar_codes_stable() {
+        let invalid_utf8 = c"\xff";
+        // SAFETY: All non-null inputs are live, NUL-terminated strings.
+        unsafe {
+            assert!(kfr_core_diagnostics_redact_json(std::ptr::null()).is_null());
+            assert!(kfr_core_diagnostics_redact_json(invalid_utf8.as_ptr()).is_null());
+            assert!(kfr_core_rank_candidates_json(std::ptr::null()).is_null());
+            assert!(kfr_core_rank_candidates_json(invalid_utf8.as_ptr()).is_null());
+            assert!(kfr_core_rank_candidates_json(c"[".as_ptr()).is_null());
+            assert!(
+                kfr_core_rank_candidates_json(
+                    c"[{\"kind\":\"host\",\"address\":\"no-bytes\"}]".as_ptr()
+                )
+                .is_null()
+            );
+        }
+        assert_eq!(kfr_core_port_forward_validate(0), -1);
+        assert_eq!(kfr_core_port_forward_validate(47990), -2);
+        assert_eq!(kfr_core_port_forward_validate(443), 0);
+        assert_eq!(kfr_core_port_forward_validate(u16::MAX), 0);
+
+        assert_eq!(kfr_core_telemetry_classify_jank(100, 0, 0, 0, 0, 0, 0), 0);
+        assert_eq!(kfr_core_telemetry_classify_jank(0, 100, 0, 0, 0, 0, 0), 1);
+        assert_eq!(kfr_core_telemetry_classify_jank(0, 0, 60, 60, 100, 0, 0), 2);
+        assert_eq!(
+            kfr_core_telemetry_classify_jank(0, 0, u64::MAX, 10, 100, 0, 0),
+            2
+        );
+        assert_eq!(kfr_core_telemetry_classify_jank(0, 0, 0, 0, 100, 0, 0), 3);
+        assert_eq!(kfr_core_telemetry_classify_jank(0, 0, 0, 0, 0, 100, 0), 4);
+        assert_eq!(kfr_core_telemetry_classify_jank(0, 0, 0, 0, 0, 100, 1), 5);
+    }
 
     #[test]
     fn c_api_session_lifecycle_and_gpu_policy_round_trip() {

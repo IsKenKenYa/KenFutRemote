@@ -50,6 +50,12 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?
     ) -> UnsafeMutablePointer<CChar>?
     private typealias FnStringFree = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
+    private typealias FnRedactJson = @convention(c) (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    private typealias FnRankCandidatesJson = @convention(c) (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    private typealias FnClassifyJank = @convention(c) (
+        UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt32
+    ) -> UInt8
+    private typealias FnValidatePortForward = @convention(c) (UInt16) -> Int32
 
     private let lock = NSLock()
     private var dylib: UnsafeMutableRawPointer?
@@ -65,6 +71,10 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
     private let fnClampChecked: FnClampChecked?
     private let fnEvalPolicy: FnEvalPolicy?
     private let fnStringFree: FnStringFree?
+    private let fnRedactJson: FnRedactJson?
+    private let fnRankCandidatesJson: FnRankCandidatesJson?
+    private let fnClassifyJank: FnClassifyJank?
+    private let fnValidatePortForward: FnValidatePortForward?
 
     public let isLoaded: Bool
     public let loadedPath: String?
@@ -88,6 +98,10 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnClampChecked = nil
             self.fnEvalPolicy = nil
             self.fnStringFree = nil
+            self.fnRedactJson = nil
+            self.fnRankCandidatesJson = nil
+            self.fnClassifyJank = nil
+            self.fnValidatePortForward = nil
             self.isLoaded = false
             self.loadedPath = nil
             self.coreAbiVersion = 0
@@ -124,6 +138,10 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnClampChecked = nil
             self.fnEvalPolicy = nil
             self.fnStringFree = nil
+            self.fnRedactJson = nil
+            self.fnRankCandidatesJson = nil
+            self.fnClassifyJank = nil
+            self.fnValidatePortForward = nil
             self.isLoaded = false
             self.loadedPath = nil
             self.coreAbiVersion = abi
@@ -144,6 +162,10 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         self.fnClampChecked = sym("kfr_core_clamp_video_packet_size_checked", as: FnClampChecked.self)
         self.fnEvalPolicy = sym("kfr_core_evaluate_gpu_policy_json", as: FnEvalPolicy.self)
         self.fnStringFree = fStringFree
+        self.fnRedactJson = sym("kfr_core_diagnostics_redact_json", as: FnRedactJson.self)
+        self.fnRankCandidatesJson = sym("kfr_core_rank_candidates_json", as: FnRankCandidatesJson.self)
+        self.fnClassifyJank = sym("kfr_core_telemetry_classify_jank", as: FnClassifyJank.self)
+        self.fnValidatePortForward = sym("kfr_core_port_forward_validate", as: FnValidatePortForward.self)
 
         self.coreAbiVersion = abi
         self.streamApiReady = (fExchange?(1) != nil)
@@ -265,6 +287,60 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return snapshotLocked()
+    }
+
+    /// Calls shared Rust `kfr_core_diagnostics_redact_json` to sanitize logs/JSON uniformly across OSes.
+    public func redactViaRust(_ input: String) -> String? {
+        guard !input.utf8.contains(0) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let fnRedactJson, let fnStringFree else { return nil }
+        guard let rawPtr = input.withCString({ fnRedactJson($0) }) else { return nil }
+        defer { fnStringFree(rawPtr) }
+        return String(cString: rawPtr)
+    }
+
+    /// Calls shared Rust `kfr_core_rank_candidates_json` (LAN > WireGuard/Tailscale Mesh > IPv6 > STUN > Relay).
+    public func rankCandidatesJson(_ candidatesJson: String) -> String? {
+        guard !candidatesJson.utf8.contains(0) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let fnRankCandidatesJson, let fnStringFree else { return nil }
+        guard let rawPtr = candidatesJson.withCString({ fnRankCandidatesJson($0) }) else { return nil }
+        defer { fnStringFree(rawPtr) }
+        return String(cString: rawPtr)
+    }
+
+    /// Calls shared Rust `kfr_core_telemetry_classify_jank` (microseconds -> canonical JankCause label).
+    public func classifyJank(
+        captureUs: UInt64,
+        encodeUs: UInt64,
+        networkUs: UInt64,
+        jitterUs: UInt64,
+        decodeUs: UInt64,
+        renderUs: UInt64,
+        droppedBefore: UInt32
+    ) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let fnClassifyJank else { return nil }
+        let code = fnClassifyJank(captureUs, encodeUs, networkUs, jitterUs, decodeUs, renderUs, droppedBefore)
+        return switch code {
+        case 0: "capture"
+        case 1: "encode"
+        case 2: "transport"
+        case 3: "decode"
+        case 4: "render"
+        case 5: "frame_loss"
+        default: "unknown"
+        }
+    }
+
+    /// Calls shared Rust `kfr_core_port_forward_validate` (blocks port 0 and Apollo admin HTTPS 47990).
+    public func validatePortForward(remotePort: UInt16) -> Int32? {
+        lock.lock()
+        defer { lock.unlock() }
+        return fnValidatePortForward?(remotePort)
     }
 
     private func snapshotLocked() -> RustSessionSnapshot? {

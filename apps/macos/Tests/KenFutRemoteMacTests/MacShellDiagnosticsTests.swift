@@ -146,6 +146,45 @@ struct MacShellDiagnosticsTests {
         #expect(snap.state == "Streaming")
         #expect(snap.transport_tier == "l1_direct_udp")
         rust.disconnectSession(sessionId: "swift-dylib-test")
+
+        // Verify M2 C ABI additions unconditionally (redaction, jank classification, P2P ranking, :47990 blocklist)
+        let redacted = try #require(rust.redactViaRust("Bearer secret_tok_999 passcode=001234 ticket_id=tkt_abc"))
+        #expect(!redacted.contains("secret_tok_999"))
+        #expect(!redacted.contains("001234"))
+        #expect(!redacted.contains("tkt_abc"))
+        #expect(rust.redactViaRust("embedded\0nul") == nil)
+
+        let cause = try #require(
+            rust.classifyJank(
+                captureUs: 500, encodeUs: 800, networkUs: 12_000, jitterUs: 3_000, decodeUs: 900, renderUs: 200, droppedBefore: 0
+            )
+        )
+        #expect(cause == "transport")
+
+        let ranked = try #require(
+            rust.rankCandidatesJson(#"[{"address":"1.2.3.4:443","kind":"domestic_relay"},{"address":"100.64.1.2:47998","kind":"mesh"},{"address":"192.168.1.20:47998","kind":"host"}]"#)
+        )
+        let lanIdx = try #require(ranked.range(of: "192.168.1.20")?.lowerBound)
+        let meshIdx = try #require(ranked.range(of: "100.64.1.2")?.lowerBound)
+        let relayIdx = try #require(ranked.range(of: "1.2.3.4")?.lowerBound)
+        #expect(lanIdx < meshIdx && meshIdx < relayIdx)
+
+        #expect(try #require(rust.validatePortForward(remotePort: 47_990)) == -2)
+        #expect(try #require(rust.validatePortForward(remotePort: 22)) == 0)
+    }
+
+    @Test("Diagnostics secret redactor strips Bearer tokens, quoted JSON passwords, ticket_id, and Argon2id hashes")
+    func diagnosticsRedactionSafety() {
+        let raw = #"Authorization: Bearer secret_abc.123 {"password": "multi word secret", "ticket_id": "tkt_live_9"} passcode=001234 hash=$argon2id$v=19$m=19456,t=2,p=1$salt$digest otp: 987654"#
+        let redacted = MacDiagnosticsManager.redactSecrets(raw)
+        #expect(!redacted.contains("secret_abc.123"))
+        #expect(!redacted.contains("multi word secret"))
+        #expect(!redacted.contains("tkt_live_9"))
+        #expect(!redacted.contains("001234"))
+        #expect(!redacted.contains("$argon2id$"))
+        #expect(!redacted.contains("987654"))
+        #expect(redacted.contains("<REDACTED>"))
+        #expect(redacted.contains("<REDACTED_ARGON2ID>"))
     }
 
     @Test("StreamRenderController tracks early submitted frames before view attach")

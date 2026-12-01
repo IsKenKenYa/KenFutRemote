@@ -1,11 +1,14 @@
 use std::env;
 use std::ffi::OsStr;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, error::ErrorKind};
+use kfr_core::diagnostics::redact_secrets;
+use kfr_core::extensions::p2p::{PeerCandidate, rank_candidates};
+use kfr_core::extensions::port_forward::{FORBIDDEN_ADMIN_PORT, validate_port};
 use kfr_protocol::PROTOCOL_VERSION;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -32,6 +35,14 @@ enum Command {
     },
     Term,
     McpObserve,
+    /// Redact secrets from diagnostic text read on stdin.
+    DiagRedact,
+    /// Rank a JSON array of {address, kind} peer candidates read on stdin.
+    P2pRank,
+    /// Check whether a port is eligible for TCP forwarding.
+    PortCheck {
+        port: u16,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -74,7 +85,7 @@ impl Envelope {
     }
 }
 
-fn execute(cli: &Cli, in_mux: Option<&OsStr>) -> Result<Value, CommandError> {
+fn execute(cli: &Cli, in_mux: Option<&OsStr>, input: impl Read) -> Result<Value, CommandError> {
     let opens_session = matches!(
         cli.command,
         Command::Term
@@ -92,6 +103,57 @@ fn execute(cli: &Cli, in_mux: Option<&OsStr>) -> Result<Value, CommandError> {
         Command::Status => {
             Ok(json!({"protocol_version": PROTOCOL_VERSION, "ipc_available": false}))
         }
+        Command::DiagRedact => {
+            const MAX_STDIN_BYTES: u64 = 1024 * 1024;
+            let mut raw = Vec::new();
+            input
+                .take(MAX_STDIN_BYTES + 1)
+                .read_to_end(&mut raw)
+                .map_err(|_| CommandError {
+                    code: "invalid_input",
+                    message: "Expected UTF-8 diagnostic text on stdin.",
+                })?;
+            if raw.len() as u64 > MAX_STDIN_BYTES {
+                return Err(CommandError {
+                    code: "input_too_large",
+                    message: "Diagnostic stdin input exceeds the 1 MiB safety limit.",
+                });
+            }
+            let text = String::from_utf8(raw).map_err(|_| CommandError {
+                code: "invalid_input",
+                message: "Expected UTF-8 diagnostic text on stdin.",
+            })?;
+            Ok(json!({"redacted": redact_secrets(&text)}))
+        }
+        Command::P2pRank => {
+            const MAX_CANDIDATES_BYTES: u64 = 256 * 1024;
+            let mut raw = Vec::new();
+            input
+                .take(MAX_CANDIDATES_BYTES + 1)
+                .read_to_end(&mut raw)
+                .map_err(|_| CommandError {
+                    code: "invalid_candidates",
+                    message: "Expected a JSON array of peer candidates on stdin.",
+                })?;
+            if raw.len() as u64 > MAX_CANDIDATES_BYTES {
+                return Err(CommandError {
+                    code: "input_too_large",
+                    message: "Candidate JSON input exceeds the 256 KiB safety limit.",
+                });
+            }
+            let mut candidates: Vec<PeerCandidate> =
+                serde_json::from_slice(&raw).map_err(|_| CommandError {
+                    code: "invalid_candidates",
+                    message: "Expected a JSON array of peer candidates on stdin.",
+                })?;
+            rank_candidates(&mut candidates);
+            Ok(json!({"candidates": candidates}))
+        }
+        Command::PortCheck { port } => Ok(json!({
+            "port": port,
+            "allowed": validate_port(port).is_ok(),
+            "forbidden_admin_port": FORBIDDEN_ADMIN_PORT,
+        })),
         _ => Err(CommandError {
             code: "not_implemented",
             message: "This command requires local IPC, which is not wired up yet.",
@@ -142,13 +204,24 @@ fn main() -> Result<ExitCode> {
         }
     };
     let in_mux = env::var_os("KFR_IN_MUX");
-    let envelope = Envelope::new(execute(&cli, in_mux.as_deref()), unix_timestamp());
+    let envelope = Envelope::new(
+        execute(&cli, in_mux.as_deref(), io::stdin().lock()),
+        unix_timestamp(),
+    );
     if cli.json {
         write_json(&envelope)?;
     } else if let Some(error) = &envelope.error {
         eprintln!("{}: {}", error.code, error.message);
-    } else {
-        println!("KenFutRemote protocol v{PROTOCOL_VERSION}; local IPC is unavailable.");
+    } else if let Some(data) = &envelope.data {
+        match cli.command {
+            Command::Status => {
+                println!("KenFutRemote protocol v{PROTOCOL_VERSION}; local IPC is unavailable.");
+            }
+            Command::DiagRedact => {
+                print!("{}", data["redacted"].as_str().expect("redacted text"));
+            }
+            _ => println!("{data}"),
+        }
     }
     Ok(if envelope.success {
         ExitCode::SUCCESS
@@ -162,9 +235,13 @@ mod tests {
     use super::*;
 
     fn dispatch(args: &[&str], in_mux: Option<&str>) -> Envelope {
+        dispatch_with_input(args, in_mux, "")
+    }
+
+    fn dispatch_with_input(args: &[&str], in_mux: Option<&str>, input: &str) -> Envelope {
         let cli =
             Cli::try_parse_from(std::iter::once("kfr-cli").chain(args.iter().copied())).unwrap();
-        Envelope::new(execute(&cli, in_mux.map(OsStr::new)), 42)
+        Envelope::new(execute(&cli, in_mux.map(OsStr::new), input.as_bytes()), 42)
     }
 
     #[test]
@@ -220,6 +297,31 @@ mod tests {
             assert_eq!(
                 dispatch(command, Some("1")).error.unwrap().code,
                 "not_implemented"
+            );
+        }
+    }
+
+    #[test]
+    fn utilities_return_redacted_text_ranked_candidates_and_port_policy() {
+        let redacted = dispatch_with_input(&["diag-redact", "--json"], None, "password=secret");
+        assert_eq!(
+            redacted.data.unwrap(),
+            json!({"redacted": "password=[REDACTED]"})
+        );
+
+        let fallback = json!({"address": "8.8.8.8:443", "kind": "tls443_fallback"});
+        let lan = json!({"address": "192.168.1.10:22", "kind": "host"});
+        let input = json!([fallback, lan]).to_string();
+        let ranked = dispatch_with_input(&["p2p-rank", "--json"], None, &input);
+        assert_eq!(ranked.data.unwrap(), json!({"candidates": [lan, fallback]}));
+        let malformed = dispatch_with_input(&["p2p-rank", "--json"], None, "{}");
+        assert_eq!(malformed.error.unwrap().code, "invalid_candidates");
+
+        for (port, allowed) in [(0, false), (FORBIDDEN_ADMIN_PORT, false), (22, true)] {
+            let result = dispatch(&["port-check", "--json", &port.to_string()], None);
+            assert_eq!(
+                result.data.unwrap(),
+                json!({"port": port, "allowed": allowed, "forbidden_admin_port": FORBIDDEN_ADMIN_PORT}),
             );
         }
     }

@@ -8,6 +8,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case permissions = "权限与安全"
     case stream = "串流"
     case network = "网络"
+    case diagnostics = "诊断与日志"
 
     var id: String { rawValue }
 
@@ -17,6 +18,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .permissions: "lock.shield"
         case .stream: "display"
         case .network: "globe"
+        case .diagnostics: "waveform.path.ecg"
         }
     }
 }
@@ -104,16 +106,19 @@ struct SettingsSheetView: View {
                         streamTab
                     case .network:
                         networkTab
+                    case .diagnostics:
+                        diagnosticsTab
                     }
                 }
                 .padding(20)
             }
         }
-        .frame(width: 600, height: 480)
+        .frame(width: 640, height: 520)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             selectedTab = store.settingsInitialTab
             store.permissions.refreshAllNoPrompt()
+            store.diagnostics.refreshHardwareProfile(rustCore: store.rustCore)
         }
         .onChange(of: store.settingsInitialTab) { _, nextTab in
             selectedTab = nextTab
@@ -173,6 +178,30 @@ struct SettingsSheetView: View {
                             Text("让这台 Mac 保持唤醒状态")
                                 .font(.system(size: 13.5))
                             Text("防止电脑进入睡眠状态，导致无法远程访问。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider().opacity(0.4)
+
+                    Toggle(
+                        isOn: Binding(
+                            get: { store.privacyScreen.isActive },
+                            set: { enabled in
+                                if enabled {
+                                    store.privacyScreen.activate(muteLocalSpeaker: true)
+                                } else {
+                                    store.privacyScreen.deactivate()
+                                }
+                            }
+                        )
+                    ) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("本地隐私屏遮罩与静音测试（Ctrl+Option+Shift+P 立即退出）")
+                                .font(.system(size: 13.5))
+                            Text("被控时黑屏遮罩物理显示器并静音本机扬声器，断连/休眠/锁屏/快捷键自动恢复。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -461,6 +490,138 @@ struct SettingsSheetView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Tab 5: Diagnostics & Opt-In Logging
+
+    private var diagnosticsTab: some View {
+        @Bindable var diag = store.diagnostics
+        return VStack(spacing: 14) {
+            settingsCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("手动诊断日志与性能记录（默认关闭，零额外开销）")
+                        .font(.system(size: 13.5, weight: .semibold))
+
+                    Toggle(isOn: $diag.verboseLoggingEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("开启详细诊断日志（自动脱敏 + 4MB 滚动日志）")
+                                .font(.system(size: 13))
+                            Text("写入 ~/Library/Logs/KenFutRemote/kfr-macos.jsonl，自动隐藏口令、Token 与密码哈希。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider().opacity(0.4)
+
+                    Toggle(isOn: $diag.perfRecordingEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("开启串流性能指标记录（2Hz 低频采样）")
+                                .font(.system(size: 13))
+                            Text("记录呈像/采集 FPS、GPU 耗时、内存占用与卡顿归因，便于排查未覆盖显卡兼容性问题。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider().opacity(0.4)
+
+                    HStack(spacing: 8) {
+                        Button {
+                            do {
+                                let url = try store.diagnostics.exportDiagnosticBundle(
+                                    permissions: store.permissions,
+                                    rustCore: store.rustCore
+                                )
+                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                            } catch {
+                                store.alertMessage = "导出诊断包失败：\(error.localizedDescription)"
+                            }
+                        } label: {
+                            Label("一键导出脱敏诊断包", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button("刷新硬件探测") {
+                            store.diagnostics.refreshHardwareProfile(rustCore: store.rustCore)
+                        }
+                        .controlSize(.small)
+
+                        Button("清空内存缓冲") {
+                            store.diagnostics.clearInMemoryBuffers()
+                        }
+                        .controlSize(.small)
+
+                        Spacer()
+                    }
+
+                    if let exported = store.diagnostics.lastExportedURL {
+                        Text("最近导出：\(exported.lastPathComponent)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.green)
+                    }
+                }
+            }
+
+            if let hw = store.diagnostics.hardwareProfile {
+                settingsCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("GPU、VideoToolbox 硬件编解码与 Rust 策略实测")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("GPU：\(hw.gpuName) · \(hw.gpuUnifiedMemory ? "统一内存" : "独立显存") · \(hw.cpuCores) 核 · 进程内存 \(String(format: "%.1f", hw.processFootprintMiB)) MiB")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("Rust Core：\(hw.rustCoreLoaded ? "已加载 libkfr_core.dylib (ABI v\(hw.rustCoreAbiVersion))" : "未加载") · 客户端策略：\(hw.rustClientPolicyRule ?? "Default")（上限 \(hw.rustClientMaxFps) FPS）")
+                            .font(.caption)
+                            .foregroundStyle(hw.rustCoreLoaded ? .green : .orange)
+                        HStack(spacing: 12) {
+                            codecBadge("H.264", dec: hw.videoToolbox.h264HwDecode, enc: hw.videoToolbox.h264HwEncode)
+                            codecBadge("HEVC", dec: hw.videoToolbox.hevcHwDecode, enc: hw.videoToolbox.hevcHwEncode)
+                            codecBadge("AV1", dec: hw.videoToolbox.av1HwDecode, enc: hw.videoToolbox.av1HwEncode)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+            }
+
+            settingsCard {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("最近诊断日志（\(store.diagnostics.recentLogs.count) 条 · 性能样本 \(store.diagnostics.recentPerfSamples.count) 条）")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Spacer()
+                    }
+                    if store.diagnostics.recentLogs.isEmpty {
+                        Text("暂无日志（默认关闭以零损耗运行；如需排查显卡或网络问题请打开上方开关）。")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        ForEach(store.diagnostics.recentLogs.suffix(8)) { item in
+                            Text("[\(item.level)][\(item.category)] \(item.message)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(item.level == "ERROR" ? .red : .secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func codecBadge(_ name: String, dec: Bool, enc: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(name)
+                .font(.caption.weight(.semibold))
+            Text("硬解:\(dec ? "✓" : "✗")  硬编:\(enc ? "✓" : "✗")")
+                .font(.caption2.monospaced())
+                .foregroundStyle(dec ? .green : .secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {

@@ -16,6 +16,12 @@ enum MainNavDestination: Hashable {
 final class AppStore {
     let client: any KfrCoreClientProtocol
     let permissions = MacPermissionsManager()
+    let diagnostics = MacDiagnosticsManager()
+    let privacyScreen = MacPrivacyScreenController()
+
+    var rustCore: RustCoreDynamicClient? {
+        (client as? LocalKfrCoreBridge)?.rustCore
+    }
 
     var ownedDevices: [DeviceItem] = []
     var sharedDevices: [DeviceItem] = []
@@ -50,6 +56,7 @@ final class AppStore {
         settings = await client.loadSettings()
         ownedDevices = await client.listOwnedDevices()
         sharedDevices = await client.listSharedDevices()
+        diagnostics.refreshHardwareProfile(rustCore: rustCore)
         if selectedDestination == nil, let first = ownedDevices.first {
             selectedDestination = .device(first.id)
         }
@@ -116,6 +123,9 @@ final class AppStore {
         activeSessionsById.removeValue(forKey: sessionId)
         if activeSession?.id == sessionId {
             activeSession = nil
+        }
+        if activeSessionsById.isEmpty && privacyScreen.isActive {
+            privacyScreen.deactivate()
         }
     }
 

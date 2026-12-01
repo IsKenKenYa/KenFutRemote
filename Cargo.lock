@@ -891,6 +891,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "kfr-core",
  "kfr-protocol",
  "serde",
  "serde_json",

@@ -96,6 +96,25 @@ int32_t kfr_core_controller_disconnect_for_session(
  * negative error code for an invalid tier. */
 int32_t kfr_core_clamp_video_packet_size_checked(uint8_t tier, uint16_t requested_size);
 
+/* Returns redacted text or JSON in the same input format. String inputs are
+ * borrowed NUL-terminated UTF-8. A NULL result indicates invalid input or failure.
+ * Free non-NULL results from either function with kfr_core_string_free. */
+char *kfr_core_diagnostics_redact_json(const char *input_utf8);
+/* Sorts an array of {"address":"IP:port","kind":"host"} objects. IPv6 addresses
+ * use square brackets. Kinds are host, mesh, server_reflexive, domestic_relay,
+ * and tls443_fallback. Equal priorities retain input order. */
+char *kfr_core_rank_candidates_json(const char *candidates_json);
+void kfr_core_string_free(char *ptr);
+
+/* All timings are microseconds. Returns 0 capture, 1 encode, 2 transport,
+ * 3 decode, 4 render, or 5 frame loss. */
+uint8_t kfr_core_telemetry_classify_jank(uint64_t capture_us, uint64_t encode_us,
+    uint64_t network_us, uint64_t jitter_us, uint64_t decode_us, uint64_t render_us,
+    uint32_t dropped_before);
+
+/* Returns zero for a valid port, -1 for port zero, or -2 for Apollo admin HTTPS. */
+int32_t kfr_core_port_forward_validate(uint16_t remote_port);
+
 #ifdef __cplusplus
 }
 #endif

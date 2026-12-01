@@ -601,7 +601,7 @@ struct MainSidebarView: View {
     ) -> some View {
         HStack(spacing: 0) {
             actionBarItem(icon: "folder.badge.gearshape", title: "文件传输") {
-                store.alertMessage = "延迟物化文件传输（Sidecar）将在 M2 接入，当前 M1 聚焦零拷贝低延迟画面与 QUIC 中转。"
+                store.alertMessage = "QUIC Sidecar（kfr-sidecar-v1）延迟物化剪贴板与 CRC32 断点续传核心已在 kfr-daemon 就绪，当前可通过局域网直连或 kfrd 通道启用。"
             }
             barSeparator
             actionBarItem(icon: "play.rectangle", title: "观看模式") {
@@ -609,11 +609,12 @@ struct MainSidebarView: View {
             }
             barSeparator
             actionBarItem(icon: "terminal", title: "终端") {
-                store.alertMessage = "远程终端（含 KFR_IN_MUX=1 防套娃）将在 M2 接入。"
+                store.alertMessage = "远程终端会话与 KFR_IN_MUX=1 防嵌套护栏已在 kfr-core / kfr-cli 就绪，可在终端运行 `kfr-cli term --json` 联调。"
             }
             barSeparator
             actionBarItem(icon: "point.3.connected.trianglepath.dotted", title: "端口映射") {
-                store.alertMessage = "QUIC 可靠流端口映射将在 M2 接入。"
+                let blocked = store.rustCore?.validatePortForward(remotePort: 47_990) == -2
+                store.alertMessage = "QUIC 可靠流 TCP 端口映射（kfr-portfwd-v1）已在 kfr-daemon 就绪\(blocked ? "（共享 Rust 核心已启用 :47990 管理口禁转护栏）" : "")。"
             }
             barSeparator
             Button {

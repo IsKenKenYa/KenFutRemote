@@ -10,6 +10,7 @@ description = "Scriptable command-line interface for KenFutRemote."
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+kfr-core.workspace = true
 kfr-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
