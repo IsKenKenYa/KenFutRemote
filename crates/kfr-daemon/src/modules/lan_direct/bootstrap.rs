@@ -151,10 +151,13 @@ async fn respond(
     let bytes = recv.read_to_end(MAX_BOOTSTRAP_BYTES).await?;
     let request: LanBootstrapRequest =
         serde_json::from_slice(&bytes).context("invalid LAN Direct request JSON")?;
-    let verdict = verifier
-        .lock()
-        .map_err(|_| anyhow!("LAN Direct passcode verifier unavailable"))?
-        .verify(&request.passcode);
+    let verdict = tokio::task::spawn_blocking(move || {
+        let mut verifier = verifier
+            .lock()
+            .map_err(|_| anyhow!("LAN Direct passcode verifier unavailable"))?;
+        Ok::<_, anyhow::Error>(verifier.verify(&request.passcode))
+    })
+    .await??;
     let (session_id, reason) = match verdict {
         Ok(()) => {
             let id = rand::generate::<[u8; 16]>(&rand::SystemRandom::new())

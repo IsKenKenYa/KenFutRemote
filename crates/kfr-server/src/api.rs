@@ -15,8 +15,10 @@ use kfr_protocol::{
     signal::SignalMessage,
 };
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 
 use crate::{
+    auth::{ARGON2ID_PREFIX, hash_password, is_argon2id_hash, verify_password},
     signal::{PresenceToken, SignalError, SignalEvent, SignalService, decode_hex},
     storage::{ServerStorage, StorageError},
     unix_now,
@@ -26,6 +28,8 @@ use crate::{
 struct ApiState {
     storage: Arc<dyn ServerStorage>,
     signal: SignalService,
+    operator_password_workers: Arc<Semaphore>,
+    login_password_workers: Arc<Semaphore>,
 }
 
 /// An unset operator token is for trusted local development only.
@@ -58,13 +62,19 @@ pub fn router(
                 )
             }),
         )
+        .route("/api/v1/auth/login", post(login))
         .route("/api/v1/signal/challenge", post(challenge))
         .route("/api/v1/signal/verify", post(verify))
         .route("/api/v1/signal/offer", post(offer))
         .route("/api/v1/signal/answer", post(answer))
         .route("/api/v1/signal/events", post(events))
         .merge(management)
-        .with_state(ApiState { storage, signal })
+        .with_state(ApiState {
+            storage,
+            signal,
+            operator_password_workers: Arc::new(Semaphore::new(4)),
+            login_password_workers: Arc::new(Semaphore::new(4)),
+        })
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -97,6 +107,20 @@ async fn operator_auth(
 type Result<T> = std::result::Result<T, ApiError>;
 
 struct ApiError(StatusCode, &'static str);
+
+impl ApiState {
+    async fn run_password_task<T: Send + 'static>(
+        permit: tokio::sync::OwnedSemaphorePermit,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "password task failed"))
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -160,7 +184,15 @@ struct UserQuery {
 struct CreateUser {
     #[serde(flatten)]
     user: User,
-    password_hash: String,
+    #[serde(alias = "password_hash")]
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct Login {
+    tenant_id: String,
+    username: String,
+    password: String,
 }
 
 async fn get_user(
@@ -180,11 +212,47 @@ async fn create_user(
     Json(mut input): Json<CreateUser>,
 ) -> Result<(StatusCode, Json<User>)> {
     input.user.created_at_unix = unix_now();
-    state
-        .storage
-        .create_user(&input.user, &input.password_hash)
-        .await?;
+    let password = input.password;
+    let hash = if password.starts_with(ARGON2ID_PREFIX) {
+        if !is_argon2id_hash(&password) {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid Argon2id hash"));
+        }
+        password
+    } else {
+        let permit = Arc::clone(&state.operator_password_workers)
+            .try_acquire_owned()
+            .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "password verifier busy"))?;
+        ApiState::run_password_task(permit, move || hash_password(&password))
+            .await?
+            .map_err(|error| {
+                tracing::error!(%error, "password hashing failed");
+                ApiError(StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed")
+            })?
+    };
+    state.storage.create_user(&input.user, &hash).await?;
     Ok((StatusCode::CREATED, Json(input.user)))
+}
+
+async fn login(State(state): State<ApiState>, Json(input): Json<Login>) -> Result<Json<User>> {
+    // Admit and bound unauthenticated login work BEFORE querying SQLite so login floods
+    // cannot hammer storage or starve authenticated operator account provisioning.
+    let permit = Arc::clone(&state.login_password_workers)
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "password verifier busy"))?;
+    let credentials = state
+        .storage
+        .get_user_credentials(&input.tenant_id, &input.username)
+        .await?;
+    ApiState::run_password_task(permit, move || {
+        let hash = credentials.as_ref().map_or("", |(_, hash)| hash.as_str());
+        if verify_password(&input.password, hash) {
+            credentials.map(|(user, _)| Json(user))
+        } else {
+            None
+        }
+    })
+    .await?
+    .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid credentials"))
 }
 
 async fn register_device(
@@ -367,4 +435,138 @@ async fn events(
         &input.device_id,
         bearer(&headers).ok_or(SignalError::Unauthorized)?,
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use kfr_protocol::auth::UserRole;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use crate::{signal::RelayTickets, storage::SqliteStorage};
+
+    use super::*;
+
+    async fn post_json(
+        router: &Router,
+        path: &str,
+        body: Value,
+        operator: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::post(path).header("content-type", "application/json");
+        if let Some(token) = operator {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn account_routes_hash_plaintext_and_preserve_imported_phc_credentials() {
+        let storage = Arc::new(SqliteStorage::connect("sqlite::memory:").await.unwrap());
+        storage.ensure_default_tenant().await.unwrap();
+        let signal = SignalService::new(storage.clone(), RelayTickets::new(false));
+        let router = router(storage.clone(), signal, Some("operator".into()));
+        let users = "/api/v1/users";
+        let login = "/api/v1/auth/login";
+
+        let account = json!({
+            "id": "user-1", "tenant_id": "default", "username": "alice",
+            "role": UserRole::Member, "created_at_unix": 0, "password": "plain secret"
+        });
+        assert_eq!(
+            post_json(&router, users, account.clone(), None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, created) = post_json(&router, users, account, Some("operator")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(created.get("password").is_none() && created.get("password_hash").is_none());
+
+        let (_, hash) = storage
+            .get_user_credentials("default", "alice")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(is_argon2id_hash(&hash));
+        let (status, authenticated) = post_json(
+            &router,
+            login,
+            json!({
+                "tenant_id": "default", "username": "alice", "password": "plain secret"
+            }),
+            None,
+        )
+        .await;
+        assert_eq!((status, authenticated), (StatusCode::OK, created));
+
+        for (tenant, user, password) in [
+            ("default", "alice", "wrong"),
+            ("other", "alice", "plain secret"),
+            ("default", "unknown", "plain secret"),
+            ("default", "alice", hash.as_str()),
+        ] {
+            assert_eq!(
+                post_json(
+                    &router,
+                    login,
+                    json!({
+                        "tenant_id": tenant, "username": user, "password": password
+                    }),
+                    None
+                )
+                .await,
+                (
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": "invalid credentials"})
+                ),
+            );
+        }
+
+        let mut imported = json!({
+            "id": "user-2", "tenant_id": "default", "username": "bob",
+            "role": UserRole::Member, "created_at_unix": 0, "password_hash": "$argon2id$invalid"
+        });
+        assert_eq!(
+            post_json(&router, users, imported.clone(), Some("operator"))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        imported["password_hash"] = json!(&hash);
+        assert_eq!(
+            post_json(&router, users, imported, Some("operator"))
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            storage
+                .get_user_credentials("default", "bob")
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
+            hash
+        );
+        assert_eq!(
+            post_json(
+                &router,
+                login,
+                json!({
+                    "tenant_id": "default", "username": "bob", "password": "plain secret"
+                }),
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
 }

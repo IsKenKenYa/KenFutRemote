@@ -29,6 +29,11 @@ pub trait ServerStorage: Send + Sync {
     async fn ensure_default_tenant(&self) -> Result<()>;
     async fn create_user(&self, user: &User, password_hash: &str) -> Result<()>;
     async fn get_user(&self, user_id: &str) -> Result<Option<User>>;
+    async fn get_user_credentials(
+        &self,
+        tenant_id: &str,
+        username: &str,
+    ) -> Result<Option<(User, String)>>;
     async fn register_device(&self, device: &DeviceRecord) -> Result<()>;
     async fn get_device(&self, device_id: &str) -> Result<Option<DeviceRecord>>;
     async fn list_accessible_devices(&self, user_id: &str) -> Result<Vec<DeviceRecord>>;
@@ -65,6 +70,16 @@ impl SqliteStorage {
         .await?;
         Ok(Self { pool })
     }
+}
+
+fn user_from_row(row: &SqliteRow) -> Result<User> {
+    Ok(User {
+        id: row.try_get("id")?,
+        tenant_id: row.try_get("tenant_id")?,
+        username: row.try_get("username")?,
+        role: UserRole::parse(row.try_get("role")?).ok_or(StorageError::InvalidData("role"))?,
+        created_at_unix: row.try_get("created_at_unix")?,
+    })
 }
 
 fn device_from_row(row: SqliteRow) -> Result<DeviceRecord> {
@@ -110,17 +125,26 @@ impl ServerStorage for SqliteStorage {
             .bind(user_id)
             .fetch_optional(&self.pool)
             .await?
-            .map(|row| {
-                Ok(User {
-                    id: row.try_get("id")?,
-                    tenant_id: row.try_get("tenant_id")?,
-                    username: row.try_get("username")?,
-                    role: UserRole::parse(row.try_get("role")?)
-                        .ok_or(StorageError::InvalidData("role"))?,
-                    created_at_unix: row.try_get("created_at_unix")?,
-                })
-            })
+            .as_ref()
+            .map(user_from_row)
             .transpose()
+    }
+
+    async fn get_user_credentials(
+        &self,
+        tenant_id: &str,
+        username: &str,
+    ) -> Result<Option<(User, String)>> {
+        sqlx::query(
+            "SELECT id, tenant_id, username, role, created_at_unix, password_hash
+             FROM users WHERE tenant_id = ? AND username = ?",
+        )
+        .bind(tenant_id)
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|row| Ok((user_from_row(&row)?, row.try_get("password_hash")?)))
+        .transpose()
     }
 
     async fn register_device(&self, device: &DeviceRecord) -> Result<()> {

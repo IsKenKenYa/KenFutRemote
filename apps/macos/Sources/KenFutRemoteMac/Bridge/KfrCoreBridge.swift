@@ -43,8 +43,10 @@ private struct ServerDeviceRecordDTO: Decodable {
     let last_seen_unix: Int64
 }
 
-/// M1 bridge: reads real local macOS host info and syncs real devices from `kfr-server` when running.
+/// M1/M2 bridge: wires shared Rust `libkfr_core.dylib` (`CoreController` + GPU policy engine)
+/// with real local macOS host info and `kfr-server` HTTP device sync.
 public actor LocalKfrCoreBridge: KfrCoreClientProtocol {
+    public nonisolated let rustCore = RustCoreDynamicClient()
     private var settings: StreamSettings = StreamSettings(
         codec: .hevc,
         targetFps: 144,
@@ -163,8 +165,17 @@ public actor LocalKfrCoreBridge: KfrCoreClientProtocol {
             throw KfrCoreError.deviceOffline(device.displayName)
         }
         let permission: SharePermission = viewOnly ? .viewOnly : (device.sharePermission ?? .admin)
+        let sessionId = UUID().uuidString
+        _ = rustCore.beginSession(
+            targetDeviceId: device.id,
+            sessionId: sessionId,
+            route: device.route,
+            settings: settings,
+            width: 2560,
+            height: 1440
+        )
         let session = ActiveStreamSession(
-            id: UUID().uuidString,
+            id: sessionId,
             device: device,
             settings: settings,
             effectivePermission: permission,
@@ -176,6 +187,7 @@ public actor LocalKfrCoreBridge: KfrCoreClientProtocol {
     }
 
     public func disconnect(sessionId: String) async {
+        rustCore.disconnectSession(sessionId: sessionId)
         sessions.removeValue(forKey: sessionId)
     }
 

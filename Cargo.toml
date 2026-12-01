@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/kfr-auth",
     "crates/kfr-protocol",
     "crates/kfr-core",
     "crates/kfr-server",
@@ -20,6 +21,7 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 anyhow = "1.0"
+argon2 = { version = "0.5", features = ["std"] }
 async-trait = "0.1"
 axum = "0.8"
 bytes = "1.11"
@@ -36,3 +38,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 kfr-protocol = { path = "crates/kfr-protocol" }
 kfr-core = { path = "crates/kfr-core" }
+kfr-auth = { path = "crates/kfr-auth" }

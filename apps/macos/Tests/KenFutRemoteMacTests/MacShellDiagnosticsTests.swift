@@ -116,6 +116,38 @@ struct MacShellDiagnosticsTests {
         #expect(loaded.captureResolution == .esports1080p)
     }
 
+    @Test("macOS dynamic bridge binds shared Rust libkfr_core.dylib C ABI and Apple M4 240 FPS policy")
+    func rustCoreDylibRoundTrip() throws {
+        let rust = RustCoreDynamicClient()
+        guard rust.isLoaded else {
+            // Skip gracefully only if cargo has not produced libkfr_core.dylib yet.
+            return
+        }
+        #expect(rust.coreAbiVersion == 1)
+        #expect(rust.streamApiReady)
+        #expect(rust.lanPacketSizeBytes == 1400)
+        #expect(rust.relayPacketSizeBytes == 1024)
+
+        let verdict = try #require(rust.evaluateGpuPolicy(role: "client", platform: "macos", gpuName: "Apple M4"))
+        #expect(verdict.matched_rule_id == "macos-apple-silicon-m3-m4-hw-av1-decode")
+        #expect(verdict.max_fps == 240)
+        #expect(verdict.disable_codecs.isEmpty)
+
+        let snap = try #require(
+            rust.beginSession(
+                targetDeviceId: "local-this-mac",
+                sessionId: "swift-dylib-test",
+                route: .l1DirectUdp,
+                settings: .default,
+                width: 2560,
+                height: 1440
+            )
+        )
+        #expect(snap.state == "Streaming")
+        #expect(snap.transport_tier == "l1_direct_udp")
+        rust.disconnectSession(sessionId: "swift-dylib-test")
+    }
+
     @Test("StreamRenderController tracks early submitted frames before view attach")
     func controllerBuffersEarlyFrame() throws {
         let controller = StreamRenderController()

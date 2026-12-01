@@ -97,11 +97,11 @@ flowchart LR
     Daemon <-->|"中转时的本地 GameStream 转发"| Host
 ~~~
 
-### 三级选路回落
+### 三级选路回落（P2P / WireGuard 组网优先，中转仅作兜底）
 
-1. **L1（直连优先）**：优先尝试局域网可达地址、已验证公网 IPv6、UPnP/NAT-PMP 映射、STUN UDP 打洞或 EasyTier overlay 组网，保留原生 GameStream UDP 直连零中转跳数。
-2. **L2（QUIC Datagram 无阻塞中转）**：直连不可达时回落到自建 `kfr-server` 单端口 QUIC 中转。TCP 控制面（HTTP/HTTPS/RTSP 与 Sidecar）走可靠 QUIC Stream，实时音视频与 ENet 输入走 RFC 9221 不可靠 `DATAGRAM`，避免 TCP/WSS 中转的队头阻塞。
-3. **L3（TLS 443 兜底回落）**：在严格防火墙彻底封禁 UDP 的企业/校园网环境中，回落至标准 443 端口 TLS 隧道兜底，确保基本连通性。
+1. **L1（P2P 直连 / 组网优先，榨干双端上行带宽）**：优先使用局域网直连（`:52888` 去中心化引导）、公网 IPv6、UPnP/NAT-PMP、STUN UDP 打洞，以及 **WireGuard / Tailscale / EasyTier 风格的端到端加密组网隧道**（对国内电信/联通/移动宽带、云 VPC 与跨境链路稳定性远优于纯公网 QUIC，规避国内运营商对 QUIC 的随机丢包与限速），全程零中转跳数，客户端亦可在局域网/组网内直接作为被控端（对等节点模式）。
+2. **L2（国内轻量中继兜底：DERP / QUIC Datagram）**：仅在对称 NAT 无法打洞且无组网可达时，回落至自建 `kfr-server` 单端口中转（类似 Tailscale DERP / frp 兜底定位，依赖节点带宽）。TCP 控制面与 Sidecar 走可靠流，实时音视频与 ENet 输入走 RFC 9221 不可靠 `DATAGRAM`，避免队头阻塞。
+3. **L3（TLS 443 终极兜底）**：在严格防火墙彻底封禁 UDP 的企业/校园网环境中，回落至标准 443 端口 TLS 隧道兜底，确保基本连通性。
 
 ### 广域网抗 QoS / 防劣化机制
 

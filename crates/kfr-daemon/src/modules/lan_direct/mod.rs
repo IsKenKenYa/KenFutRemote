@@ -7,7 +7,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use ring::{digest, hmac, rand};
+use kfr_auth::{hash_password, verify_password};
+use ring::digest;
 use rustls::client::{
     Resumption,
     danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -183,8 +184,7 @@ pub enum BootstrapError {
 /// Use a single verifier for the listener so reconnecting cannot reset the
 /// attempt counter. Verify passcodes received over the authenticated TLS stream.
 pub struct BootstrapVerifier {
-    key: hmac::Key,
-    expected: hmac::Tag,
+    expected: String,
     failures: u8,
     window_started: Option<Instant>,
     locked_at: Option<Instant>,
@@ -195,11 +195,8 @@ impl BootstrapVerifier {
         if passcode.len() != 6 || !passcode.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(BootstrapError::InvalidPasscode);
         }
-        let key = hmac::Key::generate(hmac::HMAC_SHA256, &rand::SystemRandom::new())
-            .map_err(|_| BootstrapError::RandomUnavailable)?;
-        let expected = hmac::sign(&key, passcode.as_bytes());
+        let expected = hash_password(passcode).map_err(|_| BootstrapError::RandomUnavailable)?;
         Ok(Self {
-            key,
             expected,
             failures: 0,
             window_started: None,
@@ -207,8 +204,8 @@ impl BootstrapVerifier {
         })
     }
 
-    /// Verifies the exact configured passcode using ring's constant-time HMAC
-    /// tag comparison. Malformed and incorrect inputs consume the same budget.
+    /// Verifies the Argon2id PHC hash with a constant-time output comparison.
+    /// Malformed and incorrect inputs consume the same attempt budget.
     pub fn verify(&mut self, passcode: &str) -> Result<(), BootstrapError> {
         self.verify_at(passcode, Instant::now())
     }
@@ -223,11 +220,7 @@ impl BootstrapVerifier {
             self.window_started = None;
             self.failures = 0;
         }
-        // Publication validates the stored format. Any six-byte candidate is
-        // passed to HMAC, including candidates with non-digit bytes.
-        if passcode.len() == 6
-            && hmac::verify(&self.key, passcode.as_bytes(), self.expected.as_ref()).is_ok()
-        {
+        if passcode.len() == 6 && verify_password(passcode, &self.expected) {
             self.window_started = None;
             self.failures = 0;
             return Ok(());

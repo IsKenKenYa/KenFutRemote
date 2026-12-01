@@ -2,6 +2,17 @@
 
 use serde::{Deserialize, Serialize};
 
+pub const SIDECAR_ALPN: &[u8] = b"kfr-sidecar-v1";
+
+/// The first frame on each Sidecar bidirectional stream.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum SidecarRequest {
+    Offer(FileOfferList),
+    Pull(FilePullRequest),
+    Resume(FileTransferResume),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileOfferDescriptor {
     pub file_id: u64,

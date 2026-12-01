@@ -48,141 +48,59 @@ struct StreamSessionView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            MetalStreamView(
-                configuration: MetalRenderConfiguration(
-                    targetFps: activeTargetFps,
-                    excludeWindowFromCapture: filterMode == .fastDisplayDirect
-                ),
-                controller: renderController,
-                onStatsUpdate: { stats in
-                    Task { @MainActor in
-                        measuredRenderFps = stats.fps
-                        measuredEncodeMs = stats.encodeMs
-                        measuredGpuMs = stats.gpuMs
-                        coalescedDrops = stats.coalescedDrops
-                        pixelFormatLabel = stats.pixelFormatLabel
-                        captureWidth = stats.width
-                        captureHeight = stats.height
-                        presentedFrames = stats.totalPresentedFrames
-                        showNoFrameTimeoutHint = false
+        // Keep the control bar cleanly separated from the `CAMetalLayer` surface (no translucent
+        // `.ultraThinMaterial` blur overlapping the video frame) so macOS CoreAnimation can
+        // promote the Metal layer directly to a hardware Direct-to-Display overlay plane.
+        VStack(spacing: 0) {
+            streamTopBar
+            Divider().opacity(0.35)
+
+            ZStack {
+                MetalStreamView(
+                    configuration: MetalRenderConfiguration(
+                        targetFps: activeTargetFps,
+                        excludeWindowFromCapture: false
+                    ),
+                    controller: renderController,
+                    onStatsUpdate: { stats in
+                        Task { @MainActor in
+                            measuredRenderFps = stats.fps
+                            measuredEncodeMs = stats.encodeMs
+                            measuredGpuMs = stats.gpuMs
+                            coalescedDrops = stats.coalescedDrops
+                            pixelFormatLabel = stats.pixelFormatLabel
+                            captureWidth = stats.width
+                            captureHeight = stats.height
+                            presentedFrames = stats.totalPresentedFrames
+                            showNoFrameTimeoutHint = false
+                        }
+                    },
+                    onError: { err in
+                        Task { @MainActor in
+                            captureError = err
+                        }
                     }
-                },
-                onError: { err in
-                    Task { @MainActor in
-                        captureError = err
-                    }
-                }
-            )
-            .ignoresSafeArea()
-
-            if let captureError {
-                diagnosticOverlay(
-                    title: "画面采集或渲染失败",
-                    message: captureError,
-                    icon: "exclamationmark.triangle",
-                    accent: .orange
                 )
-            } else if isLocalMacLoopback && !permissions.isScreenCaptureGranted && presentedFrames == 0 {
-                diagnosticOverlay(
-                    title: "需要系统录屏权限以显示画面",
-                    message: "当前系统预检显示未开启「录屏与系统录音」权限。若您已在系统设置勾选，请确认已移除旧签名条目、完全退出重开应用，或点击「强制重试采集」。",
-                    icon: "lock.shield",
-                    accent: .orange
-                )
-            } else if isLocalMacLoopback && presentedFrames == 0 {
-                waitingForFirstFrameOverlay
-            }
 
-            // Floating HUD bar (aligned with Windows StreamSessionWindow telemetry)
-            HStack(spacing: 10) {
-                Text(session.device.displayName)
-                    .font(.headline)
-                Text(session.negotiatedRoute.shortLabel)
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(.quaternary, in: Capsule())
-
-                if measuredRenderFps > 0 || measuredCaptureFps > 0 {
-                    Text(
-                        String(
-                            format: "%.0f FPS (采集 %.0f / 屏 %.0fHz) · %d×%d %@ · GPU %.2fms",
-                            measuredRenderFps,
-                            measuredCaptureFps,
-                            displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps),
-                            captureWidth,
-                            captureHeight,
-                            pixelFormatLabel,
-                            measuredGpuMs > 0 ? measuredGpuMs : measuredEncodeMs
-                        )
+                if let captureError {
+                    diagnosticOverlay(
+                        title: "画面采集或渲染失败",
+                        message: captureError,
+                        icon: "exclamationmark.triangle",
+                        accent: .orange
                     )
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(measuredRenderFps >= 55 ? .green : .mint)
-                    .help("CAMetalDisplayLink 零拷贝呈像（CPU 编码 \(String(format: "%.2f", measuredEncodeMs))ms，合并丢弃 \(coalescedDrops) 帧，空闲回调 \(String(format: "%.0f", idleCallbacksPerSec))/s）。")
-
-                    if idleCallbacksPerSec > 2 && measuredCaptureFps < Double(activeTargetFps) * 0.5 {
-                        Text("静止节能")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.quaternary, in: Capsule())
-                    }
-                } else if presentedFrames > 0 {
-                    Text("已出画 · \(captureWidth)×\(captureHeight) \(pixelFormatLabel)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.green)
-                } else {
-                    Text("\(session.settings.codec.displayName) · 目标 \(activeTargetFps) FPS · \(Int(session.settings.bitrateMbps))M")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                } else if isLocalMacLoopback && !permissions.isScreenCaptureGranted && presentedFrames == 0 {
+                    diagnosticOverlay(
+                        title: "需要系统录屏权限以显示画面",
+                        message: "当前系统预检显示未开启「录屏与系统录音」权限。若您已在系统设置勾选，请确认已移除旧签名条目、完全退出重开应用，或点击「强制重试采集」。",
+                        icon: "lock.shield",
+                        accent: .orange
+                    )
+                } else if isLocalMacLoopback && presentedFrames == 0 {
+                    waitingForFirstFrameOverlay
                 }
-
-                Spacer()
-
-                if isLocalMacLoopback {
-                    Button(filterMode.shortLabel) {
-                        filterMode = (filterMode == .fastDisplayDirect) ? .sckWindowFilter : .fastDisplayDirect
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("直通高刷：使用 NSWindow.sharingType=.none + 无过滤全屏采集；窗口过滤：在 ScreenCaptureKit 中显式排除本应用窗口。")
-
-                    Picker("", selection: $activeResolution) {
-                        ForEach(CaptureResolutionPreset.allCases) { preset in
-                            Text(preset.displayName).tag(preset)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 200)
-                    .controlSize(.small)
-
-                    Picker("", selection: $activeTargetFps) {
-                        ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
-                            Text("\(fps)").tag(fps)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 150)
-                    .controlSize(.small)
-                }
-
-                Button("断开", role: .destructive) {
-                    Task {
-                        await stopCapture()
-                        onDisconnect()
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(.ultraThinMaterial, in: Capsule())
-            .padding(14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .task(id: session.id) {
             await startLocalLoopbackIfApplicable(bypassPreflight: false)
@@ -199,6 +117,96 @@ struct StreamSessionView: View {
         .onDisappear {
             Task { await stopCapture() }
         }
+    }
+
+    private var streamTopBar: some View {
+        HStack(spacing: 10) {
+            Text(session.device.displayName)
+                .font(.headline)
+            Text(session.negotiatedRoute.shortLabel)
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(.quaternary, in: Capsule())
+
+            if measuredRenderFps > 0 || measuredCaptureFps > 0 {
+                Text(
+                    String(
+                        format: "%.0f FPS (采集 %.0f / 屏 %.0fHz) · %d×%d %@ · GPU %.2fms",
+                        measuredRenderFps,
+                        measuredCaptureFps,
+                        displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps),
+                        captureWidth,
+                        captureHeight,
+                        pixelFormatLabel,
+                        measuredGpuMs > 0 ? measuredGpuMs : measuredEncodeMs
+                    )
+                )
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(measuredRenderFps >= 55 ? .green : .mint)
+                .help("CAMetalDisplayLink 独立无遮挡直出（CPU 编码 \(String(format: "%.2f", measuredEncodeMs))ms，合并丢弃 \(coalescedDrops) 帧，空闲回调 \(String(format: "%.0f", idleCallbacksPerSec))/s）。")
+
+                if idleCallbacksPerSec > 2 && measuredCaptureFps < Double(activeTargetFps) * 0.5 {
+                    Text("静止节能")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.quaternary, in: Capsule())
+                }
+            } else if presentedFrames > 0 {
+                Text("已出画 · \(captureWidth)×\(captureHeight) \(pixelFormatLabel)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.green)
+            } else {
+                Text("\(session.settings.codec.displayName) · 目标 \(activeTargetFps) FPS · \(Int(session.settings.bitrateMbps))M")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if isLocalMacLoopback {
+                Button(filterMode.shortLabel) {
+                    filterMode = (filterMode == .fastDisplayDirect) ? .sckWindowFilter : .fastDisplayDirect
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("窗口过滤：在 ScreenCaptureKit 中排除本应用窗口防套娃；直通高刷：无过滤全屏采集（适合双屏或压测）。")
+
+                Picker("", selection: $activeResolution) {
+                    ForEach(CaptureResolutionPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 200)
+                .controlSize(.small)
+
+                Picker("", selection: $activeTargetFps) {
+                    ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
+                        Text("\(fps)").tag(fps)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 150)
+                .controlSize(.small)
+            }
+
+            Button("断开", role: .destructive) {
+                Task {
+                    await stopCapture()
+                    onDisconnect()
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var waitingForFirstFrameOverlay: some View {
