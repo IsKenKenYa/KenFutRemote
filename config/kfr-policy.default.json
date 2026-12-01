@@ -45,7 +45,7 @@
       "id": "win-intel-arc-qsv-full-av1-hevc444",
       "role": "any",
       "platform": "windows",
-      "gpu_regex": "(?i)Intel\\(R\\) Arc\\(TM\\)",
+      "gpu_regex": "(?i)Intel(\\(R\\))? Arc(\\(TM\\))?",
       "os_version_regex": ".*",
       "disable_codecs": [],
       "disable_chroma_444": false,
@@ -79,6 +79,32 @@
       "max_fps": 120,
       "reason": "CodecNotSupportedByDecoder",
       "note": "Apple Silicon hardware AV1 decode was introduced with M3; prefer HEVC on M1/M2 to avoid CPU fallback."
+    },
+    {
+      "id": "macos-apple-silicon-m3-m4-hw-av1-decode",
+      "role": "client",
+      "platform": "macos",
+      "gpu_regex": "(?i)^Apple M[34]( Pro| Max| Ultra)?$",
+      "os_version_regex": ".*",
+      "disable_codecs": [],
+      "disable_chroma_444": false,
+      "disable_hdr": false,
+      "max_fps": 240,
+      "reason": "HardwareProfileSupported",
+      "note": "Apple M3/M4 media engines support hardware AV1 decoding alongside H.264 and HEVC."
+    },
+    {
+      "id": "macos-apple-silicon-m3-m4-no-hw-av1-encode",
+      "role": "host",
+      "platform": "macos",
+      "gpu_regex": "(?i)^Apple M[34]( Pro| Max| Ultra)?$",
+      "os_version_regex": ".*",
+      "disable_codecs": ["av1"],
+      "disable_chroma_444": false,
+      "disable_hdr": false,
+      "max_fps": 240,
+      "reason": "CodecNotSupportedByEncoder",
+      "note": "Apple M3/M4 media engines encode H.264 and HEVC in hardware. AV1 support is decode-only."
     }
   ]
 }

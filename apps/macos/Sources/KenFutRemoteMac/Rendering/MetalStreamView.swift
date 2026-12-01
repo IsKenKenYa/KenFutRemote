@@ -1,6 +1,6 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// Dedicated CAMetalLayer + off-main-thread render queue with zero-copy CVMetalTextureCache
-// presentation supporting both NV12 (420f/420v BT.709 dual-plane) and 32BGRA surfaces up to 240 FPS.
+// Dedicated CAMetalLayer + off-main-thread CAMetalDisplayLink presentation engine with zero-copy
+// CVMetalTextureCache (FP16 NV12 BT.709 & BGRA), triple-buffered GPU backpressure, and low-power idle skip.
 
 import AppKit
 import CoreVideo
@@ -9,14 +9,20 @@ import os
 import QuartzCore
 import SwiftUI
 
-/// Frame presentation configuration passed into the independent Metal render queue.
+/// Frame presentation configuration passed into the independent Metal display-link renderer.
 public struct MetalRenderConfiguration: Sendable, Equatable {
     public let targetFps: Int
     public let isPaused: Bool
+    public let excludeWindowFromCapture: Bool
 
-    public init(targetFps: Int, isPaused: Bool = false) {
+    public init(
+        targetFps: Int,
+        isPaused: Bool = false,
+        excludeWindowFromCapture: Bool = true
+    ) {
         self.targetFps = max(30, min(240, targetFps))
         self.isPaused = isPaused
+        self.excludeWindowFromCapture = excludeWindowFromCapture
     }
 }
 
@@ -26,6 +32,8 @@ public struct MetalRenderStats: Sendable, Equatable {
     public let height: Int
     public let totalPresentedFrames: Int
     public let encodeMs: Double
+    public let gpuMs: Double
+    public let coalescedDrops: Int
     public let pixelFormatLabel: String
 }
 
@@ -189,25 +197,28 @@ public final class StreamRenderController: @unchecked Sendable {
     }
 }
 
-/// Independent Metal presentation controller bound strictly to a dedicated serial queue.
-/// Uses latest-frame coalescing and per-frame `CVMetalTextureCacheFlush` to sustain 240 FPS without pool starvation.
-final class MetalStreamRenderer: @unchecked Sendable {
+/// Dedicated off-main-thread `CAMetalDisplayLink` presentation engine.
+/// Consumes only the latest incoming IOSurface on each display-link tick, skips idle ticks for zero GPU
+/// overhead on static desktops, and bounds in-flight GPU work to 3 frames for flat RAM footprint.
+final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendable {
     struct Pipelines {
         let bgra: MTLRenderPipelineState
         let nv12: MTLRenderPipelineState
     }
 
-    private struct IncomingSlot: @unchecked Sendable {
+    private struct SharedState: @unchecked Sendable {
         var latestBuffer: SendablePixelBuffer?
-        var drainScheduled: Bool = false
+        var coalescedDropsInWindow: Int = 0
+        var configuration: MetalRenderConfiguration
+        var screenMaxFps: Int = 144
+        var drawableSize: CGSize = .zero
+        var isActive: Bool = false
+        var activeGeneration: UInt64 = 0
+        var gpuMsAccum: Double = 0
+        var gpuSamplesInWindow: Int = 0
     }
 
-    private let renderQueue = DispatchQueue(
-        label: "org.kenfutremote.metal.render",
-        qos: .userInteractive
-    )
-    private let incomingLock = OSAllocatedUnfairLock(initialState: IncomingSlot())
-    /// Caps concurrent GPU frames in flight to 3 so IOSurface / VRAM footprint stays strictly bounded.
+    private let stateLock: OSAllocatedUnfairLock<SharedState>
     private let inFlightSemaphore = DispatchSemaphore(value: 3)
 
     private let metalLayer: CAMetalLayer
@@ -217,14 +228,18 @@ final class MetalStreamRenderer: @unchecked Sendable {
     private let initError: MetalRendererError?
     private var textureCache: CVMetalTextureCache?
 
-    private var configuration: MetalRenderConfiguration
-    private var drawableSize: CGSize = .zero
-    private var isActive = false
-    private var preFirstFrameBuffer: CVPixelBuffer?
+    // Dedicated display-link thread + RunLoop (strictly off main thread), keyed by generation
+    // so rapid start/stop/reattach never leaks a worker or cancels a newer worker.
+    private let threadLifecycleLock = NSLock()
+    private var activeWorkerGeneration: UInt64 = 0
+    private var displayLinkRunLoop: CFRunLoop?
+    private var displayLink: CAMetalDisplayLink?
     private var hasReportedInitError = false
 
     private let onStatsUpdate: (@Sendable (MetalRenderStats) -> Void)?
     private let onError: (@Sendable (String) -> Void)?
+
+    // Accessed strictly on the display-link thread.
     private var totalPresentedFrames = 0
     private var framesInWindow = 0
     private var encodeMsAccum = 0.0
@@ -237,7 +252,7 @@ final class MetalStreamRenderer: @unchecked Sendable {
         onError: (@Sendable (String) -> Void)? = nil
     ) {
         self.metalLayer = metalLayer
-        self.configuration = configuration
+        self.stateLock = OSAllocatedUnfairLock(initialState: SharedState(configuration: configuration))
         self.onStatsUpdate = onStatsUpdate
         self.onError = onError
 
@@ -276,12 +291,14 @@ final class MetalStreamRenderer: @unchecked Sendable {
             self.initError = .noMetalDevice
         }
 
+        super.init()
+
         metalLayer.device = self.device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.presentsWithTransaction = false
         metalLayer.maximumDrawableCount = 3
-        metalLayer.displaySyncEnabled = false
+        metalLayer.displaySyncEnabled = true
         metalLayer.allowsNextDrawableTimeout = true
     }
 
@@ -318,7 +335,8 @@ final class MetalStreamRenderer: @unchecked Sendable {
         }
     }
 
-    /// Headless GPU self-test verifying zero-copy 32BGRA rendering.
+    // MARK: - Headless GPU Self-Tests
+
     static func renderOffscreenSelfTest(
         bgraColor: (b: UInt8, g: UInt8, r: UInt8, a: UInt8),
         width: Int = 64,
@@ -373,15 +391,7 @@ final class MetalStreamRenderer: @unchecked Sendable {
 
         var cvTex: CVMetalTexture?
         let texStatus = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault,
-            cache,
-            pixelBuffer,
-            nil,
-            .bgra8Unorm,
-            width,
-            height,
-            0,
-            &cvTex
+            kCFAllocatorDefault, cache, pixelBuffer, nil, .bgra8Unorm, width, height, 0, &cvTex
         )
         guard texStatus == kCVReturnSuccess,
               let cvTex,
@@ -411,7 +421,6 @@ final class MetalStreamRenderer: @unchecked Sendable {
         return readCenterPixel(from: dstTex, width: width, height: height)
     }
 
-    /// Headless GPU self-test verifying zero-copy dual-plane NV12 (`420f` BT.709) rendering.
     static func renderOffscreenNV12SelfTest(
         yVal: UInt8,
         cbVal: UInt8,
@@ -554,30 +563,125 @@ final class MetalStreamRenderer: @unchecked Sendable {
         return (b: pixel[0], g: pixel[1], r: pixel[2], a: pixel[3])
     }
 
+    // MARK: - Lifecycle & Display Link
+
     func start() {
-        renderQueue.async { [weak self] in
+        if let initError, !hasReportedInitError {
+            hasReportedInitError = true
+            onError?(initError.localizedDescription)
+            return
+        }
+
+        let (gen, targetFps, screenMax) = stateLock.withLock { st -> (UInt64, Int, Int) in
+            st.isActive = true
+            st.activeGeneration &+= 1
+            return (st.activeGeneration, st.configuration.targetFps, st.screenMaxFps)
+        }
+
+        threadLifecycleLock.lock()
+        let prevLoop = displayLinkRunLoop
+        let prevLink = displayLink
+        activeWorkerGeneration = gen
+        displayLinkRunLoop = nil
+        displayLink = nil
+        threadLifecycleLock.unlock()
+
+        if let prevLoop {
+            CFRunLoopPerformBlock(prevLoop, CFRunLoopMode.commonModes.rawValue) {
+                prevLink?.isPaused = true
+                CFRunLoopStop(prevLoop)
+            }
+            CFRunLoopWakeUp(prevLoop)
+        }
+
+        let thread = Thread { [weak self] in
             guard let self else { return }
-            self.isActive = true
-            self.framesInWindow = 0
-            self.encodeMsAccum = 0
-            self.windowStartTime = CFAbsoluteTimeGetCurrent()
-            if let initError = self.initError, !self.hasReportedInitError {
-                self.hasReportedInitError = true
-                self.onError?(initError.localizedDescription)
+            self.runDisplayLinkThread(generation: gen, initialTargetFps: targetFps, screenMaxFps: screenMax)
+        }
+        thread.name = "org.kenfutremote.metal.displaylink.\(gen)"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    private func runDisplayLinkThread(generation: UInt64, initialTargetFps: Int, screenMaxFps: Int) {
+        autoreleasepool {
+            let runLoop = RunLoop.current
+            let cfRunLoop = CFRunLoopGetCurrent()
+
+            // Abort immediately if `stop()` or a newer `start()` superseded this generation
+            // before the worker thread even published its RunLoop.
+            threadLifecycleLock.lock()
+            let stillCurrent = (activeWorkerGeneration == generation) && stateLock.withLock {
+                $0.isActive && $0.activeGeneration == generation
+            }
+            guard stillCurrent else {
+                threadLifecycleLock.unlock()
                 return
             }
-            if let first = self.preFirstFrameBuffer {
-                self.presentPixelBufferLocked(first)
-            } else {
-                self.presentBlankSurfaceLocked()
+
+            let link = CAMetalDisplayLink(metalLayer: metalLayer)
+            link.delegate = self
+            link.preferredFrameLatency = 1.0
+            link.preferredFrameRateRange = Self.frameRateRange(
+                targetFps: initialTargetFps,
+                screenMaxFps: screenMaxFps
+            )
+            link.isPaused = false
+            link.add(to: runLoop, forMode: .common)
+
+            displayLinkRunLoop = cfRunLoop
+            displayLink = link
+            threadLifecycleLock.unlock()
+
+            windowStartTime = CFAbsoluteTimeGetCurrent()
+            framesInWindow = 0
+            encodeMsAccum = 0
+
+            CFRunLoopRun()
+
+            link.invalidate()
+            threadLifecycleLock.lock()
+            if activeWorkerGeneration == generation {
+                if displayLink === link { displayLink = nil }
+                if displayLinkRunLoop === cfRunLoop { displayLinkRunLoop = nil }
             }
+            threadLifecycleLock.unlock()
         }
     }
 
     func updateConfiguration(_ newConfiguration: MetalRenderConfiguration) {
-        renderQueue.async { [weak self] in
-            guard let self else { return }
-            self.configuration = newConfiguration
+        let screenMax = stateLock.withLock { st -> Int in
+            st.configuration = newConfiguration
+            return st.screenMaxFps
+        }
+        applyDisplayLinkRange(targetFps: newConfiguration.targetFps, screenMaxFps: screenMax, isPaused: newConfiguration.isPaused)
+    }
+
+    func updateScreenMaxRefreshRate(_ maxFps: Int) {
+        let clampedScreen = max(60, min(240, maxFps))
+        let cfg = stateLock.withLock { st -> MetalRenderConfiguration? in
+            guard st.screenMaxFps != clampedScreen else { return nil }
+            st.screenMaxFps = clampedScreen
+            return st.configuration
+        }
+        if let cfg {
+            applyDisplayLinkRange(targetFps: cfg.targetFps, screenMaxFps: clampedScreen, isPaused: cfg.isPaused)
+        }
+    }
+
+    private func applyDisplayLinkRange(targetFps: Int, screenMaxFps: Int, isPaused: Bool) {
+        threadLifecycleLock.lock()
+        let cfLoop = displayLinkRunLoop
+        let link = displayLink
+        threadLifecycleLock.unlock()
+
+        if let cfLoop, let link {
+            let range = Self.frameRateRange(targetFps: targetFps, screenMaxFps: screenMaxFps)
+            CFRunLoopPerformBlock(cfLoop, CFRunLoopMode.commonModes.rawValue) {
+                link.preferredFrameRateRange = range
+                link.isPaused = isPaused
+            }
+            CFRunLoopWakeUp(cfLoop)
         }
     }
 
@@ -587,85 +691,93 @@ final class MetalStreamRenderer: @unchecked Sendable {
         let pixelHeight = max(1, Int((size.height * scale).rounded()))
         let nextSize = CGSize(width: pixelWidth, height: pixelHeight)
 
-        renderQueue.async { [weak self] in
-            guard let self else { return }
-            guard self.drawableSize != nextSize else { return }
-            self.drawableSize = nextSize
-            self.metalLayer.drawableSize = nextSize
-            if let first = self.preFirstFrameBuffer {
-                self.presentPixelBufferLocked(first)
-            } else if self.isActive && self.totalPresentedFrames == 0 {
-                self.presentBlankSurfaceLocked()
-            }
+        let changed = stateLock.withLock { st -> Bool in
+            guard st.drawableSize != nextSize else { return false }
+            st.drawableSize = nextSize
+            return true
+        }
+        if changed {
+            metalLayer.drawableSize = nextSize
         }
     }
 
-    /// Zero-copy submission with latest-frame coalescing so queued stale frames are dropped immediately
-    /// and never exhaust `SCStream`'s IOSurface buffer pool.
+    /// Zero-copy submission: atomically replaces the pending slot (coalescing stale frames)
+    /// so `CAMetalDisplayLink` always draws the freshest IOSurface with minimum latency.
     func submitPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
         let wrapped = SendablePixelBuffer(buffer: pixelBuffer)
-        let shouldSchedule = incomingLock.withLock { slot -> Bool in
-            slot.latestBuffer = wrapped
-            if slot.drainScheduled {
-                return false
+        stateLock.withLock { st in
+            if st.latestBuffer != nil {
+                st.coalescedDropsInWindow += 1
             }
-            slot.drainScheduled = true
-            return true
-        }
-        guard shouldSchedule else { return }
-        renderQueue.async { [weak self] in
-            self?.drainIncomingBufferLocked()
+            st.latestBuffer = wrapped
         }
     }
 
     func stop() {
-        incomingLock.withLock { slot in
-            slot.latestBuffer = nil
-            slot.drainScheduled = false
+        stateLock.withLock { st in
+            st.isActive = false
+            st.activeGeneration &+= 1
+            st.latestBuffer = nil
         }
-        renderQueue.sync {
-            self.isActive = false
-            self.preFirstFrameBuffer = nil
-            if let cache = self.textureCache {
-                CVMetalTextureCacheFlush(cache, 0)
+
+        threadLifecycleLock.lock()
+        activeWorkerGeneration &+= 1
+        let cfLoop = displayLinkRunLoop
+        let link = displayLink
+        displayLinkRunLoop = nil
+        displayLink = nil
+        threadLifecycleLock.unlock()
+
+        if let cfLoop {
+            CFRunLoopPerformBlock(cfLoop, CFRunLoopMode.commonModes.rawValue) {
+                link?.isPaused = true
+                CFRunLoopStop(cfLoop)
             }
+            CFRunLoopWakeUp(cfLoop)
+        }
+
+        if let cache = textureCache {
+            CVMetalTextureCacheFlush(cache, 0)
         }
     }
 
-    private func drainIncomingBufferLocked() {
-        while true {
-            let next = incomingLock.withLock { slot -> SendablePixelBuffer? in
-                if let buf = slot.latestBuffer {
-                    slot.latestBuffer = nil
-                    return buf
-                }
-                slot.drainScheduled = false
-                return nil
+    // MARK: - CAMetalDisplayLinkDelegate (runs strictly on dedicated display-link thread)
+
+    func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
+        let taken = stateLock.withLock { st -> (SendablePixelBuffer?, CGSize, Bool) in
+            guard st.isActive, !st.configuration.isPaused, st.drawableSize.width >= 1, st.drawableSize.height >= 1 else {
+                return (nil, st.drawableSize, false)
             }
-            guard let next else { return }
-            presentPixelBufferLocked(next.buffer)
+            let buf = st.latestBuffer
+            st.latestBuffer = nil
+            return (buf, st.drawableSize, true)
         }
+
+        // Low-power idle skip: when no new frame arrived since the last tick, don't wake the GPU.
+        guard taken.2, let wrapped = taken.0 else {
+            return
+        }
+
+        presentPixelBuffer(wrapped.buffer, drawable: update.drawable, drawableSize: taken.1)
     }
 
-    private func presentPixelBufferLocked(_ pixelBuffer: CVPixelBuffer) {
-        if let initError, !hasReportedInitError {
-            hasReportedInitError = true
-            onError?(initError.localizedDescription)
+    private func presentPixelBuffer(
+        _ pixelBuffer: CVPixelBuffer,
+        drawable: CAMetalDrawable,
+        drawableSize: CGSize
+    ) {
+        guard let commandQueue, let pipelines, let textureCache else { return }
+
+        // Non-blocking triple-buffer check: skip busy tick rather than stalling display-link thread.
+        guard inFlightSemaphore.wait(timeout: .now()) == .success else {
+            stateLock.withLock { $0.coalescedDropsInWindow += 1 }
             return
         }
-
-        guard isActive,
-              !configuration.isPaused,
-              drawableSize.width >= 1,
-              drawableSize.height >= 1,
-              let commandQueue,
-              let pipelines,
-              let textureCache
-        else {
-            if totalPresentedFrames == 0 {
-                preFirstFrameBuffer = pixelBuffer
+        var releasedSemaphoreToGpu = false
+        defer {
+            if !releasedSemaphoreToGpu {
+                inFlightSemaphore.signal()
             }
-            return
         }
 
         let srcW = CVPixelBufferGetWidth(pixelBuffer)
@@ -682,24 +794,8 @@ final class MetalStreamRenderer: @unchecked Sendable {
         let encodeStart = CFAbsoluteTimeGetCurrent()
         var presentedThisFrame = false
 
-        // Non-blocking backpressure: if 3 GPU frames are already in flight, drop this frame
-        // rather than letting IOSurface / VRAM usage balloon or stalling the render queue.
-        guard inFlightSemaphore.wait(timeout: .now() + .milliseconds(8)) == .success else {
-            return
-        }
-        var releasedSemaphoreToGpu = false
-        defer {
-            if !releasedSemaphoreToGpu {
-                inFlightSemaphore.signal()
-            }
-        }
-
         autoreleasepool {
-            guard let drawable = metalLayer.nextDrawable(),
-                  let commandBuffer = commandQueue.makeCommandBuffer()
-            else {
-                return
-            }
+            guard let commandBuffer = commandQueue.makeCommandBuffer() else { return }
 
             let srcAspect = Float(srcW) / Float(srcH)
             let dstAspect = Float(drawableSize.width) / Float(drawableSize.height)
@@ -719,6 +815,8 @@ final class MetalStreamRenderer: @unchecked Sendable {
             }
 
             let sem = inFlightSemaphore
+            let lockRef = stateLock
+
             if isBiPlanarNV12 {
                 let uvW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
                 let uvH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
@@ -755,9 +853,16 @@ final class MetalStreamRenderer: @unchecked Sendable {
 
                 nonisolated(unsafe) let keepY = cvTexY
                 nonisolated(unsafe) let keepUV = cvTexUV
-                commandBuffer.addCompletedHandler { _ in
+                commandBuffer.addCompletedHandler { completed in
                     _ = keepY
                     _ = keepUV
+                    let gpuMs = (completed.gpuEndTime - completed.gpuStartTime) * 1000.0
+                    if gpuMs >= 0 && gpuMs < 1000 {
+                        lockRef.withLock { st in
+                            st.gpuMsAccum += gpuMs
+                            st.gpuSamplesInWindow += 1
+                        }
+                    }
                     sem.signal()
                 }
             } else {
@@ -782,12 +887,22 @@ final class MetalStreamRenderer: @unchecked Sendable {
                 }
 
                 nonisolated(unsafe) let retainedTexture = cvTex
-                commandBuffer.addCompletedHandler { _ in
+                commandBuffer.addCompletedHandler { completed in
                     _ = retainedTexture
+                    let gpuMs = (completed.gpuEndTime - completed.gpuStartTime) * 1000.0
+                    if gpuMs >= 0 && gpuMs < 1000 {
+                        lockRef.withLock { st in
+                            st.gpuMsAccum += gpuMs
+                            st.gpuSamplesInWindow += 1
+                        }
+                    }
                     sem.signal()
                 }
             }
 
+            guard stateLock.withLock({ $0.isActive }) else {
+                return
+            }
             releasedSemaphoreToGpu = true
             commandBuffer.present(drawable)
             commandBuffer.commit()
@@ -797,8 +912,6 @@ final class MetalStreamRenderer: @unchecked Sendable {
         CVMetalTextureCacheFlush(textureCache, 0)
 
         guard presentedThisFrame else { return }
-
-        preFirstFrameBuffer = nil
 
         let encodeMs = (CFAbsoluteTimeGetCurrent() - encodeStart) * 1000.0
         totalPresentedFrames += 1
@@ -815,12 +928,22 @@ final class MetalStreamRenderer: @unchecked Sendable {
                     height: srcH,
                     totalPresentedFrames: totalPresentedFrames,
                     encodeMs: encodeMs,
+                    gpuMs: 0,
+                    coalescedDrops: 0,
                     pixelFormatLabel: formatLabel
                 )
             )
         } else if elapsed >= 0.5 {
             let fps = Double(framesInWindow) / elapsed
             let avgEncodeMs = encodeMsAccum / Double(max(1, framesInWindow))
+            let (avgGpuMs, drops) = stateLock.withLock { st -> (Double, Int) in
+                let gpu = st.gpuSamplesInWindow > 0 ? st.gpuMsAccum / Double(st.gpuSamplesInWindow) : 0
+                let d = st.coalescedDropsInWindow
+                st.gpuMsAccum = 0
+                st.gpuSamplesInWindow = 0
+                st.coalescedDropsInWindow = 0
+                return (gpu, d)
+            }
             framesInWindow = 0
             encodeMsAccum = 0
             windowStartTime = now
@@ -831,42 +954,23 @@ final class MetalStreamRenderer: @unchecked Sendable {
                     height: srcH,
                     totalPresentedFrames: totalPresentedFrames,
                     encodeMs: avgEncodeMs,
+                    gpuMs: avgGpuMs,
+                    coalescedDrops: drops,
                     pixelFormatLabel: formatLabel
                 )
             )
         }
     }
 
-    private func presentBlankSurfaceLocked() {
-        guard isActive,
-              drawableSize.width >= 1,
-              drawableSize.height >= 1,
-              let commandQueue
-        else {
-            return
-        }
-
-        autoreleasepool {
-            guard let drawable = metalLayer.nextDrawable(),
-                  let commandBuffer = commandQueue.makeCommandBuffer()
-            else {
-                return
-            }
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = drawable.texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 1.0)
-            if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
-                encoder.endEncoding()
-            }
-            commandBuffer.present(drawable)
-            commandBuffer.commit()
-        }
+    private static func frameRateRange(targetFps: Int, screenMaxFps: Int) -> CAFrameRateRange {
+        let effectiveMax = Float(max(60, min(240, min(targetFps, screenMaxFps))))
+        // Keep `minimum` at 120Hz on 120/144/240Hz displays so macOS ProMotion does not halve cadence to 60Hz.
+        let effectiveMin: Float = effectiveMax >= 120 ? 120 : 60
+        return CAFrameRateRange(minimum: effectiveMin, maximum: effectiveMax, preferred: effectiveMax)
     }
 }
 
-/// AppKit host view backed directly by a dedicated `CAMetalLayer`.
+/// AppKit host view backed directly by a dedicated `CAMetalLayer` and `CAMetalDisplayLink`.
 @MainActor
 public final class MetalStreamHostView: NSView {
     private let metalLayer = CAMetalLayer()
@@ -903,8 +1007,11 @@ public final class MetalStreamHostView: NSView {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil {
-            syncDrawableGeometry()
+        if let window {
+            // Keep default `.readOnly` sharing type: setting `.none` on large visible windows
+            // forces WindowServer into a slow 60Hz dual-tree exclusion pass during window dragging.
+            window.sharingType = .readOnly
+            syncDisplayRefreshAndGeometry()
             renderer.start()
         } else {
             renderer.stop()
@@ -913,12 +1020,12 @@ public final class MetalStreamHostView: NSView {
 
     public override func layout() {
         super.layout()
-        syncDrawableGeometry()
+        syncDisplayRefreshAndGeometry()
     }
 
     public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        syncDrawableGeometry()
+        syncDisplayRefreshAndGeometry()
     }
 
     func update(configuration: MetalRenderConfiguration) {
@@ -930,8 +1037,11 @@ public final class MetalStreamHostView: NSView {
         renderer.stop()
     }
 
-    private func syncDrawableGeometry() {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    private func syncDisplayRefreshAndGeometry() {
+        let screen = window?.screen ?? NSScreen.main
+        let scale = window?.backingScaleFactor ?? screen?.backingScaleFactor ?? 2.0
+        let screenMaxHz = screen?.maximumFramesPerSecond ?? 120
+        renderer.updateScreenMaxRefreshRate(screenMaxHz)
         metalLayer.contentsScale = scale
         if bounds.size.width > 0 && bounds.size.height > 0 {
             renderer.updateDrawableSize(bounds.size, scale: scale)

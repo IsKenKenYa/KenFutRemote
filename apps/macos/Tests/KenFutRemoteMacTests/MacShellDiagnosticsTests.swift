@@ -796,7 +796,7 @@ struct MacResourceEfficiencyBenchmarks {
             // Keep target assertions strict on low CPU, zero leaks, and realistic high availability
             // (GPU wall duration includes shared-host preemption on live desktops).
             #expect(totalMachineCpuPct < 8.0, "Expected total CPU < 8%, got \(totalMachineCpuPct)%")
-            #expect(abs(memDrift) < 8.0, "Memory footprint drifted by \(memDrift) MiB — possible IOSurface/texture leak!")
+            #expect(memDrift < 8.0, "Memory footprint grew by \(memDrift) MiB — possible IOSurface/texture leak!")
             #expect(Double(snap.presentedCount) / Double(totalFrames) >= 0.95, "Expected >=95% frame delivery, got \(snap.presentedCount)/\(totalFrames)")
         }
     }

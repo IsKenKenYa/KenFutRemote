@@ -21,6 +21,8 @@ use crate::policy::evaluate_default_policy;
 use crate::signaling::{ConnectCommand, CoreController, SessionEvent, SessionState};
 
 const CORE_ABI_VERSION: u32 = 1;
+const INVALID_CODE: i32 = -5;
+const INVALID_CAPTURE: i32 = -6;
 
 pub struct KfrCoreControllerHandle {
     inner: Mutex<CoreController>,
@@ -35,11 +37,16 @@ struct SnapshotDto {
     capture_settings: Option<CaptureSettingRequest>,
 }
 
-fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
+/// # Safety
+///
+/// A non-null pointer must reference a readable, NUL-terminated byte string
+/// in one allocation, with the terminator within `isize::MAX` bytes. The
+/// bytes must remain alive and immutable for `'a`.
+unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: Caller passes a valid NUL-terminated UTF-8 C string for the duration of the call.
+    // SAFETY: The caller supplies the allocation, termination and lifetime guarantees.
     unsafe { CStr::from_ptr(ptr) }.to_str().ok()
 }
 
@@ -49,38 +56,41 @@ fn to_owned_c_string(s: String) -> *mut c_char {
         .unwrap_or_else(|_| null_mut())
 }
 
-fn decode_platform(code: u8) -> DevicePlatform {
-    match code {
+fn decode_platform(code: u8) -> Option<DevicePlatform> {
+    Some(match code {
         0 => DevicePlatform::Windows,
         1 => DevicePlatform::Macos,
         2 => DevicePlatform::Linux,
         3 => DevicePlatform::Ios,
         4 => DevicePlatform::Android,
-        _ => DevicePlatform::Windows,
-    }
+        _ => return None,
+    })
 }
 
-fn decode_tier(code: u8) -> TransportTier {
-    match code {
+fn decode_tier(code: u8) -> Option<TransportTier> {
+    Some(match code {
         1 => TransportTier::L1DirectUdp,
         2 => TransportTier::L2QuicRelay,
-        _ => TransportTier::L3Tls443Fallback,
-    }
+        3 => TransportTier::L3Tls443Fallback,
+        _ => return None,
+    })
 }
 
-fn decode_codec(code: u8) -> VideoCodec {
-    match code {
+fn decode_codec(code: u8) -> Option<VideoCodec> {
+    Some(match code {
         1 => VideoCodec::H264,
         2 => VideoCodec::Hevc,
-        _ => VideoCodec::Av1,
-    }
+        3 => VideoCodec::Av1,
+        _ => return None,
+    })
 }
 
-fn decode_chroma(code: u8) -> ChromaFormat {
-    match code {
+fn decode_chroma(code: u8) -> Option<ChromaFormat> {
+    Some(match code {
+        1 => ChromaFormat::Yuv420,
         2 => ChromaFormat::Yuv444,
-        _ => ChromaFormat::Yuv420,
-    }
+        _ => return None,
+    })
 }
 
 fn tier_name(tier: TransportTier) -> &'static str {
@@ -113,6 +123,10 @@ pub extern "C" fn kfr_core_controller_create() -> *mut KfrCoreControllerHandle {
     .unwrap_or_else(|_| null_mut())
 }
 
+/// # Safety
+///
+/// A non-null handle must come from `kfr_core_controller_create` and have no
+/// concurrent or subsequent users. Destroy it only once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_core_controller_destroy(handle: *mut KfrCoreControllerHandle) {
     if handle.is_null() {
@@ -124,6 +138,10 @@ pub unsafe extern "C" fn kfr_core_controller_destroy(handle: *mut KfrCoreControl
     }));
 }
 
+/// # Safety
+///
+/// A non-null handle must be live for the duration of the call. Each non-null
+/// string must be readable, NUL-terminated and immutable until return.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_core_controller_connect(
     handle: *mut KfrCoreControllerHandle,
@@ -137,13 +155,20 @@ pub unsafe extern "C" fn kfr_core_controller_connect(
         let Some(ctrl) = (unsafe { handle.as_ref() }) else {
             return -1;
         };
-        let (Some(target), Some(sid), Some(uid), Some(cid)) = (
-            cstr_to_str(target_device_id),
-            cstr_to_str(session_id),
-            cstr_to_str(user_id),
-            cstr_to_str(client_device_id),
-        ) else {
+        // SAFETY: The caller keeps the input strings live and immutable until return.
+        let strings = unsafe {
+            (
+                cstr_to_str(target_device_id),
+                cstr_to_str(session_id),
+                cstr_to_str(user_id),
+                cstr_to_str(client_device_id),
+            )
+        };
+        let (Some(target), Some(sid), Some(uid), Some(cid)) = strings else {
             return -2;
+        };
+        let Some(client_platform) = decode_platform(platform_code) else {
+            return INVALID_CODE;
         };
 
         let mut guard = match ctrl.inner.lock() {
@@ -157,7 +182,7 @@ pub unsafe extern "C" fn kfr_core_controller_connect(
                 session_id: sid.to_owned(),
                 client_user_id: uid.to_owned(),
                 client_device_id: cid.to_owned(),
-                client_platform: decode_platform(platform_code),
+                client_platform,
                 supported_codecs: vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
                 feature_manifest: FeatureManifest::default(),
             },
@@ -173,6 +198,12 @@ pub unsafe extern "C" fn kfr_core_controller_connect(
 /// Applies a transport/signaling lifecycle event to the Rust `Session` state machine.
 /// `event_code`: 1=Dialed, 2=Authorized, 3=RouteReady, 4=RouteFailed, 5=TransportClosed.
 /// `tier_code`: 1=L1DirectUdp, 2=L2QuicRelay, 3=L3Tls443Fallback.
+/// Events without a route also accept 0 for an unspecified tier.
+///
+/// # Safety
+///
+/// A non-null handle must be live. A non-null session ID must be readable,
+/// NUL-terminated and immutable until return.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_core_controller_apply_event(
     handle: *mut KfrCoreControllerHandle,
@@ -184,16 +215,21 @@ pub unsafe extern "C" fn kfr_core_controller_apply_event(
         let Some(ctrl) = (unsafe { handle.as_ref() }) else {
             return -1;
         };
-        let Some(sid) = cstr_to_str(session_id) else {
+        // SAFETY: The caller keeps the session ID live and immutable until return.
+        let Some(sid) = (unsafe { cstr_to_str(session_id) }) else {
             return -2;
         };
-        let event = match event_code {
-            1 => SessionEvent::Dialed,
-            2 => SessionEvent::Authorized,
-            3 => SessionEvent::RouteReady(decode_tier(tier_code)),
-            4 => SessionEvent::RouteFailed(decode_tier(tier_code)),
-            5 => SessionEvent::TransportClosed,
-            _ => return -5,
+        let tier = decode_tier(tier_code);
+        if tier.is_none() && tier_code != 0 {
+            return INVALID_CODE;
+        }
+        let event = match (event_code, tier) {
+            (1, _) => SessionEvent::Dialed,
+            (2, _) => SessionEvent::Authorized,
+            (3, Some(tier)) => SessionEvent::RouteReady(tier),
+            (4, Some(tier)) => SessionEvent::RouteFailed(tier),
+            (5, _) => SessionEvent::TransportClosed,
+            _ => return INVALID_CODE,
         };
         let mut guard = match ctrl.inner.lock() {
             Ok(g) => g,
@@ -207,6 +243,11 @@ pub unsafe extern "C" fn kfr_core_controller_apply_event(
     .unwrap_or(-99)
 }
 
+/// Updates capture settings for the current stream.
+///
+/// # Safety
+///
+/// A non-null handle must be live for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_core_controller_update_capture(
     handle: *mut KfrCoreControllerHandle,
@@ -218,24 +259,112 @@ pub unsafe extern "C" fn kfr_core_controller_update_capture(
     chroma_code: u8,
     hdr10: u8,
 ) -> i32 {
+    let request = capture_request(
+        codec_code,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        chroma_code,
+        hdr10,
+    );
+    // SAFETY: The caller keeps the controller handle live until return.
+    unsafe { update_capture(handle, None, request) }
+}
+
+/// Updates capture settings only if the provided session ID owns the stream.
+///
+/// # Safety
+///
+/// A non-null handle must be live. A non-null session ID must be readable,
+/// NUL-terminated and immutable until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_controller_update_capture_for_session(
+    handle: *mut KfrCoreControllerHandle,
+    session_id: *const c_char,
+    codec_code: u8,
+    width: u32,
+    height: u32,
+    fps: u16,
+    bitrate_kbps: u32,
+    chroma_code: u8,
+    hdr10: u8,
+) -> i32 {
+    // SAFETY: The caller keeps the session ID live and immutable until return.
+    let Some(session_id) = (unsafe { cstr_to_str(session_id) }) else {
+        return -2;
+    };
+    let request = capture_request(
+        codec_code,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        chroma_code,
+        hdr10,
+    );
+    // SAFETY: The caller keeps the controller handle live until return.
+    unsafe { update_capture(handle, Some(session_id), request) }
+}
+
+fn capture_request(
+    codec_code: u8,
+    width: u32,
+    height: u32,
+    fps: u16,
+    bitrate_kbps: u32,
+    chroma_code: u8,
+    hdr10: u8,
+) -> Result<CaptureSettingRequest, i32> {
+    let (Some(codec), Some(chroma)) = (decode_codec(codec_code), decode_chroma(chroma_code)) else {
+        return Err(INVALID_CODE);
+    };
+    if width == 0
+        || height == 0
+        || !(1..=240).contains(&fps)
+        || !(1_000..=500_000).contains(&bitrate_kbps)
+    {
+        return Err(INVALID_CAPTURE);
+    }
+    Ok(CaptureSettingRequest {
+        codec,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        chroma,
+        hdr10: hdr10 != 0,
+    })
+}
+
+/// # Safety
+///
+/// A non-null handle must be live for the duration of the call.
+unsafe fn update_capture(
+    handle: *mut KfrCoreControllerHandle,
+    session_id: Option<&str>,
+    request: Result<CaptureSettingRequest, i32>,
+) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(ctrl) = (unsafe { handle.as_ref() }) else {
             return -1;
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err(code) => return code,
         };
         let mut guard = match ctrl.inner.lock() {
             Ok(g) => g,
             Err(_) => return -3,
         };
-        let req = CaptureSettingRequest {
-            codec: decode_codec(codec_code),
-            width,
-            height,
-            fps,
-            bitrate_kbps,
-            chroma: decode_chroma(chroma_code),
-            hdr10: hdr10 != 0,
-        };
-        match guard.update_capture_settings(req) {
+        if session_id.is_some_and(|session_id| {
+            !guard
+                .connection()
+                .is_some_and(|command| command.options.session_id == session_id)
+        }) {
+            return -4;
+        }
+        match guard.update_capture_settings(request) {
             Ok(()) => 0,
             Err(_) => -4,
         }
@@ -243,6 +372,11 @@ pub unsafe extern "C" fn kfr_core_controller_update_capture(
     .unwrap_or(-99)
 }
 
+/// Disconnects the current connection, if any.
+///
+/// # Safety
+///
+/// A non-null handle must be live for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_core_controller_disconnect(handle: *mut KfrCoreControllerHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -254,6 +388,25 @@ pub unsafe extern "C" fn kfr_core_controller_disconnect(handle: *mut KfrCoreCont
     }));
 }
 
+/// Disconnects the matching session, returning -4 for a stale or absent session.
+///
+/// # Safety
+///
+/// A non-null handle must be live. A non-null session ID must be readable,
+/// NUL-terminated and immutable until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_controller_disconnect_for_session(
+    handle: *mut KfrCoreControllerHandle,
+    session_id: *const c_char,
+) -> i32 {
+    // TransportClosed already validates the session ID while holding the controller lock.
+    // SAFETY: This function has the same handle and string requirements as apply_event.
+    unsafe { kfr_core_controller_apply_event(handle, session_id, 5, 0) }
+}
+
+/// # Safety
+///
+/// A non-null handle must be live for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_core_controller_snapshot_json(
     handle: *mut KfrCoreControllerHandle,
@@ -288,12 +441,33 @@ pub unsafe extern "C" fn kfr_core_controller_snapshot_json(
     .unwrap_or_else(|_| null_mut())
 }
 
+/// Returns 0 on error. The checked variant returns a signed error code.
 #[unsafe(no_mangle)]
 pub extern "C" fn kfr_core_clamp_video_packet_size(tier_code: u8, requested_size: u16) -> u16 {
-    catch_unwind(|| clamp_video_packet_size(decode_tier(tier_code), requested_size))
-        .unwrap_or(requested_size)
+    u16::try_from(kfr_core_clamp_video_packet_size_checked(
+        tier_code,
+        requested_size,
+    ))
+    .unwrap_or(0)
 }
 
+/// Returns the clamped size, or a negative error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn kfr_core_clamp_video_packet_size_checked(
+    tier_code: u8,
+    requested_size: u16,
+) -> i32 {
+    catch_unwind(|| {
+        decode_tier(tier_code).map_or(INVALID_CODE, |tier| {
+            i32::from(clamp_video_packet_size(tier, requested_size))
+        })
+    })
+    .unwrap_or(-99)
+}
+
+/// # Safety
+///
+/// Each non-null string must be readable, NUL-terminated and immutable until return.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_core_evaluate_gpu_policy_json(
     role: *const c_char,
@@ -301,9 +475,20 @@ pub unsafe extern "C" fn kfr_core_evaluate_gpu_policy_json(
     gpu_name: *const c_char,
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
-        let role_s = cstr_to_str(role).unwrap_or("client");
-        let plat_s = cstr_to_str(platform).unwrap_or("windows");
-        let gpu_s = cstr_to_str(gpu_name).unwrap_or("");
+        let read = |ptr: *const c_char, default| {
+            if ptr.is_null() {
+                return Some(default);
+            }
+            // SAFETY: The caller keeps the non-null input strings live and immutable.
+            unsafe { cstr_to_str(ptr) }
+        };
+        let (Some(role_s), Some(plat_s), Some(gpu_s)) = (
+            read(role, "client"),
+            read(platform, "windows"),
+            read(gpu_name, ""),
+        ) else {
+            return null_mut();
+        };
         let verdict = evaluate_default_policy(role_s, plat_s, gpu_s);
         serde_json::to_string(&verdict)
             .map(to_owned_c_string)
@@ -312,6 +497,9 @@ pub unsafe extern "C" fn kfr_core_evaluate_gpu_policy_json(
     .unwrap_or_else(|_| null_mut())
 }
 
+/// # Safety
+///
+/// A non-null pointer must come from this module and be freed only once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_core_string_free(ptr: *mut c_char) {
     if ptr.is_null() {
@@ -384,6 +572,129 @@ mod tests {
             kfr_core_string_free(policy_ptr);
 
             kfr_core_controller_disconnect(handle);
+            kfr_core_controller_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_codes_and_capture_bounds_without_mutating_session() {
+        let handle = kfr_core_controller_create();
+        assert!(!handle.is_null());
+        let session = c"session".as_ptr();
+        // SAFETY: The handle is live and each string is backed by a C string literal.
+        unsafe {
+            let connect = |code| {
+                kfr_core_controller_connect(
+                    handle,
+                    c"host".as_ptr(),
+                    session,
+                    c"user".as_ptr(),
+                    c"client".as_ptr(),
+                    code,
+                )
+            };
+            assert_eq!(connect(5), INVALID_CODE);
+            assert_eq!(connect(4), 0);
+            assert_eq!(
+                kfr_core_controller_apply_event(handle, session, 1, 255),
+                INVALID_CODE
+            );
+            assert_eq!(kfr_core_controller_apply_event(handle, session, 1, 0), 0);
+            assert_eq!(kfr_core_controller_apply_event(handle, session, 2, 3), 0);
+            for (event, tier) in [(0, 1), (3, 0), (4, 4)] {
+                assert_eq!(
+                    kfr_core_controller_apply_event(handle, session, event, tier),
+                    INVALID_CODE
+                );
+            }
+            assert_eq!(kfr_core_controller_apply_event(handle, session, 3, 1), 0);
+
+            let update = |codec, chroma, width, height, fps, bitrate| {
+                kfr_core_controller_update_capture(
+                    handle, codec, width, height, fps, bitrate, chroma, 0,
+                )
+            };
+            assert_eq!(update(0, 1, 1, 1, 60, 1_000), INVALID_CODE);
+            assert_eq!(update(4, 1, 1, 1, 60, 1_000), INVALID_CODE);
+            assert_eq!(update(1, 0, 1, 1, 60, 1_000), INVALID_CODE);
+            assert_eq!(update(1, 3, 1, 1, 60, 1_000), INVALID_CODE);
+            for (width, height, fps, bitrate) in [
+                (0, 1, 60, 1_000),
+                (1, 0, 60, 1_000),
+                (1, 1, 0, 1_000),
+                (1, 1, 241, 1_000),
+                (1, 1, 60, 999),
+                (1, 1, 60, 500_001),
+            ] {
+                assert_eq!(update(1, 1, width, height, fps, bitrate), INVALID_CAPTURE);
+            }
+            let guard = (*handle).inner.lock().unwrap();
+            assert_eq!(
+                guard.session_snapshot().capture_settings,
+                Some(CaptureSettingRequest::lan_default())
+            );
+            drop(guard);
+            assert_eq!(update(2, 2, 1, 1, 1, 1_000), 0);
+            assert_eq!(update(3, 1, 1, 1, 240, 500_000), 0);
+            kfr_core_controller_destroy(handle);
+        }
+        assert_eq!(
+            kfr_core_clamp_video_packet_size_checked(4, 1400),
+            INVALID_CODE
+        );
+        assert_eq!(kfr_core_clamp_video_packet_size(4, 1400), 0);
+        assert_eq!(
+            kfr_core_clamp_video_packet_size_checked(3, u16::MAX),
+            i32::from(u16::MAX)
+        );
+    }
+
+    #[test]
+    fn scoped_commands_reject_a_previous_session_after_reconnect() {
+        let handle = kfr_core_controller_create();
+        assert!(!handle.is_null());
+        let old = c"old".as_ptr();
+        let current = c"current".as_ptr();
+        // SAFETY: The handle is live and each string is backed by a C string literal.
+        unsafe {
+            let connect = |session| {
+                kfr_core_controller_connect(
+                    handle,
+                    c"host".as_ptr(),
+                    session,
+                    c"user".as_ptr(),
+                    c"client".as_ptr(),
+                    0,
+                )
+            };
+            let update = |session| {
+                kfr_core_controller_update_capture_for_session(
+                    handle, session, 2, 1920, 1080, 240, 20_000, 1, 1,
+                )
+            };
+            assert_eq!(kfr_core_controller_disconnect_for_session(handle, old), -4);
+            assert_eq!(connect(old), 0);
+            assert_eq!(kfr_core_controller_disconnect_for_session(handle, old), 0);
+            assert_eq!(connect(current), 0);
+            assert_eq!(update(current), -4);
+            for event in [1, 2, 3] {
+                assert_eq!(
+                    kfr_core_controller_apply_event(handle, current, event, 1),
+                    0
+                );
+            }
+            assert_eq!(update(old), -4);
+            assert_eq!(kfr_core_controller_disconnect_for_session(handle, old), -4);
+            assert_eq!(update(current), 0);
+            assert_eq!(
+                kfr_core_controller_disconnect_for_session(handle, current),
+                0
+            );
+            assert_eq!(update(current), -4);
+            assert_eq!(
+                kfr_core_controller_disconnect_for_session(handle, current),
+                -4
+            );
             kfr_core_controller_destroy(handle);
         }
     }

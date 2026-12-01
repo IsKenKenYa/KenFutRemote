@@ -17,6 +17,7 @@ async-trait.workspace = true
 clap.workspace = true
 kfr-protocol.workspace = true
 quinn.workspace = true
+ring = "0.17"
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

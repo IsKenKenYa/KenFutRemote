@@ -872,6 +872,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "kfr-protocol",
+ "regex-automata",
  "serde",
  "serde_json",
  "thiserror",
@@ -886,6 +887,7 @@ dependencies = [
  "clap",
  "kfr-protocol",
  "quinn",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

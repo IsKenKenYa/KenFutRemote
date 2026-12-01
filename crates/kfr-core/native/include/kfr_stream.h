@@ -79,6 +79,23 @@ typedef struct KfrStreamApi {
 /* Returns an immutable, process-lifetime table, or NULL for unsupported versions. */
 const KfrStreamApi *kfr_exchange_client_interface(uint32_t abi_version);
 
+typedef struct KfrCoreControllerHandle KfrCoreControllerHandle;
+
+/* Controller extensions exported by kfr_core. Session IDs are borrowed
+ * NUL-terminated UTF-8 strings. Commands return zero on success, -4 for an
+ * inactive or mismatched session, -5 for invalid enum codes and -6 for
+ * out-of-range capture settings. */
+int32_t kfr_core_controller_update_capture_for_session(
+    KfrCoreControllerHandle *handle, const char *session_id, uint8_t codec,
+    uint32_t width, uint32_t height, uint16_t fps, uint32_t bitrate_kbps,
+    uint8_t chroma, uint8_t hdr10);
+int32_t kfr_core_controller_disconnect_for_session(
+    KfrCoreControllerHandle *handle, const char *session_id);
+
+/* Returns the clamped unsigned 16-bit size as a nonnegative value, or a
+ * negative error code for an invalid tier. */
+int32_t kfr_core_clamp_video_packet_size_checked(uint8_t tier, uint16_t requested_size);
+
 #ifdef __cplusplus
 }
 #endif

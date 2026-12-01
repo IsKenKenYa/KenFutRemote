@@ -1,4 +1,4 @@
-//! Reserved host-side seams for M2 and later. No features are active here in M1.
+//! Host-side modules for bootstrap, session lifecycle and device features.
 
 pub mod arbitration;
 pub mod clipboard;

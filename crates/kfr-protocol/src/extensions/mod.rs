@@ -1,5 +1,4 @@
-//! Reserved M2+ extension module placeholders.
-//! Kept intentionally thin in M1 so directory boundaries exist without premature business logic.
+//! Protocol contracts for stream diagnostics, hardware policy and Sidecar.
 
 pub mod obfuscation;
 pub mod policy;

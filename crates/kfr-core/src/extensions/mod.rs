@@ -1,4 +1,4 @@
-//! Reserved client extensions for M2 and later.
+//! Client-side streaming diagnostics and Sidecar features.
 
 pub mod clipboard;
 pub mod file_transfer;

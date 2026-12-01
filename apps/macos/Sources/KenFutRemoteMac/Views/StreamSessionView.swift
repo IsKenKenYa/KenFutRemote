@@ -1,6 +1,6 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// Live streaming window: runs real ScreenCaptureKit (NV12 BT.709) -> CVMetalTextureCache zero-copy loop
-// for the local Mac host with live resolution/FPS reconfiguration and transparent idle/active telemetry.
+// Live streaming window: runs real ScreenCaptureKit (NV12 BT.709) -> CAMetalDisplayLink zero-copy loop
+// with Windows-aligned Capture/Render/GPU telemetry and unfiltered display scanout fast path.
 
 import SwiftUI
 
@@ -13,9 +13,14 @@ struct StreamSessionView: View {
     @State private var captureSource: LocalScreenCaptureSource?
     @State private var activeResolution: CaptureResolutionPreset
     @State private var activeTargetFps: Int
+    @State private var filterMode: CaptureFilterMode = .sckWindowFilter
 
-    @State private var measuredFps: Double = 0
+    @State private var measuredRenderFps: Double = 0
+    @State private var measuredCaptureFps: Double = 0
+    @State private var displayRefreshHz: Double = 0
+    @State private var measuredGpuMs: Double = 0
     @State private var measuredEncodeMs: Double = 0
+    @State private var coalescedDrops: Int = 0
     @State private var pixelFormatLabel: String = "NV12"
     @State private var captureWidth: Int = 0
     @State private var captureHeight: Int = 0
@@ -45,12 +50,17 @@ struct StreamSessionView: View {
     var body: some View {
         ZStack(alignment: .top) {
             MetalStreamView(
-                configuration: MetalRenderConfiguration(targetFps: activeTargetFps),
+                configuration: MetalRenderConfiguration(
+                    targetFps: activeTargetFps,
+                    excludeWindowFromCapture: filterMode == .fastDisplayDirect
+                ),
                 controller: renderController,
                 onStatsUpdate: { stats in
                     Task { @MainActor in
-                        measuredFps = stats.fps
+                        measuredRenderFps = stats.fps
                         measuredEncodeMs = stats.encodeMs
+                        measuredGpuMs = stats.gpuMs
+                        coalescedDrops = stats.coalescedDrops
                         pixelFormatLabel = stats.pixelFormatLabel
                         captureWidth = stats.width
                         captureHeight = stats.height
@@ -66,7 +76,6 @@ struct StreamSessionView: View {
             )
             .ignoresSafeArea()
 
-            // Actionable overlay instead of silent black screen on error, missing permission, or first-frame wait.
             if let captureError {
                 diagnosticOverlay(
                     title: "画面采集或渲染失败",
@@ -85,7 +94,7 @@ struct StreamSessionView: View {
                 waitingForFirstFrameOverlay
             }
 
-            // Floating HUD bar
+            // Floating HUD bar (aligned with Windows StreamSessionWindow telemetry)
             HStack(spacing: 10) {
                 Text(session.device.displayName)
                     .font(.headline)
@@ -95,23 +104,25 @@ struct StreamSessionView: View {
                     .padding(.vertical, 3)
                     .background(.quaternary, in: Capsule())
 
-                if measuredFps > 0 {
+                if measuredRenderFps > 0 || measuredCaptureFps > 0 {
                     Text(
                         String(
-                            format: "%.0f FPS · %d×%d %@ · %.2fms",
-                            measuredFps,
+                            format: "%.0f FPS (采集 %.0f / 屏 %.0fHz) · %d×%d %@ · GPU %.2fms",
+                            measuredRenderFps,
+                            measuredCaptureFps,
+                            displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps),
                             captureWidth,
                             captureHeight,
                             pixelFormatLabel,
-                            measuredEncodeMs
+                            measuredGpuMs > 0 ? measuredGpuMs : measuredEncodeMs
                         )
                     )
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(measuredFps >= 55 ? .green : .mint)
-                    .help("Metal 渲染耗时仅 \(String(format: "%.2f", measuredEncodeMs))ms。ScreenCaptureKit 仅在桌面内容变化时出帧，静态桌面时帧率下降属系统节能行为。")
+                    .foregroundStyle(measuredRenderFps >= 55 ? .green : .mint)
+                    .help("CAMetalDisplayLink 零拷贝呈像（CPU 编码 \(String(format: "%.2f", measuredEncodeMs))ms，合并丢弃 \(coalescedDrops) 帧，空闲回调 \(String(format: "%.0f", idleCallbacksPerSec))/s）。")
 
-                    if idleCallbacksPerSec > 2 && measuredFps < Double(activeTargetFps) * 0.5 {
-                        Text("按需节能")
+                    if idleCallbacksPerSec > 2 && measuredCaptureFps < Double(activeTargetFps) * 0.5 {
+                        Text("静止节能")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 6)
@@ -131,6 +142,13 @@ struct StreamSessionView: View {
                 Spacer()
 
                 if isLocalMacLoopback {
+                    Button(filterMode.shortLabel) {
+                        filterMode = (filterMode == .fastDisplayDirect) ? .sckWindowFilter : .fastDisplayDirect
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("直通高刷：使用 NSWindow.sharingType=.none + 无过滤全屏采集；窗口过滤：在 ScreenCaptureKit 中显式排除本应用窗口。")
+
                     Picker("", selection: $activeResolution) {
                         ForEach(CaptureResolutionPreset.allCases) { preset in
                             Text(preset.displayName).tag(preset)
@@ -138,7 +156,7 @@ struct StreamSessionView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .frame(width: 200)
                     .controlSize(.small)
 
                     Picker("", selection: $activeTargetFps) {
@@ -148,7 +166,7 @@ struct StreamSessionView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 155)
+                    .frame(width: 150)
                     .controlSize(.small)
                 }
 
@@ -174,6 +192,9 @@ struct StreamSessionView: View {
         }
         .onChange(of: activeTargetFps) { _, newFps in
             Task { await captureSource?.update(targetFps: newFps, resolutionPreset: activeResolution) }
+        }
+        .onChange(of: filterMode) { _, newMode in
+            Task { await captureSource?.updateFilterMode(newMode) }
         }
         .onDisappear {
             Task { await stopCapture() }
@@ -268,7 +289,7 @@ struct StreamSessionView: View {
 
         isStartingCapture = true
         showNoFrameTimeoutHint = false
-        statusText = "正在启动 ScreenCaptureKit NV12 零拷贝采集…"
+        statusText = "正在启动 ScreenCaptureKit 直通 NV12 零拷贝采集…"
         defer { isStartingCapture = false }
 
         let controller = renderController
@@ -278,7 +299,9 @@ struct StreamSessionView: View {
             },
             onTelemetry: { telemetry in
                 Task { @MainActor in
+                    measuredCaptureFps = telemetry.deliveredFps
                     idleCallbacksPerSec = telemetry.idleCallbacksPerSec
+                    displayRefreshHz = telemetry.displayRefreshHz
                 }
             },
             onError: { err in
@@ -292,6 +315,7 @@ struct StreamSessionView: View {
             try await source.start(
                 targetFps: activeTargetFps,
                 resolutionPreset: activeResolution,
+                filterMode: filterMode,
                 bypassPreflight: bypassPreflight
             )
             captureSource = source
