@@ -13,6 +13,11 @@ struct SettingsView: View {
                         Text(codec.displayName).tag(codec)
                     }
                 }
+                Picker("采集分辨率档位", selection: $store.settings.captureResolution) {
+                    ForEach(CaptureResolutionPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
+                    }
+                }
                 Picker("目标帧率", selection: $store.settings.targetFps) {
                     ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
                         Text("\(fps) FPS").tag(fps)
@@ -25,12 +30,12 @@ struct SettingsView: View {
                             get: { Double(store.settings.bitrateKbps) / 1000.0 },
                             set: { store.settings.bitrateKbps = Int($0.rounded()) * 1000 }
                         ),
-                        in: 4...80,
-                        step: 2
+                        in: Double(StreamSettings.minBitrateMbps)...Double(StreamSettings.maxBitrateMbps),
+                        step: 4
                     )
                     Text("\(Int(store.settings.bitrateMbps)) Mbps")
                         .monospacedDigit()
-                        .frame(width: 68, alignment: .trailing)
+                        .frame(width: 76, alignment: .trailing)
                 }
             }
 

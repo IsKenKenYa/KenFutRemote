@@ -21,6 +21,14 @@ let package = Package(
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]
-        )
+        ),
+        .testTarget(
+            name: "KenFutRemoteMacTests",
+            dependencies: ["KenFutRemoteMac"],
+            path: "Tests/KenFutRemoteMacTests",
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        ),
     ]
 )

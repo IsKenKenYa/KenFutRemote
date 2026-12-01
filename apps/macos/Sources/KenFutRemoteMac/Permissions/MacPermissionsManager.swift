@@ -4,8 +4,11 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
+import IOKit.hid
 import Observation
+import Security
 
 public enum MacPermissionKind: String, CaseIterable, Identifiable, Sendable {
     case screenCapture
@@ -28,7 +31,7 @@ public enum MacPermissionKind: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .screenCapture: "被控端采集桌面画面与系统音频必需；未开启时禁止启用「允许本设备被控」。"
         case .accessibility: "被控端注入鼠标移动、点击与键盘事件必需。"
-        case .inputMonitoring: "主控端捕获全局快捷键并透传到远端时使用；macOS 下开启辅助功能会自动覆盖放行此项。"
+        case .inputMonitoring: "主控端捕获全局快捷键并透传到远端时使用；macOS 授予「辅助功能」后会自动放行事件监听，此时系统「输入监控」列表为空属正常现象。"
         case .fullDiskAccess: "M2 文件传输与延迟物化剪贴板免逐目录弹窗授权时使用（可选）。"
         }
     }
@@ -63,11 +66,19 @@ public enum PermissionGrantState: String, Sendable, Equatable {
     public var label: String {
         switch self {
         case .granted: "已开启"
-        case .grantedViaAccessibility: "已放行（辅助功能覆盖）"
+        case .grantedViaAccessibility: "辅助功能已覆盖"
         case .denied: "未开启"
-        case .unknown: "未知"
+        case .unknown: "无法探测"
         }
     }
+}
+
+public struct RuntimeSigningDiagnostics: Sendable, Equatable {
+    public let isAppBundle: Bool
+    public let isAdHocSigned: Bool
+    public let signingSummary: String
+    public let bundlePath: String
+    public let processId: Int32
 }
 
 @MainActor
@@ -83,6 +94,9 @@ public final class MacPermissionsManager {
     /// True when launched as a `.app` bundle instead of a bare CLI binary (which inherits parent terminal TCC).
     public let isAppBundle: Bool = Bundle.main.bundleURL.pathExtension == "app"
 
+    /// Runtime signing and launch-mode diagnostics to immediately surface ad-hoc CDHash churn.
+    public let diagnostics: RuntimeSigningDiagnostics
+
     /// Hard interlock: host remote control toggle cannot stay ON without Screen Recording permission.
     public var allowHostControl: Bool = false {
         didSet {
@@ -92,10 +106,13 @@ public final class MacPermissionsManager {
         }
     }
 
+    @ObservationIgnored
     private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
+    @ObservationIgnored
     private nonisolated(unsafe) var appActiveObserver: NSObjectProtocol?
 
     public init() {
+        self.diagnostics = Self.inspectRuntimeSigning()
         refreshAllNoPrompt()
 
         accessibilityObserver = DistributedNotificationCenter.default().addObserver(
@@ -150,16 +167,14 @@ public final class MacPermissionsManager {
         let axOk = AXIsProcessTrusted()
         states[.accessibility] = axOk ? .granted : .denied
 
-        let listenOk = CGPreflightListenEventAccess()
-        if listenOk {
-            // Avoid misleading users when Input Monitoring is empty in System Settings:
-            // macOS TCC automatically grants ListenEvent whenever Accessibility is trusted.
-            states[.inputMonitoring] = axOk ? .grantedViaAccessibility : .granted
-        } else {
-            states[.inputMonitoring] = .denied
-        }
+        let cgListenOk = CGPreflightListenEventAccess()
+        let hidListenOk = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+        states[.inputMonitoring] = Self.resolveInputMonitoringState(
+            listenEventGranted: cgListenOk || hidListenOk,
+            accessibilityGranted: axOk
+        )
 
-        states[.fullDiskAccess] = probeFullDiskAccessNoPrompt() ? .granted : .denied
+        states[.fullDiskAccess] = probeFullDiskAccessNoPrompt()
 
         // Enforce hard interlock immediately if Screen Recording is not granted.
         if !screenOk && allowHostControl {
@@ -193,9 +208,124 @@ public final class MacPermissionsManager {
         }
     }
 
-    /// Non-prompting read-only probe against a TCC-protected path to infer Full Disk Access.
-    private func probeFullDiskAccessNoPrompt() -> Bool {
-        let protectedPath = NSHomeDirectory() + "/Library/Application Support/com.apple.TCC/TCC.db"
-        return FileManager.default.isReadableFile(atPath: protectedPath)
+    /// Cleanly relaunches the `.app` bundle via LaunchServices so newly granted TCC permissions take effect.
+    public func relaunchApp() {
+        let bundlePath = Bundle.main.bundleURL.path
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "sleep 0.35 && /usr/bin/open -n \"$1\"", "_", bundlePath]
+        try? process.run()
+        NSApp.terminate(nil)
+    }
+
+    /// Pure decision helper for Input Monitoring state, distinguishing direct grant from
+    /// macOS TCC's implicit ListenEvent allowance when Accessibility is enabled.
+    public static func resolveInputMonitoringState(
+        listenEventGranted: Bool,
+        accessibilityGranted: Bool
+    ) -> PermissionGrantState {
+        guard listenEventGranted else { return .denied }
+        return accessibilityGranted ? .grantedViaAccessibility : .granted
+    }
+
+    /// Non-prompting POSIX `open(O_RDONLY)` probe against real TCC-protected files to detect Full Disk Access.
+    /// Uses `open()` instead of `FileManager.isReadableFile` because `access()` can miss TCC denials,
+    /// and checks system-wide TCC.db first since per-user TCC.db may not exist on newer macOS versions.
+    private func probeFullDiskAccessNoPrompt() -> PermissionGrantState {
+        let home = NSHomeDirectory()
+        let candidates = [
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+            home + "/Library/Application Support/com.apple.TCC/TCC.db",
+            home + "/Library/Safari/Bookmarks.plist",
+            home + "/Library/Messages/chat.db",
+        ]
+        return Self.evaluateFullDiskAccessPaths(candidates)
+    }
+
+    public static func evaluateFullDiskAccessPaths(_ paths: [String]) -> PermissionGrantState {
+        var sawDenied = false
+        for path in paths {
+            let fd = Darwin.open(path, O_RDONLY)
+            if fd >= 0 {
+                Darwin.close(fd)
+                return .granted
+            }
+            let err = errno
+            if err == EPERM || err == EACCES {
+                sawDenied = true
+            }
+        }
+        return sawDenied ? .denied : .unknown
+    }
+
+    private static func inspectRuntimeSigning() -> RuntimeSigningDiagnostics {
+        let bundleURL = Bundle.main.bundleURL
+        let isApp = bundleURL.pathExtension == "app"
+        let pid = ProcessInfo.processInfo.processIdentifier
+
+        var selfCode: SecCode?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let code = selfCode else {
+            return RuntimeSigningDiagnostics(
+                isAppBundle: isApp,
+                isAdHocSigned: true,
+                signingSummary: "无法读取签名信息",
+                bundlePath: bundleURL.path,
+                processId: pid
+            )
+        }
+
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let sCode = staticCode else {
+            return RuntimeSigningDiagnostics(
+                isAppBundle: isApp,
+                isAdHocSigned: true,
+                signingSummary: "无法读取静态签名",
+                bundlePath: bundleURL.path,
+                processId: pid
+            )
+        }
+
+        var infoCF: CFDictionary?
+        let status = SecCodeCopySigningInformation(
+            sCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &infoCF
+        )
+        guard status == errSecSuccess, let info = infoCF as? [String: Any] else {
+            return RuntimeSigningDiagnostics(
+                isAppBundle: isApp,
+                isAdHocSigned: true,
+                signingSummary: "未签名或读取失败",
+                bundlePath: bundleURL.path,
+                processId: pid
+            )
+        }
+
+        let flags = (info[kSecCodeInfoFlags as String] as? UInt32) ?? 0
+        let isAdHoc = (flags & 0x2) != 0
+        let teamId = info[kSecCodeInfoTeamIdentifier as String] as? String
+        let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate]
+        let certSummary = certs?.first.flatMap { SecCertificateCopySubjectSummary($0) as String? }
+
+        let summary: String
+        if isAdHoc {
+            summary = "Ad-hoc 临时签名（重编后 TCC 授权会失效）"
+        } else if let certSummary, let teamId {
+            summary = "\(certSummary) (Team \(teamId))"
+        } else if let certSummary {
+            summary = certSummary
+        } else if let teamId {
+            summary = "已签名 (Team \(teamId))"
+        } else {
+            summary = "已签名"
+        }
+
+        return RuntimeSigningDiagnostics(
+            isAppBundle: isApp,
+            isAdHocSigned: isAdHoc,
+            signingSummary: summary,
+            bundlePath: bundleURL.path,
+            processId: pid
+        )
     }
 }

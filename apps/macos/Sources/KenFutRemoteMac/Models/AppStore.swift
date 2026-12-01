@@ -24,8 +24,8 @@ final class AppStore {
     var activeSession: ActiveStreamSession?
     var activeSessionsById: [String: ActiveStreamSession] = [:]
 
-    var showSettingsSheet: Bool = false
     var settingsInitialTab: SettingsTab = .general
+    var settingsOpenRequestToken: Int = 0
 
     var serverUserId: String = ""
     var serverAdminToken: String = ""
@@ -108,7 +108,7 @@ final class AppStore {
 
     func openSettings(tab: SettingsTab = .general) {
         settingsInitialTab = tab
-        showSettingsSheet = true
+        settingsOpenRequestToken += 1
     }
 
     func disconnect(sessionId: String) async {

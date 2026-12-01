@@ -30,9 +30,9 @@ struct SettingsSheetView: View {
     @State private var keepMacAwake = true
     @State private var closeWindowBehavior = "隐藏到菜单栏"
 
-    init(store: AppStore, initialTab: SettingsTab = .general) {
+    init(store: AppStore) {
         self.store = store
-        _selectedTab = State(initialValue: initialTab)
+        _selectedTab = State(initialValue: store.settingsInitialTab)
     }
 
     var body: some View {
@@ -112,7 +112,11 @@ struct SettingsSheetView: View {
         .frame(width: 600, height: 480)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
+            selectedTab = store.settingsInitialTab
             store.permissions.refreshAllNoPrompt()
+        }
+        .onChange(of: store.settingsInitialTab) { _, nextTab in
+            selectedTab = nextTab
         }
     }
 
@@ -206,12 +210,23 @@ struct SettingsSheetView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button {
-                    store.permissions.refreshAllNoPrompt()
-                } label: {
-                    Label("刷新状态", systemImage: "arrow.clockwise")
+                HStack(spacing: 8) {
+                    Button {
+                        store.permissions.refreshAllNoPrompt()
+                    } label: {
+                        Label("刷新状态", systemImage: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+
+                    if store.permissions.isAppBundle {
+                        Button {
+                            store.permissions.relaunchApp()
+                        } label: {
+                            Label("重启应用", systemImage: "power.circle")
+                        }
+                        .controlSize(.small)
+                    }
                 }
-                .controlSize(.small)
             }
             .padding(.horizontal, 4)
 
@@ -227,13 +242,22 @@ struct SettingsSheetView: View {
             }
 
             settingsCard {
+                let diag = store.permissions.diagnostics
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("常见权限未生效排查")
+                    Text("当前进程与签名诊断")
                         .font(.system(size: 12.5, weight: .semibold))
-                    Text("1. 使用 ad-hoc 签名重编 .app 后签名哈希会变化：若系统设置里已勾选但此处仍显示「未开启」，请在系统设置中先点下方「-」移除旧条目，重新授权并完全重启应用（也可构建时设置 KFR_CODESIGN_IDENTITY 使用固定证书）。")
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(diag.isAdHocSigned || !diag.isAppBundle ? Color.orange : Color.green)
+                            .frame(width: 7, height: 7)
+                        Text("签名：\(diag.signingSummary)")
+                            .font(.caption)
+                            .foregroundStyle(diag.isAdHocSigned ? .orange : .secondary)
+                    }
+                    Text("运行形态：\(diag.isAppBundle ? ".app 应用包" : "裸二进制（可能继承终端权限）") · PID \(diag.processId)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("2. 从终端直接运行裸二进制会继承终端权限；请直接双击运行打包后的 KenFutRemote.app 以验证真实 TCC 状态。")
+                    Text("提示：从旧版 ad-hoc 切换到固定证书后，若系统设置里「录屏与系统录音」仍勾选但此处显示未开启，请先在系统设置中选中旧 KenFutRemote 点「-」移除，再重新勾选并完全退出重开。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -244,6 +268,12 @@ struct SettingsSheetView: View {
     private func permissionRow(_ kind: MacPermissionKind) -> some View {
         let state = store.permissions.states[kind] ?? .unknown
         let granted = state.isEffectivelyGranted
+        let statusColor: Color = switch state {
+        case .granted: Color.green
+        case .grantedViaAccessibility: Color.cyan
+        case .denied: Color.orange
+        case .unknown: Color.secondary
+        }
 
         return HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
@@ -269,11 +299,11 @@ struct SettingsSheetView: View {
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(granted ? Color.green : Color.orange)
+                        .fill(statusColor)
                         .frame(width: 7, height: 7)
                     Text(state.label)
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(granted ? Color.green : Color.secondary)
+                        .foregroundStyle(granted ? statusColor : Color.secondary)
                 }
 
                 if !granted {
@@ -314,6 +344,21 @@ struct SettingsSheetView: View {
                 Divider().opacity(0.4)
 
                 HStack {
+                    Text("采集分辨率档位")
+                    Spacer()
+                    Picker("", selection: $store.settings.captureResolution) {
+                        ForEach(CaptureResolutionPreset.allCases) { preset in
+                            Text(preset.displayName).tag(preset)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 260)
+                }
+
+                Divider().opacity(0.4)
+
+                HStack {
                     Text("目标帧率")
                     Spacer()
                     Picker("", selection: $store.settings.targetFps) {
@@ -323,26 +368,39 @@ struct SettingsSheetView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 220)
+                    .frame(width: 260)
                 }
 
                 Divider().opacity(0.4)
 
-                HStack {
-                    Text("目标码率")
-                    Spacer()
-                    Slider(
-                        value: Binding(
-                            get: { Double(store.settings.bitrateKbps) / 1000.0 },
-                            set: { store.settings.bitrateKbps = Int($0.rounded()) * 1000 }
-                        ),
-                        in: 4...80,
-                        step: 2
-                    )
-                    .frame(width: 200)
-                    Text("\(Int(store.settings.bitrateMbps)) Mbps")
-                        .monospacedDigit()
-                        .frame(width: 64, alignment: .trailing)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("目标码率（最高 500 Mbps）")
+                        Spacer()
+                        Slider(
+                            value: Binding(
+                                get: { Double(store.settings.bitrateKbps) / 1000.0 },
+                                set: { store.settings.bitrateKbps = Int($0.rounded()) * 1000 }
+                            ),
+                            in: Double(StreamSettings.minBitrateMbps)...Double(StreamSettings.maxBitrateMbps),
+                            step: 4
+                        )
+                        .frame(width: 200)
+                        Text("\(Int(store.settings.bitrateMbps)) Mbps")
+                            .monospacedDigit()
+                            .frame(width: 72, alignment: .trailing)
+                    }
+
+                    HStack(spacing: 6) {
+                        Spacer()
+                        ForEach(StreamSettings.bitratePresetsMbps, id: \.self) { mbps in
+                            Button("\(mbps)M") {
+                                store.settings.bitrateKbps = mbps * 1000
+                            }
+                            .controlSize(.mini)
+                            .buttonStyle(.bordered)
+                        }
+                    }
                 }
 
                 HStack {

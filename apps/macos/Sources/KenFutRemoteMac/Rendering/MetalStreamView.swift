@@ -1,10 +1,11 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
 // Dedicated CAMetalLayer + off-main-thread render queue with zero-copy CVMetalTextureCache
-// presentation (used by both local ScreenCaptureKit loopback and future VideoToolbox decode).
+// presentation supporting both NV12 (420f/420v BT.709 dual-plane) and 32BGRA surfaces up to 240 FPS.
 
 import AppKit
 import CoreVideo
 import Metal
+import os
 import QuartzCore
 import SwiftUI
 
@@ -14,8 +15,39 @@ public struct MetalRenderConfiguration: Sendable, Equatable {
     public let isPaused: Bool
 
     public init(targetFps: Int, isPaused: Bool = false) {
-        self.targetFps = max(30, min(144, targetFps))
+        self.targetFps = max(30, min(240, targetFps))
         self.isPaused = isPaused
+    }
+}
+
+public struct MetalRenderStats: Sendable, Equatable {
+    public let fps: Double
+    public let width: Int
+    public let height: Int
+    public let totalPresentedFrames: Int
+    public let encodeMs: Double
+    public let pixelFormatLabel: String
+}
+
+public enum MetalRendererError: Error, LocalizedError, Sendable {
+    case noMetalDevice
+    case commandQueueCreationFailed
+    case textureCacheCreationFailed(CVReturn)
+    case shaderCompilationFailed(String)
+    case pipelineCreationFailed(String)
+    case textureCreationFailed(CVReturn)
+    case offscreenTextureFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .noMetalDevice: "未检测到可用的 Apple Metal GPU 设备。"
+        case .commandQueueCreationFailed: "Metal CommandQueue 创建失败。"
+        case .textureCacheCreationFailed(let code): "CVMetalTextureCache 初始化失败 (CVReturn \(code))。"
+        case .shaderCompilationFailed(let msg): "Metal 着色器编译失败：\(msg)"
+        case .pipelineCreationFailed(let msg): "Metal 渲染管线创建失败：\(msg)"
+        case .textureCreationFailed(let code): "零拷贝纹理绑定失败 (CVReturn \(code))。"
+        case .offscreenTextureFailed: "离屏校验纹理创建失败。"
+        }
     }
 }
 
@@ -30,6 +62,13 @@ struct VertexOut {
 
 struct AspectUniforms {
     float2 scale;
+};
+
+struct YCbCrUniforms {
+    float yOffset;
+    float yScale;
+    float cbcrScale;
+    float _pad;
 };
 
 vertex VertexOut kfr_quad_vertex(uint vid [[vertex_id]], constant AspectUniforms &u [[buffer(0)]]) {
@@ -51,74 +90,468 @@ vertex VertexOut kfr_quad_vertex(uint vid [[vertex_id]], constant AspectUniforms
     return out;
 }
 
-fragment float4 kfr_quad_fragment(VertexOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+fragment half4 kfr_bgra_fragment(VertexOut in [[stage_in]], texture2d<half> tex [[texture(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     return tex.sample(s, in.uv);
 }
+
+fragment half4 kfr_nv12_fragment(
+    VertexOut in [[stage_in]],
+    texture2d<half> texY [[texture(0)]],
+    texture2d<half> texCbCr [[texture(1)]],
+    constant YCbCrUniforms &u [[buffer(0)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    // FP16 (half) arithmetic doubles ALU throughput and halves register pressure on Apple Silicon GPUs.
+    half y = (texY.sample(s, in.uv).r - half(u.yOffset)) * half(u.yScale);
+    half2 cbcr = (texCbCr.sample(s, in.uv).rg - half2(0.5h, 0.5h)) * half(u.cbcrScale);
+    // ITU-R BT.709 YCbCr -> RGB matrix
+    half r = y + 1.5748h * cbcr.y;
+    half g = y - 0.1873h * cbcr.x - 0.4681h * cbcr.y;
+    half b = y + 1.8556h * cbcr.x;
+    return half4(saturate(half3(r, g, b)), 1.0h);
+}
 """
 
+private struct YCbCrUniforms {
+    var yOffset: Float
+    var yScale: Float
+    var cbcrScale: Float
+    var pad: Float = 0
+
+    static let fullRange = YCbCrUniforms(yOffset: 0.0, yScale: 1.0, cbcrScale: 1.0)
+    static let videoRange = YCbCrUniforms(
+        yOffset: 16.0 / 255.0,
+        yScale: 255.0 / 219.0,
+        cbcrScale: 255.0 / 224.0
+    )
+}
+
+private struct SendablePixelBuffer: @unchecked Sendable {
+    let buffer: CVPixelBuffer
+}
+
+/// Thread-safe handle owned by `StreamSessionView` so `MetalStreamView.makeNSView` never mutates
+/// SwiftUI `@State` during a view update pass. Only buffers an early frame *before* the renderer
+/// attaches, then immediately releases it so ScreenCaptureKit's IOSurface pool is never starved.
+public final class StreamRenderController: @unchecked Sendable {
+    private struct State: @unchecked Sendable {
+        var renderer: MetalStreamRenderer?
+        var preAttachBuffer: SendablePixelBuffer?
+        var submittedFrameCount: Int = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    public init() {}
+
+    func attach(renderer: MetalStreamRenderer) {
+        let buffered = lock.withLock { state -> SendablePixelBuffer? in
+            state.renderer = renderer
+            let pending = state.preAttachBuffer
+            state.preAttachBuffer = nil
+            return pending
+        }
+        if let buffered {
+            renderer.submitPixelBuffer(buffered.buffer)
+        }
+    }
+
+    func detach(renderer: MetalStreamRenderer) {
+        lock.withLock { state in
+            if state.renderer === renderer {
+                state.renderer = nil
+            }
+        }
+    }
+
+    public func submitPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
+        let wrapped = SendablePixelBuffer(buffer: pixelBuffer)
+        let target = lock.withLock { state -> MetalStreamRenderer? in
+            state.submittedFrameCount += 1
+            if let renderer = state.renderer {
+                return renderer
+            }
+            state.preAttachBuffer = wrapped
+            return nil
+        }
+        target?.submitPixelBuffer(wrapped.buffer)
+    }
+
+    public var submittedFrameCount: Int {
+        lock.withLock { $0.submittedFrameCount }
+    }
+
+    public func clearPendingFrame() {
+        lock.withLock { state in
+            state.preAttachBuffer = nil
+        }
+    }
+}
+
 /// Independent Metal presentation controller bound strictly to a dedicated serial queue.
+/// Uses latest-frame coalescing and per-frame `CVMetalTextureCacheFlush` to sustain 240 FPS without pool starvation.
 final class MetalStreamRenderer: @unchecked Sendable {
+    struct Pipelines {
+        let bgra: MTLRenderPipelineState
+        let nv12: MTLRenderPipelineState
+    }
+
+    private struct IncomingSlot: @unchecked Sendable {
+        var latestBuffer: SendablePixelBuffer?
+        var drainScheduled: Bool = false
+    }
+
     private let renderQueue = DispatchQueue(
         label: "org.kenfutremote.metal.render",
         qos: .userInteractive
     )
+    private let incomingLock = OSAllocatedUnfairLock(initialState: IncomingSlot())
+    /// Caps concurrent GPU frames in flight to 3 so IOSurface / VRAM footprint stays strictly bounded.
+    private let inFlightSemaphore = DispatchSemaphore(value: 3)
+
     private let metalLayer: CAMetalLayer
     private let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
-    private let pipelineState: MTLRenderPipelineState?
+    private let pipelines: Pipelines?
+    private let initError: MetalRendererError?
     private var textureCache: CVMetalTextureCache?
 
     private var configuration: MetalRenderConfiguration
     private var drawableSize: CGSize = .zero
     private var isActive = false
+    private var preFirstFrameBuffer: CVPixelBuffer?
+    private var hasReportedInitError = false
 
-    private var onFpsUpdate: (@Sendable (Double, Int, Int) -> Void)?
+    private let onStatsUpdate: (@Sendable (MetalRenderStats) -> Void)?
+    private let onError: (@Sendable (String) -> Void)?
+    private var totalPresentedFrames = 0
     private var framesInWindow = 0
+    private var encodeMsAccum = 0.0
     private var windowStartTime = CFAbsoluteTimeGetCurrent()
 
     init(
         metalLayer: CAMetalLayer,
         configuration: MetalRenderConfiguration,
-        onFpsUpdate: (@Sendable (Double, Int, Int) -> Void)? = nil
+        onStatsUpdate: (@Sendable (MetalRenderStats) -> Void)? = nil,
+        onError: (@Sendable (String) -> Void)? = nil
     ) {
         self.metalLayer = metalLayer
-        self.device = MTLCreateSystemDefaultDevice()
-        self.commandQueue = self.device?.makeCommandQueue()
         self.configuration = configuration
-        self.onFpsUpdate = onFpsUpdate
+        self.onStatsUpdate = onStatsUpdate
+        self.onError = onError
 
-        if let device {
-            var cache: CVMetalTextureCache?
-            CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
-            self.textureCache = cache
-            self.pipelineState = Self.buildPipeline(device: device)
+        if let device = MTLCreateSystemDefaultDevice() {
+            self.device = device
+            if let queue = device.makeCommandQueue() {
+                self.commandQueue = queue
+                var cache: CVMetalTextureCache?
+                let cacheStatus = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+                if cacheStatus == kCVReturnSuccess, let cache {
+                    self.textureCache = cache
+                    switch Self.buildPipelines(device: device) {
+                    case .success(let built):
+                        self.pipelines = built
+                        self.initError = nil
+                    case .failure(let error):
+                        self.pipelines = nil
+                        self.initError = error
+                    }
+                } else {
+                    self.textureCache = nil
+                    self.pipelines = nil
+                    self.initError = .textureCacheCreationFailed(cacheStatus)
+                }
+            } else {
+                self.commandQueue = nil
+                self.textureCache = nil
+                self.pipelines = nil
+                self.initError = .commandQueueCreationFailed
+            }
         } else {
+            self.device = nil
+            self.commandQueue = nil
             self.textureCache = nil
-            self.pipelineState = nil
+            self.pipelines = nil
+            self.initError = .noMetalDevice
         }
 
         metalLayer.device = self.device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.presentsWithTransaction = false
-        metalLayer.maximumDrawableCount = 2
-        metalLayer.displaySyncEnabled = true
+        metalLayer.maximumDrawableCount = 3
+        metalLayer.displaySyncEnabled = false
         metalLayer.allowsNextDrawableTimeout = true
     }
 
-    private static func buildPipeline(device: MTLDevice) -> MTLRenderPipelineState? {
-        guard let library = try? device.makeLibrary(source: kMetalBlitShaderSource, options: nil),
-              let vertexFn = library.makeFunction(name: "kfr_quad_vertex"),
-              let fragmentFn = library.makeFunction(name: "kfr_quad_fragment")
-        else {
-            return nil
+    static func buildPipelines(device: MTLDevice) -> Result<Pipelines, MetalRendererError> {
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: kMetalBlitShaderSource, options: nil)
+        } catch {
+            return .failure(.shaderCompilationFailed(error.localizedDescription))
         }
-        let desc = MTLRenderPipelineDescriptor()
-        desc.vertexFunction = vertexFn
-        desc.fragmentFunction = fragmentFn
-        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-        return try? device.makeRenderPipelineState(descriptor: desc)
+        guard let vertexFn = library.makeFunction(name: "kfr_quad_vertex"),
+              let bgraFn = library.makeFunction(name: "kfr_bgra_fragment"),
+              let nv12Fn = library.makeFunction(name: "kfr_nv12_fragment")
+        else {
+            return .failure(.shaderCompilationFailed("Missing Metal shader entry point"))
+        }
+
+        let bgraDesc = MTLRenderPipelineDescriptor()
+        bgraDesc.vertexFunction = vertexFn
+        bgraDesc.fragmentFunction = bgraFn
+        bgraDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+
+        let nv12Desc = MTLRenderPipelineDescriptor()
+        nv12Desc.vertexFunction = vertexFn
+        nv12Desc.fragmentFunction = nv12Fn
+        nv12Desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+
+        do {
+            let bgraState = try device.makeRenderPipelineState(descriptor: bgraDesc)
+            let nv12State = try device.makeRenderPipelineState(descriptor: nv12Desc)
+            return .success(Pipelines(bgra: bgraState, nv12: nv12State))
+        } catch {
+            return .failure(.pipelineCreationFailed(error.localizedDescription))
+        }
+    }
+
+    /// Headless GPU self-test verifying zero-copy 32BGRA rendering.
+    static func renderOffscreenSelfTest(
+        bgraColor: (b: UInt8, g: UInt8, r: UInt8, a: UInt8),
+        width: Int = 64,
+        height: Int = 64
+    ) throws -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8) {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw MetalRendererError.noMetalDevice
+        }
+        guard let queue = device.makeCommandQueue() else {
+            throw MetalRendererError.commandQueueCreationFailed
+        }
+        let pipelines = try buildPipelines(device: device).get()
+
+        var cache: CVMetalTextureCache?
+        let cacheStatus = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+        guard cacheStatus == kCVReturnSuccess, let cache else {
+            throw MetalRendererError.textureCacheCreationFailed(cacheStatus)
+        }
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        var pixelBufferOpt: CVPixelBuffer?
+        let pbStatus = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &pixelBufferOpt
+        )
+        guard pbStatus == kCVReturnSuccess, let pixelBuffer = pixelBufferOpt else {
+            throw MetalRendererError.textureCreationFailed(pbStatus)
+        }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+            let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            for y in 0..<height {
+                let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: UInt8.self)
+                for x in 0..<width {
+                    let offset = x * 4
+                    row[offset] = bgraColor.b
+                    row[offset + 1] = bgraColor.g
+                    row[offset + 2] = bgraColor.r
+                    row[offset + 3] = bgraColor.a
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+
+        var cvTex: CVMetalTexture?
+        let texStatus = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            cache,
+            pixelBuffer,
+            nil,
+            .bgra8Unorm,
+            width,
+            height,
+            0,
+            &cvTex
+        )
+        guard texStatus == kCVReturnSuccess,
+              let cvTex,
+              let srcTex = CVMetalTextureGetTexture(cvTex)
+        else {
+            throw MetalRendererError.textureCreationFailed(texStatus)
+        }
+
+        let dstTex = try makeOffscreenTarget(device: device, width: width, height: height)
+        guard let cmd = queue.makeCommandBuffer() else {
+            throw MetalRendererError.offscreenTextureFailed
+        }
+
+        var scale = SIMD2<Float>(1.0, 1.0)
+        let pass = makeClearPass(target: dstTex)
+        if let encoder = cmd.makeRenderCommandEncoder(descriptor: pass) {
+            encoder.setRenderPipelineState(pipelines.bgra)
+            encoder.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+            encoder.setFragmentTexture(srcTex, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            encoder.endEncoding()
+        }
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        CVMetalTextureCacheFlush(cache, 0)
+        return readCenterPixel(from: dstTex, width: width, height: height)
+    }
+
+    /// Headless GPU self-test verifying zero-copy dual-plane NV12 (`420f` BT.709) rendering.
+    static func renderOffscreenNV12SelfTest(
+        yVal: UInt8,
+        cbVal: UInt8,
+        crVal: UInt8,
+        width: Int = 64,
+        height: Int = 64
+    ) throws -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8) {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw MetalRendererError.noMetalDevice
+        }
+        guard let queue = device.makeCommandQueue() else {
+            throw MetalRendererError.commandQueueCreationFailed
+        }
+        let pipelines = try buildPipelines(device: device).get()
+
+        var cache: CVMetalTextureCache?
+        let cacheStatus = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+        guard cacheStatus == kCVReturnSuccess, let cache else {
+            throw MetalRendererError.textureCacheCreationFailed(cacheStatus)
+        }
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        var pixelBufferOpt: CVPixelBuffer?
+        let pbStatus = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            attrs as CFDictionary,
+            &pixelBufferOpt
+        )
+        guard pbStatus == kCVReturnSuccess, let pixelBuffer = pixelBufferOpt else {
+            throw MetalRendererError.textureCreationFailed(pbStatus)
+        }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) {
+            let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            for y in 0..<height {
+                memset(yBase.advanced(by: y * yStride), Int32(yVal), width)
+            }
+        }
+        if let uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1) {
+            let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+            let uvH = height / 2
+            let uvW = width / 2
+            for y in 0..<uvH {
+                let row = uvBase.advanced(by: y * uvStride).assumingMemoryBound(to: UInt8.self)
+                for x in 0..<uvW {
+                    row[x * 2] = cbVal
+                    row[x * 2 + 1] = crVal
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+
+        var cvTexY: CVMetalTexture?
+        var cvTexUV: CVMetalTexture?
+        let sY = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, cache, pixelBuffer, nil, .r8Unorm, width, height, 0, &cvTexY
+        )
+        let sUV = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, cache, pixelBuffer, nil, .rg8Unorm, width / 2, height / 2, 1, &cvTexUV
+        )
+        guard sY == kCVReturnSuccess, sUV == kCVReturnSuccess,
+              let cvTexY, let cvTexUV,
+              let texY = CVMetalTextureGetTexture(cvTexY),
+              let texUV = CVMetalTextureGetTexture(cvTexUV)
+        else {
+            throw MetalRendererError.textureCreationFailed(sY != kCVReturnSuccess ? sY : sUV)
+        }
+
+        let dstTex = try makeOffscreenTarget(device: device, width: width, height: height)
+        guard let cmd = queue.makeCommandBuffer() else {
+            throw MetalRendererError.offscreenTextureFailed
+        }
+
+        var scale = SIMD2<Float>(1.0, 1.0)
+        var ycbcr = YCbCrUniforms.fullRange
+        let pass = makeClearPass(target: dstTex)
+        if let encoder = cmd.makeRenderCommandEncoder(descriptor: pass) {
+            encoder.setRenderPipelineState(pipelines.nv12)
+            encoder.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+            encoder.setFragmentTexture(texY, index: 0)
+            encoder.setFragmentTexture(texUV, index: 1)
+            encoder.setFragmentBytes(&ycbcr, length: MemoryLayout<YCbCrUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            encoder.endEncoding()
+        }
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        CVMetalTextureCacheFlush(cache, 0)
+        return readCenterPixel(from: dstTex, width: width, height: height)
+    }
+
+    private static func makeOffscreenTarget(
+        device: MTLDevice,
+        width: Int,
+        height: Int
+    ) throws -> MTLTexture {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            throw MetalRendererError.offscreenTextureFailed
+        }
+        return tex
+    }
+
+    private static func makeClearPass(target: MTLTexture) -> MTLRenderPassDescriptor {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        return pass
+    }
+
+    private static func readCenterPixel(
+        from tex: MTLTexture,
+        width: Int,
+        height: Int
+    ) -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8) {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        tex.getBytes(
+            &pixel,
+            bytesPerRow: width * 4,
+            from: MTLRegionMake2D(width / 2, height / 2, 1, 1),
+            mipmapLevel: 0
+        )
+        return (b: pixel[0], g: pixel[1], r: pixel[2], a: pixel[3])
     }
 
     func start() {
@@ -126,8 +559,18 @@ final class MetalStreamRenderer: @unchecked Sendable {
             guard let self else { return }
             self.isActive = true
             self.framesInWindow = 0
+            self.encodeMsAccum = 0
             self.windowStartTime = CFAbsoluteTimeGetCurrent()
-            self.presentBlankSurfaceLocked()
+            if let initError = self.initError, !self.hasReportedInitError {
+                self.hasReportedInitError = true
+                self.onError?(initError.localizedDescription)
+                return
+            }
+            if let first = self.preFirstFrameBuffer {
+                self.presentPixelBufferLocked(first)
+            } else {
+                self.presentBlankSurfaceLocked()
+            }
         }
     }
 
@@ -139,6 +582,7 @@ final class MetalStreamRenderer: @unchecked Sendable {
     }
 
     func updateDrawableSize(_ size: CGSize, scale: CGFloat) {
+        guard size.width > 0, size.height > 0 else { return }
         let pixelWidth = max(1, Int((size.width * scale).rounded()))
         let pixelHeight = max(1, Int((size.height * scale).rounded()))
         let nextSize = CGSize(width: pixelWidth, height: pixelHeight)
@@ -148,36 +592,79 @@ final class MetalStreamRenderer: @unchecked Sendable {
             guard self.drawableSize != nextSize else { return }
             self.drawableSize = nextSize
             self.metalLayer.drawableSize = nextSize
+            if let first = self.preFirstFrameBuffer {
+                self.presentPixelBufferLocked(first)
+            } else if self.isActive && self.totalPresentedFrames == 0 {
+                self.presentBlankSurfaceLocked()
+            }
         }
     }
 
-    /// Zero-copy presentation of a `BGRA8Unorm` `CVPixelBuffer` (IOSurface-backed).
+    /// Zero-copy submission with latest-frame coalescing so queued stale frames are dropped immediately
+    /// and never exhaust `SCStream`'s IOSurface buffer pool.
     func submitPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
-        // Retain the CoreVideo buffer across the async dispatch to the dedicated Metal queue.
-        nonisolated(unsafe) let retainedBuffer = pixelBuffer
+        let wrapped = SendablePixelBuffer(buffer: pixelBuffer)
+        let shouldSchedule = incomingLock.withLock { slot -> Bool in
+            slot.latestBuffer = wrapped
+            if slot.drainScheduled {
+                return false
+            }
+            slot.drainScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
         renderQueue.async { [weak self] in
-            self?.presentPixelBufferLocked(retainedBuffer)
+            self?.drainIncomingBufferLocked()
         }
     }
 
     func stop() {
+        incomingLock.withLock { slot in
+            slot.latestBuffer = nil
+            slot.drainScheduled = false
+        }
         renderQueue.sync {
             self.isActive = false
+            self.preFirstFrameBuffer = nil
             if let cache = self.textureCache {
                 CVMetalTextureCacheFlush(cache, 0)
             }
         }
     }
 
+    private func drainIncomingBufferLocked() {
+        while true {
+            let next = incomingLock.withLock { slot -> SendablePixelBuffer? in
+                if let buf = slot.latestBuffer {
+                    slot.latestBuffer = nil
+                    return buf
+                }
+                slot.drainScheduled = false
+                return nil
+            }
+            guard let next else { return }
+            presentPixelBufferLocked(next.buffer)
+        }
+    }
+
     private func presentPixelBufferLocked(_ pixelBuffer: CVPixelBuffer) {
+        if let initError, !hasReportedInitError {
+            hasReportedInitError = true
+            onError?(initError.localizedDescription)
+            return
+        }
+
         guard isActive,
               !configuration.isPaused,
               drawableSize.width >= 1,
               drawableSize.height >= 1,
               let commandQueue,
-              let pipelineState,
+              let pipelines,
               let textureCache
         else {
+            if totalPresentedFrames == 0 {
+                preFirstFrameBuffer = pixelBuffer
+            }
             return
         }
 
@@ -185,29 +672,35 @@ final class MetalStreamRenderer: @unchecked Sendable {
         let srcH = CVPixelBufferGetHeight(pixelBuffer)
         guard srcW > 0, srcH > 0 else { return }
 
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let isBiPlanarNV12 = CVPixelBufferGetPlaneCount(pixelBuffer) >= 2 && (
+            pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+            pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        )
+        let formatLabel = isBiPlanarNV12 ? "NV12" : "BGRA"
+
+        let encodeStart = CFAbsoluteTimeGetCurrent()
+        var presentedThisFrame = false
+
+        // Non-blocking backpressure: if 3 GPU frames are already in flight, drop this frame
+        // rather than letting IOSurface / VRAM usage balloon or stalling the render queue.
+        guard inFlightSemaphore.wait(timeout: .now() + .milliseconds(8)) == .success else {
+            return
+        }
+        var releasedSemaphoreToGpu = false
+        defer {
+            if !releasedSemaphoreToGpu {
+                inFlightSemaphore.signal()
+            }
+        }
+
         autoreleasepool {
-            var cvTex: CVMetalTexture?
-            let status = CVMetalTextureCacheCreateTextureFromImage(
-                kCFAllocatorDefault,
-                textureCache,
-                pixelBuffer,
-                nil,
-                .bgra8Unorm,
-                srcW,
-                srcH,
-                0,
-                &cvTex
-            )
-            guard status == kCVReturnSuccess,
-                  let cvTex,
-                  let srcTexture = CVMetalTextureGetTexture(cvTex),
-                  let drawable = metalLayer.nextDrawable(),
+            guard let drawable = metalLayer.nextDrawable(),
                   let commandBuffer = commandQueue.makeCommandBuffer()
             else {
                 return
             }
 
-            // Compute aspect-fit quad scale so the remote desktop never stretches.
             let srcAspect = Float(srcW) / Float(srcH)
             let dstAspect = Float(drawableSize.width) / Float(drawableSize.height)
             var scale: SIMD2<Float> = if srcAspect > dstAspect {
@@ -216,32 +709,131 @@ final class MetalStreamRenderer: @unchecked Sendable {
                 SIMD2<Float>(srcAspect / dstAspect, 1.0)
             }
 
+            let isFullBleed = scale.x >= 0.999 && scale.y >= 0.999
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = drawable.texture
-            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].loadAction = isFullBleed ? .dontCare : .clear
             pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.04, green: 0.05, blue: 0.07, alpha: 1.0)
-
-            if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
-                encoder.setRenderPipelineState(pipelineState)
-                encoder.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
-                encoder.setFragmentTexture(srcTexture, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                encoder.endEncoding()
+            if !isFullBleed {
+                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.04, green: 0.05, blue: 0.07, alpha: 1.0)
             }
 
+            let sem = inFlightSemaphore
+            if isBiPlanarNV12 {
+                let uvW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+                let uvH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
+                var cvTexY: CVMetalTexture?
+                var cvTexUV: CVMetalTexture?
+                let sY = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, textureCache, pixelBuffer, nil, .r8Unorm, srcW, srcH, 0, &cvTexY
+                )
+                let sUV = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, textureCache, pixelBuffer, nil, .rg8Unorm, uvW, uvH, 1, &cvTexUV
+                )
+                guard sY == kCVReturnSuccess, sUV == kCVReturnSuccess,
+                      let cvTexY, let cvTexUV,
+                      let texY = CVMetalTextureGetTexture(cvTexY),
+                      let texUV = CVMetalTextureGetTexture(cvTexUV)
+                else {
+                    onError?(MetalRendererError.textureCreationFailed(sY != kCVReturnSuccess ? sY : sUV).localizedDescription)
+                    return
+                }
+
+                var ycbcr = (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+                    ? YCbCrUniforms.videoRange
+                    : YCbCrUniforms.fullRange
+
+                if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
+                    encoder.setRenderPipelineState(pipelines.nv12)
+                    encoder.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+                    encoder.setFragmentTexture(texY, index: 0)
+                    encoder.setFragmentTexture(texUV, index: 1)
+                    encoder.setFragmentBytes(&ycbcr, length: MemoryLayout<YCbCrUniforms>.stride, index: 0)
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    encoder.endEncoding()
+                }
+
+                nonisolated(unsafe) let keepY = cvTexY
+                nonisolated(unsafe) let keepUV = cvTexUV
+                commandBuffer.addCompletedHandler { _ in
+                    _ = keepY
+                    _ = keepUV
+                    sem.signal()
+                }
+            } else {
+                var cvTex: CVMetalTexture?
+                let status = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, textureCache, pixelBuffer, nil, .bgra8Unorm, srcW, srcH, 0, &cvTex
+                )
+                guard status == kCVReturnSuccess,
+                      let cvTex,
+                      let srcTexture = CVMetalTextureGetTexture(cvTex)
+                else {
+                    onError?(MetalRendererError.textureCreationFailed(status).localizedDescription)
+                    return
+                }
+
+                if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
+                    encoder.setRenderPipelineState(pipelines.bgra)
+                    encoder.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+                    encoder.setFragmentTexture(srcTexture, index: 0)
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    encoder.endEncoding()
+                }
+
+                nonisolated(unsafe) let retainedTexture = cvTex
+                commandBuffer.addCompletedHandler { _ in
+                    _ = retainedTexture
+                    sem.signal()
+                }
+            }
+
+            releasedSemaphoreToGpu = true
             commandBuffer.present(drawable)
             commandBuffer.commit()
+            presentedThisFrame = true
+        }
 
-            framesInWindow += 1
-            let now = CFAbsoluteTimeGetCurrent()
-            let elapsed = now - windowStartTime
-            if elapsed >= 0.5 {
-                let fps = Double(framesInWindow) / elapsed
-                framesInWindow = 0
-                windowStartTime = now
-                onFpsUpdate?(fps, srcW, srcH)
-            }
+        CVMetalTextureCacheFlush(textureCache, 0)
+
+        guard presentedThisFrame else { return }
+
+        preFirstFrameBuffer = nil
+
+        let encodeMs = (CFAbsoluteTimeGetCurrent() - encodeStart) * 1000.0
+        totalPresentedFrames += 1
+        framesInWindow += 1
+        encodeMsAccum += encodeMs
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let elapsed = now - windowStartTime
+        if totalPresentedFrames == 1 {
+            onStatsUpdate?(
+                MetalRenderStats(
+                    fps: 0,
+                    width: srcW,
+                    height: srcH,
+                    totalPresentedFrames: totalPresentedFrames,
+                    encodeMs: encodeMs,
+                    pixelFormatLabel: formatLabel
+                )
+            )
+        } else if elapsed >= 0.5 {
+            let fps = Double(framesInWindow) / elapsed
+            let avgEncodeMs = encodeMsAccum / Double(max(1, framesInWindow))
+            framesInWindow = 0
+            encodeMsAccum = 0
+            windowStartTime = now
+            onStatsUpdate?(
+                MetalRenderStats(
+                    fps: fps,
+                    width: srcW,
+                    height: srcH,
+                    totalPresentedFrames: totalPresentedFrames,
+                    encodeMs: avgEncodeMs,
+                    pixelFormatLabel: formatLabel
+                )
+            )
         }
     }
 
@@ -279,19 +871,25 @@ final class MetalStreamRenderer: @unchecked Sendable {
 public final class MetalStreamHostView: NSView {
     private let metalLayer = CAMetalLayer()
     let renderer: MetalStreamRenderer
+    private weak var controller: StreamRenderController?
 
     init(
         configuration: MetalRenderConfiguration,
-        onFpsUpdate: (@Sendable (Double, Int, Int) -> Void)?
+        controller: StreamRenderController,
+        onStatsUpdate: (@Sendable (MetalRenderStats) -> Void)?,
+        onError: (@Sendable (String) -> Void)?
     ) {
+        self.controller = controller
         self.renderer = MetalStreamRenderer(
             metalLayer: metalLayer,
             configuration: configuration,
-            onFpsUpdate: onFpsUpdate
+            onStatsUpdate: onStatsUpdate,
+            onError: onError
         )
         super.init(frame: .zero)
         wantsLayer = true
         layerContentsRedrawPolicy = .never
+        controller.attach(renderer: renderer)
     }
 
     @available(*, unavailable)
@@ -328,36 +926,45 @@ public final class MetalStreamHostView: NSView {
     }
 
     func shutdown() {
+        controller?.detach(renderer: renderer)
         renderer.stop()
     }
 
     private func syncDrawableGeometry() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         metalLayer.contentsScale = scale
-        renderer.updateDrawableSize(bounds.size, scale: scale)
+        if bounds.size.width > 0 && bounds.size.height > 0 {
+            renderer.updateDrawableSize(bounds.size, scale: scale)
+        }
     }
 }
 
-/// SwiftUI bridge hosting `MetalStreamHostView` and exposing its `MetalStreamRenderer` handle.
+/// SwiftUI bridge hosting `MetalStreamHostView` and binding cleanly to `StreamRenderController`.
 public struct MetalStreamView: NSViewRepresentable {
     public let configuration: MetalRenderConfiguration
-    let onRendererReady: @MainActor (MetalStreamRenderer) -> Void
-    let onFpsUpdate: (@Sendable (Double, Int, Int) -> Void)?
+    public let controller: StreamRenderController
+    let onStatsUpdate: (@Sendable (MetalRenderStats) -> Void)?
+    let onError: (@Sendable (String) -> Void)?
 
-    init(
+    public init(
         configuration: MetalRenderConfiguration,
-        onRendererReady: @escaping @MainActor (MetalStreamRenderer) -> Void = { _ in },
-        onFpsUpdate: (@Sendable (Double, Int, Int) -> Void)? = nil
+        controller: StreamRenderController,
+        onStatsUpdate: (@Sendable (MetalRenderStats) -> Void)? = nil,
+        onError: (@Sendable (String) -> Void)? = nil
     ) {
         self.configuration = configuration
-        self.onRendererReady = onRendererReady
-        self.onFpsUpdate = onFpsUpdate
+        self.controller = controller
+        self.onStatsUpdate = onStatsUpdate
+        self.onError = onError
     }
 
     public func makeNSView(context: Context) -> MetalStreamHostView {
-        let view = MetalStreamHostView(configuration: configuration, onFpsUpdate: onFpsUpdate)
-        onRendererReady(view.renderer)
-        return view
+        MetalStreamHostView(
+            configuration: configuration,
+            controller: controller,
+            onStatsUpdate: onStatsUpdate,
+            onError: onError
+        )
     }
 
     public func updateNSView(_ nsView: MetalStreamHostView, context: Context) {

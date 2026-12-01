@@ -7,8 +7,9 @@ app_path="$package_dir/.build/KenFutRemote.app"
 info_plist="$package_dir/Info.plist"
 minimum_macos="$(plutil -extract LSMinimumSystemVersion raw -o - "$info_plist")"
 
-swift build --package-path "$package_dir" --product KenFutRemoteMac
-bin_dir="$(swift build --package-path "$package_dir" --show-bin-path)"
+build_config="${KFR_BUILD_CONFIG:-release}"
+swift build -c "$build_config" --package-path "$package_dir" --product KenFutRemoteMac
+bin_dir="$(swift build -c "$build_config" --package-path "$package_dir" --show-bin-path)"
 
 staging_dir="$(mktemp -d "$package_dir/.build/kenfutremote-app.XXXXXXXX")"
 trap 'rm -rf "$staging_dir"' EXIT
@@ -28,9 +29,29 @@ for key in CFBundleIconName CFBundleIconFile; do
     plutil -insert "$key" -string "$icon_value" "$contents/Info.plist"
 done
 
-# Use a stable signing identity via KFR_CODESIGN_IDENTITY (e.g. "Apple Development: ...")
-# to keep macOS TCC permissions (Screen Recording / Accessibility) valid across rebuilds.
-codesign_identity="${KFR_CODESIGN_IDENTITY:--}"
+# Prefer a stable signing identity so macOS TCC permissions (Screen Recording /
+# Accessibility / Full Disk Access) remain valid across rebuilds. Override via
+# KFR_CODESIGN_IDENTITY (set to "-" to explicitly force ad-hoc signing).
+if [[ -n "${KFR_CODESIGN_IDENTITY:-}" ]]; then
+    codesign_identity="$KFR_CODESIGN_IDENTITY"
+else
+    detected_identity="$(
+        security find-identity -v -p codesigning 2>/dev/null \
+            | sed -nE 's/.*"((Apple Development|Developer ID Application):[^"]+)".*/\1/p' \
+            | head -n 1 || true
+    )"
+    if [[ -n "$detected_identity" ]]; then
+        codesign_identity="$detected_identity"
+    else
+        codesign_identity="-"
+        echo "warning: no Apple Development codesigning identity found; falling back to ad-hoc '-' (TCC grants will reset on rebuild)." >&2
+    fi
+fi
+
+echo "Signing KenFutRemote.app with identity: $codesign_identity" >&2
 codesign --force --sign "$codesign_identity" "$staged_app"
+rm -rf "$app_path"
 ditto "$staged_app" "$app_path"
+codesign --verify --deep --strict "$app_path"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app_path" >/dev/null 2>&1 || true
 printf '%s\n' "$app_path"

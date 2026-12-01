@@ -1,0 +1,803 @@
+// KenFutRemote macOS Native Shell Tests (AGPL-3.0-only)
+
+import CoreMedia
+import CoreVideo
+import Darwin
+import Foundation
+@preconcurrency import Metal
+import os
+import Testing
+import VideoToolbox
+@testable import KenFutRemoteMac
+
+@Suite("macOS Permissions & Metal Pipeline Diagnostics")
+struct MacShellDiagnosticsTests {
+    @Test("Input Monitoring distinguishes Accessibility superset from direct grant")
+    @MainActor
+    func inputMonitoringResolution() {
+        #expect(
+            MacPermissionsManager.resolveInputMonitoringState(
+                listenEventGranted: true,
+                accessibilityGranted: true
+            ) == .grantedViaAccessibility
+        )
+        #expect(
+            MacPermissionsManager.resolveInputMonitoringState(
+                listenEventGranted: true,
+                accessibilityGranted: false
+            ) == .granted
+        )
+        #expect(
+            MacPermissionsManager.resolveInputMonitoringState(
+                listenEventGranted: false,
+                accessibilityGranted: false
+            ) == .denied
+        )
+    }
+
+    @Test("Full Disk Access probe handles missing paths, unreadable paths, and readable paths")
+    @MainActor
+    func fullDiskAccessPathEvaluation() throws {
+        let missing = ["/nonexistent/kfr-test-tcc-1.db", "/nonexistent/kfr-test-tcc-2.db"]
+        #expect(MacPermissionsManager.evaluateFullDiskAccessPaths(missing) == .unknown)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kfr-fda-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let readableFile = tmpDir.appendingPathComponent("readable.txt").path
+        FileManager.default.createFile(atPath: readableFile, contents: Data("ok".utf8))
+        #expect(MacPermissionsManager.evaluateFullDiskAccessPaths([missing[0], readableFile]) == .granted)
+
+        let unreadableFile = tmpDir.appendingPathComponent("unreadable.txt").path
+        FileManager.default.createFile(
+            atPath: unreadableFile,
+            contents: Data("secret".utf8),
+            attributes: [.posixPermissions: 0o000]
+        )
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadableFile) }
+        #expect(MacPermissionsManager.evaluateFullDiskAccessPaths([missing[0], unreadableFile]) == .denied)
+    }
+
+    @Test("Zero-copy CVPixelBuffer -> CVMetalTextureCache -> Metal shader renders exact BGRA color")
+    func metalZeroCopyOffscreenSelfTest() throws {
+        let expected: (b: UInt8, g: UInt8, r: UInt8, a: UInt8) = (b: 210, g: 120, r: 45, a: 255)
+        let actual = try MetalStreamRenderer.renderOffscreenSelfTest(bgraColor: expected)
+        #expect(abs(Int(actual.b) - Int(expected.b)) <= 2)
+        #expect(abs(Int(actual.g) - Int(expected.g)) <= 2)
+        #expect(abs(Int(actual.r) - Int(expected.r)) <= 2)
+        #expect(actual.a == 255)
+    }
+
+    @Test("Zero-copy dual-plane NV12 (420f BT.709) Metal shader renders accurate neutral and chroma pixels")
+    func metalZeroCopyNV12SelfTest() throws {
+        // Neutral mid-gray: Y=128, Cb=128, Cr=128 -> R=128, G=128, B=128
+        let gray = try MetalStreamRenderer.renderOffscreenNV12SelfTest(yVal: 128, cbVal: 128, crVal: 128)
+        #expect(abs(Int(gray.r) - 128) <= 2)
+        #expect(abs(Int(gray.g) - 128) <= 2)
+        #expect(abs(Int(gray.b) - 128) <= 2)
+        #expect(gray.a == 255)
+
+        // Saturated red-ish: Y=128, Cb=128, Cr=200 -> R should clearly exceed G and B
+        let warm = try MetalStreamRenderer.renderOffscreenNV12SelfTest(yVal: 128, cbVal: 128, crVal: 200)
+        #expect(Int(warm.r) > Int(warm.g) + 80)
+        #expect(Int(warm.r) > Int(warm.b) + 60)
+    }
+
+    @Test("StreamSettings and MetalRenderConfiguration support 240 FPS and 500 Mbps targets")
+    func highFpsAndBitrateTargets() async throws {
+        #expect(StreamSettings.supportedFrameRates.contains(240))
+        #expect(StreamSettings.maxBitrateMbps == 500)
+
+        let renderCfg = MetalRenderConfiguration(targetFps: 240)
+        #expect(renderCfg.targetFps == 240)
+
+        let local = DeviceItem(
+            id: "local-this-mac",
+            displayName: "Test Mac",
+            platform: .macos,
+            isOnline: true,
+            route: .l1DirectUdp
+        )
+        let bridge = LocalKfrCoreBridge(localDevice: local)
+        try await bridge.saveSettings(
+            StreamSettings(
+                codec: .hevc,
+                targetFps: 240,
+                bitrateKbps: 500_000,
+                serverUrl: "http://127.0.0.1:4432",
+                captureResolution: .esports1080p
+            )
+        )
+        let loaded = await bridge.loadSettings()
+        #expect(loaded.targetFps == 240)
+        #expect(loaded.bitrateKbps == 500_000)
+        #expect(loaded.captureResolution == .esports1080p)
+    }
+
+    @Test("StreamRenderController tracks early submitted frames before view attach")
+    func controllerBuffersEarlyFrame() throws {
+        let controller = StreamRenderController()
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            16,
+            16,
+            kCVPixelFormatType_32BGRA,
+            nil,
+            &pb
+        )
+        #expect(status == kCVReturnSuccess)
+        let buffer = try #require(pb)
+        controller.submitPixelBuffer(buffer)
+        #expect(controller.submittedFrameCount == 1)
+    }
+}
+
+@Suite("macOS 240 FPS / 500 Mbps Hardware Pipeline Benchmarks", .serialized)
+struct MacHardwarePipelineBenchmarks {
+    @Test("Zero-copy Metal NV12 pipeline sustains high FPS at 2560x1440 (>=240 FPS) and 3840x2160 (>=144 FPS)")
+    func metalNV12Throughput240FpsBenchmark() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue()
+        else {
+            Issue.record("No Metal GPU available")
+            return
+        }
+        let pipelines = try MetalStreamRenderer.buildPipelines(device: device).get()
+        var cache: CVMetalTextureCache?
+        #expect(CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache) == kCVReturnSuccess)
+        let textureCache = try #require(cache)
+
+        for (label, width, height, minFps) in [
+            ("1440p", 2560, 1440, 240.0),
+            ("4K", 3840, 2160, 144.0),
+        ] {
+            let attrs: [String: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+            var pbOpt: CVPixelBuffer?
+            #expect(
+                CVPixelBufferCreate(
+                    kCFAllocatorDefault,
+                    width,
+                    height,
+                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                    attrs as CFDictionary,
+                    &pbOpt
+                ) == kCVReturnSuccess
+            )
+            let pb = try #require(pbOpt)
+
+            let dstDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: width,
+                height: height,
+                mipmapped: false
+            )
+            dstDesc.usage = [.renderTarget]
+            dstDesc.storageMode = .private
+            let dstTex = try #require(device.makeTexture(descriptor: dstDesc))
+
+            let frameCount = 120
+            let start = CFAbsoluteTimeGetCurrent()
+            var lastCmd: MTLCommandBuffer?
+            var scale = SIMD2<Float>(1.0, 1.0)
+            var ycbcr: (Float, Float, Float, Float) = (0.0, 1.0, 1.0, 0.0)
+
+            for _ in 0..<frameCount {
+                autoreleasepool {
+                    var cvY: CVMetalTexture?
+                    var cvUV: CVMetalTexture?
+                    _ = CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, textureCache, pb, nil, .r8Unorm, width, height, 0, &cvY
+                    )
+                    _ = CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, textureCache, pb, nil, .rg8Unorm, width / 2, height / 2, 1, &cvUV
+                    )
+                    guard let cvY, let cvUV,
+                          let texY = CVMetalTextureGetTexture(cvY),
+                          let texUV = CVMetalTextureGetTexture(cvUV),
+                          let cmd = queue.makeCommandBuffer()
+                    else { return }
+
+                    let pass = MTLRenderPassDescriptor()
+                    pass.colorAttachments[0].texture = dstTex
+                    pass.colorAttachments[0].loadAction = .dontCare
+                    pass.colorAttachments[0].storeAction = .store
+                    if let enc = cmd.makeRenderCommandEncoder(descriptor: pass) {
+                        enc.setRenderPipelineState(pipelines.nv12)
+                        enc.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+                        enc.setFragmentTexture(texY, index: 0)
+                        enc.setFragmentTexture(texUV, index: 1)
+                        enc.setFragmentBytes(&ycbcr, length: MemoryLayout<(Float, Float, Float, Float)>.stride, index: 0)
+                        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                        enc.endEncoding()
+                    }
+                    cmd.commit()
+                    lastCmd = cmd
+                }
+            }
+            lastCmd?.waitUntilCompleted()
+            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            let fps = Double(frameCount) / elapsed
+            let msPerFrame = (elapsed * 1000.0) / Double(frameCount)
+            print("[BENCH-METAL] \(label) (\(width)x\(height) NV12): \(String(format: "%.1f", fps)) FPS (\(String(format: "%.2f", msPerFrame)) ms/frame)")
+            CVMetalTextureCacheFlush(textureCache, 0)
+            #expect(fps >= minFps, "Expected Metal NV12 \(label) throughput >= \(minFps) FPS, got \(fps)")
+        }
+    }
+
+    @Test("Simulated remote HEVC 500 Mbps / 240 FPS VideoToolbox hardware encode + decode loop")
+    func videoToolboxHevc500MbpsHardwareLoop() throws {
+        let width = 2560
+        let height = 1440
+        let frameCount = 60
+
+        var compSessionOpt: VTCompressionSession?
+        let encoderSpec: [String: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true
+        ]
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: encoderSpec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &compSessionOpt
+        )
+        #expect(createStatus == noErr)
+        let compSession = try #require(compSessionOpt)
+        defer { VTCompressionSessionInvalidate(compSession) }
+
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 240))
+        // Target 500 Mbps (500_000_000 bits/sec)
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 500_000_000))
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 120))
+        #expect(VTCompressionSessionPrepareToEncodeFrames(compSession) == noErr)
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        var srcPbOpt: CVPixelBuffer?
+        #expect(
+            CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                width,
+                height,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                attrs as CFDictionary,
+                &srcPbOpt
+            ) == kCVReturnSuccess
+        )
+        let srcPb = try #require(srcPbOpt)
+
+        // Populate a simple non-blank luma gradient so the hardware encoder does real work.
+        CVPixelBufferLockBaseAddress(srcPb, [])
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(srcPb, 0) {
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(srcPb, 0)
+            for y in 0..<height {
+                memset(yBase.advanced(by: y * stride), Int32((y * 255) / height), width)
+            }
+        }
+        if let uvBase = CVPixelBufferGetBaseAddressOfPlane(srcPb, 1) {
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(srcPb, 1)
+            for y in 0..<(height / 2) {
+                memset(uvBase.advanced(by: y * stride), 128, width)
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(srcPb, [])
+
+        final class Collector: @unchecked Sendable {
+            var encodedSamples: [CMSampleBuffer] = []
+            var totalBytes: Int = 0
+            var decodedFrames: Int = 0
+            var decodedIOSurfaceBacked: Int = 0
+        }
+        let collector = Collector()
+
+        let encodeStart = CFAbsoluteTimeGetCurrent()
+        for idx in 0..<frameCount {
+            let pts = CMTime(value: CMTimeValue(idx), timescale: 240)
+            let duration = CMTime(value: 1, timescale: 240)
+            let status = VTCompressionSessionEncodeFrame(
+                compSession,
+                imageBuffer: srcPb,
+                presentationTimeStamp: pts,
+                duration: duration,
+                frameProperties: nil,
+                infoFlagsOut: nil
+            ) { status, _, sampleBuffer in
+                guard status == noErr, let sampleBuffer else { return }
+                collector.encodedSamples.append(sampleBuffer)
+                if let dataBuf = CMSampleBufferGetDataBuffer(sampleBuffer) {
+                    collector.totalBytes += CMBlockBufferGetDataLength(dataBuf)
+                }
+            }
+            #expect(status == noErr)
+        }
+        #expect(VTCompressionSessionCompleteFrames(compSession, untilPresentationTimeStamp: .invalid) == noErr)
+        let encodeElapsed = CFAbsoluteTimeGetCurrent() - encodeStart
+
+        #expect(collector.encodedSamples.count == frameCount)
+        let firstSample = try #require(collector.encodedSamples.first)
+        let fmtDesc = try #require(CMSampleBufferGetFormatDescription(firstSample))
+
+        // Hardware decode back to zero-copy IOSurface-backed NV12 CVPixelBuffers.
+        let dstAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        var decompSessionOpt: VTDecompressionSession?
+        let decompStatus = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: fmtDesc,
+            decoderSpecification: [
+                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: true
+            ] as CFDictionary,
+            imageBufferAttributes: dstAttrs as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &decompSessionOpt
+        )
+        #expect(decompStatus == noErr)
+        let decompSession = try #require(decompSessionOpt)
+        defer { VTDecompressionSessionInvalidate(decompSession) }
+
+        let decodeStart = CFAbsoluteTimeGetCurrent()
+        for sample in collector.encodedSamples {
+            let status = VTDecompressionSessionDecodeFrame(
+                decompSession,
+                sampleBuffer: sample,
+                flags: [],
+                infoFlagsOut: nil
+            ) { status, _, imageBuffer, _, _ in
+                guard status == noErr, let imageBuffer else { return }
+                collector.decodedFrames += 1
+                if CVPixelBufferGetIOSurface(imageBuffer) != nil {
+                    collector.decodedIOSurfaceBacked += 1
+                }
+            }
+            #expect(status == noErr)
+        }
+        #expect(VTDecompressionSessionWaitForAsynchronousFrames(decompSession) == noErr)
+        let decodeElapsed = CFAbsoluteTimeGetCurrent() - decodeStart
+
+        let encodeFps = Double(frameCount) / encodeElapsed
+        let decodeFps = Double(collector.decodedFrames) / decodeElapsed
+        print(
+            "[BENCH-VT] HEVC 1440p (cfg 240 FPS / 500 Mbps): encode=\(String(format: "%.1f", encodeFps)) FPS (\(String(format: "%.2f", encodeElapsed * 1000 / Double(frameCount))) ms/f), decode=\(String(format: "%.1f", decodeFps)) FPS (\(String(format: "%.2f", decodeElapsed * 1000 / Double(frameCount))) ms/f), encodedBytes=\(collector.totalBytes), ioSurfaceZeroCopy=\(collector.decodedIOSurfaceBacked)/\(frameCount)"
+        )
+        #expect(collector.decodedFrames == frameCount)
+        #expect(collector.decodedIOSurfaceBacked == frameCount)
+    }
+}
+
+// MARK: - Paced Steady-State CPU / GPU / Memory / High-Bitrate Efficiency Profiler
+
+private struct ResourceSampler {
+    static func processCpuSeconds() -> Double {
+        var ru = rusage()
+        getrusage(RUSAGE_SELF, &ru)
+        let user = Double(ru.ru_utime.tv_sec) + Double(ru.ru_utime.tv_usec) / 1_000_000.0
+        let sys = Double(ru.ru_stime.tv_sec) + Double(ru.ru_stime.tv_usec) / 1_000_000.0
+        return user + sys
+    }
+
+    /// Returns Apple's canonical `phys_footprint` in MiB (same metric reported by Activity Monitor).
+    static func physicalFootprintMiB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride
+        )
+        let kr: kern_return_t = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return -1 }
+        return Double(info.phys_footprint) / (1024.0 * 1024.0)
+    }
+
+    static func percentile(_ sorted: [Double], _ p: Double) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        let idx = min(sorted.count - 1, max(0, Int((Double(sorted.count - 1) * p).rounded())))
+        return sorted[idx]
+    }
+}
+
+@Suite("macOS Steady-State Efficiency & Endurance Profiler", .serialized)
+struct MacResourceEfficiencyBenchmarks {
+    /// Generates a realistic high-motion scrolling/textured NV12 clip encoded via VideoToolbox HEVC
+    /// using real-time rate control (`AverageBitRate` + `DataRateLimits`) so actual bitrate stays in
+    /// the real 150-500 Mbps range instead of incompressible white noise.
+    private func buildHighBitrateHevcClip(
+        width: Int,
+        height: Int,
+        targetFps: Int,
+        targetBitrateBps: Int,
+        uniqueFrames: Int
+    ) throws -> (samples: [CMSampleBuffer], actualMbps: Double, encodeAvgMs: Double) {
+        var compSessionOpt: VTCompressionSession?
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: [
+                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true
+            ] as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &compSessionOpt
+        )
+        #expect(createStatus == noErr)
+        let compSession = try #require(compSessionOpt)
+        defer { VTCompressionSessionInvalidate(compSession) }
+
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: targetFps))
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: targetBitrateBps))
+        let maxBytesPerSec = max(1, (targetBitrateBps / 8) * 12 / 10)
+        VTSessionSetProperty(
+            compSession,
+            key: kVTCompressionPropertyKey_DataRateLimits,
+            value: [NSNumber(value: maxBytesPerSec), NSNumber(value: 1)] as CFArray
+        )
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: uniqueFrames))
+        #expect(VTCompressionSessionPrepareToEncodeFrames(compSession) == noErr)
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        var srcPbOpt: CVPixelBuffer?
+        #expect(
+            CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                width,
+                height,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                attrs as CFDictionary,
+                &srcPbOpt
+            ) == kCVReturnSuccess
+        )
+        let srcPb = try #require(srcPbOpt)
+
+        // Build a structured high-detail scrolling pattern (smooth blocks + fine edges + motion)
+        // resembling real 3D game / desktop scrolling rather than pure random white noise.
+        let patternLen = width + 512
+        var patternRow = [UInt8](repeating: 0, count: patternLen)
+        for x in 0..<patternLen {
+            let block = (x / 16) * 29
+            let fine = ((x % 16) < 2) ? 45 : 0
+            patternRow[x] = UInt8((block + fine) & 0xFF)
+        }
+
+        final class EncCollector: @unchecked Sendable {
+            var samples: [CMSampleBuffer] = []
+            var totalBytes: Int = 0
+        }
+        let collector = EncCollector()
+
+        let encStart = CFAbsoluteTimeGetCurrent()
+        for f in 0..<uniqueFrames {
+            CVPixelBufferLockBaseAddress(srcPb, [])
+            if let yBase = CVPixelBufferGetBaseAddressOfPlane(srcPb, 0) {
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(srcPb, 0)
+                patternRow.withUnsafeBytes { rawBuf in
+                    let srcPtr = rawBuf.baseAddress!
+                    for y in 0..<height {
+                        let bandShift = ((y / 32) * 19 + f * 6) & 0x1FF
+                        memcpy(yBase.advanced(by: y * stride), srcPtr.advanced(by: bandShift), width)
+                    }
+                }
+            }
+            if let uvBase = CVPixelBufferGetBaseAddressOfPlane(srcPb, 1) {
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(srcPb, 1)
+                let uvH = height / 2
+                for y in 0..<uvH {
+                    let v = Int32(((y / 8 + f * 3) & 0x7F) + 64)
+                    memset(uvBase.advanced(by: y * stride), v, width)
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(srcPb, [])
+
+            let pts = CMTime(value: CMTimeValue(f), timescale: CMTimeScale(targetFps))
+            let dur = CMTime(value: 1, timescale: CMTimeScale(targetFps))
+            let st = VTCompressionSessionEncodeFrame(
+                compSession,
+                imageBuffer: srcPb,
+                presentationTimeStamp: pts,
+                duration: dur,
+                frameProperties: nil,
+                infoFlagsOut: nil
+            ) { status, _, sampleBuffer in
+                guard status == noErr, let sampleBuffer else { return }
+                collector.samples.append(sampleBuffer)
+                if let dataBuf = CMSampleBufferGetDataBuffer(sampleBuffer) {
+                    collector.totalBytes += CMBlockBufferGetDataLength(dataBuf)
+                }
+            }
+            #expect(st == noErr)
+        }
+        #expect(VTCompressionSessionCompleteFrames(compSession, untilPresentationTimeStamp: .invalid) == noErr)
+        let encElapsed = CFAbsoluteTimeGetCurrent() - encStart
+
+        let clipDurationSec = Double(uniqueFrames) / Double(targetFps)
+        let actualMbps = (Double(collector.totalBytes) * 8.0) / (clipDurationSec * 1_000_000.0)
+        let encodeAvgMs = (encElapsed * 1000.0) / Double(max(1, uniqueFrames))
+        return (collector.samples, actualMbps, encodeAvgMs)
+    }
+
+    @Test("Paced steady-state client profile: async VT decode + triple-buffered zero-copy Metal (CPU%, GPU duty%, RAM flat)")
+    func pacedSteadyStateResourceProfile() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue()
+        else {
+            Issue.record("No Metal GPU available")
+            return
+        }
+        let pipelines = try MetalStreamRenderer.buildPipelines(device: device).get()
+        var cache: CVMetalTextureCache?
+        #expect(CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache) == kCVReturnSuccess)
+        let textureCache = try #require(cache)
+
+        let totalCores = ProcessInfo.processInfo.processorCount
+        print("[PROF-SYS] Device=\(device.name), LogicalCores=\(totalCores), InitialFootprint=\(String(format: "%.1f", ResourceSampler.physicalFootprintMiB())) MiB")
+
+        struct Scenario {
+            let name: String
+            let width: Int
+            let height: Int
+            let targetFps: Int
+            let durationSec: Double
+            let targetBitrateMbps: Int
+        }
+
+        let scenarios: [Scenario] = [
+            Scenario(name: "1440p@120FPS (High-Bitrate HEVC -> Async ZeroCopy Metal)", width: 2560, height: 1440, targetFps: 120, durationSec: 2.5, targetBitrateMbps: 250),
+            Scenario(name: "1440p@240FPS (500Mbps Cap HEVC -> Async ZeroCopy Metal)", width: 2560, height: 1440, targetFps: 240, durationSec: 3.0, targetBitrateMbps: 500),
+            Scenario(name: "4K@120FPS (500Mbps Cap HEVC -> Async ZeroCopy Metal)", width: 3840, height: 2160, targetFps: 120, durationSec: 2.5, targetBitrateMbps: 500),
+        ]
+
+        for sc in scenarios {
+            let uniqueFrames = 120
+            let clip = try buildHighBitrateHevcClip(
+                width: sc.width,
+                height: sc.height,
+                targetFps: sc.targetFps,
+                targetBitrateBps: sc.targetBitrateMbps * 1_000_000,
+                uniqueFrames: uniqueFrames
+            )
+            #expect(clip.samples.count == uniqueFrames)
+            let firstSample = try #require(clip.samples.first)
+            let fmtDesc = try #require(CMSampleBufferGetFormatDescription(firstSample))
+
+            var decompOpt: VTDecompressionSession?
+            let dstAttrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+            #expect(
+                VTDecompressionSessionCreate(
+                    allocator: kCFAllocatorDefault,
+                    formatDescription: fmtDesc,
+                    decoderSpecification: [
+                        kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: true
+                    ] as CFDictionary,
+                    imageBufferAttributes: dstAttrs as CFDictionary,
+                    outputCallback: nil,
+                    decompressionSessionOut: &decompOpt
+                ) == noErr
+            )
+            let decomp = try #require(decompOpt)
+            defer { VTDecompressionSessionInvalidate(decomp) }
+
+            let dstDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: sc.width,
+                height: sc.height,
+                mipmapped: false
+            )
+            dstDesc.usage = [.renderTarget]
+            dstDesc.storageMode = .private
+            let dstTex = try #require(device.makeTexture(descriptor: dstDesc))
+
+            // Warm up decoder & texture cache before sampling baseline RAM.
+            for w in 0..<15 {
+                let sample = clip.samples[w % uniqueFrames]
+                _ = VTDecompressionSessionDecodeFrame(decomp, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { _, _, _, _, _ in }
+            }
+            VTDecompressionSessionWaitForAsynchronousFrames(decomp)
+            CVMetalTextureCacheFlush(textureCache, 0)
+
+            let totalFrames = Int((Double(sc.targetFps) * sc.durationSec).rounded())
+            let frameIntervalSec = 1.0 / Double(sc.targetFps)
+
+            struct MetricsState: Sendable {
+                var gpuTimesMs: [Double] = []
+                var decodedCount = 0
+                var presentedCount = 0
+                var droppedFrames = 0
+            }
+            let metricsLock = OSAllocatedUnfairLock(initialState: MetricsState())
+            let inFlightSem = DispatchSemaphore(value: 3)
+            let renderQueue = DispatchQueue(label: "org.kenfutremote.prof.metal", qos: .userInteractive)
+            nonisolated(unsafe) let sharedCache = textureCache
+            let sharedQueue = queue
+            let sharedPipeline = pipelines.nv12
+            let sharedDst = dstTex
+            let srcW = sc.width
+            let srcH = sc.height
+
+            let memWarmStart = ResourceSampler.physicalFootprintMiB()
+            var memPeak = memWarmStart
+            var memAtQuarter = memWarmStart
+            let cpuStart = ResourceSampler.processCpuSeconds()
+            let wallStart = CFAbsoluteTimeGetCurrent()
+
+            for i in 0..<totalFrames {
+                let targetTime = wallStart + Double(i) * frameIntervalSec
+                let now = CFAbsoluteTimeGetCurrent()
+                let delta = targetTime - now
+                if delta > 0 {
+                    var req = timespec(
+                        tv_sec: Int(delta),
+                        tv_nsec: Int((delta - floor(delta)) * 1_000_000_000.0)
+                    )
+                    nanosleep(&req, nil)
+                }
+
+                let sample = clip.samples[i % uniqueFrames]
+                // True asynchronous hardware decode matching real client architecture:
+                // Media Engine decodes frame N+1 while Metal GPU renders frame N.
+                let decodeFlags: VTDecodeFrameFlags = [._EnableAsynchronousDecompression]
+                let st = VTDecompressionSessionDecodeFrame(
+                    decomp,
+                    sampleBuffer: sample,
+                    flags: decodeFlags,
+                    infoFlagsOut: nil
+                ) { status, _, imageBuffer, _, _ in
+                    guard status == noErr, let imageBuffer else {
+                        metricsLock.withLock { $0.droppedFrames += 1 }
+                        return
+                    }
+                    metricsLock.withLock { $0.decodedCount += 1 }
+
+                    // Enforce triple-buffered GPU backpressure (max 3 IOSurface frames in flight).
+                    guard inFlightSem.wait(timeout: .now() + .milliseconds(25)) == .success else {
+                        metricsLock.withLock { $0.droppedFrames += 1 }
+                        return
+                    }
+
+                    nonisolated(unsafe) let pb = imageBuffer
+                    renderQueue.async {
+                        var signaledByGpu = false
+                        defer {
+                            if !signaledByGpu { inFlightSem.signal() }
+                        }
+                        autoreleasepool {
+                            var cvY: CVMetalTexture?
+                            var cvUV: CVMetalTexture?
+                            let sY = CVMetalTextureCacheCreateTextureFromImage(
+                                kCFAllocatorDefault, sharedCache, pb, nil, .r8Unorm, srcW, srcH, 0, &cvY
+                            )
+                            let sUV = CVMetalTextureCacheCreateTextureFromImage(
+                                kCFAllocatorDefault, sharedCache, pb, nil, .rg8Unorm, srcW / 2, srcH / 2, 1, &cvUV
+                            )
+                            guard sY == kCVReturnSuccess, sUV == kCVReturnSuccess,
+                                  let cvY, let cvUV,
+                                  let texY = CVMetalTextureGetTexture(cvY),
+                                  let texUV = CVMetalTextureGetTexture(cvUV),
+                                  let cmd = sharedQueue.makeCommandBuffer()
+                            else {
+                                metricsLock.withLock { $0.droppedFrames += 1 }
+                                return
+                            }
+
+                            var scale = SIMD2<Float>(1.0, 1.0)
+                            var ycbcr: (Float, Float, Float, Float) = (0.0, 1.0, 1.0, 0.0)
+                            let pass = MTLRenderPassDescriptor()
+                            pass.colorAttachments[0].texture = sharedDst
+                            pass.colorAttachments[0].loadAction = .dontCare
+                            pass.colorAttachments[0].storeAction = .store
+                            if let enc = cmd.makeRenderCommandEncoder(descriptor: pass) {
+                                enc.setRenderPipelineState(sharedPipeline)
+                                enc.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+                                enc.setFragmentTexture(texY, index: 0)
+                                enc.setFragmentTexture(texUV, index: 1)
+                                enc.setFragmentBytes(&ycbcr, length: MemoryLayout<(Float, Float, Float, Float)>.stride, index: 0)
+                                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                                enc.endEncoding()
+                            }
+                            nonisolated(unsafe) let keepY = cvY
+                            nonisolated(unsafe) let keepUV = cvUV
+                            cmd.addCompletedHandler { completed in
+                                _ = keepY
+                                _ = keepUV
+                                let gpuMs = (completed.gpuEndTime - completed.gpuStartTime) * 1000.0
+                                metricsLock.withLock { st in
+                                    st.presentedCount += 1
+                                    if gpuMs >= 0 && gpuMs < 1000 {
+                                        st.gpuTimesMs.append(gpuMs)
+                                    }
+                                }
+                                inFlightSem.signal()
+                            }
+                            signaledByGpu = true
+                            cmd.commit()
+                        }
+                        // Immediately return completed IOSurfaces to VideoToolbox's ring pool.
+                        CVMetalTextureCacheFlush(sharedCache, 0)
+                    }
+                }
+                if st != noErr {
+                    metricsLock.withLock { $0.droppedFrames += 1 }
+                }
+
+                if (i + 1) % 60 == 0 {
+                    let memNow = ResourceSampler.physicalFootprintMiB()
+                    memPeak = max(memPeak, memNow)
+                    if memAtQuarter == memWarmStart && i >= totalFrames / 4 {
+                        memAtQuarter = memNow
+                    }
+                }
+            }
+
+            VTDecompressionSessionWaitForAsynchronousFrames(decomp)
+            renderQueue.sync {
+                if let syncCmd = sharedQueue.makeCommandBuffer() {
+                    syncCmd.commit()
+                    syncCmd.waitUntilCompleted()
+                }
+                CVMetalTextureCacheFlush(sharedCache, 0)
+            }
+
+            let wallElapsed = CFAbsoluteTimeGetCurrent() - wallStart
+            let cpuElapsed = ResourceSampler.processCpuSeconds() - cpuStart
+            let memEnd = ResourceSampler.physicalFootprintMiB()
+            let memDrift = memEnd - memAtQuarter
+
+            let snap = metricsLock.withLock { $0 }
+            let singleCoreCpuPct = (cpuElapsed / wallElapsed) * 100.0
+            let totalMachineCpuPct = singleCoreCpuPct / Double(max(1, totalCores))
+            let achievedFps = Double(snap.presentedCount) / wallElapsed
+
+            let sortedGpu = snap.gpuTimesMs.sorted()
+            let gpuAvgMs = sortedGpu.reduce(0, +) / Double(max(1, sortedGpu.count))
+            let gpuP95Ms = ResourceSampler.percentile(sortedGpu, 0.95)
+            let gpuP99Ms = ResourceSampler.percentile(sortedGpu, 0.99)
+            let gpuDutyPct = (gpuAvgMs / (frameIntervalSec * 1000.0)) * 100.0
+
+            print(
+                """
+                [PROF] \(sc.name)
+                  Bitrate(actual): \(String(format: "%.1f", clip.actualMbps)) Mbps | Achieved: \(String(format: "%.1f", achievedFps)) / \(sc.targetFps) FPS | Presented: \(snap.presentedCount)/\(totalFrames) | Drops: \(snap.droppedFrames)
+                  CPU: \(String(format: "%.1f", totalMachineCpuPct))% total M4 (\(String(format: "%.1f", singleCoreCpuPct))% of 1 core)
+                  GPU: avg=\(String(format: "%.2f", gpuAvgMs))ms P95=\(String(format: "%.2f", gpuP95Ms))ms P99=\(String(format: "%.2f", gpuP99Ms))ms | GPU Duty: \(String(format: "%.1f", gpuDutyPct))% of \(String(format: "%.2f", frameIntervalSec * 1000.0))ms budget
+                  RAM (phys_footprint): start=\(String(format: "%.1f", memWarmStart)) MiB, peak=\(String(format: "%.1f", memPeak)) MiB, end=\(String(format: "%.1f", memEnd)) MiB, steady-drift=\(String(format: "%+.2f", memDrift)) MiB
+                """
+            )
+
+            // Keep target assertions strict on low CPU, zero leaks, and realistic high availability
+            // (GPU wall duration includes shared-host preemption on live desktops).
+            #expect(totalMachineCpuPct < 8.0, "Expected total CPU < 8%, got \(totalMachineCpuPct)%")
+            #expect(abs(memDrift) < 8.0, "Memory footprint drifted by \(memDrift) MiB — possible IOSurface/texture leak!")
+            #expect(Double(snap.presentedCount) / Double(totalFrames) >= 0.95, "Expected >=95% frame delivery, got \(snap.presentedCount)/\(totalFrames)")
+        }
+    }
+}

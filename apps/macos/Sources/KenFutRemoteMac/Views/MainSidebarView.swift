@@ -29,8 +29,8 @@ struct MainSidebarView: View {
         .task {
             await store.bootstrap()
         }
-        .sheet(isPresented: $store.showSettingsSheet) {
-            SettingsSheetView(store: store, initialTab: store.settingsInitialTab)
+        .onChange(of: store.settingsOpenRequestToken) { _, _ in
+            openWindow(id: "settings")
         }
         .alert(
             "提示",
@@ -665,9 +665,16 @@ struct MainSidebarView: View {
             }
             .pickerStyle(.segmented)
 
+            Picker("分辨率", selection: $store.settings.captureResolution) {
+                ForEach(CaptureResolutionPreset.allCases) { preset in
+                    Text(preset.displayName).tag(preset)
+                }
+            }
+            .pickerStyle(.segmented)
+
             Picker("帧率", selection: $store.settings.targetFps) {
                 ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
-                    Text("\(fps) FPS").tag(fps)
+                    Text("\(fps)").tag(fps)
                 }
             }
             .pickerStyle(.segmented)
@@ -681,16 +688,16 @@ struct MainSidebarView: View {
                         get: { Double(store.settings.bitrateKbps) / 1000.0 },
                         set: { store.settings.bitrateKbps = Int($0.rounded()) * 1000 }
                     ),
-                    in: 4...80,
-                    step: 2
+                    in: Double(StreamSettings.minBitrateMbps)...Double(StreamSettings.maxBitrateMbps),
+                    step: 4
                 )
                 Text("\(Int(store.settings.bitrateMbps))M")
                     .font(.caption.monospacedDigit())
-                    .frame(width: 34, alignment: .trailing)
+                    .frame(width: 42, alignment: .trailing)
             }
         }
         .padding(16)
-        .frame(width: 260)
+        .frame(width: 300)
     }
 
     private var emptyStage: some View {

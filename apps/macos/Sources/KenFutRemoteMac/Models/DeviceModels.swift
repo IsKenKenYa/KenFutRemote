@@ -136,32 +136,56 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Capture resolution preset balancing pixel sharpness vs WindowServer capture bandwidth.
+public enum CaptureResolutionPreset: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case balancedLogical = "balanced_logical"
+    case nativeHiDPI = "native_hidpi"
+    case esports1080p = "esports_1080p"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .balancedLogical: "高刷均衡"
+        case .nativeHiDPI: "原生 4K"
+        case .esports1080p: "1080p 极速"
+        }
+    }
+}
+
 /// Runtime stream preferences mapped onto `ConnectOptions` & `CaptureSettingRequest`.
 public struct StreamSettings: Codable, Sendable, Equatable {
     public var codec: VideoCodec
     public var targetFps: Int
     public var bitrateKbps: Int
     public var serverUrl: String
+    public var captureResolution: CaptureResolutionPreset
 
-    public static let supportedFrameRates: [Int] = [60, 120, 144]
+    public static let supportedFrameRates: [Int] = [60, 120, 144, 240]
+    public static let minBitrateMbps: Int = 4
+    public static let maxBitrateMbps: Int = 500
+    public static let bitratePresetsMbps: [Int] = [20, 80, 150, 300, 500]
 
     public static let `default` = StreamSettings(
         codec: .hevc,
-        targetFps: 120,
-        bitrateKbps: 20_000,
-        serverUrl: "https://signal.kenfutremote.local:8443"
+        targetFps: 144,
+        bitrateKbps: 50_000,
+        serverUrl: "https://signal.kenfutremote.local:8443",
+        captureResolution: .balancedLogical
     )
 
     public init(
         codec: VideoCodec,
         targetFps: Int,
         bitrateKbps: Int,
-        serverUrl: String
+        serverUrl: String,
+        captureResolution: CaptureResolutionPreset = .balancedLogical
     ) {
         self.codec = codec
         self.targetFps = targetFps
         self.bitrateKbps = bitrateKbps
         self.serverUrl = serverUrl
+        self.captureResolution = captureResolution
     }
 
     public var bitrateMbps: Double {

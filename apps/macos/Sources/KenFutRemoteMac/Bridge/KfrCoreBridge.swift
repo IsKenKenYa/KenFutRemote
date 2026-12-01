@@ -47,9 +47,10 @@ private struct ServerDeviceRecordDTO: Decodable {
 public actor LocalKfrCoreBridge: KfrCoreClientProtocol {
     private var settings: StreamSettings = StreamSettings(
         codec: .hevc,
-        targetFps: 120,
-        bitrateKbps: 20_000,
-        serverUrl: "http://127.0.0.1:4432"
+        targetFps: 144,
+        bitrateKbps: 50_000,
+        serverUrl: "http://127.0.0.1:4432",
+        captureResolution: .balancedLogical
     )
     private var ownedDevices: [DeviceItem]
     private var sharedDevices: [DeviceItem] = []
@@ -78,9 +79,10 @@ public actor LocalKfrCoreBridge: KfrCoreClientProtocol {
         }
         self.settings = StreamSettings(
             codec: settings.codec,
-            targetFps: settings.targetFps,
-            bitrateKbps: max(2_000, min(80_000, settings.bitrateKbps)),
-            serverUrl: trimmed
+            targetFps: max(30, min(240, settings.targetFps)),
+            bitrateKbps: max(2_000, min(500_000, settings.bitrateKbps)),
+            serverUrl: trimmed,
+            captureResolution: settings.captureResolution
         )
     }
 

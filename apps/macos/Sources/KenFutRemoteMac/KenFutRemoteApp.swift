@@ -12,6 +12,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        .terminateNow
+    }
 }
 
 @main
@@ -40,6 +44,14 @@ struct KenFutRemoteApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
         }
+
+        // Non-modal Preferences window so macOS System Settings' "Quit & Reopen"
+        // (kAEQuitApplication / Cmd+Q) is never blocked by a window-modal sheet.
+        Window("设置", id: "settings") {
+            SettingsSheetView(store: store)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentSize)
 
         // Independent streaming window backed by a dedicated off-main-thread CAMetalLayer.
         WindowGroup("远控画面", id: "stream-session", for: String.self) { $sessionId in
