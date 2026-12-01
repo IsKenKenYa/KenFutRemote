@@ -33,7 +33,6 @@ cmake-build-*/
 
 # Local research checkouts, reference binaries, and unshipped notes
 /research/
-/.agents/skills/
 /examples/*.app/
 *.app/
 *.apk
