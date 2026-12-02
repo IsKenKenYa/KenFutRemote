@@ -45,7 +45,7 @@ internal static class DeviceStageView
             heroBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0x1E, 0x29, 0x3B), Offset = 1 });
         }
 
-        var heroGrid = new Grid { Height = 270 };
+        var heroGrid = new Grid { Height = 320 };
         heroGrid.Children.Add(new Border
         {
             CornerRadius = new CornerRadius(14, 14, 0, 0),
@@ -101,15 +101,14 @@ internal static class DeviceStageView
             BorderBrush = UiFactory.CardBorder,
             BorderThickness = new Thickness(1, 0, 1, 1),
             CornerRadius = new CornerRadius(0, 0, 14, 14),
-            Padding = new Thickness(12, 8, 12, 8),
+            Padding = new Thickness(16, 10, 16, 10),
         };
-        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var viewBtn = UiFactory.SecondaryButton(AppStrings.T("action.watch_mode"), (_, _) => onConnect(device, SharePermission.ViewOnly));
-        viewBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
-        viewBtn.Margin = new Thickness(0, 0, 8, 0);
+        viewBtn.Margin = new Thickness(0, 0, 12, 0);
         bar.Children.Add(viewBtn);
 
         var modeHint = new TextBlock
@@ -117,12 +116,12 @@ internal static class DeviceStageView
             Text = isSelfHost
                 ? (AppStrings.IsEnglish ? "Local hardware preview" : "本机零拷贝画面自测")
                 : (isPairedUnattended
-                    ? (AppStrings.IsEnglish ? "Click Connect for instant zero-code login" : "已配对设备，点击「进入远控」免码秒连")
+                    ? (AppStrings.IsEnglish ? "Paired device · click Connect for zero-code access" : "已配对设备 · 点击「进入远控」免码秒连")
                     : (AppStrings.IsEnglish ? "First connect pairs automatically" : "首次连接输入 6 位码后将自动记住")),
             FontSize = 12,
             Foreground = UiFactory.MutedText,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(8, 0, 8, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis,
         };
         Grid.SetColumn(modeHint, 1);
         bar.Children.Add(modeHint);

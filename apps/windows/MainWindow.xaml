@@ -255,8 +255,12 @@
             </Grid>
 
             <!-- Scrollable Stage Content -->
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
-                <Grid x:Name="MainStageHost" Padding="28,22,28,28" MaxWidth="820" HorizontalAlignment="Stretch" />
+            <ScrollViewer
+                Grid.Row="1"
+                HorizontalScrollMode="Disabled"
+                HorizontalScrollBarVisibility="Disabled"
+                VerticalScrollBarVisibility="Auto">
+                <Grid x:Name="MainStageHost" Padding="24,20,24,24" HorizontalAlignment="Stretch" />
             </ScrollViewer>
         </Grid>
     </Grid>

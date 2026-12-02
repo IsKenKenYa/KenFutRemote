@@ -39,6 +39,7 @@ internal static class UiFactory
         FontSize = size,
         FontWeight = FontWeights.SemiBold,
         Foreground = WhiteText,
+        TextWrapping = TextWrapping.Wrap,
     };
 
     public static TextBlock Caption(string text, SolidColorBrush? fg = null, bool wrap = true) => new()

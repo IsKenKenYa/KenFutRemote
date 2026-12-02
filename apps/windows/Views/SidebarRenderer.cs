@@ -47,22 +47,36 @@ internal static class SidebarRenderer
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+        string detailText;
+        if (hasConflict)
+        {
+            bool isPortInUse = (hostError ?? "").Contains("port_in_use", StringComparison.OrdinalIgnoreCase);
+            detailText = isPortInUse
+                ? (AppStrings.IsEnglish
+                    ? "A legacy background process (kfrd) is occupying UDP port 52888. Click Clean & Fix to restore."
+                    : "本机旧版后台进程（kfrd）正在占用 52888 端口，点击右侧「一键清理并修复」即可恢复。")
+                : (AppStrings.IsEnglish
+                    ? "Detected legacy kfrd background process. Click Clean & Fix to switch to single-port mode."
+                    : "检测到旧版后台进程残留，清理后本应用将在单端口 52888 统一提供直连与画面服务。");
+        }
+        else
+        {
+            detailText = AppStrings.T("fw.banner_desc");
+        }
+
         var left = new StackPanel { Spacing = 3 };
         left.Children.Add(UiFactory.Title(
             hasConflict
-                ? (AppStrings.IsEnglish ? "Legacy background process or port conflict detected" : "检测到旧版后台进程占用 :52888，点击一键清理即可恢复")
+                ? (AppStrings.IsEnglish ? "Legacy background process conflict" : "检测到旧版后台进程占用端口，点击一键清理即可恢复")
                 : AppStrings.T("fw.banner_title"),
             13.5));
-        left.Children.Add(UiFactory.Caption(
-            hasConflict
-                ? (hostError ?? "检测到旧版 kfrd.exe 占用了 UDP :52888，清理后本应用将在单端口 :52888 统一承载认证与媒体。")
-                : AppStrings.T("fw.banner_desc"),
-            UiFactory.Brush(0xFE, 0xCA, 0xCA)));
+        left.Children.Add(UiFactory.Caption(detailText, UiFactory.Brush(0xFE, 0xCA, 0xCA)));
         row.Children.Add(left);
 
         var fixBtn = UiFactory.PrimaryButton(
-            hasConflict ? (AppStrings.IsEnglish ? "Clean & Fix (UAC)" : "一键清理并修复") : AppStrings.T("fw.banner_btn"),
+            hasConflict ? (AppStrings.IsEnglish ? "Clean & Fix" : "一键清理并修复") : AppStrings.T("fw.banner_btn"),
             null!);
+        fixBtn.VerticalAlignment = VerticalAlignment.Center;
         fixBtn.Background = hasConflict ? UiFactory.DangerRed : UiFactory.PrimaryBlue;
         fixBtn.Click += async (_, _) =>
         {
