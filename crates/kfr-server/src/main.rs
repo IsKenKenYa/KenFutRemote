@@ -32,6 +32,12 @@ struct Args {
     /// Explicitly allow unauthenticated operator management routes on loopback only (dev only).
     #[arg(long)]
     allow_insecure_local_admin: bool,
+    /// Allow public self-registration via POST /api/v1/auth/register (disabled by default).
+    #[arg(long)]
+    allow_public_register: bool,
+    /// Optional invite code allowing self-registration via POST /api/v1/auth/register.
+    #[arg(long, env = "KFR_INVITE_CODE", hide_env_values = true)]
+    invite_code: Option<String>,
     #[arg(long)]
     relay_cert: Option<PathBuf>,
     #[arg(long)]
@@ -79,10 +85,14 @@ async fn serve_api(
             "loopback management API has no operator token (--allow-insecure-local-admin); do NOT expose via reverse proxy"
         );
     }
-    let router = api::router(
+    let router = api::router_with_policy(
         storage.clone(),
         SignalService::new(storage, tickets),
         admin_token,
+        api::AuthPolicy {
+            allow_public_register: args.allow_public_register,
+            invite_code: args.invite_code.clone(),
+        },
     );
     let listener = tokio::net::TcpListener::bind(args.api_bind)
         .await

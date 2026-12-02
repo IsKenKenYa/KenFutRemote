@@ -11,10 +11,11 @@ use axum::{
     routing::{get, post, put},
 };
 use kfr_protocol::{
-    auth::{AccessDecision, DeviceRecord, DeviceShare, User},
+    auth::{AccessDecision, DevicePlatform, DeviceRecord, DeviceShare, User, UserRole},
     signal::SignalMessage,
 };
-use serde::Deserialize;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -24,12 +25,23 @@ use crate::{
     unix_now,
 };
 
+const ACCESS_TOKEN_TTL_SECS: i64 = 15 * 60;
+const REFRESH_TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
+
+#[derive(Clone, Default)]
+pub struct AuthPolicy {
+    pub allow_public_register: bool,
+    pub invite_code: Option<String>,
+}
+
 #[derive(Clone)]
 struct ApiState {
     storage: Arc<dyn ServerStorage>,
     signal: SignalService,
     operator_password_workers: Arc<Semaphore>,
     login_password_workers: Arc<Semaphore>,
+    token_signing_key: Arc<ring::hmac::Key>,
+    auth_policy: AuthPolicy,
 }
 
 /// An unset operator token is for trusted local development only.
@@ -38,6 +50,24 @@ pub fn router(
     signal: SignalService,
     admin_token: Option<String>,
 ) -> Router {
+    router_with_policy(storage, signal, admin_token, AuthPolicy::default())
+}
+
+pub fn router_with_policy(
+    storage: Arc<dyn ServerStorage>,
+    signal: SignalService,
+    admin_token: Option<String>,
+    auth_policy: AuthPolicy,
+) -> Router {
+    // Always use an independent high-entropy 32-byte signing secret (never derive from admin_token
+    // so account tokens cannot be used to offline-guess the operator credential).
+    let mut signing_secret = [0u8; 32];
+    let _ = SystemRandom::new().fill(&mut signing_secret);
+    let token_signing_key = Arc::new(ring::hmac::Key::new(
+        ring::hmac::HMAC_SHA256,
+        &signing_secret,
+    ));
+
     let management = Router::new()
         .route("/api/v1/users", get(get_user).post(create_user))
         .route("/api/v1/devices", get(list_devices).post(register_device))
@@ -63,6 +93,12 @@ pub fn router(
             }),
         )
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/register", post(register_account))
+        .route("/api/v1/auth/token", post(issue_token))
+        .route("/api/v1/auth/refresh", post(refresh_token))
+        .route("/api/v1/auth/logout", post(logout_token))
+        .route("/api/v1/me/devices", get(list_my_devices))
+        .route("/api/v1/me/devices/register", post(register_my_device))
         .route("/api/v1/signal/challenge", post(challenge))
         .route("/api/v1/signal/verify", post(verify))
         .route("/api/v1/signal/offer", post(offer))
@@ -74,6 +110,8 @@ pub fn router(
             signal,
             operator_password_workers: Arc::new(Semaphore::new(4)),
             login_password_workers: Arc::new(Semaphore::new(4)),
+            token_signing_key,
+            auth_policy,
         })
 }
 
@@ -253,6 +291,281 @@ async fn login(State(state): State<ApiState>, Json(input): Json<Login>) -> Resul
     })
     .await?
     .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid credentials"))
+}
+
+#[derive(Deserialize)]
+struct RegisterAccount {
+    #[serde(default = "default_tenant_id")]
+    tenant_id: String,
+    username: String,
+    password: String,
+    invite_code: Option<String>,
+}
+
+fn default_tenant_id() -> String {
+    "default".into()
+}
+
+#[derive(Serialize, Deserialize)]
+struct AccessTokenClaims {
+    user_id: String,
+    tenant_id: String,
+    exp_unix: i64,
+}
+
+#[derive(Serialize)]
+struct AuthTokenResponse {
+    user: User,
+    access_token: String,
+    refresh_token: String,
+    expires_in_secs: i64,
+}
+
+#[derive(Deserialize)]
+struct RefreshRequest {
+    refresh_token: String,
+}
+
+#[derive(Deserialize)]
+struct RegisterMyDeviceRequest {
+    id: String,
+    display_name: String,
+    platform: DevicePlatform,
+    public_key_ed25519: String,
+}
+
+fn encode_hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_hex_vec(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for chunk in hex.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    Some(out)
+}
+
+fn sha256_hex(input: &str) -> String {
+    encode_hex_bytes(ring::digest::digest(&ring::digest::SHA256, input.as_bytes()).as_ref())
+}
+
+fn generate_random_hex(len_bytes: usize) -> Result<String> {
+    let mut buf = vec![0u8; len_bytes];
+    SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "rng failed"))?;
+    Ok(encode_hex_bytes(&buf))
+}
+
+fn mint_access_token(key: &ring::hmac::Key, user: &User) -> Result<String> {
+    let claims = AccessTokenClaims {
+        user_id: user.id.clone(),
+        tenant_id: user.tenant_id.clone(),
+        exp_unix: unix_now() + ACCESS_TOKEN_TTL_SECS,
+    };
+    let payload = serde_json::to_vec(&claims)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "token encoding failed"))?;
+    let sig = ring::hmac::sign(key, &payload);
+    Ok(format!(
+        "{}.{}",
+        encode_hex_bytes(&payload),
+        encode_hex_bytes(sig.as_ref())
+    ))
+}
+
+fn verify_access_token(key: &ring::hmac::Key, token: &str) -> Option<AccessTokenClaims> {
+    let (payload_hex, sig_hex) = token.split_once('.')?;
+    let payload = decode_hex_vec(payload_hex)?;
+    let sig = decode_hex_vec(sig_hex)?;
+    ring::hmac::verify(key, &payload, &sig).ok()?;
+    let claims: AccessTokenClaims = serde_json::from_slice(&payload).ok()?;
+    (claims.exp_unix > unix_now()).then_some(claims)
+}
+
+fn verify_invite_code(expected: &str, supplied: &str) -> bool {
+    let expected_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, expected.as_bytes());
+    let supplied_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, supplied.as_bytes());
+    let proof = ring::hmac::sign(&supplied_key, b"kfr-invite-v1");
+    ring::hmac::verify(&expected_key, b"kfr-invite-v1", proof.as_ref()).is_ok()
+}
+
+async fn issue_session_pair(state: &ApiState, user: User) -> Result<AuthTokenResponse> {
+    let access_token = mint_access_token(&state.token_signing_key, &user)?;
+    let refresh_token = generate_random_hex(32)?;
+    let refresh_hash = sha256_hex(&refresh_token);
+    state
+        .storage
+        .create_refresh_session(
+            &refresh_hash,
+            &user.id,
+            &user.tenant_id,
+            unix_now() + REFRESH_TOKEN_TTL_SECS,
+        )
+        .await?;
+    Ok(AuthTokenResponse {
+        user,
+        access_token,
+        refresh_token,
+        expires_in_secs: ACCESS_TOKEN_TTL_SECS,
+    })
+}
+
+async fn register_account(
+    State(state): State<ApiState>,
+    Json(input): Json<RegisterAccount>,
+) -> Result<(StatusCode, Json<AuthTokenResponse>)> {
+    let invite_ok = match (&state.auth_policy.invite_code, &input.invite_code) {
+        (Some(expected), Some(supplied)) => verify_invite_code(expected, supplied),
+        _ => false,
+    };
+    if !state.auth_policy.allow_public_register && !invite_ok {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "self-registration is disabled or invite code is invalid",
+        ));
+    }
+
+    let username = input.username.trim().to_owned();
+    if username.len() < 3 || username.len() > 64 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "username must be 3..=64 characters",
+        ));
+    }
+    if input.password.len() < 8 || input.password.starts_with(ARGON2ID_PREFIX) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "password must be at least 8 characters",
+        ));
+    }
+
+    let permit = Arc::clone(&state.login_password_workers)
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "password verifier busy"))?;
+    let password = input.password;
+    let hash = ApiState::run_password_task(permit, move || hash_password(&password))
+        .await?
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed"))?;
+
+    let user = User {
+        id: format!("user-{}", generate_random_hex(8)?),
+        tenant_id: input.tenant_id,
+        username,
+        role: UserRole::Member,
+        created_at_unix: unix_now(),
+    };
+    state.storage.create_user(&user, &hash).await?;
+    let tokens = issue_session_pair(&state, user).await?;
+    Ok((StatusCode::CREATED, Json(tokens)))
+}
+
+async fn issue_token(
+    State(state): State<ApiState>,
+    Json(input): Json<Login>,
+) -> Result<Json<AuthTokenResponse>> {
+    let permit = Arc::clone(&state.login_password_workers)
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "password verifier busy"))?;
+    let credentials = state
+        .storage
+        .get_user_credentials(&input.tenant_id, &input.username)
+        .await?;
+    let user = ApiState::run_password_task(permit, move || {
+        let hash = credentials.as_ref().map_or("", |(_, hash)| hash.as_str());
+        if verify_password(&input.password, hash) {
+            credentials.map(|(user, _)| user)
+        } else {
+            None
+        }
+    })
+    .await?
+    .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid credentials"))?;
+
+    Ok(Json(issue_session_pair(&state, user).await?))
+}
+
+async fn refresh_token(
+    State(state): State<ApiState>,
+    Json(input): Json<RefreshRequest>,
+) -> Result<Json<AuthTokenResponse>> {
+    if input.refresh_token.trim().is_empty() {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid refresh token"));
+    }
+    let hash = sha256_hex(input.refresh_token.trim());
+    let user = state
+        .storage
+        .consume_refresh_session(&hash, unix_now())
+        .await?
+        .ok_or(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "refresh token expired or revoked",
+        ))?;
+    Ok(Json(issue_session_pair(&state, user).await?))
+}
+
+async fn logout_token(
+    State(state): State<ApiState>,
+    Json(input): Json<RefreshRequest>,
+) -> Result<Json<serde_json::Value>> {
+    let hash = sha256_hex(input.refresh_token.trim());
+    let revoked = state.storage.revoke_refresh_session(&hash).await?;
+    Ok(Json(serde_json::json!({ "revoked": revoked })))
+}
+
+fn require_user_claims(state: &ApiState, headers: &HeaderMap) -> Result<AccessTokenClaims> {
+    let token = bearer(headers).ok_or(ApiError(
+        StatusCode::UNAUTHORIZED,
+        "user bearer access token required",
+    ))?;
+    verify_access_token(&state.token_signing_key, token).ok_or(ApiError(
+        StatusCode::UNAUTHORIZED,
+        "invalid or expired access token",
+    ))
+}
+
+async fn list_my_devices(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<DeviceRecord>>> {
+    let claims = require_user_claims(&state, &headers)?;
+    Ok(Json(
+        state
+            .storage
+            .list_accessible_devices(&claims.user_id)
+            .await?,
+    ))
+}
+
+async fn register_my_device(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(input): Json<RegisterMyDeviceRequest>,
+) -> Result<(StatusCode, Json<DeviceRecord>)> {
+    let claims = require_user_claims(&state, &headers)?;
+    if decode_hex::<32>(&input.public_key_ed25519).is_none() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Ed25519 public key must contain 64 hexadecimal characters",
+        ));
+    }
+    let device = DeviceRecord {
+        id: input.id,
+        tenant_id: claims.tenant_id,
+        owner_user_id: claims.user_id,
+        display_name: input.display_name,
+        platform: input.platform,
+        public_key_ed25519: input.public_key_ed25519.to_ascii_lowercase(),
+        last_observed_addr: None,
+        last_seen_unix: unix_now(),
+        created_at_unix: unix_now(),
+    };
+    state.storage.register_device(&device).await?;
+    Ok((StatusCode::CREATED, Json(device)))
 }
 
 async fn register_device(
@@ -567,6 +880,106 @@ mod tests {
             .await
             .0,
             StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn invite_register_token_refresh_logout_and_self_device_registration() {
+        let storage = Arc::new(SqliteStorage::connect("sqlite::memory:").await.unwrap());
+        storage.ensure_default_tenant().await.unwrap();
+        let signal = SignalService::new(storage.clone(), RelayTickets::new(false));
+        let policy = AuthPolicy {
+            allow_public_register: false,
+            invite_code: Some("INVITE-2026".into()),
+        };
+        let router = router_with_policy(storage, signal, Some("operator".into()), policy);
+
+        // Wrong or missing invite code is rejected
+        assert_eq!(
+            post_json(
+                &router,
+                "/api/v1/auth/register",
+                json!({ "username": "kenken", "password": "strong-password-1" }),
+                None,
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Valid invite code registers user and issues access + refresh tokens
+        let (status, reg) = post_json(
+            &router,
+            "/api/v1/auth/register",
+            json!({
+                "username": "kenken",
+                "password": "strong-password-1",
+                "invite_code": "INVITE-2026"
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let access = reg["access_token"].as_str().unwrap().to_owned();
+        let refresh = reg["refresh_token"].as_str().unwrap().to_owned();
+
+        // Register a device using user access token (no operator admin token required!)
+        let (dev_status, _) = post_json(
+            &router,
+            "/api/v1/me/devices/register",
+            json!({
+                "id": "win-arc-b580",
+                "display_name": "DESKTOP-ASUS-TX",
+                "platform": "windows",
+                "public_key_ed25519": "ab".repeat(32)
+            }),
+            Some(&access),
+        )
+        .await;
+        assert_eq!(dev_status, StatusCode::CREATED);
+
+        // Refresh rotates token and invalidates the old refresh token
+        let (ref_status, rotated) = post_json(
+            &router,
+            "/api/v1/auth/refresh",
+            json!({ "refresh_token": refresh }),
+            None,
+        )
+        .await;
+        assert_eq!(ref_status, StatusCode::OK);
+        let next_refresh = rotated["refresh_token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            post_json(
+                &router,
+                "/api/v1/auth/refresh",
+                json!({ "refresh_token": refresh }),
+                None,
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Logout revokes the new refresh token
+        let (out_status, out_body) = post_json(
+            &router,
+            "/api/v1/auth/logout",
+            json!({ "refresh_token": next_refresh }),
+            None,
+        )
+        .await;
+        assert_eq!(out_status, StatusCode::OK);
+        assert_eq!(out_body["revoked"], true);
+        assert_eq!(
+            post_json(
+                &router,
+                "/api/v1/auth/refresh",
+                json!({ "refresh_token": next_refresh }),
+                None,
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
         );
     }
 }

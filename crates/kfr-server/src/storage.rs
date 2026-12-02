@@ -50,6 +50,19 @@ pub trait ServerStorage: Send + Sync {
         device_id: &str,
         now_unix: i64,
     ) -> Result<AccessDecision>;
+    async fn create_refresh_session(
+        &self,
+        token_hash_hex: &str,
+        user_id: &str,
+        tenant_id: &str,
+        expires_at_unix: i64,
+    ) -> Result<()>;
+    async fn consume_refresh_session(
+        &self,
+        token_hash_hex: &str,
+        now_unix: i64,
+    ) -> Result<Option<User>>;
+    async fn revoke_refresh_session(&self, token_hash_hex: &str) -> Result<bool>;
 }
 
 #[derive(Clone)]
@@ -66,6 +79,17 @@ impl SqliteStorage {
         sqlx::raw_sql(include_str!(
             "../../../migrations/0001_init_multi_tenant.sql"
         ))
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS user_sessions (
+                token_hash_hex TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                tenant_id TEXT NOT NULL,
+                expires_at_unix INTEGER NOT NULL,
+                created_at_unix INTEGER NOT NULL
+            );",
+        )
         .execute(&pool)
         .await?;
         Ok(Self { pool })
@@ -283,6 +307,67 @@ impl ServerStorage for SqliteStorage {
             effective_max_relay_bitrate_kbps: row.try_get("cap")?,
             is_owner,
         })
+    }
+
+    async fn create_refresh_session(
+        &self,
+        token_hash_hex: &str,
+        user_id: &str,
+        tenant_id: &str,
+        expires_at_unix: i64,
+    ) -> Result<()> {
+        let now = crate::unix_now();
+        // Prune expired abandoned sessions so SQLite table stays bounded.
+        let _ = sqlx::query("DELETE FROM user_sessions WHERE expires_at_unix <= ?")
+            .bind(now)
+            .execute(&self.pool)
+            .await;
+        sqlx::query(
+            "INSERT INTO user_sessions (token_hash_hex, user_id, tenant_id, expires_at_unix, created_at_unix)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(token_hash_hex)
+        .bind(user_id)
+        .bind(tenant_id)
+        .bind(expires_at_unix)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn consume_refresh_session(
+        &self,
+        token_hash_hex: &str,
+        now_unix: i64,
+    ) -> Result<Option<User>> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT u.id, u.tenant_id, u.username, u.role, u.created_at_unix
+             FROM user_sessions s
+             JOIN users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id
+             WHERE s.token_hash_hex = ? AND s.expires_at_unix > ?",
+        )
+        .bind(token_hash_hex)
+        .bind(now_unix)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM user_sessions WHERE token_hash_hex = ?")
+            .bind(token_hash_hex)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        row.as_ref().map(user_from_row).transpose()
+    }
+
+    async fn revoke_refresh_session(&self, token_hash_hex: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM user_sessions WHERE token_hash_hex = ?")
+            .bind(token_hash_hex)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 }
 

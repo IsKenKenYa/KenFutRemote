@@ -57,6 +57,8 @@ public sealed partial class MainWindow : Window
     private readonly LocalKfrCoreBridge _bridge = new();
     private readonly RustCoreControllerClient _rustCore = new();
     private readonly LanDirectClient _lanDirect = new();
+    private readonly DaemonIpcClient _daemonIpc = new();
+    private readonly AccountAuthClient _accountAuth = new();
     private readonly WindowsDiagnosticsManager _diagnostics = new();
 
     private readonly List<DeviceItem> _ownedDevices;
@@ -81,8 +83,18 @@ public sealed partial class MainWindow : Window
 
     private string _serverUserId = "";
     private string _serverAdminToken = "";
+    private string _loginUsername = "";
+    private string _loginPassword = "";
+    private string _loginInviteCode = "";
+    private bool _isAuthBusy;
     private string _syncStatus = "本机模式（未连接信令服务器）";
     private bool _isSyncing;
+
+    // Live kfrd :52888 IPC status (Milestone A)
+    private DaemonIpcStatusDto? _daemonStatus;
+    private string? _daemonSyncedPasscode;
+    private string? _daemonStartupError;
+    private bool _isDaemonStarting;
 
     // Remote Assist state (matching apps/macos RemoteAssistView.swift)
     private AssistPasscodePolicy _passcodePolicy = AssistPasscodePolicy.Both;
@@ -168,11 +180,21 @@ public sealed partial class MainWindow : Window
                 win.Close();
             }
             _openStreamWindows.Clear();
+            _daemonIpc.Dispose();
             _rustCore.Dispose();
         };
 
+        if (_accountAuth.CurrentSession is { } saved)
+        {
+            _settings.ServerUrl = saved.ServerUrl;
+            _syncStatus = $"已登录账号：{saved.User.Username}（DPAPI 加密会话）";
+        }
+
         RebuildSidebar();
         RenderStage();
+
+        // Milestone A: Automatically ensure local kfrd.exe :52888 listener + Named Pipe IPC is live
+        _ = EnsureHostDaemonListeningAsync();
     }
 
     private IEnumerable<DeviceItem> AllDevices => _ownedDevices.Concat(_sharedDevices);
@@ -917,40 +939,76 @@ public sealed partial class MainWindow : Window
         topToggleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         topToggleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+        bool isListening = _daemonStatus is { Running: true };
+        bool incomingOn = _daemonStatus?.IncomingEnabled ?? false;
+        string shareEndpoint = DaemonIpcClient.ResolveShareEndpoint(_daemonStatus);
+        string spkiShort = _daemonStatus?.SpkiSha256Hex is { Length: >= 16 } hex ? $"{hex[..12]}…{hex[^6..]}" : "-";
+
         topToggleRow.Children.Add(new TextBlock
         {
-            Text = "本机作为被控端时由独立 kfrd.exe 进程托管监听（:52888）；下方 ID 与 6 位口令可用于分享或与外部 kfrd 保持一致。",
+            Text = isListening
+                ? (incomingOn
+                    ? $"已开启被控接收 · 局域网地址：{shareEndpoint} · SPKI：{spkiShort}"
+                    : $"kfrd 已就绪（默认暂停接收，需手动开启右侧开关后才允许外部连入）· 地址：{shareEndpoint}")
+                : (_isDaemonStarting
+                    ? "正在自动生成本机持久化 TLS 1.3 证书并启动 kfrd :52888 监听…"
+                    : $"kfrd 本地监听未就绪：{_daemonStartupError ?? "点击右侧重试启动"}"),
             FontSize = 12,
-            Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+            Foreground = new SolidColorBrush(isListening && incomingOn
+                ? Color.FromArgb(255, 134, 239, 172)
+                : Color.FromArgb(255, 251, 146, 60)),
             VerticalAlignment = VerticalAlignment.Center,
             TextWrapping = TextWrapping.Wrap,
         });
 
-        bool kfrdRunning = IsKfrdHostListenerRunning();
-        var listenerBadge = new Border
+        var rightControls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
+        if (isListening)
         {
-            CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(10, 4, 10, 4),
-            VerticalAlignment = VerticalAlignment.Center,
-            Background = new SolidColorBrush(kfrdRunning
-                ? Color.FromArgb(30, 34, 197, 94)
-                : Color.FromArgb(30, 161, 161, 170)),
-            BorderBrush = new SolidColorBrush(kfrdRunning
-                ? Color.FromArgb(80, 34, 197, 94)
-                : Color.FromArgb(60, 161, 161, 170)),
-            BorderThickness = new Thickness(1),
-            Child = new TextBlock
+            var allowToggle = new ToggleSwitch
             {
-                Text = kfrdRunning ? "● kfrd 进程运行中" : "○ kfrd 进程未运行（独立托管）",
-                FontSize = 11.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(kfrdRunning
-                    ? Color.FromArgb(255, 134, 239, 172)
-                    : Color.FromArgb(255, 161, 161, 170)),
-            },
-        };
-        Grid.SetColumn(listenerBadge, 1);
-        topToggleRow.Children.Add(listenerBadge);
+                Header = null,
+                OnContent = "允许协助",
+                OffContent = "默认关闭",
+                IsOn = incomingOn,
+                MinWidth = 0,
+            };
+            allowToggle.Toggled += async (_, _) =>
+            {
+                if (allowToggle.IsOn)
+                {
+                    // Ensure daemon holds the current UI passcode BEFORE enabling incoming connections
+                    bool synced = await SyncActivePasscodeToDaemonAsync();
+                    if (!synced)
+                    {
+                        await ShowInfoDialogAsync("无法开启协助", "当前验证策略下未配置有效 6 位口令或 IPC 同步失败，已保持关闭。");
+                        RenderStage();
+                        return;
+                    }
+                }
+                var res = await _daemonIpc.SetIncomingEnabledAsync(allowToggle.IsOn);
+                if (res.Ok && res.Status is not null)
+                {
+                    _daemonStatus = res.Status;
+                    _diagnostics.Log("INFO", "daemon_ipc", $"已通过 Named Pipe IPC 切换允许被控={allowToggle.IsOn}", _rustCore);
+                }
+                RenderStage();
+            };
+            rightControls.Children.Add(allowToggle);
+        }
+        else
+        {
+            var startBtn = new Button
+            {
+                Content = _isDaemonStarting ? "启动中…" : "启动 :52888 监听",
+                IsEnabled = !_isDaemonStarting,
+                CornerRadius = new CornerRadius(7),
+                Padding = new Thickness(12, 5, 12, 5),
+            };
+            startBtn.Click += async (_, _) => await EnsureHostDaemonListeningAsync();
+            rightControls.Children.Add(startBtn);
+        }
+        Grid.SetColumn(rightControls, 1);
+        topToggleRow.Children.Add(rightControls);
         localPanel.Children.Add(topToggleRow);
 
         var idCodeGrid = new Grid { ColumnSpacing = 28 };
@@ -988,11 +1046,12 @@ public sealed partial class MainWindow : Window
         policyCombo.Items.Add("仅使用自定义验证码");
         policyCombo.Items.Add("同时使用两种验证码");
         policyCombo.SelectedIndex = (int)_passcodePolicy;
-        policyCombo.SelectionChanged += (_, _) =>
+        policyCombo.SelectionChanged += async (_, _) =>
         {
             if (policyCombo.SelectedIndex >= 0 && policyCombo.SelectedIndex != (int)_passcodePolicy)
             {
                 _passcodePolicy = (AssistPasscodePolicy)policyCombo.SelectedIndex;
+                await SyncActivePasscodeToDaemonAsync();
                 RenderStage();
             }
         };
@@ -1016,7 +1075,7 @@ public sealed partial class MainWindow : Window
             FontSize = 24,
             FontWeight = FontWeights.Bold,
             FontFamily = new FontFamily("Cascadia Mono, Consolas"),
-            Foreground = new SolidColorBrush(kfrdRunning
+            Foreground = new SolidColorBrush(isListening && incomingOn
                 ? Color.FromArgb(255, 244, 244, 245)
                 : Color.FromArgb(255, 161, 161, 170)),
             VerticalAlignment = VerticalAlignment.Center,
@@ -1039,34 +1098,36 @@ public sealed partial class MainWindow : Window
             BorderThickness = new Thickness(0),
             Padding = new Thickness(6),
         };
-        refreshBtn.Click += (_, _) => { _temporaryAssistCode = LanDirectClient.GenerateSixDigitCode(); RenderStage(); };
+        refreshBtn.Click += async (_, _) =>
+        {
+            _temporaryAssistCode = LanDirectClient.GenerateSixDigitCode();
+            await SyncActivePasscodeToDaemonAsync();
+            RenderStage();
+        };
         codeValueRow.Children.Add(refreshBtn);
         codeCol.Children.Add(codeValueRow);
 
         Grid.SetColumn(codeCol, 1);
         idCodeGrid.Children.Add(codeCol);
 
-        // Column 2: Copy kfrd host launch command with this draft passcode (honest until local IPC binds live daemon)
+        // Column 2: Copy ONLY the daemon-acknowledged passcode + real bound endpoint
         var copyBtn = new Button
         {
-            Content = _copiedAssistToast ? "已复制命令 ✓" : "复制 kfrd 启动命令",
+            Content = _copiedAssistToast ? "已复制 ✓" : "复制并分享",
+            IsEnabled = isListening && incomingOn && LanDirectClient.IsValidSixDigitCode(_daemonSyncedPasscode),
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(14, 8, 14, 8),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        ToolTipService.SetToolTip(copyBtn, "复制使用此 6 位口令启动本机 kfrd.exe :52888 监听的 PowerShell 命令（避免分享未生效的口令）");
+        ToolTipService.SetToolTip(copyBtn, "复制已由本地 kfrd 确认生效的局域网直连地址与 6 位口令");
         copyBtn.Click += async (_, _) =>
         {
-            string shareCode = _passcodePolicy == AssistPasscodePolicy.CustomOnly
-                ? (LanDirectClient.IsValidSixDigitCode(_customAssistCode) ? _customAssistCode : "")
-                : _temporaryAssistCode;
-            if (!LanDirectClient.IsValidSixDigitCode(shareCode))
+            if (!LanDirectClient.IsValidSixDigitCode(_daemonSyncedPasscode))
             {
-                await ShowInfoDialogAsync("请先设置 6 位口令", "当前选择了「仅使用自定义验证码」，请先点击「自定义口令…」设置 6 位纯数字口令。");
+                await ShowInfoDialogAsync("口令尚未同步", "请先刷新或确认 6 位口令并开启「允许协助」。");
                 return;
             }
-            string kfrdExe = LanDirectClient.LocateKfrdBinary() ?? ".\\kfrd.exe";
-            CopyTextToClipboard($"$env:KFR_LAN_DIRECT_PASSCODE=\"{shareCode}\"; & \"{kfrdExe}\" --lan-direct-bind 0.0.0.0:52888 --lan-direct-cert cert.pem --lan-direct-key key.pem --skip-host-check");
+            CopyTextToClipboard($"KenFutRemote 局域网直连\n地址：{shareEndpoint}\n6 位口令：{_daemonSyncedPasscode}\n设备 ID：{FormatAssistId(_localAssistId)}");
             _copiedAssistToast = true;
             RenderStage();
             await Task.Delay(1500);
@@ -1441,8 +1502,27 @@ public sealed partial class MainWindow : Window
         var panel = (StackPanel)card.Child;
         panel.Children.Add(CreateKeyValueRow("本机主机名", Environment.MachineName));
         panel.Children.Add(CreateKeyValueRow("共享 Rust 核心", _rustCore.IsLoaded ? $"kfr_core.dll (ABI v{_rustCore.CoreAbiVersion})" : $"未加载 ({_rustCore.LastError})"));
-        panel.Children.Add(CreateKeyValueRow("kfrd 守护进程", LanDirectClient.LocateKfrdBinary() ?? "未检测到 kfrd.exe"));
+        panel.Children.Add(CreateKeyValueRow("kfrd 守护进程", _daemonStatus is { Running: true } st ? $"运行中 (PID {st.Pid}, {st.BindAddr}, IPC=NamedPipe)" : (LanDirectClient.LocateKfrdBinary() ?? "未检测到 kfrd.exe")));
         panel.Children.Add(CreateKeyValueRow("数据与配置目录", _diagnostics.AppDataDirectory));
+
+        var serviceRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 6, 0, 0) };
+        var installSvcBtn = new Button
+        {
+            Content = "安装为系统服务（无人值守 / 锁屏防断连）",
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(14, 7, 14, 7),
+        };
+        installSvcBtn.Click += async (_, _) => await LaunchElevatedServiceInstallerAsync(uninstall: false);
+        var uninstallSvcBtn = new Button
+        {
+            Content = "卸载系统服务",
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12, 7, 12, 7),
+        };
+        uninstallSvcBtn.Click += async (_, _) => await LaunchElevatedServiceInstallerAsync(uninstall: true);
+        serviceRow.Children.Add(installSvcBtn);
+        serviceRow.Children.Add(uninstallSvcBtn);
+        panel.Children.Add(serviceRow);
         stack.Children.Add(card);
         return stack;
     }
@@ -1531,14 +1611,106 @@ public sealed partial class MainWindow : Window
     private UIElement BuildSettingsNetworkTab()
     {
         var stack = new StackPanel { Spacing = 14 };
-        var card = CreateSectionCard("kfr-server 信令与中转服务");
-        var panel = (StackPanel)card.Child;
+
+        // Card 1: Optional Self-Hosted Account Auth (DPAPI encrypted tokens; zero forced login wall!)
+        var authCard = CreateSectionCard("自建 kfr-server 账户登录（可选 · Windows DPAPI 加密凭证）");
+        var authPanel = (StackPanel)authCard.Child;
 
         var urlBox = new TextBox { Header = "kfr-server 地址", Text = _settings.ServerUrl, PlaceholderText = "http://127.0.0.1:4432" };
         urlBox.TextChanged += (_, _) => _settings.ServerUrl = urlBox.Text;
-        panel.Children.Add(urlBox);
+        authPanel.Children.Add(urlBox);
 
-        var uidBox = new TextBox { Header = "用户 ID（用于拉取自有设备与好友共享设备）", Text = _serverUserId, PlaceholderText = "例如 user-alice" };
+        if (_accountAuth.CurrentSession is { } sess)
+        {
+            authPanel.Children.Add(CreateKeyValueRow("当前登录账号", $"{sess.User.Username} ({sess.User.Id} · tenant={sess.User.TenantId})"));
+            authPanel.Children.Add(CreateKeyValueRow("凭证存储", "Windows DPAPI CurrentUser 加密（零明文落盘）"));
+
+            var signedRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+            var syncMeBtn = new Button
+            {
+                Content = _isSyncing ? "同步中…" : "同步账号设备",
+                IsEnabled = !_isSyncing,
+                Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
+                Foreground = new SolidColorBrush(Colors.White),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(16, 7, 16, 7),
+            };
+            syncMeBtn.Click += async (_, _) => await SyncMyAccountDevicesAsync();
+
+            var logoutBtn = new Button
+            {
+                Content = "退出登录并撤销令牌",
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(14, 7, 14, 7),
+            };
+            logoutBtn.Click += async (_, _) =>
+            {
+                bool revokedOnServer = await _accountAuth.LogoutAsync();
+                // Clear account-derived devices from sidebar while preserving local and LAN devices
+                _ownedDevices.RemoveAll(d => !IsLocalLoopbackDevice(d) && !d.Id.StartsWith("lan-", StringComparison.Ordinal));
+                _sharedDevices.Clear();
+                if (SelectedDevice is null && _ownedDevices.Count > 0)
+                {
+                    _selectedDeviceId = _ownedDevices[0].Id;
+                }
+                _syncStatus = revokedOnServer
+                    ? "已退出登录并经服务器吊销令牌（本机去中心化模式）"
+                    : "已清除本地 DPAPI 凭证（服务器暂不可达，远端吊销未确认）";
+                RebuildSidebar();
+                RenderStage();
+                if (!revokedOnServer)
+                {
+                    await ShowInfoDialogAsync("本地已登出（远端吊销未确认）", "已清除本机加密凭证和账号设备列表，但服务器暂不可达，无法确认远端刷新令牌是否已吊销。");
+                }
+            };
+            signedRow.Children.Add(syncMeBtn);
+            signedRow.Children.Add(logoutBtn);
+            authPanel.Children.Add(signedRow);
+        }
+        else
+        {
+            var userBox = new TextBox { Header = "用户名", Text = _loginUsername, PlaceholderText = "例如 kenken" };
+            userBox.TextChanged += (_, _) => _loginUsername = userBox.Text;
+            var passBox = new PasswordBox { Header = "密码（Argon2id 认证，注册至少 8 位）", Password = _loginPassword };
+            passBox.PasswordChanged += (_, _) => _loginPassword = passBox.Password;
+            var inviteBox = new TextBox { Header = "邀请码（仅注册时按服务器策略填写）", Text = _loginInviteCode, PlaceholderText = "可选" };
+            inviteBox.TextChanged += (_, _) => _loginInviteCode = inviteBox.Text;
+
+            authPanel.Children.Add(userBox);
+            authPanel.Children.Add(passBox);
+            authPanel.Children.Add(inviteBox);
+
+            var authBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+            var loginBtn = new Button
+            {
+                Content = _isAuthBusy ? "认证中…" : "登录账号",
+                IsEnabled = !_isAuthBusy,
+                Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
+                Foreground = new SolidColorBrush(Colors.White),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(16, 7, 16, 7),
+            };
+            loginBtn.Click += async (_, _) => await PerformAccountAuthAsync(isRegister: false);
+
+            var registerBtn = new Button
+            {
+                Content = "注册新账号",
+                IsEnabled = !_isAuthBusy,
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(14, 7, 14, 7),
+            };
+            registerBtn.Click += async (_, _) => await PerformAccountAuthAsync(isRegister: true);
+            authBtnRow.Children.Add(loginBtn);
+            authBtnRow.Children.Add(registerBtn);
+            authPanel.Children.Add(authBtnRow);
+        }
+        stack.Children.Add(authCard);
+
+        // Card 2: Legacy Operator Admin Sync (for dev / admin direct queries)
+        var card = CreateSectionCard("管理员直连同步（可选 · /api/v1/devices）");
+        var panel = (StackPanel)card.Child;
+
+        var uidBox = new TextBox { Header = "用户 ID", Text = _serverUserId, PlaceholderText = "例如 user-alice" };
         uidBox.TextChanged += (_, _) => _serverUserId = uidBox.Text;
         panel.Children.Add(uidBox);
 
@@ -1549,10 +1721,8 @@ public sealed partial class MainWindow : Window
         var syncRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
         var syncBtn = new Button
         {
-            Content = _isSyncing ? "同步中…" : "保存并同步设备",
+            Content = _isSyncing ? "同步中…" : "管理员同步设备",
             IsEnabled = !_isSyncing,
-            Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
-            Foreground = new SolidColorBrush(Colors.White),
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(16, 7, 16, 7),
         };
@@ -1858,18 +2028,6 @@ public sealed partial class MainWindow : Window
     private static bool IsLocalLoopbackDevice(DeviceItem device) =>
         string.Equals(device.Id, "local-this-windows", StringComparison.Ordinal);
 
-    private static bool IsKfrdHostListenerRunning()
-    {
-        try
-        {
-            return Process.GetProcessesByName("kfrd").Length > 0;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     private void LaunchSession(DeviceItem device, bool viewOnly)
     {
         if (!device.IsOnline) return;
@@ -2078,12 +2236,195 @@ public sealed partial class MainWindow : Window
             {
                 _customAssistCode = digits;
                 _lanDirect.SaveCustomCode(_localAssistId, _customAssistCode);
+                await SyncActivePasscodeToDaemonAsync();
                 RenderStage();
             }
             else
             {
                 await ShowInfoDialogAsync("格式错误", "自定义验证码必须为 6 位纯数字。");
             }
+        }
+    }
+
+    private string? GetActiveEffectivePasscode() => _passcodePolicy switch
+    {
+        AssistPasscodePolicy.CustomOnly => LanDirectClient.IsValidSixDigitCode(_customAssistCode) ? _customAssistCode : null,
+        _ => _temporaryAssistCode,
+    };
+
+    private async Task EnsureHostDaemonListeningAsync()
+    {
+        if (_isDaemonStarting) return;
+        _isDaemonStarting = true;
+        _daemonStartupError = null;
+        if (_stageMode is StageMode.RemoteAssist or StageMode.Settings) RenderStage();
+
+        try
+        {
+            string bootCode = GetActiveEffectivePasscode() ?? _temporaryAssistCode;
+            // Start with incoming disabled by default (strict explicit opt-in per ADR Q13!)
+            var (status, err) = await _daemonIpc.EnsureListeningAsync(bootCode, "0.0.0.0:52888", startIncomingDisabled: true);
+            _daemonStatus = status;
+            _daemonStartupError = err;
+            if (status is { Running: true })
+            {
+                if (_daemonIpc.OwnsDaemonProcess)
+                {
+                    _daemonSyncedPasscode = bootCode;
+                }
+                _diagnostics.Log("INFO", "daemon_ipc", $"本机 kfrd :52888 就绪 (PID={status.Pid}, incoming={status.IncomingEnabled}, SPKI={status.SpkiSha256Hex[..Math.Min(16, status.SpkiSha256Hex.Length)]}...)", _rustCore);
+            }
+            else if (!string.IsNullOrEmpty(err))
+            {
+                _diagnostics.Log("WARN", "daemon_ipc", $"本机 kfrd :52888 自动启动失败：{err}", _rustCore);
+            }
+        }
+        finally
+        {
+            _isDaemonStarting = false;
+            if (_stageMode is StageMode.RemoteAssist or StageMode.Settings) RenderStage();
+        }
+    }
+
+    private async Task<bool> SyncActivePasscodeToDaemonAsync()
+    {
+        string? code = GetActiveEffectivePasscode();
+        if (!LanDirectClient.IsValidSixDigitCode(code))
+        {
+            _daemonSyncedPasscode = null;
+            if (_daemonStatus is { IncomingEnabled: true })
+            {
+                var off = await _daemonIpc.SetIncomingEnabledAsync(false);
+                if (off.Ok && off.Status is not null) _daemonStatus = off.Status;
+            }
+            return false;
+        }
+        var res = await _daemonIpc.SetPasscodeAsync(code!);
+        if (res.Ok && res.Status is not null)
+        {
+            _daemonStatus = res.Status;
+            _daemonSyncedPasscode = code;
+            _diagnostics.Log("INFO", "daemon_ipc", "已通过 Named Pipe IPC 确认同步 6 位协助口令至 kfrd", _rustCore);
+            return true;
+        }
+        _daemonSyncedPasscode = null;
+        _diagnostics.Log("WARN", "daemon_ipc", $"IPC 同步口令失败：{res.Error}", _rustCore);
+        return false;
+    }
+
+    private async Task PerformAccountAuthAsync(bool isRegister)
+    {
+        if (_isAuthBusy) return;
+        if (string.IsNullOrWhiteSpace(_loginUsername) || string.IsNullOrEmpty(_loginPassword))
+        {
+            await ShowInfoDialogAsync("提示", "请填写用户名和密码。");
+            return;
+        }
+        _isAuthBusy = true;
+        RenderStage();
+        try
+        {
+            var dto = isRegister
+                ? await _accountAuth.RegisterAsync(_settings.ServerUrl, _loginUsername, _loginPassword, _loginInviteCode)
+                : await _accountAuth.LoginAsync(_settings.ServerUrl, _loginUsername, _loginPassword);
+            _loginPassword = "";
+            _syncStatus = $"已登录：{dto.User.Username}";
+            _diagnostics.Log("INFO", "auth", $"账号登录成功：{dto.User.Username} ({dto.User.Id})", _rustCore);
+            await SyncMyAccountDevicesAsync();
+        }
+        catch (Exception ex)
+        {
+            _diagnostics.Log("WARN", "auth", ex.Message, _rustCore);
+            await ShowInfoDialogAsync(isRegister ? "注册失败" : "登录失败", ex.Message);
+        }
+        finally
+        {
+            _isAuthBusy = false;
+            RenderStage();
+        }
+    }
+
+    private async Task SyncMyAccountDevicesAsync()
+    {
+        _isSyncing = true;
+        RenderStage();
+        try
+        {
+            var (owned, shared) = await _accountAuth.ListMyDevicesAsync();
+            var preservedLocal = _ownedDevices
+                .Where(d => IsLocalLoopbackDevice(d) || d.Id.StartsWith("lan-", StringComparison.Ordinal))
+                .ToList();
+            var serverIds = owned.Select(d => d.Id).ToHashSet(StringComparer.Ordinal);
+            _ownedDevices.Clear();
+            foreach (var local in preservedLocal)
+            {
+                if (!serverIds.Contains(local.Id)) _ownedDevices.Add(local);
+            }
+            _ownedDevices.AddRange(owned);
+            _sharedDevices.Clear();
+            _sharedDevices.AddRange(shared);
+            _syncStatus = $"已同步账号设备（{owned.Count} 自有 / {shared.Count} 共享）";
+        }
+        catch (Exception ex)
+        {
+            _syncStatus = "账号同步失败";
+            await ShowInfoDialogAsync("同步失败", ex.Message);
+        }
+        finally
+        {
+            _isSyncing = false;
+            RebuildSidebar();
+            RenderStage();
+        }
+    }
+
+    private async Task LaunchElevatedServiceInstallerAsync(bool uninstall)
+    {
+        // Prefer script bundled alongside executable (`Scripts\install-windows-service.ps1`), then repo fallback
+        string? scriptPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Scripts", "install-windows-service.ps1");
+        if (!File.Exists(scriptPath))
+        {
+            scriptPath = null;
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            for (int i = 0; i < 8 && dir is not null; i++)
+            {
+                string candidate = System.IO.Path.Combine(dir.FullName, "scripts", "install-windows-service.ps1");
+                if (File.Exists(candidate)) { scriptPath = candidate; break; }
+                dir = dir.Parent;
+            }
+        }
+        if (scriptPath is null)
+        {
+            await ShowInfoDialogAsync("未找到安装脚本", "未找到 Scripts\\install-windows-service.ps1。");
+            return;
+        }
+        try
+        {
+            // Release app-managed listener before elevated installer binds UDP :52888 & Named Pipe
+            if (_daemonIpc.OwnsDaemonProcess)
+            {
+                await _daemonIpc.ShutdownAsync();
+                _daemonStatus = null;
+                _daemonSyncedPasscode = null;
+            }
+
+            string userIdentityDir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "KenFutRemote",
+                "identity");
+            string args = uninstall
+                ? $"-ExecutionPolicy Bypass -File \"{scriptPath}\" -Uninstall"
+                : $"-ExecutionPolicy Bypass -File \"{scriptPath}\" -SourceIdentityDir \"{userIdentityDir}\"";
+            Process.Start(new ProcessStartInfo("powershell.exe", args)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+            });
+            RenderStage();
+        }
+        catch (Exception ex)
+        {
+            await ShowInfoDialogAsync("提权启动失败", $"已取消或无法启动 UAC 提权安装：{ex.Message}");
         }
     }
 
