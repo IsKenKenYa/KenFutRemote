@@ -100,7 +100,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
     public static bool TryFindPrimaryHardwareOutput(
         out IntPtr factory2, out IntPtr adapter1, out IntPtr output1,
-        out string gpuName, out int width, out int height)
+        out string gpuName, out int width, out int height, uint targetOutputIndex = 0)
     {
         factory2 = adapter1 = output1 = IntPtr.Zero;
         gpuName = "Unknown GPU";
@@ -111,6 +111,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
         var fVtbl = *(IntPtr**)factory2;
         var enumAdapters1 = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)fVtbl[12];
+        uint attachedIndex = 0;
 
         for (uint ai = 0; ; ai++)
         {
@@ -138,13 +139,16 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
                     DXGI_OUTPUT_DESC od = default;
                     if (getOutDesc(out1, &od) >= 0 && od.AttachedToDesktop != 0)
                     {
-                        adapter1 = cand;
-                        output1 = out1;
-                        gpuName = new string(ad.Description).TrimEnd('\0');
-                        width = Math.Abs(od.Right - od.Left);
-                        height = Math.Abs(od.Bottom - od.Top);
-                        Marshal.Release(outPtr);
-                        return true;
+                        if (attachedIndex++ == targetOutputIndex)
+                        {
+                            adapter1 = cand;
+                            output1 = out1;
+                            gpuName = new string(ad.Description).TrimEnd('\0');
+                            width = Math.Abs(od.Right - od.Left);
+                            height = Math.Abs(od.Bottom - od.Top);
+                            Marshal.Release(outPtr);
+                            return true;
+                        }
                     }
                     Marshal.Release(out1);
                 }

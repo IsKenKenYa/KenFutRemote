@@ -1,6 +1,6 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// Live streaming window (≤ 350 lines): hosts shared `D3D11VideoSurface` (remote D3D11VA decode or local preview),
-// collapsible 6-stage Rust Telemetry OSD, and aspect-fit mouse/keyboard forwarding via `StreamInputRouter`.
+// Live streaming window (<= 350 lines): hosts shared `D3D11VideoSurface`, WASAPI audio playback,
+// macOS-aligned "控制中心" menu, bidirectional clipboard, semantic cursor shape, and 6-stage Telemetry OSD.
 
 using System.Runtime.InteropServices;
 using KenFutRemote.WinUI.Bridge;
@@ -10,6 +10,7 @@ using KenFutRemote.WinUI.Media;
 using KenFutRemote.WinUI.Models;
 using KenFutRemote.WinUI.NativeStream;
 using KenFutRemote.WinUI.Rendering;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -24,11 +25,8 @@ public sealed partial class StreamSessionWindow : Window
     private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
 
-    [DllImport("user32.dll")]
-    private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    [DllImport("user32.dll")] private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+    [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
     private readonly ActiveStreamSession _session;
     private readonly bool _allowTearing;
@@ -37,12 +35,14 @@ public sealed partial class StreamSessionWindow : Window
     private readonly WindowsDiagnosticsManager? _diagnostics;
     private readonly Action<string> _onDisconnected;
     private readonly StreamInputRouter _inputRouter;
+    private readonly WindowsClipboardSync _clipboardSync = new();
+    private readonly ControlCenterState _ccState = new();
 
     private LocalSurfacePreview? _preview;
     private WindowsRemoteMediaClient? _remoteClient;
     private DirectFlipStreamWindow? _directFlipWindow;
+    private DispatcherTimer? _clipboardTimer;
     private bool _excludeSelfFromCapture = true;
-    private bool _showTelemetryOsd;
     private bool _disconnectNotified;
     private bool _started;
 
@@ -63,6 +63,12 @@ public sealed partial class StreamSessionWindow : Window
 
         InitializeComponent();
         _inputRouter = new StreamInputRouter(VideoInputSurface, session.Device.Platform);
+        _ccState.ActiveTargetFps = (ushort)Math.Clamp(session.Settings.TargetFps, 30, 240);
+        _ccState.ActiveBitrateKbps = (uint)Math.Clamp(session.Settings.BitrateKbps, 4_000, 500_000);
+        _ccState.SwapCtrlCmd = _inputRouter.SwapCtrlCmd;
+        _ccState.AllowClipboardSync = AllowRemoteInput;
+        _ccState.ClipboardSyncEnabled = AllowRemoteInput;
+        _ccState.SupportsRemotePrivacy = session.Device.Platform == DevicePlatform.Macos && AllowRemoteInput;
 
         Title = AppStrings.F("stream.title", session.Device.DisplayName);
         OsdToggleButton.Content = AppStrings.T("stream.osd_show");
@@ -87,6 +93,8 @@ public sealed partial class StreamSessionWindow : Window
         }
         else
         {
+            ControlCenterButton.Visibility = Visibility.Visible;
+            OsdToggleButton.Visibility = Visibility.Collapsed;
             ExcludeSelfButton.Visibility = Visibility.Collapsed;
             DirectFlipButton.Visibility = Visibility.Collapsed;
             HudTelemetryText.Text = $"正在连接远端 ({session.Device.ObservedAddress ?? ":52888"}) · E2EE…";
@@ -145,20 +153,40 @@ public sealed partial class StreamSessionWindow : Window
                 {
                     _inputRouter.RemoteVideoWidth = t.CaptureWidth;
                     _inputRouter.RemoteVideoHeight = t.CaptureHeight;
+                    _ccState.CaptureWidth = t.CaptureWidth;
+                    _ccState.CaptureHeight = t.CaptureHeight;
                 }
                 UpdateTelemetryHud(t, isRemote: true);
-            });
+            },
+            json => StreamControlCenter.HandleIncomingControlJson(
+                json,
+                (displays, activeIdx) => DispatcherQueue.TryEnqueue(() => { _ccState.Displays = displays; _ccState.ActiveDisplayIndex = activeIdx; }),
+                shape => DispatcherQueue.TryEnqueue(() =>
+                {
+                    _ccState.LastRemoteCursorShape = shape;
+                    if (_ccState.SyncRemoteCursorShape)
+                        VideoInputSurface.SurfaceCursor = StreamControlCenter.CreateCursorForShape(shape);
+                }),
+                text =>
+                {
+                    if (AllowRemoteInput && _ccState.ClipboardSyncEnabled)
+                        DispatcherQueue.TryEnqueue(() => _clipboardSync.ApplyRemoteText(text, WindowNative.GetWindowHandle(this)));
+                }),
+            audioErr => DispatcherQueue.TryEnqueue(() =>
+            {
+                _ccState.AudioError = audioErr;
+                _diagnostics?.Log("WARN", "audio", audioErr, _rustCore);
+            }));
 
         try
         {
             if (client.StartAndConnect(
                 StreamSwapChainPanel, pxW, pxH,
                 StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY,
-                endpoint, spkiPin, sid, 0, 0,
-                (ushort)Math.Clamp(_session.Settings.TargetFps, 30, 240),
-                (uint)Math.Clamp(_session.Settings.BitrateKbps, 2000, 500_000)))
+                endpoint, spkiPin, sid, 0, 0, _ccState.ActiveTargetFps, _ccState.ActiveBitrateKbps))
             {
                 _remoteClient = client;
+                StartClipboardSyncTimer();
             }
             else client.Dispose();
         }
@@ -170,6 +198,82 @@ public sealed partial class StreamSessionWindow : Window
         }
     }
 
+    private void StartClipboardSyncTimer()
+    {
+        StopClipboardSyncTimer();
+        if (!AllowRemoteInput) return;
+        _clipboardSync.Enabled = _ccState.ClipboardSyncEnabled;
+        _clipboardSync.ResetBaseline();
+        _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+        _clipboardTimer.Tick += (_, _) =>
+        {
+            if (AllowRemoteInput && _remoteClient is not null && _clipboardSync.TryPollLocalChange(out ulong seq, out string text))
+                _remoteClient.SendClipboardText(seq, text);
+        };
+        _clipboardTimer.Start();
+    }
+
+    private void StopClipboardSyncTimer()
+    {
+        _clipboardTimer?.Stop();
+        _clipboardTimer = null;
+    }
+
+    private void OnControlCenterClick(object sender, RoutedEventArgs e)
+    {
+        var flyout = StreamControlCenter.BuildFlyout(
+            _ccState,
+            (dispIdx, fps, brKbps) =>
+            {
+                ushort nextFps = fps ?? _ccState.ActiveTargetFps;
+                uint nextBr = brKbps ?? _ccState.ActiveBitrateKbps;
+                if (_remoteClient?.SendReconfigureStream(0, 0, nextFps, nextBr, dispIdx) == true)
+                {
+                    if (dispIdx.HasValue) _ccState.ActiveDisplayIndex = dispIdx.Value;
+                    _ccState.ActiveTargetFps = nextFps;
+                    _ccState.ActiveBitrateKbps = nextBr;
+                }
+            },
+            () =>
+            {
+                bool next = !_ccState.RemoteAudioEnabled;
+                if (_remoteClient?.SendAudioConfig(next) == true) _ccState.RemoteAudioEnabled = next;
+            },
+            () => { _ccState.LocalAudioMuted = !_ccState.LocalAudioMuted; _remoteClient?.SetAudioMuted(_ccState.LocalAudioMuted); },
+            () => { if (!AllowRemoteInput) return; _ccState.ClipboardSyncEnabled = !_ccState.ClipboardSyncEnabled; _clipboardSync.Enabled = _ccState.ClipboardSyncEnabled; },
+            () => { _ccState.SwapCtrlCmd = !_ccState.SwapCtrlCmd; _inputRouter.SwapCtrlCmd = _ccState.SwapCtrlCmd; },
+            () =>
+            {
+                _ccState.SyncRemoteCursorShape = !_ccState.SyncRemoteCursorShape;
+                string shape = _ccState.SyncRemoteCursorShape ? _ccState.LastRemoteCursorShape : "arrow";
+                VideoInputSurface.SurfaceCursor = StreamControlCenter.CreateCursorForShape(shape);
+            },
+            () =>
+            {
+                if (!_ccState.SupportsRemotePrivacy) return;
+                bool next = !_ccState.RemotePrivacyEnabled;
+                if (_remoteClient?.SendPrivacyMode(next) == true) _ccState.RemotePrivacyEnabled = next;
+            },
+            ToggleOsd,
+            () => _remoteClient?.RequestKeyframeThrottled("manual_refresh"),
+            ToggleFullScreen,
+            Close);
+        flyout.ShowAt(ControlCenterButton);
+    }
+
+    private void ToggleOsd()
+    {
+        _ccState.ShowTelemetryOsd = !_ccState.ShowTelemetryOsd;
+        TelemetryOsdPanel.Visibility = _ccState.ShowTelemetryOsd ? Visibility.Visible : Visibility.Collapsed;
+        OsdToggleButton.Content = _ccState.ShowTelemetryOsd ? AppStrings.T("stream.osd_hide") : AppStrings.T("stream.osd_show");
+    }
+
+    private void ToggleFullScreen()
+    {
+        _ccState.IsFullScreen = !_ccState.IsFullScreen;
+        AppWindow.SetPresenter(_ccState.IsFullScreen ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped);
+    }
+
     private void StartPreview()
     {
         StopPreview();
@@ -179,26 +283,13 @@ public sealed partial class StreamSessionWindow : Window
 
         var preview = new LocalSurfacePreview();
         preview.TelemetryUpdated += t => UpdateTelemetryHud(t, isRemote: false);
-        preview.ErrorOccurred += err => DispatcherQueue.TryEnqueue(() =>
-        {
-            ErrorDetailText.Text = err;
-            ErrorOverlay.Visibility = Visibility.Visible;
-        });
-
+        preview.ErrorOccurred += err => DispatcherQueue.TryEnqueue(() => { ErrorDetailText.Text = err; ErrorOverlay.Visibility = Visibility.Visible; });
         try
         {
-            preview.StartForSwapChainPanel(
-                StreamSwapChainPanel, pxW, pxH,
-                StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY,
-                _session.Settings.TargetFps);
+            preview.StartForSwapChainPanel(StreamSwapChainPanel, pxW, pxH, StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY, _session.Settings.TargetFps);
             _preview = preview;
         }
-        catch (Exception ex)
-        {
-            preview.Dispose();
-            ErrorDetailText.Text = ex.Message;
-            ErrorOverlay.Visibility = Visibility.Visible;
-        }
+        catch (Exception ex) { preview.Dispose(); ErrorDetailText.Text = ex.Message; ErrorOverlay.Visibility = Visibility.Visible; }
     }
 
     private void UpdateTelemetryHud(LoopbackTelemetry t, bool isRemote)
@@ -210,7 +301,7 @@ public sealed partial class StreamSessionWindow : Window
             HudTelemetryText.Text = isRemote
                 ? $"{t.RenderFps:F0} FPS · {t.CaptureWidth}×{t.CaptureHeight} {t.PixelFormat} · {t.RenderMs:F2}ms · {t.GpuName}"
                 : $"{t.RenderFps:F0} FPS (采集 {t.CaptureFps:F0} / 屏 {_displayRefreshHz}Hz) · {t.CaptureWidth}×{t.CaptureHeight} {t.PixelFormat} · {t.RenderMs:F2}ms";
-            if (_showTelemetryOsd)
+            if (_ccState.ShowTelemetryOsd)
             {
                 OsdFpsLine.Text = $"Render {t.RenderFps:F1} FPS | Display {_displayRefreshHz} Hz";
                 OsdTimingLine.Text = $"Render {t.RenderMs:F2} ms | Capture {t.CaptureMs:F2} ms | Drop {t.DroppedFrames}";
@@ -228,7 +319,7 @@ public sealed partial class StreamSessionWindow : Window
     }
 
     private void StopPreview() { _preview?.Dispose(); _preview = null; }
-    private void StopRemoteClient() { _remoteClient?.Dispose(); _remoteClient = null; }
+    private void StopRemoteClient() { StopClipboardSyncTimer(); _remoteClient?.Dispose(); _remoteClient = null; }
 
     private void OnSwapChainPanelSizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -254,12 +345,7 @@ public sealed partial class StreamSessionWindow : Window
     private void OnVideoKeyDown(object sender, KeyRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null) _inputRouter.OnKey(_remoteClient, e, true); }
     private void OnVideoKeyUp(object sender, KeyRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null) _inputRouter.OnKey(_remoteClient, e, false); }
 
-    private void OnToggleOsdClick(object sender, RoutedEventArgs e)
-    {
-        _showTelemetryOsd = !_showTelemetryOsd;
-        TelemetryOsdPanel.Visibility = _showTelemetryOsd ? Visibility.Visible : Visibility.Collapsed;
-        OsdToggleButton.Content = _showTelemetryOsd ? AppStrings.T("stream.osd_hide") : AppStrings.T("stream.osd_show");
-    }
+    private void OnToggleOsdClick(object sender, RoutedEventArgs e) => ToggleOsd();
 
     private void OnToggleExcludeSelfClick(object sender, RoutedEventArgs e)
     {
@@ -273,11 +359,7 @@ public sealed partial class StreamSessionWindow : Window
         if (_directFlipWindow is { IsOpen: true }) return;
         StopPreview();
         _directFlipWindow = new DirectFlipStreamWindow();
-        _directFlipWindow.Closed += () =>
-        {
-            _directFlipWindow = null;
-            DispatcherQueue.TryEnqueue(() => { if (!_disconnectNotified) StartPreview(); });
-        };
+        _directFlipWindow.Closed += () => { _directFlipWindow = null; DispatcherQueue.TryEnqueue(() => { if (!_disconnectNotified) StartPreview(); }); };
         _directFlipWindow.Launch(_session.Device.DisplayName, _session.Settings.TargetFps, _allowTearing, _excludeSelfFromCapture, _rustCore, _diagnostics);
     }
 

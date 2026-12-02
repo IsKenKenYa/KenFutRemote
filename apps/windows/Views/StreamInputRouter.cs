@@ -15,16 +15,16 @@ namespace KenFutRemote.WinUI.Views;
 internal sealed class StreamInputRouter
 {
     private readonly FrameworkElement _surface;
-    private readonly DevicePlatform _targetPlatform;
     private bool _leftHeld, _rightHeld, _middleHeld;
 
     public int RemoteVideoWidth { get; set; } = 1920;
     public int RemoteVideoHeight { get; set; } = 1080;
+    public bool SwapCtrlCmd { get; set; }
 
     public StreamInputRouter(FrameworkElement surface, DevicePlatform targetPlatform)
     {
         _surface = surface;
-        _targetPlatform = targetPlatform;
+        SwapCtrlCmd = targetPlatform == DevicePlatform.Macos;
     }
 
     private bool TryMapPointer(Point pt, bool isDragging, out double normX, out double normY)
@@ -116,7 +116,7 @@ internal sealed class StreamInputRouter
         if (IsDown(VirtualKey.Control)) mods |= 0x02;
         if (IsDown(VirtualKey.Menu)) mods |= 0x04;
         if (IsDown(VirtualKey.LeftWindows) || IsDown(VirtualKey.RightWindows)) mods |= 0x08;
-        if (_targetPlatform == DevicePlatform.Macos) mods |= 0x10;
+        if (SwapCtrlCmd) mods |= 0x10;
         client.SendKey(sc, pressed, mods);
     }
 
