@@ -529,6 +529,19 @@ final class AppStore {
         settingsOpenRequestToken += 1
     }
 
+    /// Re-authenticates a paired remote host via zero-code Ed25519 `PublicKeyAuth` to mint a fresh
+    /// single-use media `session_id` for in-window retries after transient drops.
+    func refreshRemoteSessionId(for device: DeviceItem) async -> String? {
+        guard device.id != "local-this-mac", let addr = device.observedAddress else {
+            return device.lanSessionId
+        }
+        let res = await directConnect(endpoint: addr, passcode: nil, pairPermanently: false)
+        guard res.accepted, let sid = res.session_id else {
+            return nil
+        }
+        return sid
+    }
+
     func disconnect(sessionId: String) async {
         await client.disconnect(sessionId: sessionId)
         let disconnectedDevId = activeSessionsById[sessionId]?.device.id

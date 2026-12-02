@@ -12,6 +12,7 @@ struct StreamSessionView: View {
     let permissions: MacPermissionsManager
     let diagnostics: MacDiagnosticsManager
     let rustCore: RustCoreDynamicClient?
+    let onRefreshSessionId: (() async -> String?)?
     let onDisconnect: () -> Void
 
     @State private var renderController = StreamRenderController()
@@ -40,22 +41,27 @@ struct StreamSessionView: View {
     @State private var swapCtrlCmd: Bool = true
     @State private var localKeyMonitor: Any?
     @State private var streamWindowRef = StreamWindowRef()
+    @State private var didNotifyDisconnect = false
+    @State private var activeLanSessionId: String?
 
     init(
         session: ActiveStreamSession,
         permissions: MacPermissionsManager,
         diagnostics: MacDiagnosticsManager,
         rustCore: RustCoreDynamicClient? = nil,
+        onRefreshSessionId: (() async -> String?)? = nil,
         onDisconnect: @escaping () -> Void
     ) {
         self.session = session
         self.permissions = permissions
         self.diagnostics = diagnostics
         self.rustCore = rustCore
+        self.onRefreshSessionId = onRefreshSessionId
         self.onDisconnect = onDisconnect
         _activeResolution = State(initialValue: session.settings.captureResolution)
         _activeTargetFps = State(initialValue: session.settings.targetFps)
         _swapCtrlCmd = State(initialValue: session.device.platform == .windows)
+        _activeLanSessionId = State(initialValue: session.device.lanSessionId)
     }
 
     private var isLocalMacLoopback: Bool {
@@ -170,7 +176,16 @@ struct StreamSessionView: View {
             Task { await captureSource?.updateFilterMode(newMode) }
         }
         .onDisappear {
-            Task { await stopAllStreaming() }
+            // Closing the remote streaming window (red X / Cmd+W) immediately disconnects the session,
+            // matching Windows `StreamSessionWindow.OnWindowClosed` so no orphaned "connected" banner remains.
+            let shouldDisconnect = !didNotifyDisconnect
+            didNotifyDisconnect = true
+            Task {
+                await stopAllStreaming()
+                if shouldDisconnect {
+                    onDisconnect()
+                }
+            }
         }
     }
 
@@ -260,9 +275,13 @@ struct StreamSessionView: View {
             }
 
             Button("断开", role: .destructive) {
+                let shouldDisconnect = !didNotifyDisconnect
+                didNotifyDisconnect = true
                 Task {
                     await stopAllStreaming()
-                    onDisconnect()
+                    if shouldDisconnect {
+                        onDisconnect()
+                    }
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -357,14 +376,7 @@ struct StreamSessionView: View {
                 .frame(maxWidth: 460)
                 HStack(spacing: 10) {
                     Button("重新连接画面") {
-                        Task {
-                            await stopAllStreaming()
-                            if isLocalMacLoopback {
-                                await startLocalLoopbackIfApplicable(bypassPreflight: true)
-                            } else {
-                                startRemoteMediaSession()
-                            }
-                        }
+                        Task { await retryStreamingSession() }
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -404,14 +416,7 @@ struct StreamSessionView: View {
                 Button("重试连接") {
                     permissions.refreshAllNoPrompt()
                     captureError = nil
-                    Task {
-                        await stopAllStreaming()
-                        if isLocalMacLoopback {
-                            await startLocalLoopbackIfApplicable(bypassPreflight: true)
-                        } else {
-                            startRemoteMediaSession()
-                        }
-                    }
+                    Task { await retryStreamingSession() }
                 }
                 .buttonStyle(.bordered)
             }
@@ -445,6 +450,19 @@ struct StreamSessionView: View {
         return "\(renderStr) FPS (E2EE QUIC) · \(width)×\(height) \(pixelFormatLabel) · GPU \(gpuStr)ms"
     }
 
+    private func retryStreamingSession() async {
+        await stopAllStreaming()
+        if isLocalMacLoopback {
+            await startLocalLoopbackIfApplicable(bypassPreflight: true)
+            return
+        }
+        statusText = "正在重新验证免码凭证并建立 E2EE 串流…"
+        if let refreshed = await onRefreshSessionId?() {
+            activeLanSessionId = refreshed
+        }
+        startRemoteMediaSession()
+    }
+
     private func startRemoteMediaSession() {
         guard remoteClient == nil else { return }
         guard let rustCore, rustCore.isMediaTransportSupported else {
@@ -453,7 +471,7 @@ struct StreamSessionView: View {
         }
         guard let observed = session.device.observedAddress,
               let spkiPin = session.device.lanSpkiPin,
-              let lanSessionId = session.device.lanSessionId
+              let lanSessionId = activeLanSessionId ?? session.device.lanSessionId
         else {
             captureError = "该设备缺少已验证的 :52888 会话凭证与 SPKI 指纹，请先在「添加直连设备」或「发起或接受协助」完成认证后再进入远控。"
             return

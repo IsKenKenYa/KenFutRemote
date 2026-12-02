@@ -70,15 +70,22 @@ struct KenFutRemoteApp: App {
                 StreamSessionWindowHost(session: session, store: store)
                     .frame(minWidth: 960, minHeight: 540)
             } else {
-                ContentUnavailableView(
-                    "会话已结束",
-                    systemImage: "wifi.slash",
-                    description: Text("请从主界面重新发起远控连接。")
-                )
-                .frame(width: 480, height: 300)
+                EndedStreamWindowAutoDismissView()
             }
         }
         .defaultSize(width: 1280, height: 760)
+    }
+}
+
+private struct EndedStreamWindowAutoDismissView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .onAppear {
+                dismiss()
+            }
     }
 }
 
@@ -92,7 +99,10 @@ private struct StreamSessionWindowHost: View {
             session: session,
             permissions: store.permissions,
             diagnostics: store.diagnostics,
-            rustCore: store.rustCore
+            rustCore: store.rustCore,
+            onRefreshSessionId: {
+                await store.refreshRemoteSessionId(for: session.device)
+            }
         ) {
             Task {
                 await store.disconnect(sessionId: session.id)
