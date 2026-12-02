@@ -46,7 +46,7 @@ public enum AccountAuthError: Error, LocalizedError, Sendable {
 }
 
 public final class MacAccountAuthClient: @unchecked Sendable {
-    private static let keychainService = "com.kenfut.remote.account.v1"
+    private static let keychainService = "com.iskenkenya.kfremote.account.v1"
     private static let keychainAccount = "refresh-session"
 
     private var cachedAccessToken: String?

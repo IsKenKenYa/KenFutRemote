@@ -5,7 +5,7 @@
     <key>CFBundleExecutable</key>
     <string>KenFutRemoteMac</string>
     <key>CFBundleIdentifier</key>
-    <string>com.kenfut.remote</string>
+    <string>com.iskenkenya.kfremote</string>
     <key>CFBundleName</key>
     <string>KenFutRemote</string>
     <key>CFBundlePackageType</key>

@@ -598,7 +598,7 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
             guard let self else { return }
             self.runDisplayLinkThread(generation: gen, initialTargetFps: targetFps, screenMaxFps: screenMax)
         }
-        thread.name = "org.kenfutremote.metal.displaylink.\(gen)"
+        thread.name = "com.iskenkenya.kfremote.metal.displaylink.\(gen)"
         thread.qualityOfService = .userInteractive
         thread.start()
     }

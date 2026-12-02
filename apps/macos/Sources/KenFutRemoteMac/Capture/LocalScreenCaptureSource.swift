@@ -53,7 +53,7 @@ public struct CaptureSourceTelemetry: Sendable, Equatable {
 /// Captures the main macOS display via `ScreenCaptureKit` in zero-copy NV12 (`420f` BT.709).
 final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let sampleQueue = DispatchQueue(
-        label: "org.kenfutremote.capture.sck",
+        label: "com.iskenkenya.kfremote.capture.sck",
         qos: .userInteractive
     )
     private let onFrame: @Sendable (CVPixelBuffer) -> Void

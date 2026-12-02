@@ -51,8 +51,8 @@ struct RemoteAssistView: View {
     @State private var lastVerifiedResponse: LanBootstrapResponseDTO?
     @State private var pinnedFingerprint: String?
 
-    private static let tofuDefaultsKey = "org.kenfutremote.lanDirectTofuPins.v1"
-    private static let assistIdDefaultsKey = "org.kenfutremote.localAssistId.v1"
+    private static let tofuDefaultsKey = "com.iskenkenya.kfremote.lanDirectTofuPins.v1"
+    private static let assistIdDefaultsKey = "com.iskenkenya.kfremote.localAssistId.v1"
 
     var body: some View {
         ScrollView {

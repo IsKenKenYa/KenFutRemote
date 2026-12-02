@@ -92,16 +92,16 @@ private struct ExportedDiagnosticBundle: Encodable {
 @MainActor
 @Observable
 public final class MacDiagnosticsManager {
-    private static let enabledKey = "org.kenfutremote.diagnostics.enabled.v1"
-    private static let perfEnabledKey = "org.kenfutremote.diagnostics.perf.v1"
+    private static let enabledKey = "com.iskenkenya.kfremote.diagnostics.enabled.v1"
+    private static let perfEnabledKey = "com.iskenkenya.kfremote.diagnostics.perf.v1"
     private static let maxRingLogs = 250
     private static let maxPerfSamples = 240
     nonisolated private static let maxLogFileBytes: UInt64 = 4 * 1024 * 1024 // 4 MiB per file, rotated x3
 
     @ObservationIgnored
-    private let osLog = Logger(subsystem: "com.kenfut.remote", category: "diagnostics")
+    private let osLog = Logger(subsystem: "com.iskenkenya.kfremote", category: "diagnostics")
     @ObservationIgnored
-    private let fileQueue = DispatchQueue(label: "org.kenfutremote.diagnostics.io", qos: .utility)
+    private let fileQueue = DispatchQueue(label: "com.iskenkenya.kfremote.diagnostics.io", qos: .utility)
 
     /// Manual opt-in toggle (OFF by default so normal streaming pays zero disk I/O or CPU cost).
     public var verboseLoggingEnabled: Bool {

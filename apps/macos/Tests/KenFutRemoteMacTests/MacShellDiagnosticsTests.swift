@@ -815,7 +815,7 @@ struct MacResourceEfficiencyBenchmarks {
             }
             let metricsLock = OSAllocatedUnfairLock(initialState: MetricsState())
             let inFlightSem = DispatchSemaphore(value: 3)
-            let renderQueue = DispatchQueue(label: "org.kenfutremote.prof.metal", qos: .userInteractive)
+            let renderQueue = DispatchQueue(label: "com.iskenkenya.kfremote.prof.metal", qos: .userInteractive)
             nonisolated(unsafe) let sharedCache = textureCache
             let sharedQueue = queue
             let sharedPipeline = pipelines.nv12

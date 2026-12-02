@@ -28,7 +28,7 @@ public struct PersistedAppPreferences: Codable, Sendable, Equatable {
 }
 
 public final class AppPreferencesStore: Sendable {
-    private static let customCodeKeychainService = "com.kenfut.remote.passcode.v1"
+    private static let customCodeKeychainService = "com.iskenkenya.kfremote.passcode.v1"
     private static let customCodeKeychainAccount = "custom-assist-passcode"
 
     public let fileURL: URL
