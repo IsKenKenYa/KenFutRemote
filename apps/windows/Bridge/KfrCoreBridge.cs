@@ -303,6 +303,239 @@ public static partial class KfrStreamNative
 
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_win_dec_destroy")]
     public static partial void WinDecDestroy(IntPtr dec);
+
+    // Unified Single-Directory State Store + Single-Cert Host (:52888 + :52889) + Ed25519 Unattended Direct Connect
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_store_open", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial IntPtr StoreOpen(string? dataDirOrNull);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_store_close")]
+    public static partial void StoreClose(IntPtr handle);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_store_info_json")]
+    public static partial IntPtr StoreInfoJson(IntPtr handle);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_store_get_state_json")]
+    public static partial IntPtr StoreGetStateJson(IntPtr handle);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_store_update_preferences_json", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int StoreUpdatePreferencesJson(IntPtr handle, string prefsJson);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_store_upsert_host_json", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int StoreUpsertHostJson(IntPtr handle, string hostJson);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_store_remove_host", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int StoreRemoveHost(IntPtr handle, string endpointOrId);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_store_revoke_paired_client", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int StoreRevokePairedClient(IntPtr handle, string ed25519PubHex);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_start", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial IntPtr CoreHostStart(
+        IntPtr storeHandle,
+        string authBindAddr,
+        string mediaBindAddr,
+        string displayName,
+        byte platformCode,
+        string tempPasscode,
+        uint nativeW,
+        uint nativeH,
+        ushort maxFps,
+        byte codecsMask,
+        IntPtr onInputCb,
+        IntPtr onSessionCb,
+        IntPtr userCtx,
+        out IntPtr errOut);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_set_assist_config", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int CoreHostSetAssistConfig(
+        IntPtr hostHandle,
+        byte allowRemoteAssist,
+        byte allowUnattendedPaired,
+        byte policyCode,
+        string? tempPasscode,
+        string? customPasscode);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_send_frame")]
+    public static unsafe partial int CoreHostSendFrame(
+        IntPtr hostHandle,
+        ulong frameId,
+        ulong ptsUs,
+        byte codec,
+        byte flags,
+        ushort width,
+        ushort height,
+        byte* payloadPtr,
+        uint payloadLen);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_status_json")]
+    public static partial IntPtr CoreHostStatusJson(IntPtr hostHandle);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_stop")]
+    public static partial void CoreHostStop(IntPtr hostHandle);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_direct_connect_json", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial IntPtr CoreDirectConnectJson(
+        IntPtr storeHandle,
+        string endpointAddr,
+        string? passcodeOrNull,
+        byte pairPermanently,
+        string clientDisplayName,
+        byte clientPlatformCode,
+        uint timeoutMs);
+}
+
+// Unified State Store DTOs (1:1 with crates/kfr-core/src/store.rs & host_service.rs)
+
+public sealed class StoreInfoDto
+{
+    [JsonPropertyName("data_dir")] public string DataDir { get; set; } = "";
+    [JsonPropertyName("state_path")] public string StatePath { get; set; } = "";
+    [JsonPropertyName("identity_dir")] public string IdentityDir { get; set; } = "";
+    [JsonPropertyName("cert_path")] public string CertPath { get; set; } = "";
+    [JsonPropertyName("key_path")] public string KeyPath { get; set; } = "";
+    [JsonPropertyName("spki_sha256_hex")] public string SpkiSha256Hex { get; set; } = "";
+    [JsonPropertyName("ed25519_pub_hex")] public string Ed25519PubHex { get; set; } = "";
+    [JsonPropertyName("local_device_id")] public string LocalDeviceId { get; set; } = "";
+}
+
+public sealed class KfrPreferencesDto
+{
+    [JsonPropertyName("language")] public string Language { get; set; } = "zh-CN";
+    [JsonPropertyName("preferred_codec")] public string PreferredCodec { get; set; } = "auto";
+    [JsonPropertyName("target_fps")] public ushort TargetFps { get; set; } = 120;
+    [JsonPropertyName("bitrate_mbps")] public ushort BitrateMbps { get; set; } = 24;
+    [JsonPropertyName("allow_remote_assist")] public bool AllowRemoteAssist { get; set; }
+    [JsonPropertyName("allow_unattended_paired")] public bool AllowUnattendedPaired { get; set; } = true;
+    [JsonPropertyName("assist_code_policy")] public string AssistCodePolicy { get; set; } = "temp_only";
+    [JsonPropertyName("custom_assist_code")] public string CustomAssistCode { get; set; } = "";
+    [JsonPropertyName("server_url")] public string ServerUrl { get; set; } = "";
+    [JsonPropertyName("onboarding_completed")] public bool OnboardingCompleted { get; set; }
+    [JsonPropertyName("diagnostics_opt_in")] public bool DiagnosticsOptIn { get; set; }
+}
+
+public sealed class SavedDirectHostDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("endpoint")] public string Endpoint { get; set; } = "";
+    [JsonPropertyName("display_name")] public string DisplayName { get; set; } = "";
+    [JsonPropertyName("platform")] public string Platform { get; set; } = "macos";
+    [JsonPropertyName("spki_sha256_hex")] public string SpkiSha256Hex { get; set; } = "";
+    [JsonPropertyName("paired")] public bool Paired { get; set; }
+    [JsonPropertyName("added_at_unix")] public ulong AddedAtUnix { get; set; }
+    [JsonPropertyName("last_connected_unix")] public ulong LastConnectedUnix { get; set; }
+}
+
+public sealed class PairedClientRecordDto
+{
+    [JsonPropertyName("client_device_id")] public string ClientDeviceId { get; set; } = "";
+    [JsonPropertyName("display_name")] public string DisplayName { get; set; } = "";
+    [JsonPropertyName("platform")] public string Platform { get; set; } = "macos";
+    [JsonPropertyName("ed25519_pub_hex")] public string Ed25519PubHex { get; set; } = "";
+    [JsonPropertyName("paired_at_unix")] public ulong PairedAtUnix { get; set; }
+    [JsonPropertyName("last_seen_unix")] public ulong LastSeenUnix { get; set; }
+}
+
+public sealed class KfrAppStateDto
+{
+    [JsonPropertyName("schema_version")] public uint SchemaVersion { get; set; } = 1;
+    [JsonPropertyName("local_device_id")] public string LocalDeviceId { get; set; } = "";
+    [JsonPropertyName("local_display_name")] public string LocalDisplayName { get; set; } = "";
+    [JsonPropertyName("preferences")] public KfrPreferencesDto Preferences { get; set; } = new();
+    [JsonPropertyName("saved_hosts")] public List<SavedDirectHostDto> SavedHosts { get; set; } = [];
+    [JsonPropertyName("paired_clients")] public List<PairedClientRecordDto> PairedClients { get; set; } = [];
+}
+
+public sealed class DirectConnectResultDto
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("accepted")] public bool Accepted { get; set; }
+    [JsonPropertyName("paired")] public bool Paired { get; set; }
+    [JsonPropertyName("needs_passcode")] public bool NeedsPasscode { get; set; }
+    [JsonPropertyName("endpoint")] public string Endpoint { get; set; } = "";
+    [JsonPropertyName("media_endpoint")] public string MediaEndpoint { get; set; } = "";
+    [JsonPropertyName("host_display_name")] public string HostDisplayName { get; set; } = "";
+    [JsonPropertyName("host_platform")] public string HostPlatform { get; set; } = "";
+    [JsonPropertyName("spki_sha256_hex")] public string SpkiSha256Hex { get; set; } = "";
+    [JsonPropertyName("session_id")] public string? SessionId { get; set; }
+    [JsonPropertyName("reason")] public string? Reason { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+/// <summary>
+/// Thin managed wrapper around shared Rust `KfrCoreStoreHandle` (ONE `kfr-state.json` + ONE `identity/`).
+/// </summary>
+public sealed class KfrUnifiedStoreClient : IDisposable
+{
+    private IntPtr _handle;
+    public IntPtr RawHandle => _handle;
+    public bool IsOpen => _handle != IntPtr.Zero;
+    public StoreInfoDto Info { get; private set; } = new();
+
+    public KfrUnifiedStoreClient(string? dataDirOverride = null)
+    {
+        try
+        {
+            _handle = KfrStreamNative.StoreOpen(dataDirOverride);
+            if (_handle != IntPtr.Zero)
+            {
+                Info = ReadJson<StoreInfoDto>(KfrStreamNative.StoreInfoJson(_handle)) ?? new StoreInfoDto();
+            }
+        }
+        catch { _handle = IntPtr.Zero; }
+    }
+
+    public KfrAppStateDto GetState() =>
+        _handle == IntPtr.Zero
+            ? new KfrAppStateDto()
+            : ReadJson<KfrAppStateDto>(KfrStreamNative.StoreGetStateJson(_handle)) ?? new KfrAppStateDto();
+
+    public bool UpdatePreferences(KfrPreferencesDto prefs) =>
+        _handle != IntPtr.Zero && KfrStreamNative.StoreUpdatePreferencesJson(_handle, JsonSerializer.Serialize(prefs)) == 0;
+
+    public bool UpsertHost(SavedDirectHostDto host) =>
+        _handle != IntPtr.Zero && KfrStreamNative.StoreUpsertHostJson(_handle, JsonSerializer.Serialize(host)) == 0;
+
+    public bool RemoveHost(string endpointOrId) =>
+        _handle != IntPtr.Zero && KfrStreamNative.StoreRemoveHost(_handle, endpointOrId) == 0;
+
+    public bool RevokePairedClient(string ed25519PubHex) =>
+        _handle != IntPtr.Zero && KfrStreamNative.StoreRevokePairedClient(_handle, ed25519PubHex) == 0;
+
+    public Task<DirectConnectResultDto> DirectConnectAsync(
+        string endpointAddr,
+        string? passcodeOrNull,
+        bool pairPermanently,
+        string clientDisplayName,
+        uint timeoutMs = 4500)
+    {
+        return Task.Run(() =>
+        {
+            if (_handle == IntPtr.Zero)
+                return new DirectConnectResultDto { Ok = false, Error = "统一状态库未打开" };
+            IntPtr ptr = KfrStreamNative.CoreDirectConnectJson(
+                _handle, endpointAddr, passcodeOrNull, pairPermanently ? (byte)1 : (byte)0,
+                clientDisplayName, (byte)DevicePlatform.Windows, timeoutMs);
+            return ReadJson<DirectConnectResultDto>(ptr)
+                ?? new DirectConnectResultDto { Ok = false, Error = "核心返回空响应" };
+        });
+    }
+
+    private static T? ReadJson<T>(IntPtr ptr)
+    {
+        if (ptr == IntPtr.Zero) return default;
+        try
+        {
+            string s = Marshal.PtrToStringUTF8(ptr) ?? "";
+            return string.IsNullOrWhiteSpace(s) ? default : JsonSerializer.Deserialize<T>(s);
+        }
+        finally { KfrStreamNative.StringFree(ptr); }
+    }
+
+    public void Dispose()
+    {
+        IntPtr h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (h != IntPtr.Zero) KfrStreamNative.StoreClose(h);
+    }
 }
 
 /// <summary>

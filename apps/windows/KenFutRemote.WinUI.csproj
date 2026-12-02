@@ -31,12 +31,8 @@
       <Link>Assets\logo.svg</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <None Include="..\..\scripts\install-windows-service.ps1">
-      <Link>Scripts\install-windows-service.ps1</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="..\..\scripts\setup-windows-firewall.ps1">
-      <Link>Scripts\setup-windows-firewall.ps1</Link>
+    <None Include="..\..\scripts\windows-system-setup.ps1">
+      <Link>Scripts\windows-system-setup.ps1</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
 
@@ -47,16 +43,6 @@
     </None>
     <None Include="..\..\target\debug\kfr_core.dll" Condition="!Exists('..\..\target\release\kfr_core.dll') and Exists('..\..\target\debug\kfr_core.dll')">
       <Link>kfr_core.dll</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-
-    <!-- Bundle kfrd.exe for decentralized :52888 LAN Direct IP bootstrap -->
-    <None Include="..\..\target\release\kfrd.exe" Condition="Exists('..\..\target\release\kfrd.exe')">
-      <Link>kfrd.exe</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="..\..\target\debug\kfrd.exe" Condition="!Exists('..\..\target\release\kfrd.exe') and Exists('..\..\target\debug\kfrd.exe')">
-      <Link>kfrd.exe</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>

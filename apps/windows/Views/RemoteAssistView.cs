@@ -1,0 +1,198 @@
+// KenFutRemote Windows Native Shell (AGPL-3.0-only)
+// Pure ephemeral Remote Assist page (temporary 6-digit codes, never persists unattended trust).
+
+using KenFutRemote.WinUI.Bridge;
+using KenFutRemote.WinUI.Localization;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Windows.ApplicationModel.DataTransfer;
+
+namespace KenFutRemote.WinUI.Views;
+
+internal static class RemoteAssistView
+{
+    public static UIElement Build(
+        KfrAppStateDto state,
+        string lanAddress,
+        bool hostRunning,
+        string? hostError,
+        string tempCode,
+        bool showCode,
+        UIElement? topBanner,
+        Action<bool> onToggleAllowAssist,
+        Action<bool> onToggleAllowUnattended,
+        Action onToggleShowCode,
+        Action onRefreshTempCode,
+        Action<string> onPolicyChanged,
+        Action onEditCustomCode,
+        Func<string, string, Task<(bool Ok, string Message)>> onTemporaryConnect)
+    {
+        var root = new StackPanel { Spacing = 16 };
+        if (topBanner is not null) root.Children.Add(topBanner);
+
+        // Card 1: This Device Assist Info
+        var localBody = new StackPanel { Spacing = 14 };
+        var headRow = new Grid();
+        headRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var headLeft = new StackPanel { Spacing = 4 };
+        headLeft.Children.Add(UiFactory.Title(AppStrings.T("assist.local_card"), 15));
+        string statusLine = !hostRunning
+            ? AppStrings.F("assist.status_error", hostError ?? "未启动")
+            : state.Preferences.AllowRemoteAssist
+                ? AppStrings.F("assist.status_ready_on", lanAddress)
+                : AppStrings.F("assist.status_ready_off", lanAddress);
+        headLeft.Children.Add(UiFactory.Caption(statusLine, !hostRunning ? UiFactory.Brush(0xF8, 0x71, 0x71) : (state.Preferences.AllowRemoteAssist ? UiFactory.SuccessGreen : UiFactory.MutedText)));
+        headRow.Children.Add(headLeft);
+
+        var assistToggle = new ToggleSwitch
+        {
+            IsOn = state.Preferences.AllowRemoteAssist,
+            OnContent = AppStrings.T("assist.allow_on"),
+            OffContent = AppStrings.T("assist.allow_off"),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        assistToggle.Toggled += (_, _) => onToggleAllowAssist(assistToggle.IsOn);
+        Grid.SetColumn(assistToggle, 1);
+        headRow.Children.Add(assistToggle);
+        localBody.Children.Add(headRow);
+
+        // Device ID + 6-digit Verification Code aligned on same baseline
+        var codeGrid = new Grid { ColumnSpacing = 24 };
+        codeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        codeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        codeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        string rawId = state.LocalDeviceId.PadRight(9, '0');
+        string formattedId = $"{rawId[..3]} {rawId[3..6]} {rawId[6..9]}";
+
+        var idCol = new StackPanel { Spacing = 6 };
+        idCol.Children.Add(UiFactory.Caption(AppStrings.T("assist.device_id")));
+        idCol.Children.Add(new TextBlock
+        {
+            Text = formattedId,
+            FontSize = 26,
+            FontWeight = FontWeights.Bold,
+            Foreground = UiFactory.WhiteText,
+            IsTextSelectionEnabled = true,
+        });
+        codeGrid.Children.Add(idCol);
+
+        var codeCol = new StackPanel { Spacing = 6 };
+        var policyRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        policyRow.Children.Add(new TextBlock { Text = AppStrings.T("assist.verify_mode"), FontSize = 12, Foreground = UiFactory.MutedText, VerticalAlignment = VerticalAlignment.Center });
+        var policyCombo = new ComboBox { FontSize = 12, MinWidth = 150 };
+        policyCombo.Items.Add(AppStrings.T("assist.policy_temp"));
+        policyCombo.Items.Add(AppStrings.T("assist.policy_custom"));
+        policyCombo.Items.Add(AppStrings.T("assist.policy_both"));
+        policyCombo.SelectedIndex = state.Preferences.AssistCodePolicy switch
+        {
+            "custom_only" => 1,
+            "both" => 2,
+            _ => 0,
+        };
+        policyCombo.SelectionChanged += (_, _) =>
+        {
+            string p = policyCombo.SelectedIndex switch { 1 => "custom_only", 2 => "both", _ => "temp_only" };
+            onPolicyChanged(p);
+        };
+        policyRow.Children.Add(policyCombo);
+        policyRow.Children.Add(UiFactory.SecondaryButton(AppStrings.T("assist.custom_code_btn"), (_, _) => onEditCustomCode()));
+        codeCol.Children.Add(policyRow);
+
+        var digitsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        bool hasValidCustom = state.Preferences.CustomAssistCode.Length == 6 && state.Preferences.CustomAssistCode.All(char.IsAsciiDigit);
+        bool isCustomOnly = state.Preferences.AssistCodePolicy == "custom_only";
+        bool hasUsableCode = !isCustomOnly || hasValidCustom;
+        string displayCode = isCustomOnly
+            ? (hasValidCustom ? state.Preferences.CustomAssistCode : (AppStrings.IsEnglish ? "Not Set" : "未设置"))
+            : tempCode;
+        digitsRow.Children.Add(new TextBlock
+        {
+            Text = !hasUsableCode ? displayCode : (showCode ? displayCode : "••••••"),
+            FontSize = 26,
+            FontWeight = FontWeights.Bold,
+            Foreground = hasUsableCode ? UiFactory.WhiteText : UiFactory.Brush(0xFB, 0xBF, 0x24),
+            IsTextSelectionEnabled = hasUsableCode,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        digitsRow.Children.Add(UiFactory.SecondaryButton(showCode ? "隐藏" : "显示", (_, _) => onToggleShowCode()));
+        digitsRow.Children.Add(UiFactory.SecondaryButton("刷新", (_, _) => onRefreshTempCode()));
+        codeCol.Children.Add(digitsRow);
+        Grid.SetColumn(codeCol, 1);
+        codeGrid.Children.Add(codeCol);
+
+        var copyBtn = UiFactory.SecondaryButton(AppStrings.T("assist.copy_share"), null!);
+        copyBtn.VerticalAlignment = VerticalAlignment.Bottom;
+        copyBtn.IsEnabled = hasUsableCode;
+        copyBtn.Click += (_, _) =>
+        {
+            if (!hasUsableCode) return;
+            var dp = new DataPackage();
+            dp.SetText($"KenFutRemote\nAddress: {lanAddress}\nDevice ID: {formattedId}\nCode: {displayCode}");
+            Clipboard.SetContent(dp);
+            copyBtn.Content = AppStrings.T("assist.copied");
+        };
+        Grid.SetColumn(copyBtn, 2);
+        codeGrid.Children.Add(copyBtn);
+        localBody.Children.Add(codeGrid);
+
+        // Unattended toggle clearly shown as separate switch
+        var unattendedRow = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+        unattendedRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        unattendedRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        unattendedRow.Children.Add(UiFactory.Caption(AppStrings.IsEnglish
+            ? $"Allow already-paired owned devices ({state.PairedClients.Count}) to reconnect without a 6-digit code"
+            : $"允许已配对的自有设备（当前 {state.PairedClients.Count} 台）免码无人值守直连本机"));
+        var unToggle = new ToggleSwitch { IsOn = state.Preferences.AllowUnattendedPaired, OnContent = "", OffContent = "" };
+        unToggle.Toggled += (_, _) => onToggleAllowUnattended(unToggle.IsOn);
+        Grid.SetColumn(unToggle, 1);
+        unattendedRow.Children.Add(unToggle);
+        localBody.Children.Add(unattendedRow);
+
+        root.Children.Add(UiFactory.Card(localBody));
+
+        // Card 2: Temporary One-Time Assist Connect (does NOT persist paired key)
+        var partnerBody = new StackPanel { Spacing = 12 };
+        partnerBody.Children.Add(UiFactory.Title(AppStrings.T("assist.partner_card"), 15));
+        partnerBody.Children.Add(UiFactory.Caption(AppStrings.IsEnglish
+            ? "Temporary one-time assist: connects once using the partner's IP and 6-digit code without saving permanent unattended trust."
+            : "临时一次性协助：输入对方 IP 和 6 位验证码立即协助一次，不会保存免码权限（长期设备请使用「添加直连设备」）。"));
+
+        var addrBox = new TextBox { PlaceholderText = AppStrings.T("assist.ip_placeholder") };
+        var codeBox = new TextBox { PlaceholderText = AppStrings.T("assist.code_placeholder"), MaxLength = 6, Width = 140 };
+        var status = UiFactory.Caption("");
+        status.Visibility = Visibility.Collapsed;
+
+        var goBtn = UiFactory.PrimaryButton(AppStrings.IsEnglish ? "Start Assist" : "开始临时协助", null!);
+        goBtn.Click += async (_, _) =>
+        {
+            goBtn.IsEnabled = false;
+            status.Text = AppStrings.T("assist.connecting");
+            status.Foreground = UiFactory.MutedText;
+            status.Visibility = Visibility.Visible;
+            var (ok, msg) = await onTemporaryConnect(addrBox.Text.Trim(), codeBox.Text.Trim());
+            goBtn.IsEnabled = true;
+            status.Text = msg;
+            status.Foreground = ok ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71);
+        };
+
+        var row = new Grid { ColumnSpacing = 10 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.Children.Add(addrBox);
+        Grid.SetColumn(codeBox, 1);
+        row.Children.Add(codeBox);
+        Grid.SetColumn(goBtn, 2);
+        row.Children.Add(goBtn);
+
+        partnerBody.Children.Add(row);
+        partnerBody.Children.Add(status);
+        root.Children.Add(UiFactory.Card(partnerBody));
+
+        return root;
+    }
+}

@@ -102,7 +102,6 @@ public sealed partial class WindowsDiagnosticsManager
     private readonly object _fileIoLock = new();
     private readonly List<WindowsDiagnosticLogEntry> _recentLogs = [];
     private readonly List<WindowsPerfSampleRecord> _recentPerfSamples = [];
-    private readonly string _prefsPath;
 
     private bool _verboseLoggingEnabled;
     private bool _perfRecordingEnabled;
@@ -113,9 +112,6 @@ public sealed partial class WindowsDiagnosticsManager
     public WindowsHardwareProfileSnapshot? HardwareProfile { get; private set; }
     public string? LastExportedPath { get; private set; }
 
-    /// <summary>
-    /// Manual opt-in toggle (OFF by default so normal streaming pays zero disk I/O or CPU cost).
-    /// </summary>
     public bool VerboseLoggingEnabled
     {
         get => _verboseLoggingEnabled;
@@ -123,17 +119,10 @@ public sealed partial class WindowsDiagnosticsManager
         {
             if (_verboseLoggingEnabled == value) return;
             _verboseLoggingEnabled = value;
-            SavePrefs();
-            if (value)
-            {
-                Log("INFO", "diagnostics", "用户已手动开启详细诊断日志记录（4 MiB × 3 滚动 JSONL）", rustCore: null);
-            }
+            if (value) Log("INFO", "diagnostics", "用户已开启详细诊断日志（4 MiB × 3 滚动 JSONL）", rustCore: null);
         }
     }
 
-    /// <summary>
-    /// Manual opt-in toggle for 2Hz stream performance telemetry recording (OFF by default).
-    /// </summary>
     public bool PerfRecordingEnabled
     {
         get => _perfRecordingEnabled;
@@ -141,23 +130,19 @@ public sealed partial class WindowsDiagnosticsManager
         {
             if (_perfRecordingEnabled == value) return;
             _perfRecordingEnabled = value;
-            SavePrefs();
-            if (value)
-            {
-                Log("INFO", "perf", "用户已手动开启串流性能指标记录（2Hz 低频采样）", rustCore: null);
-            }
+            if (value) Log("INFO", "perf", "用户已开启串流性能采样（2Hz）", rustCore: null);
         }
     }
 
-    public WindowsDiagnosticsManager(string? baseDirectoryOverride = null)
+    public WindowsDiagnosticsManager(string? baseDirectoryOverride = null, bool initialOptIn = false)
     {
         AppDataDirectory = baseDirectoryOverride
             ?? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "KenFutRemote");
         LogDirectory = Path.Combine(AppDataDirectory, "Logs");
-        _prefsPath = Path.Combine(AppDataDirectory, "diagnostics-prefs.json");
-        LoadPrefs();
+        _verboseLoggingEnabled = initialOptIn;
+        _perfRecordingEnabled = initialOptIn;
     }
 
     public IReadOnlyList<WindowsDiagnosticLogEntry> GetRecentLogs()
@@ -400,49 +385,6 @@ public sealed partial class WindowsDiagnosticsManager
                 }
             }
         });
-    }
-
-    private void LoadPrefs()
-    {
-        try
-        {
-            if (!File.Exists(_prefsPath)) return;
-            string json = File.ReadAllText(_prefsPath, Encoding.UTF8);
-            var dto = JsonSerializer.Deserialize<DiagnosticsPrefsDto>(json);
-            if (dto is not null)
-            {
-                _verboseLoggingEnabled = dto.VerboseLoggingEnabled;
-                _perfRecordingEnabled = dto.PerfRecordingEnabled;
-            }
-        }
-        catch
-        {
-            _verboseLoggingEnabled = false;
-            _perfRecordingEnabled = false;
-        }
-    }
-
-    private void SavePrefs()
-    {
-        lock (_fileIoLock)
-        {
-            try
-            {
-                Directory.CreateDirectory(AppDataDirectory);
-                string tmp = _prefsPath + ".tmp";
-                var dto = new DiagnosticsPrefsDto
-                {
-                    VerboseLoggingEnabled = _verboseLoggingEnabled,
-                    PerfRecordingEnabled = _perfRecordingEnabled,
-                };
-                File.WriteAllText(tmp, JsonSerializer.Serialize(dto, JsonPretty), new UTF8Encoding(false));
-                File.Move(tmp, _prefsPath, overwrite: true);
-            }
-            catch
-            {
-                // Ignore persistence errors
-            }
-        }
     }
 
     private static double CurrentFootprintMiB()

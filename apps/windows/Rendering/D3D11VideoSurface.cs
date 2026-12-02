@@ -1,0 +1,505 @@
+// KenFutRemote Windows Native Shell (AGPL-3.0-only)
+// Single shared Hardware D3D11 + DXGI FLIP_DISCARD SwapChain + Aspect-Fit HLSL presenter.
+// Used by BOTH local DXGI loopback AND live remote D3D11VA hardware-decoded streams.
+
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace KenFutRemote.WinUI.Rendering;
+
+public sealed unsafe class D3D11VideoSurface : IDisposable
+{
+    internal static readonly Guid IID_IDXGIFactory2 = new("50c83a1c-e072-4c48-87b0-3630fa36a6d0");
+    internal static readonly Guid IID_IDXGIOutput1 = new("00cddea8-939b-4b83-a340-a685226666cc");
+    internal static readonly Guid IID_IDXGISwapChain2 = new("a8be2ac4-199f-4946-b331-79599fb98de7");
+    internal static readonly Guid IID_ID3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+    private static readonly Guid IID_ISwapChainPanelNative = new("63aad0b8-7c24-40ff-85a8-640d944cc325");
+
+    internal const uint D3D_DRIVER_TYPE_UNKNOWN = 0;
+    internal const uint D3D_DRIVER_TYPE_HARDWARE = 1;
+    internal const uint D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20;
+    internal const uint D3D11_CREATE_DEVICE_VIDEO_SUPPORT = 0x800;
+    internal const uint D3D11_SDK_VERSION = 7;
+    internal const uint DXGI_FORMAT_B8G8R8A8_UNORM = 87;
+    private const uint DXGI_FORMAT_UNKNOWN = 0;
+    private const uint DXGI_USAGE_RENDER_TARGET_OUTPUT = 0x20;
+    private const uint DXGI_SCALING_STRETCH = 0;
+    private const uint DXGI_SWAP_EFFECT_FLIP_DISCARD = 4;
+    private const uint DXGI_ALPHA_MODE_IGNORE = 3;
+    private const uint DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT = 64;
+    private const uint DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING = 2048;
+    private const uint DXGI_PRESENT_ALLOW_TEARING = 0x00000200;
+    private const uint DXGI_MWA_NO_ALT_ENTER = 2;
+    internal const uint DXGI_ADAPTER_FLAG_SOFTWARE = 2;
+    internal const uint D3D11_BIND_SHADER_RESOURCE = 0x8;
+    internal const uint D3D11_BIND_RENDER_TARGET = 0x20;
+    private const uint D3D11_BIND_CONSTANT_BUFFER = 0x4;
+    private const uint D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4;
+    private const uint D3D11_FILTER_MIN_MAG_MIP_LINEAR = 0x15;
+    private const uint D3D11_TEXTURE_ADDRESS_CLAMP = 3;
+    private const uint D3D11_COMPARISON_NEVER = 1;
+
+    private const string HlslSource = """
+        cbuffer AspectCB : register(b0) { float2 sourceScale; float2 padding; };
+        Texture2D videoTex : register(t0);
+        SamplerState linearSampler : register(s0);
+        struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+        VSOut VSMain(uint id : SV_VertexID) {
+            VSOut o;
+            o.uv = float2((id << 1) & 2, id & 2);
+            o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+            return o;
+        }
+        float4 PSMain(VSOut i) : SV_Target {
+            float2 sampleUV = (i.uv - 0.5) * sourceScale + 0.5;
+            if (any(sampleUV < 0.0) || any(sampleUV > 1.0)) return float4(0.04, 0.05, 0.07, 1.0);
+            return float4(videoTex.SampleLevel(linearSampler, sampleUV, 0).rgb, 1.0);
+        }
+        """;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct DXGI_ADAPTER_DESC1
+    {
+        public fixed char Description[128];
+        public uint VendorId, DeviceId, SubSysId, Revision;
+        public nuint DedicatedVideoMemory, DedicatedSystemMemory, SharedSystemMemory;
+        public long AdapterLuid;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct DXGI_OUTPUT_DESC
+    {
+        public fixed char DeviceName[32];
+        public int Left, Top, Right, Bottom;
+        public int AttachedToDesktop;
+        public uint Rotation;
+        public IntPtr Monitor;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] internal struct DXGI_SAMPLE_DESC { public uint Count, Quality; }
+    [StructLayout(LayoutKind.Sequential)] private struct DXGI_SWAP_CHAIN_DESC1 { public uint Width, Height, Format; public int Stereo; public DXGI_SAMPLE_DESC SampleDesc; public uint BufferUsage, BufferCount, Scaling, SwapEffect, AlphaMode, Flags; }
+    [StructLayout(LayoutKind.Sequential)] private struct DXGI_MATRIX_3X2_F { public float _11, _12, _21, _22, _31, _32; }
+    [StructLayout(LayoutKind.Sequential)] internal struct D3D11_TEXTURE2D_DESC { public uint Width, Height, MipLevels, ArraySize, Format; public DXGI_SAMPLE_DESC SampleDesc; public uint Usage, BindFlags, CPUAccessFlags, MiscFlags; }
+    [StructLayout(LayoutKind.Sequential)] private struct D3D11_SAMPLER_DESC { public uint Filter, AddressU, AddressV, AddressW; public float MipLODBias; public uint MaxAnisotropy, ComparisonFunc; public fixed float BorderColor[4]; public float MinLOD, MaxLOD; }
+    [StructLayout(LayoutKind.Sequential)] private struct D3D11_BUFFER_DESC { public uint ByteWidth, Usage, BindFlags, CPUAccessFlags, MiscFlags, StructureByteStride; }
+    [StructLayout(LayoutKind.Sequential)] private struct D3D11_VIEWPORT { public float TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth; }
+    [StructLayout(LayoutKind.Sequential)] private struct AspectConstants { public float ScaleX, ScaleY, Pad0, Pad1; }
+
+    [DllImport("dxgi.dll")] internal static extern int CreateDXGIFactory1(in Guid riid, out IntPtr ppFactory);
+    [DllImport("d3d11.dll")] internal static extern int D3D11CreateDevice(IntPtr pAdapter, uint driverType, IntPtr software, uint flags, uint* pFeatureLevels, uint featureLevels, uint sdkVersion, out IntPtr ppDevice, out uint pFeatureLevel, out IntPtr ppImmediateContext);
+    [DllImport("d3dcompiler_47.dll")] private static extern int D3DCompile(byte* pSrcData, nuint srcDataSize, [MarshalAs(UnmanagedType.LPStr)] string? pSourceName, IntPtr pDefines, IntPtr pInclude, [MarshalAs(UnmanagedType.LPStr)] string pEntrypoint, [MarshalAs(UnmanagedType.LPStr)] string pTarget, uint flags1, uint flags2, out IntPtr ppCode, out IntPtr ppErrorMsgs);
+    [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr hObject);
+
+    public IntPtr Factory2 { get; private set; }
+    public IntPtr Adapter1 { get; private set; }
+    public IntPtr Output1 { get; private set; }
+    public IntPtr Device { get; private set; }
+    public IntPtr Context { get; private set; }
+    public string GpuName { get; private set; } = "Hardware GPU";
+    public int OutputWidth { get; private set; }
+    public int OutputHeight { get; private set; }
+    public uint SwapWidth { get; private set; }
+    public uint SwapHeight { get; private set; }
+    public bool IsHwndMode { get; private set; }
+    public bool AllowTearing { get; private set; }
+
+    private IntPtr _swapChain1, _swapChain2, _waitable, _backBufferRtv;
+    private IntPtr _vs, _ps, _sampler, _cb;
+    private uint _swapFlags;
+    private uint _desiredW = 1280, _desiredH = 720;
+    private float _scaleX = 1.0f, _scaleY = 1.0f;
+    private bool _resizePending;
+
+    /// <summary>
+    /// Discovers the first hardware DXGI adapter with an active desktop output (e.g. Intel Arc B580).
+    /// Caller owns returned COM pointers when non-zero.
+    /// </summary>
+    public static bool TryFindPrimaryHardwareOutput(
+        out IntPtr factory2,
+        out IntPtr adapter1,
+        out IntPtr output1,
+        out string gpuName,
+        out int width,
+        out int height)
+    {
+        factory2 = adapter1 = output1 = IntPtr.Zero;
+        gpuName = "Unknown GPU";
+        width = height = 0;
+
+        if (CreateDXGIFactory1(in IID_IDXGIFactory2, out factory2) < 0 || factory2 == IntPtr.Zero)
+            return false;
+
+        var fVtbl = *(IntPtr**)factory2;
+        var enumAdapters1 = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)fVtbl[12];
+
+        for (uint ai = 0; ; ai++)
+        {
+            IntPtr cand = IntPtr.Zero;
+            if (enumAdapters1(factory2, ai, &cand) < 0 || cand == IntPtr.Zero) break;
+
+            var aVtbl = *(IntPtr**)cand;
+            var getDesc1 = (delegate* unmanaged[Stdcall]<IntPtr, DXGI_ADAPTER_DESC1*, int>)aVtbl[10];
+            DXGI_ADAPTER_DESC1 ad = default;
+            getDesc1(cand, &ad);
+            if ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
+            {
+                Marshal.Release(cand);
+                continue;
+            }
+
+            var enumOutputs = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)aVtbl[7];
+            IntPtr outPtr = IntPtr.Zero;
+            for (uint oi = 0; enumOutputs(cand, oi, &outPtr) >= 0 && outPtr != IntPtr.Zero; oi++)
+            {
+                if (Marshal.QueryInterface(outPtr, in IID_IDXGIOutput1, out IntPtr out1) == 0 && out1 != IntPtr.Zero)
+                {
+                    var oVtbl = *(IntPtr**)out1;
+                    var getOutDesc = (delegate* unmanaged[Stdcall]<IntPtr, DXGI_OUTPUT_DESC*, int>)oVtbl[7];
+                    DXGI_OUTPUT_DESC od = default;
+                    if (getOutDesc(out1, &od) >= 0 && od.AttachedToDesktop != 0)
+                    {
+                        adapter1 = cand;
+                        output1 = out1;
+                        gpuName = new string(ad.Description).TrimEnd('\0');
+                        width = Math.Abs(od.Right - od.Left);
+                        height = Math.Abs(od.Bottom - od.Top);
+                        Marshal.Release(outPtr);
+                        return true;
+                    }
+                    Marshal.Release(out1);
+                }
+                Marshal.Release(outPtr);
+                outPtr = IntPtr.Zero;
+            }
+            Marshal.Release(cand);
+        }
+
+        Marshal.Release(factory2);
+        factory2 = IntPtr.Zero;
+        return false;
+    }
+
+    public void InitializeForSwapChainPanel(
+        Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
+        uint width,
+        uint height,
+        float scaleX,
+        float scaleY,
+        bool bindPrimaryOutput,
+        bool videoSupport = true)
+    {
+        IsHwndMode = false;
+        AllowTearing = false;
+        _desiredW = Math.Max(64u, width);
+        _desiredH = Math.Max(64u, height);
+        _scaleX = scaleX > 0 ? scaleX : 1.0f;
+        _scaleY = scaleY > 0 ? scaleY : 1.0f;
+
+        try
+        {
+            InitDevice(bindPrimaryOutput, videoSupport);
+
+            _swapFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            var desc = MakeSwapDesc(_desiredW, _desiredH, _swapFlags);
+            var fVtbl = *(IntPtr**)Factory2;
+            IntPtr sc1 = IntPtr.Zero;
+            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr*, int>)fVtbl[24])(
+                Factory2, Device, &desc, IntPtr.Zero, &sc1);
+            if (hr < 0 || sc1 == IntPtr.Zero)
+                throw new InvalidOperationException($"CreateSwapChainForComposition failed: 0x{hr:X8}");
+            _swapChain1 = sc1;
+            InitSwapChain2(_desiredW, _desiredH);
+
+            IntPtr panelUnk = WinRT.MarshalInspectable<Microsoft.UI.Xaml.Controls.SwapChainPanel>.FromManaged(panel);
+            try
+            {
+                if (Marshal.QueryInterface(panelUnk, in IID_ISwapChainPanelNative, out IntPtr nativePanel) < 0 || nativePanel == IntPtr.Zero)
+                    throw new InvalidOperationException("QueryInterface(ISwapChainPanelNative) failed");
+                try
+                {
+                    var pVtbl = *(IntPtr**)nativePanel;
+                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)pVtbl[3])(nativePanel, _swapChain1);
+                }
+                finally { Marshal.Release(nativePanel); }
+            }
+            finally { Marshal.Release(panelUnk); }
+
+            ApplyScaleTransform(_scaleX, _scaleY);
+            CreatePipeline();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public void InitializeForHwnd(IntPtr hwnd, uint width, uint height, bool allowTearing, bool bindPrimaryOutput)
+    {
+        IsHwndMode = true;
+        AllowTearing = allowTearing;
+        _desiredW = Math.Max(64u, width);
+        _desiredH = Math.Max(64u, height);
+
+        try
+        {
+            InitDevice(bindPrimaryOutput, videoSupport: false);
+
+            _swapFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                         (allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+            var desc = MakeSwapDesc(_desiredW, _desiredH, _swapFlags);
+            var fVtbl = *(IntPtr**)Factory2;
+            IntPtr sc1 = IntPtr.Zero;
+            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr, IntPtr*, int>)fVtbl[15])(
+                Factory2, Device, hwnd, &desc, IntPtr.Zero, IntPtr.Zero, &sc1);
+            if (hr < 0 || sc1 == IntPtr.Zero)
+                throw new InvalidOperationException($"CreateSwapChainForHwnd failed: 0x{hr:X8}");
+            _swapChain1 = sc1;
+            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, int>)fVtbl[8])(Factory2, hwnd, DXGI_MWA_NO_ALT_ENTER);
+
+            InitSwapChain2(_desiredW, _desiredH);
+            CreatePipeline();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public void RequestResize(uint width, uint height, float scaleX = 1.0f, float scaleY = 1.0f)
+    {
+        _desiredW = Math.Max(64u, width);
+        _desiredH = Math.Max(64u, height);
+        _scaleX = scaleX > 0 ? scaleX : 1.0f;
+        _scaleY = scaleY > 0 ? scaleY : 1.0f;
+        _resizePending = true;
+    }
+
+    public bool ApplyPendingResize()
+    {
+        if (!_resizePending || _swapChain1 == IntPtr.Zero) return false;
+        _resizePending = false;
+        if (_desiredW == SwapWidth && _desiredH == SwapHeight)
+        {
+            ApplyScaleTransform(_scaleX, _scaleY);
+            return true;
+        }
+
+        var ctxVtbl = *(IntPtr**)Context;
+        ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, IntPtr, void>)ctxVtbl[33])(Context, 0, null, IntPtr.Zero);
+        if (_backBufferRtv != IntPtr.Zero) { Marshal.Release(_backBufferRtv); _backBufferRtv = IntPtr.Zero; }
+
+        var scVtbl = *(IntPtr**)_swapChain1;
+        if (((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, uint, uint, uint, int>)scVtbl[13])(
+            _swapChain1, 0, _desiredW, _desiredH, DXGI_FORMAT_UNKNOWN, _swapFlags) >= 0)
+        {
+            SwapWidth = _desiredW;
+            SwapHeight = _desiredH;
+            CreateBackBufferRtv();
+            ApplyScaleTransform(_scaleX, _scaleY);
+            return true;
+        }
+        return false;
+    }
+
+    public void WaitFrameLatency(uint timeoutMs = 32)
+    {
+        if (_waitable != IntPtr.Zero) WaitForSingleObject(_waitable, timeoutMs);
+    }
+
+    public int PresentSrv(IntPtr srv, uint srcW, uint srcH, bool vsync = true)
+    {
+        if (_backBufferRtv == IntPtr.Zero || srv == IntPtr.Zero || _swapChain1 == IntPtr.Zero) return -1;
+        var ctxVtbl = *(IntPtr**)Context;
+
+        float srcAspect = (float)srcW / Math.Max(1u, srcH);
+        float dstAspect = (float)SwapWidth / Math.Max(1u, SwapHeight);
+        float ratio = dstAspect / srcAspect;
+        var cb = new AspectConstants { ScaleX = ratio > 1.0f ? ratio : 1.0f, ScaleY = ratio > 1.0f ? 1.0f : 1.0f / ratio };
+
+        ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, IntPtr, void*, uint, uint, void>)ctxVtbl[48])(Context, _cb, 0, IntPtr.Zero, &cb, 0, 0);
+        var vp = new D3D11_VIEWPORT { Width = SwapWidth, Height = SwapHeight, MinDepth = 0, MaxDepth = 1 };
+        ((delegate* unmanaged[Stdcall]<IntPtr, uint, D3D11_VIEWPORT*, void>)ctxVtbl[44])(Context, 1, &vp);
+        IntPtr rtv = _backBufferRtv;
+        ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, IntPtr, void>)ctxVtbl[33])(Context, 1, &rtv, IntPtr.Zero);
+        ((delegate* unmanaged[Stdcall]<IntPtr, uint, void>)ctxVtbl[24])(Context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, uint, void>)ctxVtbl[11])(Context, _vs, IntPtr.Zero, 0);
+        ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, uint, void>)ctxVtbl[9])(Context, _ps, IntPtr.Zero, 0);
+        IntPtr cbPtr = _cb, srvPtr = srv, sampPtr = _sampler;
+        ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, IntPtr*, void>)ctxVtbl[16])(Context, 0, 1, &cbPtr);
+        ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, IntPtr*, void>)ctxVtbl[8])(Context, 0, 1, &srvPtr);
+        ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, IntPtr*, void>)ctxVtbl[10])(Context, 0, 1, &sampPtr);
+        ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, void>)ctxVtbl[13])(Context, 3, 0);
+        IntPtr nullSrv = IntPtr.Zero;
+        ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, IntPtr*, void>)ctxVtbl[8])(Context, 0, 1, &nullSrv);
+
+        uint syncInterval = (IsHwndMode && AllowTearing && !vsync) ? 0u : 1u;
+        uint presentFlags = (syncInterval == 0u && AllowTearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+        var scVtbl = *(IntPtr**)_swapChain1;
+        return ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, int>)scVtbl[8])(_swapChain1, syncInterval, presentFlags);
+    }
+
+    public (IntPtr Tex, IntPtr Srv) CreateBgraTextureWithSrv(uint width, uint height, bool renderTarget)
+    {
+        var desc = new D3D11_TEXTURE2D_DESC
+        {
+            Width = width,
+            Height = height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc = new DXGI_SAMPLE_DESC { Count = 1 },
+            BindFlags = D3D11_BIND_SHADER_RESOURCE | (renderTarget ? D3D11_BIND_RENDER_TARGET : 0u),
+        };
+        var devVtbl = *(IntPtr**)Device;
+        IntPtr tex = IntPtr.Zero, srv = IntPtr.Zero;
+        if (((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, IntPtr, IntPtr*, int>)devVtbl[5])(Device, &desc, IntPtr.Zero, &tex) >= 0 && tex != IntPtr.Zero)
+        {
+            if (((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, int>)devVtbl[7])(Device, tex, IntPtr.Zero, &srv) >= 0)
+            {
+                return (tex, srv);
+            }
+            Marshal.Release(tex);
+        }
+        return (IntPtr.Zero, IntPtr.Zero);
+    }
+
+    private void InitDevice(bool bindPrimaryOutput, bool videoSupport)
+    {
+        uint flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | (videoSupport ? D3D11_CREATE_DEVICE_VIDEO_SUPPORT : 0u);
+        uint* levels = stackalloc uint[] { 0xb100, 0xb000, 0xa100, 0xa000 };
+
+        if (bindPrimaryOutput)
+        {
+            if (!TryFindPrimaryHardwareOutput(out var f2, out var a1, out var o1, out string name, out int w, out int h))
+                throw new InvalidOperationException("未找到挂载桌面的硬件显卡输出（IDXGIOutput1）。");
+            Factory2 = f2; Adapter1 = a1; Output1 = o1; GpuName = name; OutputWidth = w; OutputHeight = h;
+            if (D3D11CreateDevice(Adapter1, D3D_DRIVER_TYPE_UNKNOWN, IntPtr.Zero, flags, levels, 4, D3D11_SDK_VERSION, out var dev, out _, out var ctx) < 0 || dev == IntPtr.Zero)
+                throw new InvalidOperationException($"D3D11CreateDevice on {GpuName} failed");
+            Device = dev; Context = ctx;
+        }
+        else
+        {
+            if (CreateDXGIFactory1(in IID_IDXGIFactory2, out var f2) < 0 || f2 == IntPtr.Zero)
+                throw new InvalidOperationException("CreateDXGIFactory1 failed");
+            Factory2 = f2;
+            if (D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero, flags, levels, 2, D3D11_SDK_VERSION, out var dev, out _, out var ctx) < 0 || dev == IntPtr.Zero)
+                throw new InvalidOperationException("D3D11CreateDevice hardware failed");
+            Device = dev; Context = ctx;
+        }
+    }
+
+    private static DXGI_SWAP_CHAIN_DESC1 MakeSwapDesc(uint w, uint h, uint flags) => new()
+    {
+        Width = w, Height = h, Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc = new DXGI_SAMPLE_DESC { Count = 1 },
+        BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount = 2,
+        Scaling = DXGI_SCALING_STRETCH, SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        AlphaMode = DXGI_ALPHA_MODE_IGNORE, Flags = flags,
+    };
+
+    private void InitSwapChain2(uint w, uint h)
+    {
+        if (Marshal.QueryInterface(_swapChain1, in IID_IDXGISwapChain2, out _swapChain2) == 0 && _swapChain2 != IntPtr.Zero)
+        {
+            var sc2Vtbl = *(IntPtr**)_swapChain2;
+            ((delegate* unmanaged[Stdcall]<IntPtr, uint, int>)sc2Vtbl[31])(_swapChain2, 1);
+            _waitable = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr>)sc2Vtbl[33])(_swapChain2);
+        }
+        SwapWidth = w;
+        SwapHeight = h;
+        CreateBackBufferRtv();
+    }
+
+    private void ApplyScaleTransform(float sx, float sy)
+    {
+        if (IsHwndMode || _swapChain2 == IntPtr.Zero) return;
+        var m = new DXGI_MATRIX_3X2_F { _11 = 1.0f / Math.Max(0.1f, sx), _22 = 1.0f / Math.Max(0.1f, sy) };
+        var sc2Vtbl = *(IntPtr**)_swapChain2;
+        ((delegate* unmanaged[Stdcall]<IntPtr, DXGI_MATRIX_3X2_F*, int>)sc2Vtbl[34])(_swapChain2, &m);
+    }
+
+    private void CreateBackBufferRtv()
+    {
+        if (_backBufferRtv != IntPtr.Zero) { Marshal.Release(_backBufferRtv); _backBufferRtv = IntPtr.Zero; }
+        var scVtbl = *(IntPtr**)_swapChain1;
+        Guid texIid = IID_ID3D11Texture2D;
+        IntPtr backTex = IntPtr.Zero;
+        if (((delegate* unmanaged[Stdcall]<IntPtr, uint, Guid*, IntPtr*, int>)scVtbl[9])(_swapChain1, 0, &texIid, &backTex) < 0) return;
+        try
+        {
+            var devVtbl = *(IntPtr**)Device;
+            IntPtr rtv = IntPtr.Zero;
+            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, int>)devVtbl[9])(Device, backTex, IntPtr.Zero, &rtv);
+            _backBufferRtv = rtv;
+        }
+        finally { Marshal.Release(backTex); }
+    }
+
+    private void CreatePipeline()
+    {
+        byte[] src = Encoding.UTF8.GetBytes(HlslSource);
+        var devVtbl = *(IntPtr**)Device;
+        fixed (byte* pSrc = src)
+        {
+            D3DCompile(pSrc, (nuint)src.Length, "kfr_surface.hlsl", IntPtr.Zero, IntPtr.Zero, "VSMain", "vs_5_0", 0, 0, out IntPtr vsBlob, out IntPtr vsErr);
+            if (vsErr != IntPtr.Zero) Marshal.Release(vsErr);
+            if (vsBlob != IntPtr.Zero)
+            {
+                var bVtbl = *(IntPtr**)vsBlob;
+                IntPtr vs = IntPtr.Zero;
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, nuint, IntPtr, IntPtr*, int>)devVtbl[12])(
+                    Device, ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr>)bVtbl[3])(vsBlob), ((delegate* unmanaged[Stdcall]<IntPtr, nuint>)bVtbl[4])(vsBlob), IntPtr.Zero, &vs);
+                _vs = vs;
+                Marshal.Release(vsBlob);
+            }
+
+            D3DCompile(pSrc, (nuint)src.Length, "kfr_surface.hlsl", IntPtr.Zero, IntPtr.Zero, "PSMain", "ps_5_0", 0, 0, out IntPtr psBlob, out IntPtr psErr);
+            if (psErr != IntPtr.Zero) Marshal.Release(psErr);
+            if (psBlob != IntPtr.Zero)
+            {
+                var bVtbl = *(IntPtr**)psBlob;
+                IntPtr ps = IntPtr.Zero;
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, nuint, IntPtr, IntPtr*, int>)devVtbl[15])(
+                    Device, ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr>)bVtbl[3])(psBlob), ((delegate* unmanaged[Stdcall]<IntPtr, nuint>)bVtbl[4])(psBlob), IntPtr.Zero, &ps);
+                _ps = ps;
+                Marshal.Release(psBlob);
+            }
+        }
+
+        var sampDesc = new D3D11_SAMPLER_DESC
+        {
+            Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU = D3D11_TEXTURE_ADDRESS_CLAMP, AddressV = D3D11_TEXTURE_ADDRESS_CLAMP, AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+            MaxAnisotropy = 1, ComparisonFunc = D3D11_COMPARISON_NEVER, MaxLOD = float.MaxValue,
+        };
+        IntPtr samp = IntPtr.Zero;
+        ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_SAMPLER_DESC*, IntPtr*, int>)devVtbl[23])(Device, &sampDesc, &samp);
+        _sampler = samp;
+
+        var cbDesc = new D3D11_BUFFER_DESC { ByteWidth = (uint)sizeof(AspectConstants), BindFlags = D3D11_BIND_CONSTANT_BUFFER };
+        IntPtr cb = IntPtr.Zero;
+        ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_BUFFER_DESC*, IntPtr, IntPtr*, int>)devVtbl[3])(Device, &cbDesc, IntPtr.Zero, &cb);
+        _cb = cb;
+    }
+
+    public void Dispose()
+    {
+        if (_cb != IntPtr.Zero) { Marshal.Release(_cb); _cb = IntPtr.Zero; }
+        if (_sampler != IntPtr.Zero) { Marshal.Release(_sampler); _sampler = IntPtr.Zero; }
+        if (_ps != IntPtr.Zero) { Marshal.Release(_ps); _ps = IntPtr.Zero; }
+        if (_vs != IntPtr.Zero) { Marshal.Release(_vs); _vs = IntPtr.Zero; }
+        if (_backBufferRtv != IntPtr.Zero) { Marshal.Release(_backBufferRtv); _backBufferRtv = IntPtr.Zero; }
+        if (_waitable != IntPtr.Zero) { CloseHandle(_waitable); _waitable = IntPtr.Zero; }
+        if (_swapChain2 != IntPtr.Zero) { Marshal.Release(_swapChain2); _swapChain2 = IntPtr.Zero; }
+        if (_swapChain1 != IntPtr.Zero) { Marshal.Release(_swapChain1); _swapChain1 = IntPtr.Zero; }
+        if (Context != IntPtr.Zero) { Marshal.Release(Context); Context = IntPtr.Zero; }
+        if (Device != IntPtr.Zero) { Marshal.Release(Device); Device = IntPtr.Zero; }
+        if (Output1 != IntPtr.Zero) { Marshal.Release(Output1); Output1 = IntPtr.Zero; }
+        if (Adapter1 != IntPtr.Zero) { Marshal.Release(Adapter1); Adapter1 = IntPtr.Zero; }
+        if (Factory2 != IntPtr.Zero) { Marshal.Release(Factory2); Factory2 = IntPtr.Zero; }
+    }
+}
