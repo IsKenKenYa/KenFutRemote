@@ -1,7 +1,19 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
 // Single-device Hero stage + sleek collapsible sidebar inspired by modern native desktop ergonomics.
 
+import AppKit
 import SwiftUI
+
+private extension NSColor {
+    /// Solid opaque adaptive sidebar surface (crisp `#F3F4F6` in Light Mode, `#212121` in Dark Mode),
+    /// replacing `.underPageBackgroundColor` which renders as muddy `#999999` gray in Light Mode.
+    static let kfrSidebarSurface = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(srgbRed: 0x21 / 255.0, green: 0x21 / 255.0, blue: 0x21 / 255.0, alpha: 1.0)
+        }
+        return NSColor(srgbRed: 0xF3 / 255.0, green: 0xF4 / 255.0, blue: 0xF6 / 255.0, alpha: 1.0)
+    }
+}
 
 struct MainSidebarView: View {
     @Bindable var store: AppStore
@@ -16,14 +28,17 @@ struct MainSidebarView: View {
         HStack(spacing: 0) {
             sidebar
                 .frame(width: 244)
-                .background(Color(nsColor: .underPageBackgroundColor))
+                .frame(maxHeight: .infinity)
+                .background(Color(nsColor: .kfrSidebarSurface))
+                .contentShape(Rectangle())
 
             Divider()
-                .opacity(0.45)
+                .opacity(0.55)
 
             mainStage
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .windowBackgroundColor))
+                .contentShape(Rectangle())
         }
         .ignoresSafeArea(.container, edges: .top)
         .task {

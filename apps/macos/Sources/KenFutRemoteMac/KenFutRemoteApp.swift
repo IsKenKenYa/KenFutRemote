@@ -37,13 +37,13 @@ struct KenFutRemoteApp: App {
         WindowGroup("KenFutRemote") {
             MainSidebarView(store: store)
                 .frame(minWidth: 880, minHeight: 560)
+                .background(WindowChromeConfigurator())
                 .onAppear {
                     appDelegate.onWillTerminate = { [store] in
                         store.shutdownForExit()
                     }
                 }
         }
-        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1020, height: 660)
         .commands {
             CommandGroup(replacing: .appSettings) {
@@ -58,8 +58,8 @@ struct KenFutRemoteApp: App {
         // (kAEQuitApplication / Cmd+Q) is never blocked by a window-modal sheet.
         Window("设置", id: "settings") {
             SettingsSheetView(store: store)
+                .background(WindowChromeConfigurator())
         }
-        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
 
         // Independent streaming window backed by a dedicated off-main-thread CAMetalLayer.
@@ -96,6 +96,40 @@ private struct StreamSessionWindowHost: View {
                 await store.disconnect(sessionId: session.id)
                 dismiss()
             }
+        }
+    }
+}
+
+/// Narrow AppKit window configurator ensuring solid opaque rendering, standard `.normal` window
+/// level, clean transparent titlebar integration, and zero unintended background-drag/click-through.
+private struct WindowChromeConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> ChromeHostView {
+        ChromeHostView()
+    }
+
+    func updateNSView(_ nsView: ChromeHostView, context: Context) {
+        nsView.applyWindowChrome()
+    }
+
+    final class ChromeHostView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            applyWindowChrome()
+        }
+
+        func applyWindowChrome() {
+            guard let window else { return }
+            if !window.styleMask.contains(.fullSizeContentView) {
+                window.styleMask.insert(.fullSizeContentView)
+            }
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.isOpaque = true
+            window.backgroundColor = .windowBackgroundColor
+            window.isMovableByWindowBackground = false
+            window.ignoresMouseEvents = false
+            window.level = .normal
+            window.sharingType = .readOnly
         }
     }
 }
