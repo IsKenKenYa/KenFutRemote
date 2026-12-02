@@ -11,12 +11,11 @@ namespace KenFutRemote.WinUI.SystemSetup;
 
 public sealed record WindowsSystemSnapshot(
     bool Firewall52888Allowed,
-    bool Firewall52889Allowed,
     bool StaleKfrdRunning,
     bool StaleProgramDataExists,
     bool IsProcessElevated)
 {
-    public bool AllFirewallReady => Firewall52888Allowed && Firewall52889Allowed;
+    public bool AllFirewallReady => Firewall52888Allowed;
     // Only an actively running legacy kfrd.exe blocks UDP :52888; a stopped ProgramData dir does not block ports.
     public bool HasLegacyConflict => StaleKfrdRunning;
     public bool NeedsAttention => !AllFirewallReady || HasLegacyConflict;
@@ -42,7 +41,6 @@ public sealed class WindowsSystemSetupManager
     public WindowsSystemSnapshot RefreshFast()
     {
         bool udp52888 = false;
-        bool udp52889 = false;
         try
         {
             using var key = Registry.LocalMachine.OpenSubKey(FirewallRulesRegPath, writable: false);
@@ -63,9 +61,7 @@ public sealed class WindowsSystemSetupManager
                         || val.Contains("Profile=Domain", StringComparison.OrdinalIgnoreCase);
                     if (!allowsLan) continue;
 
-                    if (val.Contains("LPort=52888|", StringComparison.OrdinalIgnoreCase)) udp52888 = true;
-                    if (val.Contains("LPort=52889|", StringComparison.OrdinalIgnoreCase)) udp52889 = true;
-                    if (udp52888 && udp52889) break;
+                    if (val.Contains("LPort=52888|", StringComparison.OrdinalIgnoreCase)) { udp52888 = true; break; }
                 }
             }
         }
@@ -90,7 +86,7 @@ public sealed class WindowsSystemSetupManager
         }
         catch { }
 
-        Snapshot = new WindowsSystemSnapshot(udp52888, udp52889, staleKfrd, staleProgData, elevated);
+        Snapshot = new WindowsSystemSnapshot(udp52888, staleKfrd, staleProgData, elevated);
         return Snapshot;
     }
 

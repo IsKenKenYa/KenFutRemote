@@ -85,12 +85,17 @@ if (-not [string]::IsNullOrWhiteSpace($SourceIdentityDir)) {
     }
 }
 
-# 4. Write passcode to SYSTEM/Administrators-only file; keep identity readable by interactive desktop user for :52889 media host
+# 4. Keep parent ProgramData\KenFutRemote traversable by Users for public state/fingerprint,
+#    and strictly lock down ONLY passcode.txt and private key to SYSTEM/Administrators (AGENTS.md Rule 3).
 [System.IO.File]::WriteAllText($PasscodeFile, $Passcode, (New-Object System.Text.UTF8Encoding($false)))
-& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
-& icacls $IdentityDir /grant "INTERACTIVE:(OI)(CI)R" | Out-Null
+& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" | Out-Null
+& icacls $PasscodeFile /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" | Out-Null
+$privKey = Join-Path $IdentityDir "lan-direct-key.pem"
+if (Test-Path $privKey) {
+    & icacls $privKey /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" | Out-Null
+}
 
-# 5. Open UDP :52888 (bootstrap) and UDP :52889 (kfr-media-v1) on Private/Domain profiles only
+# 5. Open SINGLE unified UDP :52888 port on Private/Domain profiles only
 if (-not (Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue)) {
     New-NetFirewallRule `
         -DisplayName $FirewallRuleName `
@@ -99,17 +104,7 @@ if (-not (Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction Silent
         -LocalPort 52888 `
         -Profile Private,Domain `
         -Action Allow | Out-Null
-    Write-Host "Added Windows Firewall inbound rule for UDP :52888 (Private/Domain)."
-}
-if (-not (Get-NetFirewallRule -DisplayName $MediaFirewallRuleName -ErrorAction SilentlyContinue)) {
-    New-NetFirewallRule `
-        -DisplayName $MediaFirewallRuleName `
-        -Direction Inbound `
-        -Protocol UDP `
-        -LocalPort 52889 `
-        -Profile Private,Domain `
-        -Action Allow | Out-Null
-    Write-Host "Added Windows Firewall inbound rule for UDP :52889 (Private/Domain)."
+    Write-Host "Added Windows Firewall inbound rule for unified UDP :52888 (Private/Domain)."
 }
 
 # 6. Register startup SYSTEM task with unlimited execution time (no 72h limit!)

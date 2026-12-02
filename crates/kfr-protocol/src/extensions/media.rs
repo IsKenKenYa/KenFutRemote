@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::stream::{ChromaFormat, VideoCodec};
 
 pub const MEDIA_ALPN: &[u8] = b"kfr-media-v1";
-pub const DEFAULT_MEDIA_PORT: u16 = 52_889;
+pub const UNIFIED_ALPN: &[u8] = b"kfr-unified-v1";
+pub const DEFAULT_MEDIA_PORT: u16 = 52_888;
 pub const VIDEO_FRAME_HEADER_LEN: usize = 26;
 pub const MAX_VIDEO_FRAME_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard bound per frame
 pub const MAX_OPUS_DATAGRAM_BYTES: usize = 1200;

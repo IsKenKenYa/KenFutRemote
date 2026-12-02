@@ -119,18 +119,13 @@ internal static class SettingsView
         body.Children.Add(UiFactory.Title(AppStrings.IsEnglish ? "Windows Firewall & Host Service" : "Windows 通信权限与本机服务检查", 15));
 
         body.Children.Add(UiFactory.KeyValueRow(
-            AppStrings.IsEnglish ? "Auth Port (UDP 52888)" : "验证端口 (UDP 52888)",
+            AppStrings.IsEnglish ? "Unified QUIC Port (UDP 52888)" : "统一直连与媒体端口 (UDP 52888)",
             snap.Firewall52888Allowed ? "✓ 已放行（专用/域网络）" : "✕ 未放行",
             snap.Firewall52888Allowed ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71)));
 
         body.Children.Add(UiFactory.KeyValueRow(
-            AppStrings.IsEnglish ? "Media Port (UDP 52889)" : "媒体流端口 (UDP 52889)",
-            snap.Firewall52889Allowed ? "✓ 已放行（专用/域网络）" : "✕ 未放行",
-            snap.Firewall52889Allowed ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71)));
-
-        body.Children.Add(UiFactory.KeyValueRow(
-            AppStrings.IsEnglish ? "Unified In-Process Host" : "统一单证书主机服务",
-            hostRunning ? "✓ 运行中（:52888 与 :52889 共享同一证书）" : $"✕ 未运行（{hostError ?? "端口被占用"}）",
+            AppStrings.IsEnglish ? "Unified Single-Port Host" : "单端口单证书主机服务",
+            hostRunning ? "✓ 运行中（认证与媒体共用 UDP :52888 同一证书）" : $"✕ 未运行（{hostError ?? "端口被占用"}）",
             hostRunning ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71)));
 
         body.Children.Add(UiFactory.KeyValueRow(

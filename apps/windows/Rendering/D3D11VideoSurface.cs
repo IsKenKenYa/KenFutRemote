@@ -58,24 +58,10 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         """;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    internal struct DXGI_ADAPTER_DESC1
-    {
-        public fixed char Description[128];
-        public uint VendorId, DeviceId, SubSysId, Revision;
-        public nuint DedicatedVideoMemory, DedicatedSystemMemory, SharedSystemMemory;
-        public long AdapterLuid;
-        public uint Flags;
-    }
+    internal struct DXGI_ADAPTER_DESC1 { public fixed char Description[128]; public uint VendorId, DeviceId, SubSysId, Revision; public nuint DedicatedVideoMemory, DedicatedSystemMemory, SharedSystemMemory; public long AdapterLuid; public uint Flags; }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    internal struct DXGI_OUTPUT_DESC
-    {
-        public fixed char DeviceName[32];
-        public int Left, Top, Right, Bottom;
-        public int AttachedToDesktop;
-        public uint Rotation;
-        public IntPtr Monitor;
-    }
+    internal struct DXGI_OUTPUT_DESC { public fixed char DeviceName[32]; public int Left, Top, Right, Bottom, AttachedToDesktop; public uint Rotation; public IntPtr Monitor; }
 
     [StructLayout(LayoutKind.Sequential)] internal struct DXGI_SAMPLE_DESC { public uint Count, Quality; }
     [StructLayout(LayoutKind.Sequential)] private struct DXGI_SWAP_CHAIN_DESC1 { public uint Width, Height, Format; public int Stereo; public DXGI_SAMPLE_DESC SampleDesc; public uint BufferUsage, BufferCount, Scaling, SwapEffect, AlphaMode, Flags; }
@@ -112,17 +98,9 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     private float _scaleX = 1.0f, _scaleY = 1.0f;
     private bool _resizePending;
 
-    /// <summary>
-    /// Discovers the first hardware DXGI adapter with an active desktop output (e.g. Intel Arc B580).
-    /// Caller owns returned COM pointers when non-zero.
-    /// </summary>
     public static bool TryFindPrimaryHardwareOutput(
-        out IntPtr factory2,
-        out IntPtr adapter1,
-        out IntPtr output1,
-        out string gpuName,
-        out int width,
-        out int height)
+        out IntPtr factory2, out IntPtr adapter1, out IntPtr output1,
+        out string gpuName, out int width, out int height)
     {
         factory2 = adapter1 = output1 = IntPtr.Zero;
         gpuName = "Unknown GPU";

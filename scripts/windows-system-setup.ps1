@@ -54,8 +54,7 @@ try {
     }
 
     if ($Action -in @("SetupFirewall", "CleanupAndFirewall")) {
-        Ensure-UdpRule "KenFutRemote LAN Direct UDP 52888" 52888
-        Ensure-UdpRule "KenFutRemote Media Stream UDP 52889" 52889
+        Ensure-UdpRule "KenFutRemote Unified QUIC UDP 52888" 52888
         if (-not [string]::IsNullOrWhiteSpace($WinUIExe) -and (Test-Path $WinUIExe)) {
             $appRule = "KenFutRemote Client (Private LAN)"
             if (Get-NetFirewallRule -DisplayName $appRule -ErrorAction SilentlyContinue) {

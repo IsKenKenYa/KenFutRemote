@@ -143,7 +143,7 @@ int32_t kfr_media_client_send_input(
     KfrMediaClientHandle *handle, uint8_t packet_type, int32_t a, int32_t b, int32_t c, int32_t d);
 void kfr_media_client_disconnect(KfrMediaClientHandle *handle);
 
-/* Unified Single-Directory State Store + In-Process Single-Cert Host (:52888 + :52889)
+/* Unified Single-Directory State Store + Single-Port (:52888) Single-Cert Host
  * + Zero-Code Ed25519 Unattended Pairing C ABI (shared by Windows & macOS). */
 typedef struct KfrCoreStoreHandle KfrCoreStoreHandle;
 typedef struct KfrCoreHostHandle KfrCoreHostHandle;
@@ -158,7 +158,7 @@ int32_t kfr_core_store_remove_host(KfrCoreStoreHandle *handle, const char *endpo
 int32_t kfr_core_store_revoke_paired_client(KfrCoreStoreHandle *handle, const char *ed25519_pub_hex);
 
 KfrCoreHostHandle *kfr_core_host_start(
-    KfrCoreStoreHandle *store, const char *auth_bind_addr, const char *media_bind_addr,
+    KfrCoreStoreHandle *store, const char *bind_addr,
     const char *display_name, uint8_t platform_code, const char *temp_passcode,
     uint32_t native_w, uint32_t native_h, uint16_t max_fps, uint8_t codecs_mask,
     KfrMediaInputCb on_input, KfrMediaHostSessionCb on_session, void *user_ctx,

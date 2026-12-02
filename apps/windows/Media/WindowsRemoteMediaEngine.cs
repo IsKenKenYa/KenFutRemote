@@ -56,13 +56,12 @@ public sealed class WindowsUnifiedHost : IDisposable
         uint nativeW,
         uint nativeH,
         ushort maxFps = 144,
-        string authBind = "0.0.0.0:52888",
-        string mediaBind = "0.0.0.0:52889")
+        string bindAddr = "0.0.0.0:52888")
     {
         lock (_lock)
         {
             if (_hostHandle != IntPtr.Zero) return true;
-            if (!store.IsOpen) { LastError = "统一状态库未初始化"; return false; }
+            if (!store.IsOpen) { LastError = store.OpenError ?? "统一状态库未初始化"; return false; }
 
             _inputCbKeepAlive = OnNativeInput;
             _sessionCbKeepAlive = OnNativeSession;
@@ -70,8 +69,7 @@ public sealed class WindowsUnifiedHost : IDisposable
             IntPtr errPtr = IntPtr.Zero;
             IntPtr h = KfrStreamNative.CoreHostStart(
                 store.RawHandle,
-                authBind,
-                mediaBind,
+                bindAddr,
                 displayName,
                 (byte)DevicePlatform.Windows,
                 tempPasscode,
@@ -99,7 +97,7 @@ public sealed class WindowsUnifiedHost : IDisposable
             _hostHandle = h;
             LastError = null;
         }
-        _onLog?.Invoke($"统一主机服务已就绪 ({authBind} + {mediaBind}，单证书零分裂)");
+        _onLog?.Invoke($"统一单端口主机已就绪 ({bindAddr}，单证书零分裂)");
         return true;
     }
 
@@ -420,7 +418,7 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
                     _onTelemetry(new LoopbackTelemetry(
                         fps, fps, 0, avgMs, 0,
                         (int)(outW > 0 ? outW : _decW), (int)(outH > 0 ? outH : _decH),
-                        _gpuLabel, "QUIC :52889 E2EE", "Zero-Copy D3D11VA"));
+                        _gpuLabel, "QUIC :52888 E2EE", "Zero-Copy D3D11VA"));
                 }
             }
         }

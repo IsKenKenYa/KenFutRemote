@@ -1,0 +1,350 @@
+//! Single-port (`:52888`) Direct Client auth: PublicKeyAuth (Ed25519 unattended) + PasscodeAuth + fail-closed TOFU.
+
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use anyhow::{Context, anyhow, bail, ensure};
+use kfr_protocol::auth::DevicePlatform;
+use kfr_protocol::extensions::lan_direct::{LanBootstrapRequest, LanBootstrapResponse};
+use quinn::Endpoint;
+use quinn::crypto::rustls::QuicClientConfig;
+use rustls::client::{
+    Resumption,
+    danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+};
+use rustls::crypto::{CryptoProvider, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
+
+use crate::media_c_api::media_runtime;
+use crate::store::{
+    KfrStateStore, SavedDirectHost, encode_hex, normalize_endpoint, now_unix_secs, spki_sha256,
+};
+
+use super::auth::{generate_random_hex, platform_to_str};
+use super::host::LAN_DIRECT_ALPN;
+
+const MAX_BOOTSTRAP_BYTES: usize = 8 * 1024;
+
+#[derive(Debug)]
+struct TofuClientVerifier {
+    expected_ip: std::net::IpAddr,
+    pin: Mutex<Option<[u8; 32]>>,
+    mismatch: OnceLock<([u8; 32], [u8; 32])>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl TofuClientVerifier {
+    fn new(expected_ip: std::net::IpAddr, stored_pin: Option<[u8; 32]>) -> Self {
+        Self {
+            expected_ip,
+            pin: Mutex::new(stored_pin),
+            mismatch: OnceLock::new(),
+            provider: Arc::new(rustls::crypto::ring::default_provider()),
+        }
+    }
+
+    fn established_pin(&self) -> Option<[u8; 32]> {
+        self.pin.lock().ok().and_then(|g| *g)
+    }
+
+    fn check(&self, expected: [u8; 32], presented: [u8; 32]) -> Result<(), TlsError> {
+        if expected == presented {
+            return Ok(());
+        }
+        let _ = self.mismatch.set((expected, presented));
+        Err(TlsError::InvalidCertificate(
+            CertificateError::ApplicationVerificationFailure,
+        ))
+    }
+}
+
+impl ServerCertVerifier for TofuClientVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        if *server_name != ServerName::IpAddress(self.expected_ip.into()) {
+            return Err(TlsError::InvalidCertificate(CertificateError::NotValidForName));
+        }
+        let fp = spki_sha256(end_entity)
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+        if let Some(expected) = self.established_pin() {
+            self.check(expected, fp)?;
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Err(TlsError::General("kfr-lan-direct-v1 requires TLS 1.3".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        let proof = verify_tls13_signature(
+            message,
+            cert,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )?;
+        let fp = spki_sha256(cert)
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+        let mut guard = self
+            .pin
+            .lock()
+            .map_err(|_| TlsError::General("TOFU verifier lock poisoned".into()))?;
+        self.check(*guard.get_or_insert(fp), fp)?;
+        Ok(proof)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectConnectResultDto {
+    pub ok: bool,
+    pub accepted: bool,
+    pub paired: bool,
+    pub needs_passcode: bool,
+    pub endpoint: String,
+    pub media_endpoint: String,
+    pub host_display_name: String,
+    pub host_platform: String,
+    pub spki_sha256_hex: String,
+    pub session_id: Option<String>,
+    pub reason: Option<String>,
+    pub error: Option<String>,
+}
+
+pub fn direct_connect(
+    store: &KfrStateStore,
+    endpoint_raw: &str,
+    passcode: Option<&str>,
+    pair_permanently: bool,
+    client_display_name: &str,
+    client_platform: DevicePlatform,
+    timeout_ms: u32,
+) -> DirectConnectResultDto {
+    let endpoint = match normalize_endpoint(endpoint_raw) {
+        Ok(ep) => ep,
+        Err(err) => return err_result(endpoint_raw, format!("invalid_endpoint: {err}")),
+    };
+    let endpoint_str = endpoint.to_string();
+    let existing = store.find_host(&endpoint_str);
+    let stored_pin = match store.resolve_stored_pin(&endpoint_str) {
+        Ok(pin) => pin,
+        Err(err) => return err_result(&endpoint_str, format!("invalid_saved_pin: {err}")),
+    };
+
+    let snap = match store.snapshot() {
+        Ok(s) => s,
+        Err(err) => return err_result(&endpoint_str, err.to_string()),
+    };
+    let identity = store.identity();
+    let rt = match media_runtime() {
+        Ok(r) => r,
+        Err(err) => return err_result(&endpoint_str, err.to_string()),
+    };
+
+    let deadline = Duration::from_millis(u64::from(timeout_ms.clamp(1000, 15000)));
+    let code_trimmed = passcode.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let local_id = snap.local_device_id.clone();
+    let local_name = if client_display_name.trim().is_empty() {
+        snap.local_display_name.clone()
+    } else {
+        client_display_name.trim().to_owned()
+    };
+
+    let outcome = rt.block_on(async move {
+        let verifier = Arc::new(TofuClientVerifier::new(endpoint.ip(), stored_pin));
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&verifier.provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier.clone())
+            .with_no_client_auth();
+        tls.resumption = Resumption::disabled();
+        tls.alpn_protocols = vec![LAN_DIRECT_ALPN.to_vec()];
+        let quic = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+        let local_bind = match endpoint {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        };
+        let mut client_ep = Endpoint::client(local_bind)?;
+        client_ep.set_default_client_config(quic);
+
+        let res = timeout(deadline, async {
+            let conn = client_ep
+                .connect(endpoint, &endpoint.ip().to_string())?
+                .await
+                .map_err(|err| {
+                    if let Some((exp, got)) = verifier.mismatch.get() {
+                        anyhow!(
+                            "spki_mismatch: expected {}..., got {}...",
+                            &encode_hex(exp)[..12],
+                            &encode_hex(got)[..12]
+                        )
+                    } else {
+                        anyhow!("tls_handshake_failed: {err}")
+                    }
+                })?;
+
+            let fp = verifier
+                .established_pin()
+                .context("TLS handshake did not establish SPKI pin")?;
+            let host_spki_hex = encode_hex(&fp);
+
+            let request = if let Some(code) = code_trimmed {
+                LanBootstrapRequest {
+                    passcode: code,
+                    client_device_id: local_id,
+                    client_platform,
+                    client_display_name: Some(local_name),
+                    client_ed25519_pub_hex: Some(identity.ed25519_pub_hex.clone()),
+                    pair_permanently,
+                    auth_timestamp_unix: None,
+                    auth_nonce_hex: None,
+                    auth_signature_hex: None,
+                }
+            } else {
+                let ts = now_unix_secs();
+                let nonce = generate_random_hex::<16>()?;
+                let sig = identity.sign_unattended(&host_spki_hex, &local_id, ts, &nonce);
+                LanBootstrapRequest {
+                    passcode: String::new(),
+                    client_device_id: local_id,
+                    client_platform,
+                    client_display_name: Some(local_name),
+                    client_ed25519_pub_hex: Some(identity.ed25519_pub_hex.clone()),
+                    pair_permanently: false,
+                    auth_timestamp_unix: Some(ts),
+                    auth_nonce_hex: Some(nonce),
+                    auth_signature_hex: Some(sig),
+                }
+            };
+
+            let (mut send, mut recv) = conn.open_bi().await?;
+            send.write_all(&serde_json::to_vec(&request)?).await?;
+            send.finish()?;
+            let raw = recv.read_to_end(MAX_BOOTSTRAP_BYTES).await?;
+            let resp: LanBootstrapResponse = serde_json::from_slice(&raw)?;
+            ensure!(
+                resp.spki_sha256_hex.eq_ignore_ascii_case(&host_spki_hex),
+                "spki_mismatch: response SPKI does not match TLS certificate"
+            );
+            conn.close(0u8.into(), b"done");
+            Ok::<_, anyhow::Error>((resp, host_spki_hex))
+        })
+        .await;
+
+        client_ep.wait_idle().await;
+        match res {
+            Ok(inner) => inner,
+            Err(_) => bail!("timeout: connecting to {endpoint} timed out"),
+        }
+    });
+
+    match outcome {
+        Ok((resp, spki_hex)) => {
+            // Single-port architecture: media defaults to the EXACT same port (:52888) unless an older peer explicitly advertises another.
+            let media_port = if resp.gamestream_port == 0 || resp.gamestream_port == 47_989 {
+                endpoint.port()
+            } else {
+                resp.gamestream_port
+            };
+            let media_ep = SocketAddr::new(endpoint.ip(), media_port).to_string();
+            let plat_str = platform_to_str(resp.host_platform).to_owned();
+            let final_paired =
+                resp.paired || existing.as_ref().is_some_and(|e| e.paired && resp.accepted);
+
+            if resp.accepted {
+                let _ = store.record_tofu_pin(&endpoint_str, &spki_hex);
+            }
+            if resp.accepted && (pair_permanently || resp.paired || existing.is_some()) {
+                let display = existing
+                    .as_ref()
+                    .map(|e| e.display_name.clone())
+                    .filter(|n| {
+                        !n.trim().is_empty()
+                            && n != &endpoint_str
+                            && n != &endpoint.ip().to_string()
+                    })
+                    .unwrap_or_else(|| {
+                        if resp.host_display_name.trim().is_empty() {
+                            endpoint.ip().to_string()
+                        } else {
+                            resp.host_display_name.clone()
+                        }
+                    });
+                let _ = store.upsert_host(SavedDirectHost {
+                    id: endpoint_str.clone(),
+                    endpoint: endpoint_str.clone(),
+                    display_name: display,
+                    platform: plat_str.clone(),
+                    spki_sha256_hex: spki_hex.clone(),
+                    paired: final_paired,
+                    added_at_unix: existing.as_ref().map(|e| e.added_at_unix).unwrap_or(0),
+                    last_connected_unix: now_unix_secs(),
+                });
+            }
+
+            let needs_passcode = !resp.accepted
+                && matches!(
+                    resp.reason.as_deref(),
+                    Some("unpaired_client" | "incorrect_passcode" | "unattended_disabled")
+                );
+
+            DirectConnectResultDto {
+                ok: true,
+                accepted: resp.accepted,
+                paired: final_paired,
+                needs_passcode,
+                endpoint: endpoint_str,
+                media_endpoint: media_ep,
+                host_display_name: resp.host_display_name,
+                host_platform: plat_str,
+                spki_sha256_hex: spki_hex,
+                session_id: resp.session_id,
+                reason: resp.reason,
+                error: None,
+            }
+        }
+        Err(err) => err_result(&endpoint_str, err.to_string()),
+    }
+}
+
+pub fn err_result(endpoint: &str, err: String) -> DirectConnectResultDto {
+    DirectConnectResultDto {
+        ok: false,
+        accepted: false,
+        paired: false,
+        needs_passcode: false,
+        endpoint: endpoint.to_owned(),
+        media_endpoint: String::new(),
+        host_display_name: String::new(),
+        host_platform: String::new(),
+        spki_sha256_hex: String::new(),
+        session_id: None,
+        reason: None,
+        error: Some(err),
+    }
+}

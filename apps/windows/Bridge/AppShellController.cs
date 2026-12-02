@@ -1,0 +1,266 @@
+// KenFutRemote Windows Native Shell (AGPL-3.0-only)
+// Application shell coordinator (≤ 300 lines): bridges thin WinUI views to shared Rust `kfr_core.dll`
+// (unified store, single-port :52888 host, PublicKeyAuth unattended connect, and system setup).
+
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using KenFutRemote.WinUI.Diagnostics;
+using KenFutRemote.WinUI.Localization;
+using KenFutRemote.WinUI.Media;
+using KenFutRemote.WinUI.Models;
+using KenFutRemote.WinUI.SystemSetup;
+
+namespace KenFutRemote.WinUI.Bridge;
+
+internal sealed class AppShellController : IDisposable
+{
+    public const string LocalSelfId = "local-this-windows";
+
+    public KfrUnifiedStoreClient Store { get; }
+    public RustCoreControllerClient RustCore { get; }
+    public WindowsUnifiedHost UnifiedHost { get; }
+    public WindowsSystemSetupManager SystemSetup { get; }
+    public WindowsDiagnosticsManager Diagnostics { get; }
+    public AccountAuthClient AccountAuth { get; }
+    public GpuDiagnosticReport GpuReport { get; }
+    public RustPolicyVerdictDto? ClientPolicy { get; }
+    public RustPolicyVerdictDto? HostPolicy { get; }
+
+    public KfrAppStateDto State { get; private set; }
+    public List<DeviceItem> ServerOwned { get; } = [];
+    public List<DeviceItem> SharedDevices { get; } = [];
+    public string TempAssistCode { get; private set; }
+    public bool ShowAssistCode { get; set; } = true;
+
+    public AppShellController()
+    {
+        Store = new KfrUnifiedStoreClient();
+        State = Store.GetState();
+        AppStrings.CurrentLanguage = State.Preferences.Language;
+
+        RustCore = new RustCoreControllerClient();
+        SystemSetup = new WindowsSystemSetupManager();
+        Diagnostics = new WindowsDiagnosticsManager(Store.Info.DataDir, State.Preferences.DiagnosticsOptIn);
+        AccountAuth = new AccountAuthClient(Store.Info.DataDir);
+        GpuReport = IntelGpuDiagnostics.Run();
+
+        string gpuName = GpuReport.PrimaryGpu?.Description ?? "Unknown GPU";
+        if (RustCore.IsLoaded)
+        {
+            ClientPolicy = RustCore.EvaluateGpuPolicy("client", "windows", gpuName);
+            HostPolicy = RustCore.EvaluateGpuPolicy("host", "windows", gpuName);
+        }
+
+        TempAssistCode = GenerateSixDigitCode();
+        UnifiedHost = new WindowsUnifiedHost(msg => Diagnostics.Log("INFO", "host", msg, RustCore));
+        StartHostIfStopped();
+    }
+
+    public void RefreshState() => State = Store.GetState();
+
+    public void StartHostIfStopped()
+    {
+        if (!Store.IsOpen || UnifiedHost.IsRunning) return;
+        uint w = (uint)Math.Max(1280, GpuReport.PrimaryDisplay.Width);
+        uint h = (uint)Math.Max(720, GpuReport.PrimaryDisplay.Height);
+        ushort maxFps = (ushort)Math.Clamp(GpuReport.PrimaryDisplay.RefreshHz, 60, 240);
+        UnifiedHost.Start(Store, Environment.MachineName, TempAssistCode, w, h, maxFps);
+        SystemSetup.RefreshFast();
+    }
+
+    public void RotateTempCode()
+    {
+        TempAssistCode = GenerateSixDigitCode();
+        PushAssistConfigToHost();
+    }
+
+    public void SavePreferences(KfrPreferencesDto prefs)
+    {
+        Store.UpdatePreferences(prefs);
+        RefreshState();
+        AppStrings.CurrentLanguage = State.Preferences.Language;
+        PushAssistConfigToHost();
+    }
+
+    public void PushAssistConfigToHost()
+    {
+        byte pol = State.Preferences.AssistCodePolicy switch { "custom_only" => 1, "both" => 2, _ => 0 };
+        UnifiedHost.UpdateAssistConfig(
+            State.Preferences.AllowRemoteAssist,
+            State.Preferences.AllowUnattendedPaired,
+            pol, TempAssistCode, State.Preferences.CustomAssistCode);
+    }
+
+    public DeviceItem LocalDeviceItem => new()
+    {
+        Id = LocalSelfId,
+        DisplayName = Environment.MachineName,
+        Platform = DevicePlatform.Windows,
+        IsOnline = true,
+        Route = ConnectionRoute.L1DirectUdp,
+        ResolutionHint = GpuReport.PrimaryDisplay.DisplayLabel,
+        GpuHint = GpuReport.PrimaryGpu?.Description,
+    };
+
+    public List<DeviceItem> BuildOwnedDevices()
+    {
+        var list = new List<DeviceItem> { LocalDeviceItem };
+        foreach (var h in State.SavedHosts)
+        {
+            list.Add(new DeviceItem
+            {
+                Id = h.Id,
+                DisplayName = h.DisplayName,
+                Platform = ParsePlatform(h.Platform),
+                IsOnline = true,
+                Route = ConnectionRoute.L1DirectUdp,
+                ObservedAddress = h.Endpoint,
+                LanDirectSpkiPin = h.SpkiSha256Hex,
+                ResolutionHint = h.Paired ? "已配对 · 免码直连" : "局域网直连",
+            });
+        }
+        foreach (var s in ServerOwned)
+        {
+            if (list.All(x => !string.Equals(x.Id, s.Id, StringComparison.OrdinalIgnoreCase))) list.Add(s);
+        }
+        return list;
+    }
+
+    public StreamSettings CurrentStreamSettings() => new()
+    {
+        Codec = State.Preferences.PreferredCodec.ToLowerInvariant() switch
+        {
+            "h264" => VideoCodec.H264,
+            "av1" => VideoCodec.Av1,
+            _ => VideoCodec.Hevc,
+        },
+        TargetFps = State.Preferences.TargetFps,
+        BitrateKbps = State.Preferences.BitrateMbps * 1000,
+        ServerUrl = State.Preferences.ServerUrl,
+    };
+
+    public async Task<(bool Ok, string Message, SavedDirectHostDto? Host)> PairAndSaveHostAsync(
+        string endpoint, string code, string customAlias)
+    {
+        var res = await Store.DirectConnectAsync(endpoint, code, pairPermanently: true, Environment.MachineName);
+        if (!res.Ok || !res.Accepted) return (false, FormatConnectError(res), null);
+
+        if (!string.IsNullOrWhiteSpace(customAlias))
+        {
+            Store.UpsertHost(new SavedDirectHostDto
+            {
+                Id = res.Endpoint,
+                Endpoint = res.Endpoint,
+                DisplayName = customAlias,
+                Platform = res.HostPlatform,
+                SpkiSha256Hex = res.SpkiSha256Hex,
+                Paired = res.Paired,
+            });
+        }
+        RefreshState();
+        var saved = State.SavedHosts.FirstOrDefault(h => h.Endpoint == res.Endpoint);
+        string msg = res.Paired
+            ? $"✓ 已永久配对「{saved?.DisplayName ?? res.HostDisplayName}」，以后点击进入远控免码秒连！"
+            : $"✓ 已验证并保存「{saved?.DisplayName ?? res.HostDisplayName}」（对端升级后将自动支持免码）。";
+        return (true, msg, saved);
+    }
+
+    public async Task<(bool Ok, string Message, DeviceItem? Target)> TemporaryAssistAuthAsync(string endpoint, string code)
+    {
+        if (code.Length != 6 || !code.All(char.IsAsciiDigit))
+            return (false, "请输入 6 位数字验证码。", null);
+        var res = await Store.DirectConnectAsync(endpoint, code, pairPermanently: false, Environment.MachineName);
+        if (!res.Ok || !res.Accepted || string.IsNullOrEmpty(res.SessionId))
+            return (false, FormatConnectError(res), null);
+        return (true, $"已进入一次性协助：{res.HostDisplayName}", ToStreamDevice("assist-" + res.Endpoint, res.HostDisplayName, res));
+    }
+
+    public async Task<ElevatedActionResult> RunSystemFixAsync(bool includeLegacyCleanup)
+    {
+        var res = includeLegacyCleanup
+            ? await SystemSetup.RunCleanupAndFirewallAsync()
+            : await SystemSetup.RunSetupFirewallAsync();
+        if (res.Ok) StartHostIfStopped();
+        return res;
+    }
+
+    public async Task<(bool Ok, string Msg)> AccountAuthAsync(string url, string user, string pass, string? invite, bool register)
+    {
+        try
+        {
+            if (register) await AccountAuth.RegisterAsync(url, user, pass, invite);
+            else await AccountAuth.LoginAsync(url, user, pass);
+            await SyncAccountDevicesAsync();
+            return (true, "登录并同步设备成功");
+        }
+        catch (Exception ex) { return (false, ex.Message); }
+    }
+
+    public async Task SyncAccountDevicesAsync()
+    {
+        if (!AccountAuth.IsSignedIn) return;
+        var (owned, shared) = await AccountAuth.ListMyDevicesAsync();
+        ServerOwned.Clear(); ServerOwned.AddRange(owned);
+        SharedDevices.Clear(); SharedDevices.AddRange(shared);
+    }
+
+    public static DeviceItem ToStreamDevice(string id, string fallbackName, DirectConnectResultDto res) => new()
+    {
+        Id = id,
+        DisplayName = string.IsNullOrWhiteSpace(fallbackName) ? res.HostDisplayName : fallbackName,
+        Platform = ParsePlatform(res.HostPlatform),
+        IsOnline = true,
+        Route = ConnectionRoute.L1DirectUdp,
+        ObservedAddress = res.MediaEndpoint,
+        LanDirectSpkiPin = res.SpkiSha256Hex,
+        LanDirectSessionId = res.SessionId,
+    };
+
+    public static string FormatConnectError(DirectConnectResultDto res) => res.Reason switch
+    {
+        "incorrect_passcode" => "6 位验证码不正确，请核对对方屏幕上的最新验证码。",
+        "incoming_disabled" => "对方尚未开启「允许协助」，请先在对端打开开关。",
+        "rate_limited" => "验证码连续错误次数过多，请等待 30 秒后重试。",
+        "unpaired_client" => "本机尚未与对方完成配对（或授权已被撤销），请输入 6 位验证码重新配对。",
+        "unattended_disabled" => "对方已关闭「免码无人值守直连」开关。",
+        _ => res.Error ?? res.Reason ?? "连接超时或被拒绝。",
+    };
+
+    public static DevicePlatform ParsePlatform(string? p) => (p ?? "").ToLowerInvariant() switch
+    {
+        "macos" => DevicePlatform.Macos,
+        "linux" => DevicePlatform.Linux,
+        "ios" => DevicePlatform.Ios,
+        "android" => DevicePlatform.Android,
+        _ => DevicePlatform.Windows,
+    };
+
+    public static string DetectLocalLanIp()
+    {
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ua.Address))
+                        return ua.Address.ToString();
+                }
+            }
+        }
+        catch { }
+        return "127.0.0.1";
+    }
+
+    private static string GenerateSixDigitCode() => RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6");
+
+    public void Dispose()
+    {
+        UnifiedHost.Dispose();
+        RustCore.Dispose();
+        Store.Dispose();
+    }
+}

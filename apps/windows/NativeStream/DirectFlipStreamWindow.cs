@@ -157,7 +157,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const string ClassName = "KenFutRemoteDirectFlipHwnd";
 
     private Thread? _windowThread;
-    private D3D11ZeroCopyLoopback? _loopback;
+    private LocalSurfacePreview? _loopback;
     private WndProcDelegate? _wndProcKeepAlive;
     private bool _isFullscreen;
     private bool _showDetailedTelemetryInTitle;
@@ -268,7 +268,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
         ShowWindow(hwnd, SW_SHOW);
         GetClientRect(hwnd, out var clientRect);
 
-        _loopback = new D3D11ZeroCopyLoopback();
+        _loopback = new LocalSurfacePreview();
         _loopback.TelemetryUpdated += t =>
         {
             string jank = StreamSessionWindow.ClassifyLoopbackJank(rustCore, t);
