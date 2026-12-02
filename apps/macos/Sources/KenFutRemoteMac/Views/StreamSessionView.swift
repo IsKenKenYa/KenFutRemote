@@ -1,7 +1,10 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// Live streaming window: runs real ScreenCaptureKit (NV12 BT.709) -> CAMetalDisplayLink zero-copy loop
-// with Windows-aligned Capture/Render/GPU telemetry and unfiltered display scanout fast path.
+// Live streaming window:
+// - Local Mac loopback (`local-this-mac`): ScreenCaptureKit NV12 -> CAMetalDisplayLink zero-copy loop
+// - Remote cross-machine host (Windows / macOS): QUIC/TLS 1.3 `kfr-media-v1` (:52889) E2EE ->
+//   VideoToolbox hardware Annex-B decode -> CAMetalDisplayLink zero-copy render + mouse/key DATAGRAM input.
 
+import AppKit
 import SwiftUI
 
 struct StreamSessionView: View {
@@ -13,6 +16,7 @@ struct StreamSessionView: View {
 
     @State private var renderController = StreamRenderController()
     @State private var captureSource: LocalScreenCaptureSource?
+    @State private var remoteClient: MacRemoteMediaClient?
     @State private var activeResolution: CaptureResolutionPreset
     @State private var activeTargetFps: Int
     @State private var filterMode: CaptureFilterMode = .sckWindowFilter
@@ -30,9 +34,11 @@ struct StreamSessionView: View {
     @State private var presentedFrames: Int = 0
     @State private var idleCallbacksPerSec: Double = 0
     @State private var captureError: String?
-    @State private var statusText: String = "正在初始化本地采集管线…"
+    @State private var statusText: String = "正在初始化画面管线…"
     @State private var showNoFrameTimeoutHint = false
     @State private var isStartingCapture = false
+    @State private var swapCtrlCmd: Bool = true
+    @State private var localKeyMonitor: Any?
 
     init(
         session: ActiveStreamSession,
@@ -48,6 +54,7 @@ struct StreamSessionView: View {
         self.onDisconnect = onDisconnect
         _activeResolution = State(initialValue: session.settings.captureResolution)
         _activeTargetFps = State(initialValue: session.settings.targetFps)
+        _swapCtrlCmd = State(initialValue: session.device.platform == .windows)
     }
 
     private var isLocalMacLoopback: Bool {
@@ -55,9 +62,6 @@ struct StreamSessionView: View {
     }
 
     var body: some View {
-        // Keep the control bar cleanly separated from the `CAMetalLayer` surface (no translucent
-        // `.ultraThinMaterial` blur overlapping the video frame) so macOS CoreAnimation can
-        // promote the Metal layer directly to a hardware Direct-to-Display overlay plane.
         VStack(spacing: 0) {
             streamTopBar
             Divider().opacity(0.35)
@@ -108,6 +112,16 @@ struct StreamSessionView: View {
                     }
                 )
 
+                // Transparent pointer/scroll capture layer active ONLY for remote control sessions
+                // (never interferes with local loopback or view-only mode).
+                if !isLocalMacLoopback && session.effectivePermission != .viewOnly, let remote = remoteClient {
+                    RemotePointerInputCaptureView(
+                        onMove: { nx, ny in remote.sendMouseAbs(normX: nx, normY: ny) },
+                        onButton: { btn, down in remote.sendMouseButton(button: btn, pressed: down) },
+                        onWheel: { dx, dy in remote.sendMouseWheel(dx: dx, dy: dy) }
+                    )
+                }
+
                 if showTelemetryOsd {
                     telemetryOsdPanel
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -117,7 +131,7 @@ struct StreamSessionView: View {
 
                 if let captureError {
                     diagnosticOverlay(
-                        title: "画面采集或渲染失败",
+                        title: isLocalMacLoopback ? "本地画面采集或渲染失败" : "远端媒体连接异常",
                         message: captureError,
                         icon: "exclamationmark.triangle",
                         accent: .orange
@@ -129,14 +143,18 @@ struct StreamSessionView: View {
                         icon: "lock.shield",
                         accent: .orange
                     )
-                } else if isLocalMacLoopback && presentedFrames == 0 {
+                } else if presentedFrames == 0 {
                     waitingForFirstFrameOverlay
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .task(id: session.id) {
-            await startLocalLoopbackIfApplicable(bypassPreflight: false)
+            if isLocalMacLoopback {
+                await startLocalLoopbackIfApplicable(bypassPreflight: false)
+            } else {
+                startRemoteMediaSession()
+            }
         }
         .onChange(of: activeResolution) { _, newPreset in
             Task { await captureSource?.update(targetFps: activeTargetFps, resolutionPreset: newPreset) }
@@ -148,7 +166,7 @@ struct StreamSessionView: View {
             Task { await captureSource?.updateFilterMode(newMode) }
         }
         .onDisappear {
-            Task { await stopCapture() }
+            Task { await stopAllStreaming() }
         }
     }
 
@@ -165,10 +183,12 @@ struct StreamSessionView: View {
             if measuredRenderFps > 0 || measuredCaptureFps > 0 {
                 Text(
                     String(
-                        format: "%.0f FPS (采集 %.0f / 屏 %.0fHz) · %d×%d %@ · GPU %.2fms",
+                        format: isLocalMacLoopback
+                            ? "%.0f FPS (采集 %.0f / 屏 %.0fHz) · %d×%d %@ · GPU %.2fms"
+                            : "%.0f FPS (E2EE QUIC) · %d×%d %@ · GPU %.2fms",
                         measuredRenderFps,
-                        measuredCaptureFps,
-                        displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps),
+                        isLocalMacLoopback ? measuredCaptureFps : 0,
+                        isLocalMacLoopback ? (displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps)) : 0,
                         captureWidth,
                         captureHeight,
                         pixelFormatLabel,
@@ -177,9 +197,8 @@ struct StreamSessionView: View {
                 )
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(measuredRenderFps >= 55 ? .green : .mint)
-                .help("CAMetalDisplayLink 独立无遮挡直出（CPU 编码 \(String(format: "%.2f", measuredEncodeMs))ms，合并丢弃 \(coalescedDrops) 帧，空闲回调 \(String(format: "%.0f", idleCallbacksPerSec))/s）。")
 
-                if idleCallbacksPerSec > 2 && measuredCaptureFps < Double(activeTargetFps) * 0.5 {
+                if isLocalMacLoopback && idleCallbacksPerSec > 2 && measuredCaptureFps < Double(activeTargetFps) * 0.5 {
                     Text("静止节能")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -199,20 +218,23 @@ struct StreamSessionView: View {
 
             Spacer()
 
-            if isLocalMacLoopback {
-                Button(showTelemetryOsd ? "隐藏 OSD" : "性能 OSD") {
-                    showTelemetryOsd.toggle()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("展开/收起详细性能与瓶颈归因面板（默认收起以保持无遮挡硬件直出）。")
+            Button(showTelemetryOsd ? "隐藏 OSD" : "性能 OSD") {
+                showTelemetryOsd.toggle()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
 
+            if !isLocalMacLoopback {
+                Toggle("Ctrl↔Cmd", isOn: $swapCtrlCmd)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .help("跨平台控制 Windows 时自动互换 Control 与 Command 键。")
+            } else {
                 Button(filterMode.shortLabel) {
                     filterMode = (filterMode == .fastDisplayDirect) ? .sckWindowFilter : .fastDisplayDirect
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("窗口过滤：在 ScreenCaptureKit 中排除本应用窗口防套娃；直通高刷：无过滤全屏采集（适合双屏或压测）。")
 
                 Picker("", selection: $activeResolution) {
                     ForEach(CaptureResolutionPreset.allCases) { preset in
@@ -237,7 +259,7 @@ struct StreamSessionView: View {
 
             Button("断开", role: .destructive) {
                 Task {
-                    await stopCapture()
+                    await stopAllStreaming()
                     onDisconnect()
                 }
             }
@@ -322,24 +344,27 @@ struct StreamSessionView: View {
             Text(statusText)
                 .font(.callout.weight(.medium))
             if showNoFrameTimeoutHint {
-                Text("已收到采集帧：\(renderController.submittedFrameCount) · 已渲染帧：\(presentedFrames)。若桌面完全静止可移动鼠标触发刷新；若持续无画面，请尝试强制重试或检查录屏授权。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 440)
+                Text(
+                    isLocalMacLoopback
+                        ? "已收到采集帧：\(renderController.submittedFrameCount) · 已渲染帧：\(presentedFrames)。若桌面完全静止可移动鼠标触发刷新。"
+                        : "已建立信令/控制连接，正在等待远端 (\(session.device.displayName)) 推送 kfr-media-v1 (:52889) 视频首帧。请确认远端已同步最新代码并开启 UDP 52889 媒体推流。"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 460)
                 HStack(spacing: 10) {
-                    Button("强制重试采集") {
+                    Button("重新连接画面") {
                         Task {
-                            await stopCapture()
-                            await startLocalLoopbackIfApplicable(bypassPreflight: true)
+                            await stopAllStreaming()
+                            if isLocalMacLoopback {
+                                await startLocalLoopbackIfApplicable(bypassPreflight: true)
+                            } else {
+                                startRemoteMediaSession()
+                            }
                         }
                     }
                     .buttonStyle(.borderedProminent)
-
-                    Button("打开录屏设置") {
-                        permissions.openSystemSettings(for: .screenCapture)
-                    }
-                    .buttonStyle(.bordered)
                 }
             }
         }
@@ -364,20 +389,26 @@ struct StreamSessionView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 460)
+                .frame(maxWidth: 480)
 
             HStack(spacing: 10) {
-                Button("申请权限并打开系统设置") {
-                    permissions.requestOrOpenSettings(for: .screenCapture)
+                if isLocalMacLoopback {
+                    Button("申请权限并打开系统设置") {
+                        permissions.requestOrOpenSettings(for: .screenCapture)
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .buttonStyle(.borderedProminent)
 
-                Button("强制重试采集") {
+                Button("重试连接") {
                     permissions.refreshAllNoPrompt()
                     captureError = nil
                     Task {
-                        await stopCapture()
-                        await startLocalLoopbackIfApplicable(bypassPreflight: true)
+                        await stopAllStreaming()
+                        if isLocalMacLoopback {
+                            await startLocalLoopbackIfApplicable(bypassPreflight: true)
+                        } else {
+                            startRemoteMediaSession()
+                        }
                     }
                 }
                 .buttonStyle(.bordered)
@@ -388,13 +419,104 @@ struct StreamSessionView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    // MARK: - Remote Cross-Machine QUIC Media Client (:52889)
+
+    private func startRemoteMediaSession() {
+        guard remoteClient == nil else { return }
+        guard let rustCore, rustCore.isMediaTransportSupported else {
+            captureError = "共享 Rust 核心 libkfr_core.dylib 未加载 kfr-media-v1 传输模块，请重新运行 ./scripts/build-macos.sh。"
+            return
+        }
+        guard let observed = session.device.observedAddress,
+              let spkiPin = session.device.lanSpkiPin,
+              let lanSessionId = session.device.lanSessionId
+        else {
+            captureError = "该设备缺少已验证的 :52888 会话凭证与 SPKI 指纹，请先在「开始协助 / 局域网直连」重新完成 6 位口令引导后再进入远控。"
+            return
+        }
+
+        let hostIp = observed.split(separator: ":").first.map(String.init) ?? observed
+        let mediaPort = session.device.mediaPort ?? 52_889
+        let mediaEndpoint = "\(hostIp):\(mediaPort)"
+
+        statusText = "正在通过 QUIC/TLS 1.3 + E2EE 连接 \(mediaEndpoint)…"
+        showNoFrameTimeoutHint = false
+
+        let client = MacRemoteMediaClient(
+            rustCore: rustCore,
+            renderController: renderController
+        ) { state, detail in
+            Task { @MainActor in
+                switch state {
+                case 1:
+                    statusText = detail
+                case 2:
+                    statusText = detail
+                    captureError = nil
+                    diagnostics.log(level: "INFO", category: "media-client", detail)
+                case 3:
+                    statusText = detail
+                case 4:
+                    captureError = detail
+                    diagnostics.log(level: "ERROR", category: "media-client", detail)
+                default:
+                    break
+                }
+            }
+        }
+
+        let ok = client.connect(
+            endpointAddr: mediaEndpoint,
+            spkiPinHex: spkiPin,
+            sessionId: lanSessionId,
+            preferredWidth: 2560,
+            preferredHeight: 1440,
+            preferredFps: UInt16(activeTargetFps),
+            bitrateKbps: UInt32(session.settings.bitrateKbps)
+        )
+        if ok {
+            remoteClient = client
+            installRemoteKeyboardMonitor(client: client)
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(4))
+                if presentedFrames == 0 && captureError == nil {
+                    showNoFrameTimeoutHint = true
+                }
+            }
+        }
+    }
+
+    private func installRemoteKeyboardMonitor(client: MacRemoteMediaClient) {
+        guard session.effectivePermission != .viewOnly else { return }
+        removeRemoteKeyboardMonitor()
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
+            let pressed = (event.type == .keyDown)
+            let flags = event.modifierFlags
+            var mods: UInt8 = 0
+            if flags.contains(.shift) { mods |= 0x01 }
+            if flags.contains(.control) { mods |= 0x02 }
+            if flags.contains(.option) { mods |= 0x04 }
+            if flags.contains(.command) { mods |= 0x08 }
+            if swapCtrlCmd { mods |= 0x10 }
+            client.sendKey(keyCode: event.keyCode, pressed: pressed, modifiers: mods)
+            return nil
+        }
+    }
+
+    private func removeRemoteKeyboardMonitor() {
+        if let mon = localKeyMonitor {
+            NSEvent.removeMonitor(mon)
+            localKeyMonitor = nil
+        }
+    }
+
+    // MARK: - Local Loopback Capture
+
     private func startLocalLoopbackIfApplicable(bypassPreflight: Bool) async {
         guard isLocalMacLoopback,
               captureSource == nil,
               !isStartingCapture
-        else {
-            return
-        }
+        else { return }
 
         permissions.refreshAllNoPrompt()
         if !bypassPreflight && !permissions.isScreenCaptureGranted {
@@ -403,7 +525,7 @@ struct StreamSessionView: View {
 
         isStartingCapture = true
         showNoFrameTimeoutHint = false
-        statusText = "正在启动 ScreenCaptureKit 直通 NV12 零拷贝采集…"
+        statusText = "正在启动 ScreenCaptureKit NV12 零拷贝采集…"
         defer { isStartingCapture = false }
 
         let controller = renderController
@@ -449,11 +571,80 @@ struct StreamSessionView: View {
         }
     }
 
-    private func stopCapture() async {
+    private func stopAllStreaming() async {
+        removeRemoteKeyboardMonitor()
         renderController.clearPendingFrame()
+        if let rc = remoteClient {
+            remoteClient = nil
+            rc.disconnect()
+        }
         if let source = captureSource {
             captureSource = nil
             await source.stop()
         }
+    }
+}
+
+/// Transparent AppKit pointer/scroll capture view forwarding normalized (0..1) mouse coordinates,
+/// clicks, and scroll wheel deltas to `MacRemoteMediaClient`.
+private struct RemotePointerInputCaptureView: NSViewRepresentable {
+    let onMove: (Double, Double) -> Void
+    let onButton: (Int32, Bool) -> Void
+    let onWheel: (Int32, Int32) -> Void
+
+    func makeNSView(context: Context) -> PointerCaptureNSView {
+        let v = PointerCaptureNSView()
+        v.onMove = onMove
+        v.onButton = onButton
+        v.onWheel = onWheel
+        return v
+    }
+
+    func updateNSView(_ nsView: PointerCaptureNSView, context: Context) {
+        nsView.onMove = onMove
+        nsView.onButton = onButton
+        nsView.onWheel = onWheel
+    }
+}
+
+private final class PointerCaptureNSView: NSView {
+    var onMove: ((Double, Double) -> Void)?
+    var onButton: ((Int32, Bool) -> Void)?
+    var onWheel: ((Int32, Int32) -> Void)?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(
+            NSTrackingArea(
+                rect: bounds,
+                options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+        )
+    }
+
+    private func sendNormalizedPos(_ event: NSEvent) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        let nx = max(0, min(1, Double(pt.x / bounds.width)))
+        let ny = max(0, min(1, 1.0 - Double(pt.y / bounds.height)))
+        onMove?(nx, ny)
+    }
+
+    override func mouseMoved(with event: NSEvent) { sendNormalizedPos(event) }
+    override func mouseDragged(with event: NSEvent) { sendNormalizedPos(event) }
+    override func rightMouseDragged(with event: NSEvent) { sendNormalizedPos(event) }
+    override func mouseDown(with event: NSEvent) { sendNormalizedPos(event); onButton?(0, true) }
+    override func mouseUp(with event: NSEvent) { sendNormalizedPos(event); onButton?(0, false) }
+    override func rightMouseDown(with event: NSEvent) { sendNormalizedPos(event); onButton?(1, true) }
+    override func rightMouseUp(with event: NSEvent) { sendNormalizedPos(event); onButton?(1, false) }
+    override func otherMouseDown(with event: NSEvent) { sendNormalizedPos(event); onButton?(2, true) }
+    override func otherMouseUp(with event: NSEvent) { sendNormalizedPos(event); onButton?(2, false) }
+    override func scrollWheel(with event: NSEvent) {
+        onWheel?(Int32(event.scrollingDeltaX.rounded()), Int32(event.scrollingDeltaY.rounded()))
     }
 }

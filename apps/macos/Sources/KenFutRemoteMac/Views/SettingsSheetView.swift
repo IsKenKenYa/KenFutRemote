@@ -31,6 +31,10 @@ struct SettingsSheetView: View {
     @State private var launchAtLogin = false
     @State private var keepMacAwake = true
     @State private var closeWindowBehavior = "隐藏到菜单栏"
+    @State private var authUsername = ""
+    @State private var authPassword = ""
+    @State private var authInviteCode = ""
+    @State private var authBusy = false
 
     init(store: AppStore) {
         self.store = store
@@ -443,50 +447,157 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Tab 4: Network / kfr-server
+    // MARK: - Tab 4: Network / kfr-server (Milestone C Keychain Auth + Legacy Sync)
 
     private var networkTab: some View {
-        settingsCard {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("kfr-server 信令与中转地址")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    TextField("http://127.0.0.1:4432", text: $store.settings.serverUrl)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("用户 ID（用于拉取自有设备与好友共享设备）")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    TextField("例如 user-alice", text: $store.serverUserId)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Operator Admin Token（可选）")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    SecureField("Bearer Token", text: $store.serverAdminToken)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                HStack {
-                    Button("保存并同步设备") {
-                        Task {
-                            await store.saveSettings(store.settings)
-                            await store.syncFromServer()
-                        }
+        VStack(spacing: 14) {
+            settingsCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("账号登录与自助注册（macOS Keychain 零明文加密）")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Spacer()
+                        Text(store.signedInUser != nil ? "已登录" : "离线模式")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(store.signedInUser != nil ? .green : .secondary)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(store.isSyncing)
 
-                    Spacer()
-
-                    Text(store.serverSyncStatus)
+                    Text("非本机地址强制要求 https://；令牌由 macOS Keychain 硬件加密保存，退出时自动远端吊销。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    TextField("kfr-server 地址（本机可用 http://127.0.0.1:4432，公网需 https://）", text: $store.settings.serverUrl)
+                        .textFieldStyle(.roundedBorder)
+
+                    if let user = store.signedInUser {
+                        HStack(spacing: 10) {
+                            Image(systemName: "person.crop.circle.badge.checkmark")
+                                .foregroundStyle(.green)
+                            Text("\(user.username) · Tenant: \(user.tenant_id) · Role: \(user.role)")
+                                .font(.caption.monospaced())
+                            Spacer()
+                            Button("同步我的设备") {
+                                Task {
+                                    authBusy = true
+                                    defer { authBusy = false }
+                                    do {
+                                        let list = try await store.accountAuth.listMyDevices()
+                                        store.accountAuthStatus = "已同步 \(list.count) 台账号设备"
+                                        for d in list { store.registerLanDirectDevice(d) }
+                                    } catch {
+                                        store.accountAuthStatus = error.localizedDescription
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(authBusy)
+
+                            Button("退出登录", role: .destructive) {
+                                Task {
+                                    authBusy = true
+                                    await store.accountAuth.logout()
+                                    store.signedInUser = nil
+                                    store.accountAuthStatus = "已退出并吊销刷新令牌"
+                                    authBusy = false
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(authBusy)
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            TextField("用户名", text: $authUsername)
+                                .textFieldStyle(.roundedBorder)
+                            SecureField("密码", text: $authPassword)
+                                .textFieldStyle(.roundedBorder)
+                            TextField("邀请码（注册可选）", text: $authInviteCode)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 130)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("登录") {
+                                Task {
+                                    authBusy = true
+                                    defer { authBusy = false }
+                                    do {
+                                        let pair = try await store.accountAuth.login(
+                                            serverUrl: store.settings.serverUrl,
+                                            username: authUsername,
+                                            password: authPassword
+                                        )
+                                        store.signedInUser = pair.user
+                                        authPassword = ""
+                                        store.accountAuthStatus = "登录成功：\(pair.user.username)（Refresh Token 已写入 Keychain）"
+                                    } catch {
+                                        store.accountAuthStatus = error.localizedDescription
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(authBusy || authUsername.isEmpty || authPassword.isEmpty)
+
+                            Button("使用邀请码注册") {
+                                Task {
+                                    authBusy = true
+                                    defer { authBusy = false }
+                                    do {
+                                        let pair = try await store.accountAuth.register(
+                                            serverUrl: store.settings.serverUrl,
+                                            username: authUsername,
+                                            password: authPassword,
+                                            inviteCode: authInviteCode
+                                        )
+                                        store.signedInUser = pair.user
+                                        authPassword = ""
+                                        store.accountAuthStatus = "注册并登录成功：\(pair.user.username)"
+                                    } catch {
+                                        store.accountAuthStatus = error.localizedDescription
+                                    }
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(authBusy || authUsername.isEmpty || authPassword.isEmpty)
+
+                            Spacer()
+                        }
+                    }
+
+                    Text(store.accountAuthStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            settingsCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("管理员模式设备同步（可选）")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    HStack(spacing: 8) {
+                        TextField("用户 ID（如 user-alice）", text: $store.serverUserId)
+                            .textFieldStyle(.roundedBorder)
+                        SecureField("Operator Admin Token", text: $store.serverAdminToken)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    HStack {
+                        Button("保存并同步设备") {
+                            Task {
+                                await store.saveSettings(store.settings)
+                                await store.syncFromServer()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.isSyncing)
+
+                        Spacer()
+                        Text(store.serverSyncStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }

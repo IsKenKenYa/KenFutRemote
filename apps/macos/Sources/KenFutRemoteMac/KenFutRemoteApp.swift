@@ -39,7 +39,7 @@ struct KenFutRemoteApp: App {
                 .frame(minWidth: 880, minHeight: 560)
                 .onAppear {
                     appDelegate.onWillTerminate = { [store] in
-                        store.privacyScreen.deactivate()
+                        store.shutdownForExit()
                     }
                 }
         }

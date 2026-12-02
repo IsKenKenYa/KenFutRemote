@@ -57,6 +57,43 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
     ) -> UInt8
     private typealias FnValidatePortForward = @convention(c) (UInt16) -> Int32
 
+    // Live cross-machine `kfr-media-v1` QUIC media C ABI types
+    public typealias MediaInputCallback = @convention(c) (
+        UnsafeMutableRawPointer?, UInt8, Int32, Int32, Int32, Int32
+    ) -> Void
+    public typealias MediaHostSessionCallback = @convention(c) (
+        UnsafeMutableRawPointer?, UInt8, UInt8, UInt32, UInt32, UInt16, UInt32
+    ) -> Void
+    public typealias MediaFrameCallback = @convention(c) (
+        UnsafeMutableRawPointer?, UInt64, UInt64, UInt8, UInt8, UInt16, UInt16, UnsafePointer<UInt8>?, UInt32
+    ) -> Void
+    public typealias MediaClientStateCallback = @convention(c) (
+        UnsafeMutableRawPointer?, UInt8, UnsafePointer<CChar>?
+    ) -> Void
+
+    private typealias FnMediaHostStart = @convention(c) (
+        UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
+        UInt32, UInt32, UInt16, UInt8,
+        MediaInputCallback?, MediaHostSessionCallback?, UnsafeMutableRawPointer?
+    ) -> UnsafeMutableRawPointer?
+    private typealias FnMediaHostAuthorizeSession = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?
+    ) -> Int32
+    private typealias FnMediaHostSendFrame = @convention(c) (
+        UnsafeMutableRawPointer?, UInt64, UInt64, UInt8, UInt8, UInt16, UInt16, UnsafePointer<UInt8>?, UInt32
+    ) -> Int32
+    private typealias FnMediaHostStop = @convention(c) (UnsafeMutableRawPointer?) -> Void
+
+    private typealias FnMediaClientConnect = @convention(c) (
+        UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
+        UInt32, UInt32, UInt16, UInt32, UInt8, UInt8,
+        MediaFrameCallback?, MediaClientStateCallback?, UnsafeMutableRawPointer?
+    ) -> UnsafeMutableRawPointer?
+    private typealias FnMediaClientSendInput = @convention(c) (
+        UnsafeMutableRawPointer?, UInt8, Int32, Int32, Int32, Int32
+    ) -> Int32
+    private typealias FnMediaClientDisconnect = @convention(c) (UnsafeMutableRawPointer?) -> Void
+
     private let lock = NSLock()
     private var dylib: UnsafeMutableRawPointer?
     private var controllerHandle: UnsafeMutableRawPointer?
@@ -75,6 +112,13 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
     private let fnRankCandidatesJson: FnRankCandidatesJson?
     private let fnClassifyJank: FnClassifyJank?
     private let fnValidatePortForward: FnValidatePortForward?
+    private let fnMediaHostStart: FnMediaHostStart?
+    private let fnMediaHostAuthorizeSession: FnMediaHostAuthorizeSession?
+    private let fnMediaHostSendFrame: FnMediaHostSendFrame?
+    private let fnMediaHostStop: FnMediaHostStop?
+    private let fnMediaClientConnect: FnMediaClientConnect?
+    private let fnMediaClientSendInput: FnMediaClientSendInput?
+    private let fnMediaClientDisconnect: FnMediaClientDisconnect?
 
     public let isLoaded: Bool
     public let loadedPath: String?
@@ -102,6 +146,13 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnRankCandidatesJson = nil
             self.fnClassifyJank = nil
             self.fnValidatePortForward = nil
+            self.fnMediaHostStart = nil
+            self.fnMediaHostAuthorizeSession = nil
+            self.fnMediaHostSendFrame = nil
+            self.fnMediaHostStop = nil
+            self.fnMediaClientConnect = nil
+            self.fnMediaClientSendInput = nil
+            self.fnMediaClientDisconnect = nil
             self.isLoaded = false
             self.loadedPath = nil
             self.coreAbiVersion = 0
@@ -142,6 +193,13 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnRankCandidatesJson = nil
             self.fnClassifyJank = nil
             self.fnValidatePortForward = nil
+            self.fnMediaHostStart = nil
+            self.fnMediaHostAuthorizeSession = nil
+            self.fnMediaHostSendFrame = nil
+            self.fnMediaHostStop = nil
+            self.fnMediaClientConnect = nil
+            self.fnMediaClientSendInput = nil
+            self.fnMediaClientDisconnect = nil
             self.isLoaded = false
             self.loadedPath = nil
             self.coreAbiVersion = abi
@@ -166,6 +224,13 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         self.fnRankCandidatesJson = sym("kfr_core_rank_candidates_json", as: FnRankCandidatesJson.self)
         self.fnClassifyJank = sym("kfr_core_telemetry_classify_jank", as: FnClassifyJank.self)
         self.fnValidatePortForward = sym("kfr_core_port_forward_validate", as: FnValidatePortForward.self)
+        self.fnMediaHostStart = sym("kfr_media_host_start", as: FnMediaHostStart.self)
+        self.fnMediaHostAuthorizeSession = sym("kfr_media_host_authorize_session", as: FnMediaHostAuthorizeSession.self)
+        self.fnMediaHostSendFrame = sym("kfr_media_host_send_frame", as: FnMediaHostSendFrame.self)
+        self.fnMediaHostStop = sym("kfr_media_host_stop", as: FnMediaHostStop.self)
+        self.fnMediaClientConnect = sym("kfr_media_client_connect", as: FnMediaClientConnect.self)
+        self.fnMediaClientSendInput = sym("kfr_media_client_send_input", as: FnMediaClientSendInput.self)
+        self.fnMediaClientDisconnect = sym("kfr_media_client_disconnect", as: FnMediaClientDisconnect.self)
 
         self.coreAbiVersion = abi
         self.streamApiReady = (fExchange?(1) != nil)
@@ -341,6 +406,105 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return fnValidatePortForward?(remotePort)
+    }
+
+    // MARK: - Live Cross-Machine `kfr-media-v1` QUIC Media C ABI
+
+    public var isMediaTransportSupported: Bool {
+        fnMediaHostStart != nil && fnMediaClientConnect != nil
+    }
+
+    public func startMediaHost(
+        bindAddr: String,
+        certPath: String,
+        keyPath: String,
+        nativeWidth: UInt32,
+        nativeHeight: UInt32,
+        maxFps: UInt16,
+        codecsMask: UInt8,
+        onInput: MediaInputCallback?,
+        onSession: MediaHostSessionCallback?,
+        userCtx: UnsafeMutableRawPointer?
+    ) -> UnsafeMutableRawPointer? {
+        guard let fnMediaHostStart else { return nil }
+        return bindAddr.withCString { bPtr in
+            certPath.withCString { cPtr in
+                keyPath.withCString { kPtr in
+                    fnMediaHostStart(bPtr, cPtr, kPtr, nativeWidth, nativeHeight, maxFps, codecsMask, onInput, onSession, userCtx)
+                }
+            }
+        }
+    }
+
+    public func authorizeMediaHostSession(handle: UnsafeMutableRawPointer, sessionId: String) -> Int32 {
+        guard let fnMediaHostAuthorizeSession else { return -99 }
+        return sessionId.withCString { fnMediaHostAuthorizeSession(handle, $0) }
+    }
+
+    public func sendMediaHostFrame(
+        handle: UnsafeMutableRawPointer,
+        frameId: UInt64,
+        ptsUs: UInt64,
+        codec: UInt8,
+        flags: UInt8,
+        width: UInt16,
+        height: UInt16,
+        payload: Data
+    ) -> Int32 {
+        guard let fnMediaHostSendFrame else { return -99 }
+        return payload.withUnsafeBytes { raw in
+            let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            return fnMediaHostSendFrame(handle, frameId, ptsUs, codec, flags, width, height, ptr, UInt32(payload.count))
+        }
+    }
+
+    public func stopMediaHost(handle: UnsafeMutableRawPointer) {
+        fnMediaHostStop?(handle)
+    }
+
+    public func connectMediaClient(
+        endpointAddr: String,
+        spkiPinHex: String,
+        sessionId: String,
+        preferredWidth: UInt32,
+        preferredHeight: UInt32,
+        preferredFps: UInt16,
+        bitrateKbps: UInt32,
+        codecsMask: UInt8,
+        enableE2ee: Bool,
+        onFrame: MediaFrameCallback?,
+        onState: MediaClientStateCallback?,
+        userCtx: UnsafeMutableRawPointer?
+    ) -> UnsafeMutableRawPointer? {
+        guard let fnMediaClientConnect else { return nil }
+        return endpointAddr.withCString { epPtr in
+            spkiPinHex.withCString { pinPtr in
+                sessionId.withCString { sidPtr in
+                    fnMediaClientConnect(
+                        epPtr, pinPtr, sidPtr,
+                        preferredWidth, preferredHeight, preferredFps, bitrateKbps,
+                        codecsMask, enableE2ee ? 1 : 0,
+                        onFrame, onState, userCtx
+                    )
+                }
+            }
+        }
+    }
+
+    public func sendMediaClientInput(
+        handle: UnsafeMutableRawPointer,
+        packetType: UInt8,
+        a: Int32,
+        b: Int32,
+        c: Int32,
+        d: Int32
+    ) -> Int32 {
+        guard let fnMediaClientSendInput else { return -99 }
+        return fnMediaClientSendInput(handle, packetType, a, b, c, d)
+    }
+
+    public func disconnectMediaClient(handle: UnsafeMutableRawPointer) {
+        fnMediaClientDisconnect?(handle)
     }
 
     private func snapshotLocked() -> RustSessionSnapshot? {

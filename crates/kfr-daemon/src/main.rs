@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,7 +13,7 @@ use kfr_daemon::backend::{HostPortFamily, HostStreamBackend};
 use kfr_daemon::modules::lan_direct::{
     BootstrapVerifier, LAN_DIRECT_PORT, LanDirectHostProfile, LanDirectServerConfig, TofuPinStore,
     bootstrap_lan_direct, default_identity_dir, load_identity_files, load_or_generate_identity,
-    parse_spki_fingerprint, serve_lan_direct,
+    parse_spki_fingerprint, serve_lan_direct_with_sessions,
 };
 use kfr_daemon::modules::local_ipc::{DaemonIpcState, default_ipc_endpoint, serve_local_ipc};
 use kfr_protocol::auth::DevicePlatform;
@@ -181,7 +182,10 @@ async fn serve_bootstrap(
         verifier_inner.set_incoming_enabled(false);
     }
     let verifier = Arc::new(Mutex::new(verifier_inner));
+    let authorized_sessions = Arc::new(Mutex::new(VecDeque::new()));
     let shutdown = Arc::new(Notify::new());
+    let cert_path_str = identity.cert_path.to_string_lossy().into_owned();
+    let key_path_str = identity.key_path.to_string_lossy().into_owned();
 
     let ipc_task = if !args.no_ipc {
         let ipc_ep = args
@@ -192,7 +196,10 @@ async fn serve_bootstrap(
             bind_addr: bind,
             spki_sha256_hex: spki_hex.clone(),
             platform: platform.as_str().to_owned(),
+            cert_path: cert_path_str,
+            key_path: key_path_str,
             verifier: Arc::clone(&verifier),
+            authorized_sessions: Arc::clone(&authorized_sessions),
             shutdown: Arc::clone(&shutdown),
         });
         Some(tokio::spawn(async move {
@@ -212,14 +219,21 @@ async fn serve_bootstrap(
     );
 
     let shutdown_wait = Arc::clone(&shutdown);
-    serve_lan_direct(bind, config, host, verifier, async move {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                shutdown_wait.notify_waiters();
+    serve_lan_direct_with_sessions(
+        bind,
+        config,
+        host,
+        verifier,
+        Some(authorized_sessions),
+        async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    shutdown_wait.notify_waiters();
+                }
+                _ = shutdown_wait.notified() => {}
             }
-            _ = shutdown_wait.notified() => {}
-        }
-    })
+        },
+    )
     .await?;
 
     shutdown.notify_waiters();

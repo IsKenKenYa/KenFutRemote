@@ -34,11 +34,9 @@ private enum RemoteAssistConnectMode: String, CaseIterable, Identifiable {
 struct RemoteAssistView: View {
     @Bindable var store: AppStore
 
-    // Consumer-friendly local assist host controls
-    @State private var allowIncomingAssist = true
+    // Consumer-friendly local assist host controls (synced live to kfrd :52888 via UDS IPC)
     @State private var passcodePolicy: AssistPasscodePolicy = .both
     @State private var localAssistId = RemoteAssistView.loadOrCreateAssistId()
-    @State private var temporaryCode = RemoteAssistView.generateSixDigitCode()
     @State private var customCode = ""
     @State private var showCodePlaintext = true
     @State private var showCustomCodeSheet = false
@@ -48,7 +46,7 @@ struct RemoteAssistView: View {
     @State private var connectMode: RemoteAssistConnectMode = .lanDirect
     @State private var partnerDeviceId = ""
     @State private var partnerPasscode = ""
-    @State private var targetAddress = "127.0.0.1:52888"
+    @State private var targetAddress = "192.168.5.10:52888"
     @State private var lanPasscode = ""
     @State private var isConnecting = false
     @State private var statusBanner: (isError: Bool, title: String, detail: String)?
@@ -83,15 +81,28 @@ struct RemoteAssistView: View {
     // MARK: - Card 1: 本设备（零门槛协助 + 验证方式切换）
 
     private var localAssistCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("本设备")
-                    .font(.system(size: 15, weight: .semibold))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("本设备（自动托管 kfrd :52888）")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text(store.daemonStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(store.allowIncomingAssist ? .green : .secondary)
+                }
                 Spacer()
-                Toggle("允许他人远程协助", isOn: $allowIncomingAssist)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .disabled(!store.permissions.isScreenCaptureGranted)
+                Toggle(
+                    "允许他人远程协助",
+                    isOn: Binding(
+                        get: { store.allowIncomingAssist },
+                        set: { nextVal in
+                            Task { await store.setIncomingAssistEnabled(nextVal) }
+                        }
+                    )
+                )
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!store.permissions.isScreenCaptureGranted)
             }
 
             if !store.permissions.isScreenCaptureGranted {
@@ -100,13 +111,17 @@ struct RemoteAssistView: View {
                     .foregroundStyle(.orange)
             }
 
-            HStack(alignment: .top, spacing: 36) {
+            HStack(alignment: .top, spacing: 32) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("本设备 ID")
+                    Text("局域网直连地址（Windows / Mac 可直连）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text(formattedAssistId)
-                        .font(.system(size: 26, weight: .bold).monospacedDigit())
+                    Text(store.localLanEndpoint)
+                        .font(.system(size: 20, weight: .bold).monospacedDigit())
+                        .textSelection(.enabled)
+                    Text("设备 ID：\(formattedAssistId)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
                         .textSelection(.enabled)
                 }
 
@@ -119,6 +134,9 @@ struct RemoteAssistView: View {
                             ForEach(AssistPasscodePolicy.allCases) { policy in
                                 Button {
                                     passcodePolicy = policy
+                                    if policy == .customOnly, customCode.count == 6 {
+                                        Task { await store.rotateLocalPasscode(customCode) }
+                                    }
                                 } label: {
                                     if passcodePolicy == policy {
                                         Label(policy.rawValue, systemImage: "checkmark")
@@ -147,7 +165,7 @@ struct RemoteAssistView: View {
                     HStack(spacing: 8) {
                         Text(displayedPasscode)
                             .font(.system(size: 24, weight: .bold).monospacedDigit())
-                            .foregroundStyle(allowIncomingAssist ? .primary : .secondary)
+                            .foregroundStyle(store.allowIncomingAssist ? .primary : .secondary)
 
                         Button {
                             showCodePlaintext.toggle()
@@ -159,18 +177,24 @@ struct RemoteAssistView: View {
                         .help(showCodePlaintext ? "隐藏验证码" : "显示验证码")
 
                         Button {
-                            temporaryCode = Self.generateSixDigitCode()
+                            Task { await store.rotateLocalPasscode() }
                         } label: {
                             Image(systemName: "arrow.clockwise")
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
-                        .help("刷新 6 位临时验证码")
+                        .help("实时通过本地 IPC 轮换 6 位验证码")
                     }
 
-                    Text("每次远控结束后自动轮换临时验证码；局域网直连可直接使用此 6 位口令。")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    if let spki = store.daemonStatus?.spki_sha256_hex, !spki.isEmpty {
+                        Text("本机 SPKI：\(spki.prefix(16))…\(spki.suffix(8))")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        Text("开启开关后将自动生成持久 Ed25519 TLS 1.3 证书并同步 6 位口令。")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
 
                 Spacer()
@@ -336,6 +360,7 @@ struct RemoteAssistView: View {
                     if digits.count == 6 {
                         customCode = digits
                         showCustomCodeSheet = false
+                        Task { await store.rotateLocalPasscode(digits) }
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -359,9 +384,9 @@ struct RemoteAssistView: View {
 
     private var displayedPasscode: String {
         let raw: String = switch passcodePolicy {
-        case .temporaryOnly: temporaryCode
+        case .temporaryOnly: store.localTemporaryPasscode
         case .customOnly: customCode.count == 6 ? customCode : "未设置"
-        case .both: temporaryCode
+        case .both: store.localTemporaryPasscode
         }
         return showCodePlaintext ? raw : "••••••"
     }
@@ -369,9 +394,9 @@ struct RemoteAssistView: View {
     private func copyAssistInvite() {
         let codeToShare: String = switch passcodePolicy {
         case .customOnly: customCode.count == 6 ? customCode : "未设置自定义验证码"
-        case .temporaryOnly, .both: temporaryCode
+        case .temporaryOnly, .both: store.localTemporaryPasscode
         }
-        let text = "KenFutRemote 远程协助\n设备 ID：\(formattedAssistId)\n6 位验证码：\(codeToShare)"
+        let text = "KenFutRemote 远程协助\n局域网地址：\(store.localLanEndpoint)\n设备 ID：\(formattedAssistId)\n6 位验证码：\(codeToShare)"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         copiedToast = true
@@ -440,6 +465,7 @@ struct RemoteAssistView: View {
                 )
             } else {
                 let reasonText: String = switch response.reason {
+                case "incoming_disabled": "被控端尚未开启「允许他人远程协助」开关，请先在对方窗口中开启。"
                 case "incorrect_passcode": "6 位连接口令错误，请核对被控端屏幕上的口令。"
                 case "rate_limited": "连续错误次数过多，已被被控端限流锁定 30 秒。"
                 default: response.reason ?? "被控端拒绝了引导请求。"
@@ -470,7 +496,10 @@ struct RemoteAssistView: View {
             isOnline: true,
             route: .l1DirectUdp,
             observedAddress: "\(hostIp):\(response.gamestream_port)",
-            resolutionHint: "LAN Direct · TOFU 已认证"
+            resolutionHint: "LAN Direct · TOFU 已认证 (:52889)",
+            lanSessionId: response.session_id,
+            lanSpkiPin: response.spki_sha256_hex,
+            mediaPort: 52_889
         )
         store.registerLanDirectDevice(item)
     }

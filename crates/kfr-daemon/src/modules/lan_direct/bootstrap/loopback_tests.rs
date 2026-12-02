@@ -41,6 +41,7 @@ impl Server {
             config.fingerprint,
             host,
             verifier,
+            None,
             async {
                 let _ = signal.await;
             },

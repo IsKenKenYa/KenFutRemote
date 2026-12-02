@@ -24,7 +24,7 @@ use thiserror::Error;
 
 pub use bootstrap::{
     LAN_DIRECT_ALPN, LanDirectHostProfile, LanDirectServerConfig, bootstrap_lan_direct,
-    serve_lan_direct,
+    serve_lan_direct, serve_lan_direct_with_sessions,
 };
 pub use identity::{PersistentTlsIdentity, default_identity_dir, load_identity_files, load_or_generate_identity};
 pub use pin_store::{SpkiMismatch, TofuPinStore, parse_spki_fingerprint};

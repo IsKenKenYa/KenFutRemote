@@ -115,6 +115,34 @@ uint8_t kfr_core_telemetry_classify_jank(uint64_t capture_us, uint64_t encode_us
 /* Returns zero for a valid port, -1 for port zero, or -2 for Apollo admin HTTPS. */
 int32_t kfr_core_port_forward_validate(uint16_t remote_port);
 
+/* Live single-QUIC cross-machine media C ABI (`ALPN "kfr-media-v1"`, default UDP :52889). */
+typedef struct KfrMediaHostHandle KfrMediaHostHandle;
+typedef struct KfrMediaClientHandle KfrMediaClientHandle;
+
+typedef void (*KfrMediaInputCb)(void *ctx, uint8_t packet_type, int32_t a, int32_t b, int32_t c, int32_t d);
+typedef void (*KfrMediaHostSessionCb)(void *ctx, uint8_t state, uint8_t codec, uint32_t width, uint32_t height, uint16_t fps, uint32_t bitrate_kbps);
+typedef void (*KfrMediaFrameCb)(void *ctx, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags, uint16_t width, uint16_t height, const uint8_t *payload, uint32_t payload_len);
+typedef void (*KfrMediaClientStateCb)(void *ctx, uint8_t state, const char *detail_utf8);
+
+KfrMediaHostHandle *kfr_media_host_start(
+    const char *bind_addr, const char *cert_pem_path, const char *key_pem_path,
+    uint32_t native_w, uint32_t native_h, uint16_t max_fps, uint8_t codecs_mask,
+    KfrMediaInputCb on_input, KfrMediaHostSessionCb on_session, void *user_ctx);
+int32_t kfr_media_host_authorize_session(KfrMediaHostHandle *handle, const char *session_id);
+int32_t kfr_media_host_send_frame(
+    KfrMediaHostHandle *handle, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags,
+    uint16_t width, uint16_t height, const uint8_t *payload_ptr, uint32_t payload_len);
+void kfr_media_host_stop(KfrMediaHostHandle *handle);
+
+KfrMediaClientHandle *kfr_media_client_connect(
+    const char *endpoint_addr, const char *spki_pin_hex, const char *session_id,
+    uint32_t pref_w, uint32_t pref_h, uint16_t pref_fps, uint32_t bitrate_kbps,
+    uint8_t codecs_mask, uint8_t enable_e2ee,
+    KfrMediaFrameCb on_frame, KfrMediaClientStateCb on_state, void *user_ctx);
+int32_t kfr_media_client_send_input(
+    KfrMediaClientHandle *handle, uint8_t packet_type, int32_t a, int32_t b, int32_t c, int32_t d);
+void kfr_media_client_disconnect(KfrMediaClientHandle *handle);
+
 #ifdef __cplusplus
 }
 #endif

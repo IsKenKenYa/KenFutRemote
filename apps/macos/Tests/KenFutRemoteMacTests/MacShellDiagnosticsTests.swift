@@ -187,6 +187,65 @@ struct MacShellDiagnosticsTests {
         #expect(redacted.contains("<REDACTED_ARGON2ID>"))
     }
 
+    @Test("Account auth enforces https:// for non-loopback hosts and allows local loopback dev")
+    func accountAuthHttpsEnforcement() {
+        #expect((try? MacAccountAuthClient.validateServerUrl("http://127.0.0.1:4432")) != nil)
+        #expect((try? MacAccountAuthClient.validateServerUrl("https://kfr.example.com:4432")) != nil)
+        #expect((try? MacAccountAuthClient.validateServerUrl("http://192.168.5.10:4432")) == nil)
+    }
+
+    @Test("VideoToolbox hardware Annex-B HEVC encoder -> decoder round-trip produces zero-copy IOSurface")
+    func videoToolboxAnnexBCodecRoundTrip() throws {
+        let width = 640
+        let height = 360
+        let decodedCount = OSAllocatedUnfairLock(initialState: 0)
+        let decoder = VideoToolboxAnnexBDecoder { pb, _ in
+            if CVPixelBufferGetIOSurface(pb) != nil && CVPixelBufferGetWidth(pb) == width {
+                decodedCount.withLock { $0 += 1 }
+            }
+        }
+        defer { decoder.invalidate() }
+
+        let encodedCount = OSAllocatedUnfairLock(initialState: 0)
+        let encoder = try VideoToolboxAnnexBEncoder(
+            codec: .hevc,
+            width: width,
+            height: height,
+            targetFps: 60,
+            bitrateKbps: 6_000
+        ) { _, ptsUs, codecCode, _, _, _, annexB in
+            encodedCount.withLock { $0 += 1 }
+            annexB.withUnsafeBytes { raw in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                decoder.decode(annexB: UnsafeBufferPointer(start: ptr, count: annexB.count), codecCode: codecCode, ptsUs: ptsUs)
+            }
+        }
+        defer { encoder.invalidate() }
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        var pbOpt: CVPixelBuffer?
+        #expect(
+            CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                attrs as CFDictionary, &pbOpt
+            ) == kCVReturnSuccess
+        )
+        let pb = try #require(pbOpt)
+
+        for i in 0..<5 {
+            encoder.encode(pixelBuffer: pb, ptsUs: UInt64(i) * 16_666)
+        }
+        encoder.flush()
+        decoder.waitForFrames()
+
+        #expect(encodedCount.withLock { $0 } >= 5)
+        #expect(decodedCount.withLock { $0 } >= 5)
+    }
+
     @Test("StreamRenderController tracks early submitted frames before view attach")
     func controllerBuffersEarlyFrame() throws {
         let controller = StreamRenderController()

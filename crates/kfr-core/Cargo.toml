@@ -11,12 +11,17 @@ name = "kfr_core"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+anyhow.workspace = true
+bytes.workspace = true
 kfr-protocol.workspace = true
+quinn.workspace = true
 regex-automata = { version = "0.4", default-features = false, features = ["meta", "std", "syntax", "unicode"] }
 ring = "0.17"
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [build-dependencies]
 cc.workspace = true

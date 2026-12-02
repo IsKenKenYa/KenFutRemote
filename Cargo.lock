@@ -907,13 +907,18 @@ dependencies = [
 name = "kfr-core"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "bytes",
  "cc",
  "kfr-protocol",
+ "quinn",
  "regex-automata",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

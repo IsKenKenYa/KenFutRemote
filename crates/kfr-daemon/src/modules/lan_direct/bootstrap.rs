@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -85,6 +86,20 @@ pub async fn serve_lan_direct(
     verifier: Arc<Mutex<BootstrapVerifier>>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
+    serve_lan_direct_with_sessions(bind_addr, server_config, host_profile, verifier, None, shutdown)
+        .await
+}
+
+/// Same as `serve_lan_direct`, also recording newly issued `session_id`s into a bounded queue
+/// so the local UI / media host can authorize matching `kfr-media-v1` peers via IPC.
+pub async fn serve_lan_direct_with_sessions(
+    bind_addr: SocketAddr,
+    server_config: LanDirectServerConfig,
+    host_profile: LanDirectHostProfile,
+    verifier: Arc<Mutex<BootstrapVerifier>>,
+    authorized_sessions: Option<Arc<Mutex<VecDeque<String>>>>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
     let endpoint = Endpoint::server(server_config.quic, bind_addr)
         .with_context(|| format!("binding LAN Direct QUIC endpoint at {bind_addr}"))?;
     tracing::info!(addr = %endpoint.local_addr()?, "LAN Direct bootstrap listening");
@@ -93,6 +108,7 @@ pub async fn serve_lan_direct(
         server_config.fingerprint,
         host_profile,
         verifier,
+        authorized_sessions,
         shutdown,
     )
     .await;
@@ -104,6 +120,7 @@ async fn serve_endpoint(
     fingerprint: SpkiFingerprint,
     host: LanDirectHostProfile,
     verifier: Arc<Mutex<BootstrapVerifier>>,
+    authorized_sessions: Option<Arc<Mutex<VecDeque<String>>>>,
     shutdown: impl Future<Output = ()>,
 ) {
     let mut tasks = JoinSet::new();
@@ -119,8 +136,12 @@ async fn serve_endpoint(
                 }
                 let host = host.clone();
                 let verifier = Arc::clone(&verifier);
+                let sessions = authorized_sessions.clone();
                 tasks.spawn(async move {
-                    let result = timeout(SERVER_BOOTSTRAP_TIMEOUT, respond(incoming, fingerprint, host, verifier))
+                    let result = timeout(
+                        SERVER_BOOTSTRAP_TIMEOUT,
+                        respond(incoming, fingerprint, host, verifier, sessions),
+                    )
                         .await
                         .context("LAN Direct bootstrap timed out")
                         .and_then(|result| result);
@@ -147,6 +168,7 @@ async fn respond(
     fingerprint: SpkiFingerprint,
     host: LanDirectHostProfile,
     verifier: Arc<Mutex<BootstrapVerifier>>,
+    authorized_sessions: Option<Arc<Mutex<VecDeque<String>>>>,
 ) -> Result<()> {
     let connection = incoming
         .await
@@ -166,7 +188,16 @@ async fn respond(
         Ok(()) => {
             let id = rand::generate::<[u8; 16]>(&rand::SystemRandom::new())
                 .map_err(|_| anyhow!("could not generate LAN Direct session ID"))?;
-            (Some(encode_hex(&id.expose())), None)
+            let sid = encode_hex(&id.expose());
+            if let Some(queue) = authorized_sessions
+                && let Ok(mut guard) = queue.lock()
+            {
+                if guard.len() >= 32 {
+                    guard.pop_front();
+                }
+                guard.push_back(sid.clone());
+            }
+            (Some(sid), None)
         }
         Err(BootstrapError::IncorrectPasscode) => (None, Some("incorrect_passcode".into())),
         Err(BootstrapError::RateLimited(_)) => (None, Some("rate_limited".into())),

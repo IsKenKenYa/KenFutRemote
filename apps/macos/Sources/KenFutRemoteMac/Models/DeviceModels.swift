@@ -95,6 +95,10 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let ownerUsername: String?
     public let sharePermission: SharePermission?
     public let maxRelayBitrateKbps: UInt32?
+    /// Verified LAN Direct `:52888` bootstrap metadata used to dial `kfr-media-v1` on `:52889`.
+    public let lanSessionId: String?
+    public let lanSpkiPin: String?
+    public let mediaPort: UInt16?
 
     public init(
         id: String,
@@ -106,7 +110,10 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
         resolutionHint: String = "2560x1440",
         ownerUsername: String? = nil,
         sharePermission: SharePermission? = nil,
-        maxRelayBitrateKbps: UInt32? = nil
+        maxRelayBitrateKbps: UInt32? = nil,
+        lanSessionId: String? = nil,
+        lanSpkiPin: String? = nil,
+        mediaPort: UInt16? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -118,6 +125,9 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.ownerUsername = ownerUsername
         self.sharePermission = sharePermission
         self.maxRelayBitrateKbps = maxRelayBitrateKbps
+        self.lanSessionId = lanSessionId
+        self.lanSpkiPin = lanSpkiPin
+        self.mediaPort = mediaPort
     }
 
     public var isShared: Bool {

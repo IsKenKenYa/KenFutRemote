@@ -3,6 +3,7 @@
 //! - macOS / Linux: Unix Domain Socket (`$XDG_RUNTIME_DIR/kfr-daemon.sock` or `$TMPDIR/kfr-daemon.sock`)
 //! Wire framing: 4-byte big-endian length prefix (`<= 64 KiB`) + UTF-8 JSON-RPC request/response.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +41,7 @@ pub enum DaemonIpcRequest {
     Status,
     SetPasscode { passcode: String },
     SetIncomingEnabled { enabled: bool },
+    PollAuthorizedSessions,
     Shutdown,
 }
 
@@ -52,6 +54,10 @@ pub struct DaemonIpcStatus {
     pub spki_sha256_hex: String,
     pub incoming_enabled: bool,
     pub passcode_configured: bool,
+    #[serde(default)]
+    pub cert_path: String,
+    #[serde(default)]
+    pub key_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -59,13 +65,18 @@ pub struct DaemonIpcResponse {
     pub ok: bool,
     pub status: Option<DaemonIpcStatus>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_sessions: Vec<String>,
 }
 
 pub struct DaemonIpcState {
     pub bind_addr: SocketAddr,
     pub spki_sha256_hex: String,
     pub platform: String,
+    pub cert_path: String,
+    pub key_path: String,
     pub verifier: Arc<Mutex<BootstrapVerifier>>,
+    pub authorized_sessions: Arc<Mutex<VecDeque<String>>>,
     pub shutdown: Arc<Notify>,
 }
 
@@ -84,6 +95,8 @@ impl DaemonIpcState {
             spki_sha256_hex: self.spki_sha256_hex.clone(),
             incoming_enabled,
             passcode_configured: true,
+            cert_path: self.cert_path.clone(),
+            key_path: self.key_path.clone(),
         }
     }
 
@@ -93,6 +106,7 @@ impl DaemonIpcState {
                 ok: true,
                 status: Some(self.snapshot()),
                 error: None,
+                authorized_sessions: Vec::new(),
             },
             DaemonIpcRequest::SetPasscode { passcode } => {
                 let result = self
@@ -112,11 +126,13 @@ impl DaemonIpcState {
                         ok: true,
                         status: Some(self.snapshot()),
                         error: None,
+                        authorized_sessions: Vec::new(),
                     },
                     Err(err) => DaemonIpcResponse {
                         ok: false,
                         status: Some(self.snapshot()),
                         error: Some(err),
+                        authorized_sessions: Vec::new(),
                     },
                 }
             }
@@ -131,12 +147,27 @@ impl DaemonIpcState {
                         ok: true,
                         status: Some(self.snapshot()),
                         error: None,
+                        authorized_sessions: Vec::new(),
                     },
                     Err(err) => DaemonIpcResponse {
                         ok: false,
                         status: None,
                         error: Some(err),
+                        authorized_sessions: Vec::new(),
                     },
+                }
+            }
+            DaemonIpcRequest::PollAuthorizedSessions => {
+                let drained = self
+                    .authorized_sessions
+                    .lock()
+                    .map(|mut q| q.drain(..).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                DaemonIpcResponse {
+                    ok: true,
+                    status: Some(self.snapshot()),
+                    error: None,
+                    authorized_sessions: drained,
                 }
             }
             DaemonIpcRequest::Shutdown => {
@@ -146,6 +177,7 @@ impl DaemonIpcState {
                     ok: true,
                     status: Some(snap),
                     error: None,
+                    authorized_sessions: Vec::new(),
                 }
             }
         }
@@ -185,12 +217,14 @@ async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, state: 
                 ok: false,
                 status: None,
                 error: Some(format!("invalid IPC request JSON: {err}")),
+                authorized_sessions: Vec::new(),
             },
         },
         Err(err) => DaemonIpcResponse {
             ok: false,
             status: None,
             error: Some(format!("failed reading IPC frame: {err}")),
+            authorized_sessions: Vec::new(),
         },
     };
     if let Ok(encoded) = serde_json::to_vec(&response) {
@@ -385,7 +419,10 @@ mod tests {
             bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 52888)),
             spki_sha256_hex: "aa".repeat(32),
             platform: "windows".into(),
+            cert_path: String::new(),
+            key_path: String::new(),
             verifier: Arc::clone(&verifier),
+            authorized_sessions: Arc::new(Mutex::new(VecDeque::new())),
             shutdown: Arc::clone(&shutdown),
         });
 
