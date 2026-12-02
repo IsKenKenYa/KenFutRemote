@@ -120,6 +120,12 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
     private let fnMediaClientSendInput: FnMediaClientSendInput?
     private let fnMediaClientDisconnect: FnMediaClientDisconnect?
 
+    public var rawDylibHandle: UnsafeMutableRawPointer? {
+        lock.lock()
+        defer { lock.unlock() }
+        return dylib
+    }
+
     public let isLoaded: Bool
     public let loadedPath: String?
     public let coreAbiVersion: UInt32

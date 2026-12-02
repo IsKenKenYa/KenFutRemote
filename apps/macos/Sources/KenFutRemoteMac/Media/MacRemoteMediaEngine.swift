@@ -8,11 +8,11 @@ import CoreVideo
 import Foundation
 import os
 
-/// Host-side controller: binds UDP `:52889` (`kfr-media-v1`) using `kfrd`'s persistent Ed25519 TLS 1.3 cert,
-/// authorizes single-use session IDs polled from `kfrd` UDS IPC, encodes live desktop frames via
-/// ScreenCaptureKit -> VideoToolbox Annex-B hardware encoder, and injects incoming mouse/keyboard via CGEventPost.
+/// Unified single-port (`:52888`) host controller:
+/// Uses ONE `KfrCoreHostHandle*` (`kfr_core_host_start`) serving BOTH `kfr-lan-direct-v1` (auth/pairing)
+/// and `kfr-media-v1` (E2EE video + input) on ONE TLS 1.3 cert — zero `:52889`, zero `kfrd` child process.
 public final class MacRemoteMediaHost: @unchecked Sendable {
-    private let rustCore: RustCoreDynamicClient
+    private let unifiedCore: KfrUnifiedCoreBridge
     private let inputInjector = MacInputInjector()
     private let lock = NSLock()
 
@@ -22,8 +22,8 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     private var retainedSelf: Unmanaged<MacRemoteMediaHost>?
     private var onLog: (@Sendable (String) -> Void)?
 
-    public init(rustCore: RustCoreDynamicClient, onLog: (@Sendable (String) -> Void)? = nil) {
-        self.rustCore = rustCore
+    public init(unifiedCore: KfrUnifiedCoreBridge, onLog: (@Sendable (String) -> Void)? = nil) {
+        self.unifiedCore = unifiedCore
         self.onLog = onLog
     }
 
@@ -37,15 +37,15 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
         return hostHandle != nil
     }
 
-    public func start(bindAddr: String = "0.0.0.0:52889", certPath: String, keyPath: String) -> Bool {
+    public func start(
+        bindAddr: String = "0.0.0.0:52888",
+        displayName: String,
+        tempPasscode: String
+    ) -> (started: Bool, error: String?) {
         lock.lock()
         if hostHandle != nil {
             lock.unlock()
-            return true
-        }
-        guard rustCore.isMediaTransportSupported, !certPath.isEmpty, !keyPath.isEmpty else {
-            lock.unlock()
-            return false
+            return (true, nil)
         }
 
         let bounds = CGDisplayBounds(CGMainDisplayID())
@@ -54,10 +54,10 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
         let maxFps: UInt16 = 144
 
         let ctx = Unmanaged.passRetained(self)
-        let handle = rustCore.startMediaHost(
+        let result = unifiedCore.startHost(
             bindAddr: bindAddr,
-            certPath: certPath,
-            keyPath: keyPath,
+            displayName: displayName,
+            tempPasscode: tempPasscode,
             nativeWidth: nativeW,
             nativeHeight: nativeH,
             maxFps: maxFps,
@@ -74,24 +74,46 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
             },
             userCtx: ctx.toOpaque()
         )
-        guard let handle else {
+        guard let handle = result.handle else {
             ctx.release()
             lock.unlock()
-            return false
+            return (false, result.error ?? "单端口 :52888 主机启动失败")
         }
         self.hostHandle = handle
         self.retainedSelf = ctx
         lock.unlock()
-        onLog?("Mac 媒体推流服务已就绪 (UDP \(bindAddr))")
-        return true
+        onLog?("单端口统一主机已启动 (UDP \(bindAddr)，认证与 E2EE 媒体同端口同证书)")
+        return (true, nil)
     }
 
-    public func authorizeSession(_ sessionId: String) {
+    @discardableResult
+    public func updateAssistConfig(
+        allowRemoteAssist: Bool,
+        allowUnattendedPaired: Bool,
+        policyCode: UInt8,
+        tempPasscode: String,
+        customPasscode: String
+    ) -> Bool {
         lock.lock()
         let handle = hostHandle
         lock.unlock()
-        guard let handle else { return }
-        _ = rustCore.authorizeMediaHostSession(handle: handle, sessionId: sessionId)
+        guard let handle else { return false }
+        return unifiedCore.setHostAssistConfig(
+            hostHandle: handle,
+            allowRemoteAssist: allowRemoteAssist,
+            allowUnattendedPaired: allowUnattendedPaired,
+            policyCode: policyCode,
+            tempPasscode: tempPasscode,
+            customPasscode: customPasscode
+        )
+    }
+
+    public func currentStatus() -> UnifiedHostStatusDTO? {
+        lock.lock()
+        let handle = hostHandle
+        lock.unlock()
+        guard let handle else { return nil }
+        return unifiedCore.hostStatus(hostHandle: handle)
     }
 
     public func stop() {
@@ -104,7 +126,7 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
         lock.unlock()
 
         if let handle {
-            rustCore.stopMediaHost(handle: handle)
+            unifiedCore.stopHost(hostHandle: handle)
         }
         retained?.release()
     }
@@ -162,8 +184,8 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
                 self.lock.unlock()
                 guard let handle else { return }
                 let flags: UInt8 = isIdr ? 0x01 : 0x00
-                _ = self.rustCore.sendMediaHostFrame(
-                    handle: handle,
+                _ = self.unifiedCore.sendHostFrame(
+                    hostHandle: handle,
                     frameId: frameId,
                     ptsUs: ptsUs,
                     codec: cCode,

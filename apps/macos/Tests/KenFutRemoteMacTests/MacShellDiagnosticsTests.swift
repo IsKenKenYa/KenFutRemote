@@ -194,53 +194,96 @@ struct MacShellDiagnosticsTests {
         #expect((try? MacAccountAuthClient.validateServerUrl("http://192.168.5.10:4432")) == nil)
     }
 
-    @Test("AppPreferencesStore atomically persists settings and strips ephemeral LAN session IDs")
-    func appPreferencesPersistenceRoundTrip() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("kfr-prefs-test-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+    @Test("KfrUnifiedCoreBridge runs real single-port :52888 pairing, zero-code PublicKeyAuth, and revocation via libkfr_core.dylib")
+    func unifiedCoreSinglePortPairingAndRevocationRoundTrip() async throws {
+        let rust = RustCoreDynamicClient()
+        guard rust.isLoaded else { return }
 
-        let store = AppPreferencesStore(directoryURL: tmpDir)
-        let lanDev = DeviceItem(
-            id: "lan-192.168.5.10-47989",
-            displayName: "DESKTOP-ASUS-TX",
-            platform: .windows,
-            isOnline: true,
-            route: .l1DirectUdp,
-            observedAddress: "192.168.5.10:47989",
-            lanSessionId: "ephemeral-secret-session-1",
-            lanSpkiPin: String(repeating: "a", count: 64),
-            mediaPort: 52_889
+        let hostDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kfr-swift-host-\(UUID().uuidString)", isDirectory: true)
+        let clientDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kfr-swift-client-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: hostDir)
+            try? FileManager.default.removeItem(at: clientDir)
+        }
+
+        let hostStore = KfrUnifiedCoreBridge(rustCore: rust, dataDirOverride: hostDir.path)
+        let clientStore = KfrUnifiedCoreBridge(rustCore: rust, dataDirOverride: clientDir.path)
+        #expect(hostStore.isOpen)
+        #expect(clientStore.isOpen)
+
+        let started = hostStore.startHost(
+            bindAddr: "127.0.0.1:0",
+            displayName: "SwiftHostMac",
+            tempPasscode: "482910",
+            nativeWidth: 1920,
+            nativeHeight: 1080,
+            maxFps: 144,
+            codecsMask: 0x03,
+            onInput: nil,
+            onSession: nil,
+            userCtx: nil
         )
-        let input = PersistedAppPreferences(
-            schemaVersion: 1,
-            allowIncomingAssist: true,
-            keepMacAwake: false,
-            closeWindowBehavior: "直接退出应用",
-            passcodePolicyRaw: "仅使用自定义验证码",
-            lastLanTargetAddress: "192.168.5.10:52888",
-            streamSettings: StreamSettings(
-                codec: .av1,
-                targetFps: 240,
-                bitrateKbps: 300_000,
-                serverUrl: "https://kfr.example.com:4432",
-                captureResolution: .nativeHiDPI
-            ),
-            savedLanDevices: [lanDev]
+        let hostHandle = try #require(started.handle)
+        defer { hostStore.stopHost(hostHandle: hostHandle) }
+
+        #expect(hostStore.setHostAssistConfig(
+            hostHandle: hostHandle,
+            allowRemoteAssist: true,
+            allowUnattendedPaired: true,
+            policyCode: 0,
+            tempPasscode: "482910",
+            customPasscode: ""
+        ))
+        let status = try #require(hostStore.hostStatus(hostHandle: hostHandle))
+        let bindAddr = status.bind_addr
+
+        // 1. First connection with 6-digit code & pairPermanently = true
+        let first = await clientStore.directConnect(
+            endpointAddr: bindAddr,
+            passcode: "482910",
+            pairPermanently: true,
+            clientDisplayName: "SwiftClientMac",
+            timeoutMs: 4000
         )
-        store.save(input)
-        let loaded = store.load()
-        #expect(loaded.allowIncomingAssist == true)
-        #expect(loaded.keepMacAwake == false)
-        #expect(loaded.closeWindowBehavior == "直接退出应用")
-        #expect(loaded.passcodePolicyRaw == "仅使用自定义验证码")
-        #expect(loaded.streamSettings.targetFps == 240)
-        #expect(loaded.streamSettings.bitrateKbps == 300_000)
-        #expect(loaded.savedLanDevices.count == 1)
-        #expect(loaded.savedLanDevices[0].displayName == "DESKTOP-ASUS-TX")
-        #expect(loaded.savedLanDevices[0].lanSpkiPin == String(repeating: "a", count: 64))
-        // Ephemeral session token must NOT be persisted to disk.
-        #expect(loaded.savedLanDevices[0].lanSessionId == nil)
+        #expect(first.accepted)
+        #expect(first.paired)
+        #expect(first.media_endpoint == bindAddr)
+        #expect(first.session_id != nil)
+
+        // 2. Disable temporary Remote Assist — paired Ed25519 client must STILL reconnect with ZERO passcode!
+        #expect(hostStore.setHostAssistConfig(
+            hostHandle: hostHandle,
+            allowRemoteAssist: false,
+            allowUnattendedPaired: true,
+            policyCode: 0,
+            tempPasscode: "482910",
+            customPasscode: ""
+        ))
+        let second = await clientStore.directConnect(
+            endpointAddr: bindAddr,
+            passcode: nil,
+            pairPermanently: false,
+            clientDisplayName: "SwiftClientMac",
+            timeoutMs: 4000
+        )
+        #expect(second.accepted)
+        #expect(second.paired)
+        #expect(second.media_endpoint == bindAddr)
+
+        // 3. Revoke client Ed25519 pubkey on host -> zero-code reconnect must be blocked immediately!
+        let clientPub = try #require(clientStore.info?.ed25519_pub_hex)
+        #expect(hostStore.revokePairedClient(clientPub))
+        let third = await clientStore.directConnect(
+            endpointAddr: bindAddr,
+            passcode: nil,
+            pairPermanently: false,
+            clientDisplayName: "SwiftClientMac",
+            timeoutMs: 4000
+        )
+        #expect(!third.accepted)
+        #expect(third.needs_passcode)
     }
 
     @Test("VideoToolbox hardware Annex-B HEVC encoder -> decoder round-trip produces zero-copy IOSurface")

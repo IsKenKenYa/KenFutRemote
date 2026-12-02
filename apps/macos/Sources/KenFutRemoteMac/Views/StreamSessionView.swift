@@ -347,7 +347,7 @@ struct StreamSessionView: View {
                 Text(
                     isLocalMacLoopback
                         ? "已收到采集帧：\(renderController.submittedFrameCount) · 已渲染帧：\(presentedFrames)。若桌面完全静止可移动鼠标触发刷新。"
-                        : "已建立信令/控制连接，正在等待远端 (\(session.device.displayName)) 推送 kfr-media-v1 (:52889) 视频首帧。请确认远端已同步最新代码并开启 UDP 52889 媒体推流。"
+                        : "已建立信令/控制连接，正在等待远端 (\(session.device.displayName)) 推送单端口 :52888 kfr-media-v1 视频首帧。请确认对方已放行 UDP 52888 并启用画面推流。"
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -436,7 +436,7 @@ struct StreamSessionView: View {
         }
 
         let hostIp = observed.split(separator: ":").first.map(String.init) ?? observed
-        let mediaPort = session.device.mediaPort ?? 52_889
+        let mediaPort = session.device.mediaPort ?? 52_888
         let mediaEndpoint = "\(hostIp):\(mediaPort)"
 
         statusText = "正在通过 QUIC/TLS 1.3 + E2EE 连接 \(mediaEndpoint)…"

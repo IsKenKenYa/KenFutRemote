@@ -1,5 +1,5 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// Shared Observable store driving both MainWindow and independent Metal stream windows.
+// Shared Observable store backed by unified Rust `kfr-core` (`kfr-state.json` + single-port `:52888` host).
 
 import Foundation
 import Observation
@@ -8,7 +8,6 @@ enum MainNavDestination: Hashable {
     case device(String)
     case allDevices
     case remoteAssist
-    case settings
 }
 
 @MainActor
@@ -18,39 +17,16 @@ final class AppStore {
     let permissions = MacPermissionsManager()
     let diagnostics = MacDiagnosticsManager()
     let privacyScreen = MacPrivacyScreenController()
-    let daemonIpc = MacDaemonIpcClient()
     let accountAuth = MacAccountAuthClient()
-    let prefsStore = AppPreferencesStore()
+    let unifiedCore: KfrUnifiedCoreBridge?
 
     var rustCore: RustCoreDynamicClient? {
         (client as? LocalKfrCoreBridge)?.rustCore
     }
 
-    /// Live Milestone A supervised `kfrd :52888` + `:52889` media host state.
-    var daemonStatus: DaemonIpcStatusDTO?
-    var daemonStatusMessage: String = "正在初始化本地 kfrd (:52888)…"
-    var localLanEndpoint: String = {
-        let ip = MacDaemonIpcClient.primaryLanIPv4Address() ?? "127.0.0.1"
-        return "\(ip):52888"
-    }()
-    var allowIncomingAssist: Bool = false
-    var localTemporaryPasscode: String = String(format: "%06d", Int.random(in: 0...999_999))
-    var customAssistPasscode: String = ""
-    var passcodePolicyRaw: String = "同时使用两种验证码"
-    var lastLanTargetAddress: String = "192.168.5.10:52888"
-    var keepMacAwake: Bool = true
-    var closeWindowBehavior: String = "隐藏到菜单栏"
-    var mediaHostRunning: Bool = false
-
-    /// Milestone C Keychain-persisted account session.
-    var signedInUser: ServerUserDTO?
-    var accountAuthStatus: String = "未登录（可离线使用局域网直连 :52888）"
-
-    private var remoteMediaHost: MacRemoteMediaHost?
-    private var authSessionPollTask: Task<Void, Never>?
-
     var ownedDevices: [DeviceItem] = []
     var sharedDevices: [DeviceItem] = []
+    var pairedClients: [PairedClientRecordDTO] = []
     var settings: StreamSettings = .default
     var selectedDestination: MainNavDestination?
     var activeSession: ActiveStreamSession?
@@ -59,14 +35,44 @@ final class AppStore {
     var settingsInitialTab: SettingsTab = .general
     var settingsOpenRequestToken: Int = 0
 
+    /// Unified single-port (`:52888`) host & preferences state (sourced from Rust `kfr-state.json`).
+    var storeInfo: StoreInfoDTO?
+    var hostStatus: UnifiedHostStatusDTO?
+    var hostStatusMessage: String = "正在启动单端口 :52888 统一主机…"
+    var localLanEndpoint: String = {
+        let ip = KfrUnifiedCoreBridge.primaryLanIPv4Address() ?? "127.0.0.1"
+        return "\(ip):52888"
+    }()
+    var localDeviceId: String = "000000000"
+    var allowRemoteAssist: Bool = false
+    var allowUnattendedPaired: Bool = true
+    var localTemporaryPasscode: String = String(format: "%06d", Int.random(in: 0...999_999))
+    var customAssistPasscode: String = ""
+    var assistCodePolicy: String = "temp_only" // temp_only | custom_only | both
+    var lastLanTargetAddress: String = "192.168.5.10:52888"
+    var keepMacAwake: Bool = true
+    var closeWindowBehavior: String = "隐藏到菜单栏"
+
+    /// Milestone C Keychain-persisted account session.
+    var signedInUser: ServerUserDTO?
+    var accountAuthStatus: String = "未登录（可离线使用局域网直连 :52888）"
+
     var serverUserId: String = ""
     var serverAdminToken: String = ""
     var serverSyncStatus: String = "本机模式（未连接信令服务器）"
     var isSyncing: Bool = false
     var alertMessage: String?
 
+    private var remoteMediaHost: MacRemoteMediaHost?
+    private var localMacDisplayName: String = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+
     init(client: any KfrCoreClientProtocol) {
         self.client = client
+        if let rc = (client as? LocalKfrCoreBridge)?.rustCore {
+            self.unifiedCore = KfrUnifiedCoreBridge(rustCore: rc)
+        } else {
+            self.unifiedCore = nil
+        }
     }
 
     var allKnownDevices: [DeviceItem] {
@@ -79,25 +85,49 @@ final class AppStore {
     }
 
     func bootstrap() async {
-        // Restore persisted user preferences from ~/Library/Application Support/KenFutRemote/preferences.json
-        let persisted = prefsStore.load()
-        settings = persisted.streamSettings
-        try? await client.saveSettings(persisted.streamSettings)
-        keepMacAwake = persisted.keepMacAwake
-        closeWindowBehavior = persisted.closeWindowBehavior
-        passcodePolicyRaw = persisted.passcodePolicyRaw
-        lastLanTargetAddress = persisted.lastLanTargetAddress
-        customAssistPasscode = prefsStore.loadCustomPasscode()
-
-        // Restore saved local-host + previously paired LAN devices
-        var initialOwned = await client.listOwnedDevices()
-        for savedDev in persisted.savedLanDevices where !initialOwned.contains(where: { $0.id == savedDev.id }) {
-            initialOwned.append(savedDev)
+        // 1. Load unified state from Rust `kfr-core` (`~/Library/Application Support/KenFutRemote/kfr-state.json`)
+        let localDeviceList = await client.listOwnedDevices()
+        if let local = localDeviceList.first {
+            localMacDisplayName = local.displayName
         }
-        ownedDevices = initialOwned
-        sharedDevices = await client.listSharedDevices()
 
+        var devices = localDeviceList
+        if let unified = unifiedCore, unified.isOpen {
+            storeInfo = unified.info
+            if let st = unified.getState() {
+                localDeviceId = st.local_device_id
+                let p = st.preferences
+                settings = StreamSettings(
+                    codec: Self.parseCodec(p.preferred_codec),
+                    targetFps: Int(max(30, min(240, p.target_fps))),
+                    bitrateKbps: Int(max(4, min(500, p.bitrate_mbps))) * 1000,
+                    serverUrl: p.server_url.isEmpty ? "http://127.0.0.1:4432" : p.server_url,
+                    captureResolution: .balancedLogical
+                )
+                try? await client.saveSettings(settings)
+                allowRemoteAssist = p.allow_remote_assist && permissions.isScreenCaptureGranted
+                allowUnattendedPaired = p.allow_unattended_paired
+                assistCodePolicy = p.assist_code_policy
+                customAssistPasscode = p.custom_assist_code
+                pairedClients = st.paired_clients
+                permissions.allowHostControl = allowRemoteAssist || allowUnattendedPaired
+
+                for saved in st.saved_hosts {
+                    devices.append(Self.deviceItem(from: saved))
+                    if lastLanTargetAddress == "192.168.5.10:52888" {
+                        lastLanTargetAddress = saved.endpoint
+                    }
+                }
+            }
+        } else {
+            settings = await client.loadSettings()
+            hostStatusMessage = unifiedCore?.openError ?? "未加载 libkfr_core.dylib"
+        }
+
+        ownedDevices = devices
+        sharedDevices = await client.listSharedDevices()
         diagnostics.refreshHardwareProfile(rustCore: rustCore)
+
         if let saved = accountAuth.loadStoredSession() {
             signedInUser = saved.user
             settings.serverUrl = saved.serverUrl
@@ -107,225 +137,260 @@ final class AppStore {
             selectedDestination = .device(first.id)
         }
 
-        // Restore opt-in incoming assist ONLY if the user previously enabled it AND Screen Recording is still granted.
-        let shouldRestoreIncoming = persisted.allowIncomingAssist && permissions.isScreenCaptureGranted
-        permissions.allowHostControl = shouldRestoreIncoming
-        await ensureLocalDaemonSupervised(restoreIncomingEnabled: shouldRestoreIncoming)
+        startUnifiedSinglePortHost()
     }
 
-    func persistPreferences() {
-        let lanDevices = ownedDevices.filter { $0.id != "local-this-mac" }
-        prefsStore.save(
-            PersistedAppPreferences(
-                schemaVersion: 1,
-                allowIncomingAssist: allowIncomingAssist,
-                keepMacAwake: keepMacAwake,
-                closeWindowBehavior: closeWindowBehavior,
-                passcodePolicyRaw: passcodePolicyRaw,
-                lastLanTargetAddress: lastLanTargetAddress,
-                streamSettings: settings,
-                savedLanDevices: lanDevices
-            )
-        )
-    }
+    func reloadUnifiedStateFromRust() {
+        guard let unified = unifiedCore, let st = unified.getState() else { return }
+        localDeviceId = st.local_device_id
+        pairedClients = st.paired_clients
 
-    var effectiveActivePasscode: String {
-        if passcodePolicyRaw == "仅使用自定义验证码", customAssistPasscode.count == 6 {
-            return customAssistPasscode
-        }
-        return localTemporaryPasscode
-    }
-
-    /// Starts or attaches to local `kfrd :52888` via UDS IPC.
-    func ensureLocalDaemonSupervised(restoreIncomingEnabled: Bool = false) async {
-        let initialCode = effectiveActivePasscode
-        let result = await daemonIpc.ensureListening(
-            initialPasscode: initialCode,
-            bindAddress: "0.0.0.0:52888",
-            startIncomingDisabled: !restoreIncomingEnabled
-        )
-        if let st = result.status {
-            daemonStatus = st
-            let ip = MacDaemonIpcClient.primaryLanIPv4Address() ?? "127.0.0.1"
-            let port = st.bind_addr.split(separator: ":").last.map(String.init) ?? "52888"
-            localLanEndpoint = "\(ip):\(port)"
-
-            if restoreIncomingEnabled && !st.incoming_enabled {
-                await setIncomingAssistEnabled(true)
-            } else {
-                allowIncomingAssist = st.incoming_enabled
-                permissions.allowHostControl = st.incoming_enabled
-                daemonStatusMessage = st.incoming_enabled
-                    ? "已恢复开放局域网直连：\(localLanEndpoint) + 媒体端口 :52889 (PID \(st.pid))"
-                    : "守护进程就绪 (PID \(st.pid)) · 入站已关闭（开启开关后可被 Windows/Mac 直连）"
-                if st.incoming_enabled {
-                    startRemoteMediaHostIfPossible(status: st)
-                }
+        let localHost = ownedDevices.first { $0.id == "local-this-mac" } ?? detectLocalMacDevice()
+        var nextOwned = [localHost]
+        for saved in st.saved_hosts {
+            // Preserve live ephemeral session_id if already held in memory
+            let prev = ownedDevices.first { $0.id == saved.id || $0.observedAddress == saved.endpoint }
+            var item = Self.deviceItem(from: saved)
+            if let prevSession = prev?.lanSessionId {
+                item = DeviceItem(
+                    id: item.id,
+                    displayName: item.displayName,
+                    platform: item.platform,
+                    isOnline: item.isOnline,
+                    route: item.route,
+                    observedAddress: item.observedAddress,
+                    resolutionHint: item.resolutionHint,
+                    lanSessionId: prevSession,
+                    lanSpkiPin: item.lanSpkiPin,
+                    mediaPort: item.mediaPort
+                )
             }
-            diagnostics.log(level: "INFO", category: "daemon", "kfrd UDS IPC 就绪：\(localLanEndpoint) SPKI=\(st.spki_sha256_hex.prefix(12))")
-        } else {
-            daemonStatusMessage = result.error ?? "本地 kfrd 未启动"
-            diagnostics.log(level: "WARN", category: "daemon", daemonStatusMessage)
+            nextOwned.append(item)
+        }
+        ownedDevices = nextOwned
+        if let host = remoteMediaHost, let hs = host.currentStatus() {
+            hostStatus = hs
         }
     }
 
-    func setIncomingAssistEnabled(_ enabled: Bool) async {
-        if enabled && !permissions.isScreenCaptureGranted {
-            allowIncomingAssist = false
-            permissions.allowHostControl = false
-            persistPreferences()
-            alertMessage = "请先在「设置 → 权限与安全」授予「录屏与系统录音」权限，再开启允许他人远程协助。"
+    // MARK: - Unified Single-Port (:52888) Host Lifecycle
+
+    func startUnifiedSinglePortHost() {
+        guard let unified = unifiedCore, unified.isOpen else {
+            hostStatusMessage = unifiedCore?.openError ?? "统一状态仓库未打开"
             return
         }
-        if daemonStatus == nil {
-            await ensureLocalDaemonSupervised(restoreIncomingEnabled: false)
-        }
-        // Sync current 6-digit passcode BEFORE enabling incoming acceptance.
-        if enabled {
-            let syncResp = await daemonIpc.setPasscode(effectiveActivePasscode)
-            if !syncResp.ok {
-                allowIncomingAssist = false
-                permissions.allowHostControl = false
-                daemonStatusMessage = syncResp.error ?? "同步 6 位验证码失败"
-                return
-            }
-        }
-        let resp = await daemonIpc.setIncomingEnabled(enabled)
-        if resp.ok, let st = resp.status {
-            daemonStatus = st
-            allowIncomingAssist = st.incoming_enabled
-            permissions.allowHostControl = st.incoming_enabled
-            persistPreferences()
-            if st.incoming_enabled {
-                startRemoteMediaHostIfPossible(status: st)
-                daemonStatusMessage = "已开放局域网直连：\(localLanEndpoint) + 媒体端口 :52889"
-            } else {
-                stopRemoteMediaHost()
-                daemonStatusMessage = "入站已关闭（守护进程 PID \(st.pid) 待命中）"
-            }
-        } else {
-            allowIncomingAssist = false
-            permissions.allowHostControl = false
-            daemonStatusMessage = resp.error ?? "切换入站状态失败"
-        }
-    }
-
-    func rotateLocalPasscode(_ newCode: String? = nil) async {
-        let code = newCode ?? String(format: "%06d", Int.random(in: 0...999_999))
-        localTemporaryPasscode = code
-        guard daemonStatus != nil else { return }
-        let resp = await daemonIpc.setPasscode(effectiveActivePasscode)
-        if let st = resp.status {
-            daemonStatus = st
-        }
-        if !resp.ok {
-            daemonStatusMessage = resp.error ?? "轮换口令失败"
-        }
-    }
-
-    func updateCustomPasscode(_ code: String) async {
-        customAssistPasscode = code
-        prefsStore.saveCustomPasscode(code)
-        persistPreferences()
-        if daemonStatus != nil {
-            _ = await daemonIpc.setPasscode(effectiveActivePasscode)
-        }
-    }
-
-    func updatePasscodePolicy(_ policyRaw: String) async {
-        passcodePolicyRaw = policyRaw
-        persistPreferences()
-        if daemonStatus != nil {
-            _ = await daemonIpc.setPasscode(effectiveActivePasscode)
-        }
-    }
-
-    private func startRemoteMediaHostIfPossible(status: DaemonIpcStatusDTO) {
-        guard let rustCore, rustCore.isMediaTransportSupported,
-              let certPath = status.cert_path, !certPath.isEmpty,
-              let keyPath = status.key_path, !keyPath.isEmpty
-        else { return }
-
         if remoteMediaHost == nil {
             let diag = diagnostics
-            remoteMediaHost = MacRemoteMediaHost(rustCore: rustCore) { msg in
+            remoteMediaHost = MacRemoteMediaHost(unifiedCore: unified) { msg in
                 Task { @MainActor in
-                    diag.log(level: "INFO", category: "media-host", msg)
+                    diag.log(level: "INFO", category: "unified-host", msg)
                 }
             }
         }
-        let started = remoteMediaHost?.start(bindAddr: "0.0.0.0:52889", certPath: certPath, keyPath: keyPath) ?? false
-        mediaHostRunning = started
+        let res = remoteMediaHost?.start(
+            bindAddr: "0.0.0.0:52888",
+            displayName: localMacDisplayName,
+            tempPasscode: localTemporaryPasscode
+        ) ?? (false, "主机初始化失败")
 
-        authSessionPollTask?.cancel()
-        if started {
-            authSessionPollTask = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    guard let self, self.allowIncomingAssist else { break }
-                    let sids = await self.daemonIpc.pollAuthorizedSessions()
-                    for sid in sids {
-                        self.remoteMediaHost?.authorizeSession(sid)
-                        self.diagnostics.log(level: "INFO", category: "media-host", "已授权来自 :52888 的远控媒体会话")
-                    }
-                    try? await Task.sleep(for: .milliseconds(250))
-                }
-            }
+        if res.started {
+            hostStatus = remoteMediaHost?.currentStatus()
+            let ip = KfrUnifiedCoreBridge.primaryLanIPv4Address() ?? "127.0.0.1"
+            let port = hostStatus?.bind_addr.split(separator: ":").last.map(String.init) ?? "52888"
+            localLanEndpoint = "\(ip):\(port)"
+            refreshHostStatusMessage()
+            syncHostAssistConfigToRust()
+        } else {
+            hostStatusMessage = "单端口 :52888 启动失败：\(res.error ?? "端口被占用")"
+            diagnostics.log(level: "ERROR", category: "unified-host", hostStatusMessage)
         }
     }
 
-    func stopRemoteMediaHost() {
-        authSessionPollTask?.cancel()
-        authSessionPollTask = nil
-        remoteMediaHost?.stop()
-        mediaHostRunning = false
-    }
-
-    func shutdownForExit() {
-        stopRemoteMediaHost()
-        privacyScreen.deactivate()
-        daemonIpc.stopManagedDaemon()
-    }
-
-    func syncFromServer() async {
-        let uid = serverUserId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !uid.isEmpty else {
-            alertMessage = "请先在「设置」中填写用户 ID 后再同步服务端设备。"
+    func setRemoteAssistEnabled(_ enabled: Bool) {
+        if enabled && !permissions.isScreenCaptureGranted {
+            allowRemoteAssist = false
+            alertMessage = "请先在「设置 → 权限与安全」授予「录屏与系统录音」权限，再开启远程协助。"
             return
         }
-        isSyncing = true
-        defer { isSyncing = false }
+        allowRemoteAssist = enabled
+        permissions.allowHostControl = allowRemoteAssist || allowUnattendedPaired
+        persistPreferencesToRust()
+        syncHostAssistConfigToRust()
+        refreshHostStatusMessage()
+    }
 
-        do {
-            let result = try await client.syncFromServer(
-                userId: uid,
-                adminToken: serverAdminToken.isEmpty ? nil : serverAdminToken
-            )
-            ownedDevices = result.owned
-            sharedDevices = result.shared
-            serverSyncStatus = "已同步 \(ownedDevices.count) 台自有 / \(sharedDevices.count) 台共享设备"
-            if let first = ownedDevices.first ?? sharedDevices.first {
-                selectedDestination = .device(first.id)
-            }
-        } catch {
-            serverSyncStatus = "同步失败"
-            alertMessage = error.localizedDescription
+    func setUnattendedPairedEnabled(_ enabled: Bool) {
+        if enabled && !permissions.isScreenCaptureGranted {
+            allowUnattendedPaired = false
+            alertMessage = "请先授予「录屏与系统录音」权限以允许已配对设备无人值守连接。"
+            return
+        }
+        allowUnattendedPaired = enabled
+        permissions.allowHostControl = allowRemoteAssist || allowUnattendedPaired
+        persistPreferencesToRust()
+        syncHostAssistConfigToRust()
+        refreshHostStatusMessage()
+    }
+
+    func rotateTemporaryPasscode() {
+        localTemporaryPasscode = String(format: "%06d", Int.random(in: 0...999_999))
+        syncHostAssistConfigToRust()
+    }
+
+    func updateCustomPasscode(_ code: String) {
+        customAssistPasscode = code
+        persistPreferencesToRust()
+        syncHostAssistConfigToRust()
+    }
+
+    func updateAssistCodePolicy(_ policy: String) {
+        assistCodePolicy = policy
+        persistPreferencesToRust()
+        syncHostAssistConfigToRust()
+    }
+
+    func revokePairedClient(ed25519PubHex: String) {
+        guard let unified = unifiedCore else { return }
+        if unified.revokePairedClient(ed25519PubHex) {
+            reloadUnifiedStateFromRust()
+            refreshHostStatusMessage()
         }
     }
 
-    func saveSettings(_ updated: StreamSettings) async {
-        do {
-            try await client.saveSettings(updated)
-            settings = updated
-            persistPreferences()
-        } catch {
-            alertMessage = error.localizedDescription
+    func removeSavedHost(_ endpointOrId: String) {
+        guard let unified = unifiedCore else { return }
+        if unified.removeHost(endpointOrId) {
+            reloadUnifiedStateFromRust()
         }
+    }
+
+    private func syncHostAssistConfigToRust() {
+        let policyCode: UInt8 = switch assistCodePolicy {
+        case "custom_only": 1
+        case "both": 2
+        default: 0
+        }
+        _ = remoteMediaHost?.updateAssistConfig(
+            allowRemoteAssist: allowRemoteAssist && permissions.isScreenCaptureGranted,
+            allowUnattendedPaired: allowUnattendedPaired && permissions.isScreenCaptureGranted,
+            policyCode: policyCode,
+            tempPasscode: localTemporaryPasscode,
+            customPasscode: customAssistPasscode
+        )
+        hostStatus = remoteMediaHost?.currentStatus()
+    }
+
+    func persistPreferencesToRust() {
+        guard let unified = unifiedCore, unified.isOpen else { return }
+        let dto = KfrPreferencesDTO(
+            language: "zh-CN",
+            preferred_codec: settings.codec.rawValue,
+            target_fps: UInt16(max(30, min(240, settings.targetFps))),
+            bitrate_mbps: UInt16(max(4, min(500, Int(settings.bitrateMbps.rounded())))),
+            allow_remote_assist: allowRemoteAssist,
+            allow_unattended_paired: allowUnattendedPaired,
+            assist_code_policy: assistCodePolicy,
+            custom_assist_code: customAssistPasscode,
+            server_url: settings.serverUrl,
+            onboarding_completed: true,
+            diagnostics_opt_in: diagnostics.verboseLoggingEnabled
+        )
+        _ = unified.updatePreferences(dto)
+    }
+
+    private func refreshHostStatusMessage() {
+        let pairedCount = pairedClients.count
+        if allowRemoteAssist {
+            hostStatusMessage = "单端口直连就绪：\(localLanEndpoint)（临时协助已开 · 已授信 \(pairedCount) 台免码设备）"
+        } else if allowUnattendedPaired {
+            hostStatusMessage = "单端口待命：\(localLanEndpoint)（仅已授信 \(pairedCount) 台设备免码直连，临时协助已关）"
+        } else {
+            hostStatusMessage = "单端口监听中（入站与免码均已关闭）"
+        }
+    }
+
+    // MARK: - Direct Connect (Zero-Code PublicKeyAuth + 6-Digit Pair/Assist)
+
+    func directConnect(
+        endpoint: String,
+        passcode: String?,
+        pairPermanently: Bool
+    ) async -> DirectConnectResultDTO {
+        guard let unified = unifiedCore, unified.isOpen else {
+            return DirectConnectResultDTO(
+                ok: false, accepted: false, paired: false, needs_passcode: false,
+                endpoint: endpoint, media_endpoint: "", host_display_name: "",
+                host_platform: "", spki_sha256_hex: "", session_id: nil, reason: nil,
+                error: unifiedCore?.openError ?? "统一状态库未加载"
+            )
+        }
+        let result = await unified.directConnect(
+            endpointAddr: endpoint,
+            passcode: passcode,
+            pairPermanently: pairPermanently,
+            clientDisplayName: localMacDisplayName,
+            timeoutMs: 4500
+        )
+        if result.accepted {
+            reloadUnifiedStateFromRust()
+            // Attach fresh session_id & :52888 media_endpoint onto the matching DeviceItem
+            let mediaPort = UInt16(result.media_endpoint.split(separator: ":").last.flatMap { UInt16($0) } ?? 52_888)
+            let item = DeviceItem(
+                id: "direct-\(result.endpoint)",
+                displayName: result.host_display_name.isEmpty ? result.endpoint : result.host_display_name,
+                platform: DevicePlatform(rawValue: result.host_platform) ?? .windows,
+                isOnline: true,
+                route: .l1DirectUdp,
+                observedAddress: result.endpoint,
+                resolutionHint: result.paired ? "已配对 · 免码直连 (:\(mediaPort))" : "临时协助 (:\(mediaPort))",
+                lanSessionId: result.session_id,
+                lanSpkiPin: result.spki_sha256_hex,
+                mediaPort: mediaPort
+            )
+            upsertInMemoryDevice(item)
+        }
+        return result
     }
 
     func connect(device: DeviceItem, viewOnly: Bool = false) async -> ActiveStreamSession? {
+        var targetDevice = device
+
+        // For saved remote Direct/LAN devices without a fresh session_id, attempt zero-code Ed25519 PublicKeyAuth first!
+        if device.id != "local-this-mac",
+           let addr = device.observedAddress,
+           device.lanSessionId == nil
+        {
+            let res = await directConnect(endpoint: addr, passcode: nil, pairPermanently: false)
+            if res.accepted, let sid = res.session_id {
+                let mediaPort = UInt16(res.media_endpoint.split(separator: ":").last.flatMap { UInt16($0) } ?? 52_888)
+                targetDevice = DeviceItem(
+                    id: device.id,
+                    displayName: res.host_display_name.isEmpty ? device.displayName : res.host_display_name,
+                    platform: DevicePlatform(rawValue: res.host_platform) ?? device.platform,
+                    isOnline: true,
+                    route: .l1DirectUdp,
+                    observedAddress: res.endpoint,
+                    resolutionHint: res.paired ? "已配对 · 免码直连 (:\(mediaPort))" : "直连 (:\(mediaPort))",
+                    lanSessionId: sid,
+                    lanSpkiPin: res.spki_sha256_hex,
+                    mediaPort: mediaPort
+                )
+                upsertInMemoryDevice(targetDevice)
+            } else if res.needs_passcode {
+                alertMessage = "与 \(device.displayName) 尚未完成永久配对（或信任已被对方撤销）。请在「开始协助 / 局域网直连」输入一次 6 位验证码并勾选「永久配对」，之后即可永久免码秒连。"
+                selectedDestination = .remoteAssist
+                lastLanTargetAddress = addr
+                return nil
+            } else {
+                alertMessage = "连接 \(device.displayName) 失败：\(res.error ?? res.reason ?? "对端不可达")"
+                return nil
+            }
+        }
+
         do {
             let session = try await client.connect(
-                device: device,
+                device: targetDevice,
                 settings: settings,
                 viewOnly: viewOnly
             )
@@ -338,6 +403,39 @@ final class AppStore {
         }
     }
 
+    func syncFromServer() async {
+        let uid = serverUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !uid.isEmpty else {
+            alertMessage = "请先在「设置 → 网络」登录账号或填写用户 ID 后再同步设备。"
+            return
+        }
+        isSyncing = true
+        defer { isSyncing = false }
+
+        do {
+            let result = try await client.syncFromServer(
+                userId: uid,
+                adminToken: serverAdminToken.isEmpty ? nil : serverAdminToken
+            )
+            for item in result.owned { upsertInMemoryDevice(item) }
+            sharedDevices = result.shared
+            serverSyncStatus = "已同步 \(result.owned.count) 台自有 / \(sharedDevices.count) 台共享设备"
+        } catch {
+            serverSyncStatus = "同步失败"
+            alertMessage = error.localizedDescription
+        }
+    }
+
+    func saveSettings(_ updated: StreamSettings) async {
+        do {
+            try await client.saveSettings(updated)
+            settings = updated
+            persistPreferencesToRust()
+        } catch {
+            alertMessage = error.localizedDescription
+        }
+    }
+
     func openSettings(tab: SettingsTab = .general) {
         settingsInitialTab = tab
         settingsOpenRequestToken += 1
@@ -345,22 +443,78 @@ final class AppStore {
 
     func disconnect(sessionId: String) async {
         await client.disconnect(sessionId: sessionId)
+        let disconnectedDevId = activeSessionsById[sessionId]?.device.id
         activeSessionsById.removeValue(forKey: sessionId)
         if activeSession?.id == sessionId {
             activeSession = nil
+        }
+        // Clear single-use session_id on the device item so next connect refreshes cleanly via PublicKeyAuth
+        if let devId = disconnectedDevId,
+           let idx = ownedDevices.firstIndex(where: { $0.id == devId }),
+           devId != "local-this-mac"
+        {
+            let old = ownedDevices[idx]
+            ownedDevices[idx] = DeviceItem(
+                id: old.id,
+                displayName: old.displayName,
+                platform: old.platform,
+                isOnline: old.isOnline,
+                route: old.route,
+                observedAddress: old.observedAddress,
+                resolutionHint: old.resolutionHint,
+                lanSessionId: nil,
+                lanSpkiPin: old.lanSpkiPin,
+                mediaPort: old.mediaPort
+            )
         }
         if activeSessionsById.isEmpty && privacyScreen.isActive {
             privacyScreen.deactivate()
         }
     }
 
-    func registerLanDirectDevice(_ device: DeviceItem) {
-        if let idx = ownedDevices.firstIndex(where: { $0.id == device.id }) {
+    func upsertInMemoryDevice(_ device: DeviceItem) {
+        if let idx = ownedDevices.firstIndex(where: { $0.id == device.id || ($0.observedAddress != nil && $0.observedAddress == device.observedAddress) }) {
             ownedDevices[idx] = device
         } else {
             ownedDevices.append(device)
         }
-        selectedDestination = .device(device.id)
-        persistPreferences()
+    }
+
+    func shutdownForExit() {
+        remoteMediaHost?.stop()
+        remoteMediaHost = nil
+        privacyScreen.deactivate()
+    }
+
+    // MARK: - Helpers
+
+    private static func parseCodec(_ raw: String) -> VideoCodec {
+        switch raw.lowercased() {
+        case "h264": .h264
+        case "av1": .av1
+        default: .hevc
+        }
+    }
+
+    private static func deviceItem(from saved: SavedDirectHostDTO) -> DeviceItem {
+        let port = UInt16(saved.endpoint.split(separator: ":").last.flatMap { UInt16($0) } ?? 52_888)
+        return DeviceItem(
+            id: saved.id.isEmpty ? "direct-\(saved.endpoint)" : saved.id,
+            displayName: saved.displayNameOrFallback,
+            platform: DevicePlatform(rawValue: saved.platform) ?? .windows,
+            isOnline: true,
+            route: .l1DirectUdp,
+            observedAddress: saved.endpoint,
+            resolutionHint: saved.paired ? "已配对 · 免码直连 (:\(port))" : "局域网设备 (:\(port))",
+            lanSessionId: nil,
+            lanSpkiPin: saved.spki_sha256_hex.isEmpty ? nil : saved.spki_sha256_hex,
+            mediaPort: port
+        )
+    }
+}
+
+private extension SavedDirectHostDTO {
+    var displayNameOrFallback: String {
+        display_name.isEmpty ? endpoint : display_name
     }
 }

@@ -132,20 +132,36 @@ struct SettingsSheetView: View {
     private var generalTab: some View {
         return VStack(spacing: 14) {
             settingsCard {
-                // Unified host-control toggle synced with kfrd :52888 IPC, Screen Recording interlock, and preferences.json
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
                     Toggle(
                         isOn: Binding(
-                            get: { store.allowIncomingAssist },
-                            set: { nextVal in
-                                Task { await store.setIncomingAssistEnabled(nextVal) }
-                            }
+                            get: { store.allowUnattendedPaired },
+                            set: { store.setUnattendedPairedEnabled($0) }
                         )
                     ) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("允许本设备被控")
+                            Text("允许已配对设备免验证码直连（无人值守）")
                                 .font(.system(size: 13.5, weight: .medium))
-                            Text("开启后，本机将持久化记忆此选择，并通过 kfrd (:52888 / :52889) 接受局域网或同账号远程控制。")
+                            Text("已通过 6 位码交换 Ed25519 公钥的自有设备（当前 \(store.pairedClients.count) 台）可在单端口 :52888 零弹窗秒连。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .disabled(!store.permissions.isScreenCaptureGranted)
+
+                    Divider().opacity(0.4)
+
+                    Toggle(
+                        isOn: Binding(
+                            get: { store.allowRemoteAssist },
+                            set: { store.setRemoteAssistEnabled($0) }
+                        )
+                    ) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("允许新设备通过 6 位验证码接入（临时协助 / 首次配对）")
+                                .font(.system(size: 13.5, weight: .medium))
+                            Text("状态统一保存至 \(store.storeInfo?.state_path ?? "~/Library/Application Support/KenFutRemote/kfr-state.json")。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -186,7 +202,6 @@ struct SettingsSheetView: View {
                             get: { store.keepMacAwake },
                             set: { val in
                                 store.keepMacAwake = val
-                                store.persistPreferences()
                             }
                         )
                     ) {
@@ -236,7 +251,6 @@ struct SettingsSheetView: View {
                                 get: { store.closeWindowBehavior },
                                 set: { val in
                                     store.closeWindowBehavior = val
-                                    store.persistPreferences()
                                 }
                             )
                         ) {
@@ -504,7 +518,7 @@ struct SettingsSheetView: View {
                                     do {
                                         let list = try await store.accountAuth.listMyDevices()
                                         store.accountAuthStatus = "已同步 \(list.count) 台账号设备"
-                                        for d in list { store.registerLanDirectDevice(d) }
+                                        for d in list { store.upsertInMemoryDevice(d) }
                                     } catch {
                                         store.accountAuthStatus = error.localizedDescription
                                     }

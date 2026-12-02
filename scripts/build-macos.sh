@@ -22,16 +22,13 @@ mkdir -p "$contents/MacOS" "$resources" "$frameworks"
 cp "$bin_dir/KenFutRemoteMac" "$contents/MacOS/"
 cp "$info_plist" "$contents/Info.plist"
 
-# Bundle shared Rust kfr-core cdylib (and kfrd if built) so macOS & Windows share the exact same Rust core.
-cargo build --release -p kfr-core --manifest-path "$repo_dir/Cargo.toml" --quiet
+# Bundle shared Rust kfr-core cdylib so macOS & Windows share ONE single-port :52888 core (zero kfrd child process).
+cargo build --release -p kfr-core --lib --manifest-path "$repo_dir/Cargo.toml" --quiet
 if [[ ! -f "$repo_dir/target/release/libkfr_core.dylib" ]]; then
     echo "error: expected $repo_dir/target/release/libkfr_core.dylib after cargo build" >&2
     exit 1
 fi
 cp "$repo_dir/target/release/libkfr_core.dylib" "$frameworks/"
-if [[ -f "$repo_dir/target/release/kfrd" ]]; then
-    cp "$repo_dir/target/release/kfrd" "$contents/MacOS/"
-fi
 
 xcrun actool --compile "$resources" --platform macosx \
     --minimum-deployment-target "$minimum_macos" --app-icon AppIcon \
@@ -61,12 +58,7 @@ else
 fi
 
 echo "Signing KenFutRemote.app with identity: $codesign_identity" >&2
-if [[ -f "$frameworks/libkfr_core.dylib" ]]; then
-    codesign --force --sign "$codesign_identity" "$frameworks/libkfr_core.dylib"
-fi
-if [[ -f "$contents/MacOS/kfrd" ]]; then
-    codesign --force --sign "$codesign_identity" "$contents/MacOS/kfrd"
-fi
+codesign --force --sign "$codesign_identity" "$frameworks/libkfr_core.dylib"
 codesign --force --sign "$codesign_identity" "$staged_app"
 rm -rf "$app_path"
 ditto "$staged_app" "$app_path"

@@ -263,8 +263,6 @@ struct MainSidebarView: View {
                 )
             case .remoteAssist:
                 RemoteAssistView(store: store)
-            case .settings:
-                SettingsView(store: store)
             case nil:
                 emptyStage
             }
@@ -360,7 +358,6 @@ struct MainSidebarView: View {
         switch store.selectedDestination {
         case .allDevices: "全部设备"
         case .remoteAssist: "远程协助与局域网直连"
-        case .settings: "偏好设置"
         default: "KenFutRemote"
         }
     }
