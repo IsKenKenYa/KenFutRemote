@@ -253,6 +253,18 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
     }
 
     @discardableResult
+    public func upsertHost(_ host: SavedDirectHostDTO) -> Bool {
+        lock.lock()
+        let h = storeHandle
+        lock.unlock()
+        guard let h, let fnStoreUpsertHost,
+              let data = try? JSONEncoder().encode(host),
+              let json = String(data: data, encoding: .utf8)
+        else { return false }
+        return json.withCString { fnStoreUpsertHost(h, $0) } == 0
+    }
+
+    @discardableResult
     public func removeHost(_ endpointOrId: String) -> Bool {
         lock.lock()
         let h = storeHandle

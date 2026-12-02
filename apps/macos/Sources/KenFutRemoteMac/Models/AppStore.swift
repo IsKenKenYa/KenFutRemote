@@ -6,6 +6,7 @@ import Observation
 
 enum MainNavDestination: Hashable {
     case device(String)
+    case directDevices
     case allDevices
     case remoteAssist
 }
@@ -26,6 +27,7 @@ final class AppStore {
 
     var ownedDevices: [DeviceItem] = []
     var sharedDevices: [DeviceItem] = []
+    var savedHosts: [SavedDirectHostDTO] = []
     var pairedClients: [PairedClientRecordDTO] = []
     var settings: StreamSettings = .default
     var selectedDestination: MainNavDestination?
@@ -109,6 +111,7 @@ final class AppStore {
                 allowUnattendedPaired = p.allow_unattended_paired
                 assistCodePolicy = p.assist_code_policy
                 customAssistPasscode = p.custom_assist_code
+                savedHosts = st.saved_hosts
                 pairedClients = st.paired_clients
                 permissions.allowHostControl = allowRemoteAssist || allowUnattendedPaired
 
@@ -143,6 +146,7 @@ final class AppStore {
     func reloadUnifiedStateFromRust() {
         guard let unified = unifiedCore, let st = unified.getState() else { return }
         localDeviceId = st.local_device_id
+        savedHosts = st.saved_hosts
         pairedClients = st.paired_clients
 
         let localHost = ownedDevices.first { $0.id == "local-this-mac" } ?? detectLocalMacDevice()
@@ -312,6 +316,87 @@ final class AppStore {
 
     // MARK: - Direct Connect (Zero-Code PublicKeyAuth + 6-Digit Pair/Assist)
 
+    func isDevicePaired(_ device: DeviceItem) -> Bool {
+        guard let addr = device.observedAddress else { return false }
+        return savedHosts.contains { $0.endpoint.caseInsensitiveCompare(addr) == .orderedSame && $0.paired }
+    }
+
+    func pairAndSaveDirectHost(
+        endpoint: String,
+        passcode: String,
+        customAlias: String
+    ) async -> (ok: Bool, message: String, result: DirectConnectResultDTO) {
+        let res = await directConnect(endpoint: endpoint, passcode: passcode, pairPermanently: true)
+        guard res.ok && res.accepted else {
+            return (false, Self.formatDirectConnectError(res), res)
+        }
+        let trimmedAlias = customAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAlias.isEmpty, let unified = unifiedCore {
+            let now = UInt64(Date().timeIntervalSince1970)
+            let updated = SavedDirectHostDTO(
+                id: res.endpoint,
+                endpoint: res.endpoint,
+                display_name: trimmedAlias,
+                platform: res.host_platform,
+                spki_sha256_hex: res.spki_sha256_hex,
+                paired: res.paired,
+                added_at_unix: now,
+                last_connected_unix: now
+            )
+            _ = unified.upsertHost(updated)
+            reloadUnifiedStateFromRust()
+        }
+        let name = trimmedAlias.isEmpty
+            ? (res.host_display_name.isEmpty ? res.endpoint : res.host_display_name)
+            : trimmedAlias
+        let msg = res.paired
+            ? "已永久配对「\(name)」，后续点击「进入远控」即可免验证码秒连。"
+            : "已验证并保存「\(name)」（对端升级后将自动支持免码直连）。"
+        return (true, msg, res)
+    }
+
+    func temporaryAssistConnect(
+        endpoint: String,
+        passcode: String
+    ) async -> (ok: Bool, message: String, device: DeviceItem?, result: DirectConnectResultDTO) {
+        let res = await directConnect(endpoint: endpoint, passcode: passcode, pairPermanently: false)
+        guard res.ok && res.accepted, let sid = res.session_id else {
+            return (false, Self.formatDirectConnectError(res), nil, res)
+        }
+        let mediaPort = UInt16(res.media_endpoint.split(separator: ":").last.flatMap { UInt16($0) } ?? 52_888)
+        let target = DeviceItem(
+            id: "assist-\(res.endpoint)",
+            displayName: res.host_display_name.isEmpty ? res.endpoint : res.host_display_name,
+            platform: DevicePlatform(rawValue: res.host_platform) ?? .windows,
+            isOnline: true,
+            route: .l1DirectUdp,
+            observedAddress: res.endpoint,
+            resolutionHint: "临时协助 (:\(mediaPort))",
+            lanSessionId: sid,
+            lanSpkiPin: res.spki_sha256_hex,
+            mediaPort: mediaPort
+        )
+        return (true, "已进入一次性协助：\(target.displayName)", target, res)
+    }
+
+    static func formatDirectConnectError(_ res: DirectConnectResultDTO) -> String {
+        if res.needs_passcode {
+            return "首次连接或信任已失效，请输入对方屏幕上的 6 位验证码完成配对。"
+        }
+        switch res.reason {
+        case "incoming_disabled":
+            return "被控端未开启「允许临时远程协助」开关。"
+        case "incorrect_passcode":
+            return "6 位验证码错误，请核对对方屏幕。"
+        case "rate_limited":
+            return "错误次数过多，已被对方限流锁定 30 秒。"
+        case "unpaired_client":
+            return "本机未在对方信任列表中（可能已被撤销），请重新输入 6 位验证码配对。"
+        default:
+            return res.error ?? res.reason ?? "连接失败，请确认对方已启动且放行 UDP 52888。"
+        }
+    }
+
     func directConnect(
         endpoint: String,
         passcode: String?,
@@ -334,21 +419,24 @@ final class AppStore {
         )
         if result.accepted {
             reloadUnifiedStateFromRust()
-            // Attach fresh session_id & :52888 media_endpoint onto the matching DeviceItem
-            let mediaPort = UInt16(result.media_endpoint.split(separator: ":").last.flatMap { UInt16($0) } ?? 52_888)
-            let item = DeviceItem(
-                id: "direct-\(result.endpoint)",
-                displayName: result.host_display_name.isEmpty ? result.endpoint : result.host_display_name,
-                platform: DevicePlatform(rawValue: result.host_platform) ?? .windows,
-                isOnline: true,
-                route: .l1DirectUdp,
-                observedAddress: result.endpoint,
-                resolutionHint: result.paired ? "已配对 · 免码直连 (:\(mediaPort))" : "临时协助 (:\(mediaPort))",
-                lanSessionId: result.session_id,
-                lanSpkiPin: result.spki_sha256_hex,
-                mediaPort: mediaPort
-            )
-            upsertInMemoryDevice(item)
+            // Only attach into ownedDevices when pairing permanently or reconnecting an already-paired host;
+            // one-time Remote Assist sessions stay ephemeral and never pollute "我的设备".
+            if pairPermanently || result.paired {
+                let mediaPort = UInt16(result.media_endpoint.split(separator: ":").last.flatMap { UInt16($0) } ?? 52_888)
+                let item = DeviceItem(
+                    id: "direct-\(result.endpoint)",
+                    displayName: result.host_display_name.isEmpty ? result.endpoint : result.host_display_name,
+                    platform: DevicePlatform(rawValue: result.host_platform) ?? .windows,
+                    isOnline: true,
+                    route: .l1DirectUdp,
+                    observedAddress: result.endpoint,
+                    resolutionHint: result.paired ? "已配对 · 免码直连 (:\(mediaPort))" : "直连 (:\(mediaPort))",
+                    lanSessionId: result.session_id,
+                    lanSpkiPin: result.spki_sha256_hex,
+                    mediaPort: mediaPort
+                )
+                upsertInMemoryDevice(item)
+            }
         }
         return result
     }
@@ -378,12 +466,12 @@ final class AppStore {
                 )
                 upsertInMemoryDevice(targetDevice)
             } else if res.needs_passcode {
-                alertMessage = "与 \(device.displayName) 尚未完成永久配对（或信任已被对方撤销）。请在「开始协助 / 局域网直连」输入一次 6 位验证码并勾选「永久配对」，之后即可永久免码秒连。"
-                selectedDestination = .remoteAssist
+                alertMessage = "与 \(device.displayName) 尚未完成永久配对（或信任已被对方撤销）。请在「添加直连设备」输入一次 6 位验证码完成配对，之后即可永久免码秒连。"
+                selectedDestination = .directDevices
                 lastLanTargetAddress = addr
                 return nil
             } else {
-                alertMessage = "连接 \(device.displayName) 失败：\(res.error ?? res.reason ?? "对端不可达")"
+                alertMessage = "连接 \(device.displayName) 失败：\(Self.formatDirectConnectError(res))"
                 return nil
             }
         }

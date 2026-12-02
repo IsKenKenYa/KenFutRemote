@@ -62,6 +62,15 @@ struct MainSidebarView: View {
                         }
 
                         sidebarActionRow(
+                            title: "添加直连设备",
+                            icon: "plus",
+                            tint: Color.secondary,
+                            isSelected: store.selectedDestination == .directDevices
+                        ) {
+                            store.selectedDestination = .directDevices
+                        }
+
+                        sidebarActionRow(
                             title: "全部设备",
                             icon: "square.grid.2x2.fill",
                             tint: Color.accentColor,
@@ -86,10 +95,10 @@ struct MainSidebarView: View {
                         }
                     }
 
-                    // Section 3: 远程协助 / 直连
+                    // Section 3: 远程协助
                     sidebarSection(title: "远程协助", icon: "bolt.horizontal.circle", isExpanded: $assistExpanded) {
                         sidebarActionRow(
-                            title: "开始协助 / 局域网直连",
+                            title: "发起或接受协助",
                             icon: "plus.app.fill",
                             tint: Color.blue,
                             isSelected: store.selectedDestination == .remoteAssist
@@ -145,6 +154,7 @@ struct MainSidebarView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
 
             if isExpanded.wrappedValue {
                 VStack(alignment: .leading, spacing: 2) {
@@ -205,6 +215,7 @@ struct MainSidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
     }
 
     private func sidebarActionRow(
@@ -236,6 +247,7 @@ struct MainSidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
     }
 
     // MARK: - Right Main Stage
@@ -253,6 +265,8 @@ struct MainSidebarView: View {
                 } else {
                     emptyStage
                 }
+            case .directDevices:
+                DirectDevicesView(store: store)
             case .allDevices:
                 DeviceGridView(
                     devices: store.allKnownDevices,
@@ -301,6 +315,15 @@ struct MainSidebarView: View {
                     Button("复制设备 ID") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(device.id, forType: .string)
+                    }
+                    if device.id != "local-this-mac", let addr = device.observedAddress {
+                        Divider()
+                        Button("移除设备", role: .destructive) {
+                            store.removeSavedHost(addr)
+                            if let first = store.ownedDevices.first {
+                                store.selectedDestination = .device(first.id)
+                            }
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -356,8 +379,9 @@ struct MainSidebarView: View {
 
     private var headerTitle: String {
         switch store.selectedDestination {
+        case .directDevices: "添加直连设备"
         case .allDevices: "全部设备"
-        case .remoteAssist: "远程协助与局域网直连"
+        case .remoteAssist: "远程协助"
         default: "KenFutRemote"
         }
     }
@@ -554,9 +578,19 @@ struct MainSidebarView: View {
                     Spacer()
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(device.displayName)
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(.white)
+                            HStack(spacing: 8) {
+                                Text(device.displayName)
+                                    .font(.system(size: 18, weight: .bold))
+                                    .foregroundStyle(.white)
+                                if store.isDevicePaired(device) {
+                                    Text("已配对 · 免码直连")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(Color(red: 0.53, green: 0.94, blue: 0.67))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Color(red: 0.08, green: 0.33, blue: 0.18).opacity(0.85), in: Capsule())
+                                }
+                            }
                             Text("\(device.platform.displayName) · \(device.resolutionHint)")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.84))

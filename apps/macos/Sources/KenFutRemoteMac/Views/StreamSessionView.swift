@@ -39,6 +39,7 @@ struct StreamSessionView: View {
     @State private var isStartingCapture = false
     @State private var swapCtrlCmd: Bool = true
     @State private var localKeyMonitor: Any?
+    @State private var streamWindowRef = StreamWindowRef()
 
     init(
         session: ActiveStreamSession,
@@ -113,9 +114,12 @@ struct StreamSessionView: View {
                 )
 
                 // Transparent pointer/scroll capture layer active ONLY for remote control sessions
-                // (never interferes with local loopback or view-only mode).
+                // (never interferes with local loopback, view-only mode, or window focus switching).
                 if !isLocalMacLoopback && session.effectivePermission != .viewOnly, let remote = remoteClient {
                     RemotePointerInputCaptureView(
+                        windowRef: streamWindowRef,
+                        videoWidth: captureWidth,
+                        videoHeight: captureHeight,
                         onMove: { nx, ny in remote.sendMouseAbs(normX: nx, normY: ny) },
                         onButton: { btn, down in remote.sendMouseButton(button: btn, pressed: down) },
                         onWheel: { dx, dy in remote.sendMouseWheel(dx: dx, dy: dy) }
@@ -431,7 +435,7 @@ struct StreamSessionView: View {
               let spkiPin = session.device.lanSpkiPin,
               let lanSessionId = session.device.lanSessionId
         else {
-            captureError = "该设备缺少已验证的 :52888 会话凭证与 SPKI 指纹，请先在「开始协助 / 局域网直连」重新完成 6 位口令引导后再进入远控。"
+            captureError = "该设备缺少已验证的 :52888 会话凭证与 SPKI 指纹，请先在「添加直连设备」或「发起或接受协助」完成认证后再进入远控。"
             return
         }
 
@@ -489,9 +493,29 @@ struct StreamSessionView: View {
     private func installRemoteKeyboardMonitor(client: MacRemoteMediaClient) {
         guard session.effectivePermission != .viewOnly else { return }
         removeRemoteKeyboardMonitor()
+        let windowRef = streamWindowRef
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
+            // Only forward keyboard input when THIS stream window is the active key window.
+            // Never intercept keys destined for MainSidebarView, Settings, dialogs, or other windows.
+            guard let targetWindow = windowRef.window,
+                  event.window === targetWindow,
+                  targetWindow.isKeyWindow
+            else {
+                return event
+            }
+
+            // Always let macOS system / window-switching shortcuts pass through cleanly:
+            // Cmd+` (switch windows), Cmd+H (hide), Cmd+M (minimize), Cmd+W (close),
+            // Cmd+Q (quit), Cmd+, (settings), Cmd+Tab (app switcher).
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags.contains(.command) && !flags.contains(.control) {
+                let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                if chars == "`" || chars == "h" || chars == "m" || chars == "w" || chars == "q" || chars == "," || event.keyCode == 48 {
+                    return event
+                }
+            }
+
             let pressed = (event.type == .keyDown)
-            let flags = event.modifierFlags
             var mods: UInt8 = 0
             if flags.contains(.shift) { mods |= 0x01 }
             if flags.contains(.control) { mods |= 0x02 }
@@ -585,15 +609,27 @@ struct StreamSessionView: View {
     }
 }
 
-/// Transparent AppKit pointer/scroll capture view forwarding normalized (0..1) mouse coordinates,
-/// clicks, and scroll wheel deltas to `MacRemoteMediaClient`.
+@MainActor
+private final class StreamWindowRef {
+    weak var window: NSWindow?
+}
+
+/// Transparent AppKit pointer/scroll capture view forwarding aspect-fit normalized (0..1) mouse
+/// coordinates, clicks, and scroll wheel deltas to `MacRemoteMediaClient`.
+/// Automatically releases held remote buttons when window focus or app activation is lost.
 private struct RemotePointerInputCaptureView: NSViewRepresentable {
+    let windowRef: StreamWindowRef
+    let videoWidth: Int
+    let videoHeight: Int
     let onMove: (Double, Double) -> Void
     let onButton: (Int32, Bool) -> Void
     let onWheel: (Int32, Int32) -> Void
 
     func makeNSView(context: Context) -> PointerCaptureNSView {
         let v = PointerCaptureNSView()
+        v.windowRef = windowRef
+        v.videoWidth = videoWidth
+        v.videoHeight = videoHeight
         v.onMove = onMove
         v.onButton = onButton
         v.onWheel = onWheel
@@ -601,6 +637,9 @@ private struct RemotePointerInputCaptureView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: PointerCaptureNSView, context: Context) {
+        nsView.windowRef = windowRef
+        nsView.videoWidth = videoWidth
+        nsView.videoHeight = videoHeight
         nsView.onMove = onMove
         nsView.onButton = onButton
         nsView.onWheel = onWheel
@@ -608,11 +647,61 @@ private struct RemotePointerInputCaptureView: NSViewRepresentable {
 }
 
 private final class PointerCaptureNSView: NSView {
+    weak var windowRef: StreamWindowRef?
+    var videoWidth: Int = 0
+    var videoHeight: Int = 0
     var onMove: ((Double, Double) -> Void)?
     var onButton: ((Int32, Bool) -> Void)?
     var onWheel: ((Int32, Int32) -> Void)?
 
+    private var leftHeld = false
+    private var rightHeld = false
+    private var middleHeld = false
+    private var focusObservers: [NSObjectProtocol] = []
+
     override var acceptsFirstResponder: Bool { true }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            releaseHeldButtons()
+            removeFocusObservers()
+            if windowRef?.window === window {
+                windowRef?.window = nil
+            }
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeFocusObservers()
+        windowRef?.window = window
+        guard let win = window else { return }
+        let nc = NotificationCenter.default
+        focusObservers.append(
+            nc.addObserver(forName: NSWindow.didResignKeyNotification, object: win, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.releaseHeldButtons() }
+            }
+        )
+        focusObservers.append(
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.releaseHeldButtons() }
+            }
+        )
+    }
+
+    private func removeFocusObservers() {
+        for obs in focusObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        focusObservers.removeAll()
+    }
+
+    private func releaseHeldButtons() {
+        if leftHeld { leftHeld = false; onButton?(0, false) }
+        if rightHeld { rightHeld = false; onButton?(1, false) }
+        if middleHeld { middleHeld = false; onButton?(2, false) }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -627,24 +716,112 @@ private final class PointerCaptureNSView: NSView {
         )
     }
 
-    private func sendNormalizedPos(_ event: NSEvent) {
-        guard bounds.width > 0, bounds.height > 0 else { return }
+    private func mapNormalizedPos(_ event: NSEvent, isDragging: Bool) -> (Double, Double)? {
+        guard bounds.width > 1, bounds.height > 1 else { return nil }
         let pt = convert(event.locationInWindow, from: nil)
-        let nx = max(0, min(1, Double(pt.x / bounds.width)))
-        let ny = max(0, min(1, 1.0 - Double(pt.y / bounds.height)))
-        onMove?(nx, ny)
+        let surfW = Double(bounds.width)
+        let surfH = Double(bounds.height)
+        let srcW = Double(videoWidth > 0 ? videoWidth : Int(surfW))
+        let srcH = Double(videoHeight > 0 ? videoHeight : Int(surfH))
+        let srcAspect = srcW / max(1.0, srcH)
+        let dstAspect = surfW / surfH
+
+        let vidW: Double
+        let vidH: Double
+        let vidLeft: Double
+        let vidBottom: Double
+        if dstAspect > srcAspect {
+            vidH = surfH
+            vidW = surfH * srcAspect
+            vidLeft = (surfW - vidW) * 0.5
+            vidBottom = 0
+        } else {
+            vidW = surfW
+            vidH = surfW / srcAspect
+            vidLeft = 0
+            vidBottom = (surfH - vidH) * 0.5
+        }
+
+        let rawX = (Double(pt.x) - vidLeft) / max(1.0, vidW)
+        let rawY = 1.0 - (Double(pt.y) - vidBottom) / max(1.0, vidH)
+        if !isDragging && (rawX < 0 || rawX > 1 || rawY < 0 || rawY > 1) {
+            return nil
+        }
+        let margin = isDragging ? 0.004 : 0.0
+        return (
+            max(margin, min(1.0 - margin, rawX)),
+            max(margin, min(1.0 - margin, rawY))
+        )
     }
 
-    override func mouseMoved(with event: NSEvent) { sendNormalizedPos(event) }
-    override func mouseDragged(with event: NSEvent) { sendNormalizedPos(event) }
-    override func rightMouseDragged(with event: NSEvent) { sendNormalizedPos(event) }
-    override func mouseDown(with event: NSEvent) { sendNormalizedPos(event); onButton?(0, true) }
-    override func mouseUp(with event: NSEvent) { sendNormalizedPos(event); onButton?(0, false) }
-    override func rightMouseDown(with event: NSEvent) { sendNormalizedPos(event); onButton?(1, true) }
-    override func rightMouseUp(with event: NSEvent) { sendNormalizedPos(event); onButton?(1, false) }
-    override func otherMouseDown(with event: NSEvent) { sendNormalizedPos(event); onButton?(2, true) }
-    override func otherMouseUp(with event: NSEvent) { sendNormalizedPos(event); onButton?(2, false) }
+    private func sendNormalizedPos(_ event: NSEvent, isDragging: Bool) {
+        if let (nx, ny) = mapNormalizedPos(event, isDragging: isDragging) {
+            onMove?(nx, ny)
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard window?.isKeyWindow == true else { return }
+        sendNormalizedPos(event, isDragging: leftHeld || rightHeld || middleHeld)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard window?.isKeyWindow == true else { return }
+        sendNormalizedPos(event, isDragging: true)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        guard window?.isKeyWindow == true else { return }
+        sendNormalizedPos(event, isDragging: true)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard window?.isKeyWindow == true else { super.mouseDown(with: event); return }
+        sendNormalizedPos(event, isDragging: false)
+        leftHeld = true
+        onButton?(0, true)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if leftHeld {
+            sendNormalizedPos(event, isDragging: true)
+            leftHeld = false
+            onButton?(0, false)
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard window?.isKeyWindow == true else { super.rightMouseDown(with: event); return }
+        sendNormalizedPos(event, isDragging: false)
+        rightHeld = true
+        onButton?(1, true)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        if rightHeld {
+            sendNormalizedPos(event, isDragging: true)
+            rightHeld = false
+            onButton?(1, false)
+        }
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard window?.isKeyWindow == true else { super.otherMouseDown(with: event); return }
+        sendNormalizedPos(event, isDragging: false)
+        middleHeld = true
+        onButton?(2, true)
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        if middleHeld {
+            sendNormalizedPos(event, isDragging: true)
+            middleHeld = false
+            onButton?(2, false)
+        }
+    }
+
     override func scrollWheel(with event: NSEvent) {
+        guard window?.isKeyWindow == true else { super.scrollWheel(with: event); return }
         onWheel?(Int32(event.scrollingDeltaX.rounded()), Int32(event.scrollingDeltaY.rounded()))
     }
 }

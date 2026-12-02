@@ -252,6 +252,21 @@ struct MacShellDiagnosticsTests {
         #expect(first.media_endpoint == bindAddr)
         #expect(first.session_id != nil)
 
+        // 1b. Upsert custom alias for saved direct host and verify round-trip in kfr-state.json
+        let aliased = SavedDirectHostDTO(
+            id: first.endpoint,
+            endpoint: first.endpoint,
+            display_name: "书房测试主机",
+            platform: first.host_platform,
+            spki_sha256_hex: first.spki_sha256_hex,
+            paired: first.paired,
+            added_at_unix: 1,
+            last_connected_unix: 1
+        )
+        #expect(clientStore.upsertHost(aliased))
+        let stateAfterAlias = try #require(clientStore.getState())
+        #expect(stateAfterAlias.saved_hosts.first(where: { $0.endpoint == first.endpoint })?.display_name == "书房测试主机")
+
         // 2. Disable temporary Remote Assist — paired Ed25519 client must STILL reconnect with ZERO passcode!
         #expect(hostStore.setHostAssistConfig(
             hostHandle: hostHandle,
@@ -284,6 +299,27 @@ struct MacShellDiagnosticsTests {
         )
         #expect(!third.accepted)
         #expect(third.needs_passcode)
+    }
+
+    @Test("MacInputInjector tracks held buttons/keys and clears all held state on releaseAllInputs()")
+    func macInputInjectorReleasesStuckButtonsAndKeys() {
+        let injector = MacInputInjector(postEventsToOS: false)
+        #expect(injector.activeHeldInputCount == 0)
+
+        // Simulate left mouse press, right mouse press, and two key presses without matching releases
+        injector.handlePacket(type: 0x03, a: 0, b: 1, c: 0, d: 0)
+        injector.handlePacket(type: 0x03, a: 1, b: 1, c: 0, d: 0)
+        injector.handlePacket(type: 0x05, a: 0, b: 1, c: 0x08, d: 0)
+        injector.handlePacket(type: 0x05, a: 12, b: 1, c: 0, d: 0)
+        #expect(injector.activeHeldInputCount == 4)
+
+        // Release one button normally
+        injector.handlePacket(type: 0x03, a: 1, b: 0, c: 0, d: 0)
+        #expect(injector.activeHeldInputCount == 3)
+
+        // Disconnect / watchdog triggers releaseAllInputs() -> zero stuck inputs remain
+        injector.releaseAllInputs()
+        #expect(injector.activeHeldInputCount == 0)
     }
 
     @Test("VideoToolbox hardware Annex-B HEVC encoder -> decoder round-trip produces zero-copy IOSurface")

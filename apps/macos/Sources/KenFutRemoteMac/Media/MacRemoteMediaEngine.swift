@@ -151,7 +151,8 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
                 )
             }
         } else if state == 2 {
-            onLog?("远端客户端已断开，停止屏幕采集与硬件编码（0% 空闲损耗）")
+            onLog?("远端客户端已断开，停止屏幕采集与硬件编码并释放残余键鼠状态（0% 空闲损耗）")
+            inputInjector.releaseAllInputs()
             stopActiveCaptureAndEncoder()
         } else if state == 3 {
             lock.lock()
@@ -222,6 +223,7 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     }
 
     private func stopActiveCaptureAndEncoder() {
+        inputInjector.releaseAllInputs()
         lock.lock()
         let src = captureSource
         let enc = encoder
