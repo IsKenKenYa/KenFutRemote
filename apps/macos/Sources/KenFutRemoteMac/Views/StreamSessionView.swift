@@ -44,6 +44,18 @@ struct StreamSessionView: View {
     @State private var didNotifyDisconnect = false
     @State private var activeLanSessionId: String?
 
+    // P0 Control Center state (audio, clipboard, cursor shape, multi-display, quality, privacy)
+    @State private var clipboardSync = MacClipboardSyncController()
+    @State private var clipboardSyncEnabled: Bool = true
+    @State private var remoteAudioEnabled: Bool = true
+    @State private var localAudioMuted: Bool = false
+    @State private var syncRemoteCursorShape: Bool = true
+    @State private var remoteCursorShape: String = "arrow"
+    @State private var remoteDisplays: [RemoteDisplayDescriptor] = []
+    @State private var activeDisplayIndex: UInt32 = 0
+    @State private var activeBitrateKbps: UInt32
+    @State private var remotePrivacyEnabled: Bool = false
+
     init(
         session: ActiveStreamSession,
         permissions: MacPermissionsManager,
@@ -62,6 +74,7 @@ struct StreamSessionView: View {
         _activeTargetFps = State(initialValue: session.settings.targetFps)
         _swapCtrlCmd = State(initialValue: session.device.platform == .windows)
         _activeLanSessionId = State(initialValue: session.device.lanSessionId)
+        _activeBitrateKbps = State(initialValue: UInt32(max(4_000, session.settings.bitrateKbps)))
     }
 
     private var isLocalMacLoopback: Bool {
@@ -126,6 +139,7 @@ struct StreamSessionView: View {
                         windowRef: streamWindowRef,
                         videoWidth: captureWidth,
                         videoHeight: captureHeight,
+                        cursorShape: syncRemoteCursorShape ? remoteCursorShape : "arrow",
                         onMove: { nx, ny in remote.sendMouseAbs(normX: nx, normY: ny) },
                         onButton: { btn, down in remote.sendMouseButton(button: btn, pressed: down) },
                         onWheel: { dx, dy in remote.sendMouseWheel(dx: dx, dy: dy) },
@@ -250,18 +264,15 @@ struct StreamSessionView: View {
 
             Spacer()
 
-            Button(showTelemetryOsd ? "隐藏 OSD" : "性能 OSD") {
-                showTelemetryOsd.toggle()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
             if !isLocalMacLoopback {
-                Toggle("Ctrl↔Cmd", isOn: $swapCtrlCmd)
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
-                    .help("跨平台控制 Windows 时自动互换 Control 与 Command 键。")
+                remoteControlCenterMenu
             } else {
+                Button(showTelemetryOsd ? "隐藏 OSD" : "性能 OSD") {
+                    showTelemetryOsd.toggle()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
                 Button(filterMode.shortLabel) {
                     filterMode = (filterMode == .fastDisplayDirect) ? .sckWindowFilter : .fastDisplayDirect
                 }
@@ -287,24 +298,192 @@ struct StreamSessionView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 150)
                 .controlSize(.small)
-            }
 
-            Button("断开", role: .destructive) {
-                let shouldDisconnect = !didNotifyDisconnect
-                didNotifyDisconnect = true
-                Task {
-                    await stopAllStreaming()
-                    if shouldDisconnect {
-                        onDisconnect()
-                    }
+                Button("断开", role: .destructive) {
+                    triggerDisconnect()
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func triggerDisconnect() {
+        let shouldDisconnect = !didNotifyDisconnect
+        didNotifyDisconnect = true
+        Task {
+            await stopAllStreaming()
+            if shouldDisconnect {
+                onDisconnect()
+            }
+        }
+    }
+
+    private func sendLiveReconfigure(
+        width: UInt32 = 0,
+        height: UInt32 = 0,
+        fps: Int? = nil,
+        bitrateKbps: UInt32? = nil,
+        displayIndex: UInt32? = nil
+    ) {
+        if let fps { activeTargetFps = fps }
+        if let bitrateKbps { activeBitrateKbps = bitrateKbps }
+        if let displayIndex { activeDisplayIndex = displayIndex }
+        remoteClient?.sendControl(
+            .reconfigureStream(
+                width: width,
+                height: height,
+                fps: UInt16(activeTargetFps),
+                bitrateKbps: activeBitrateKbps,
+                displayIndex: displayIndex
+            )
+        )
+    }
+
+    private var remoteControlCenterMenu: some View {
+        Menu {
+            // Displays
+            if remoteDisplays.isEmpty {
+                Label("显示屏 1（\(captureWidth > 0 ? "\(captureWidth)×\(captureHeight)" : "主屏幕")）", systemImage: "display")
+            } else {
+                ForEach(remoteDisplays) { disp in
+                    Button {
+                        sendLiveReconfigure(displayIndex: disp.index)
+                    } label: {
+                        if disp.index == activeDisplayIndex {
+                            Label(disp.label, systemImage: "checkmark")
+                        } else {
+                            Label(disp.label, systemImage: "display")
+                        }
+                    }
+                }
+                if remoteDisplays.count > 1 {
+                    Button("切换下一个屏幕") {
+                        let next = (Int(activeDisplayIndex) + 1) % remoteDisplays.count
+                        sendLiveReconfigure(displayIndex: remoteDisplays[next].index)
+                    }
+                    .keyboardShortcut("n", modifiers: [.option, .command])
+                }
+            }
+
+            Divider()
+
+            // 画质（码率 + 帧率）
+            Menu("画质") {
+                ForEach([
+                    ("自动（原画 30M）", UInt32(30_000)),
+                    ("极致 60M", UInt32(60_000)),
+                    ("原画 30M", UInt32(30_000)),
+                    ("超清 14M", UInt32(14_000)),
+                    ("高清 8M", UInt32(8_000)),
+                ], id: \.0) { label, kbps in
+                    Button {
+                        sendLiveReconfigure(bitrateKbps: kbps)
+                    } label: {
+                        if activeBitrateKbps == kbps && label != "自动（原画 30M）" {
+                            Label(label, systemImage: "checkmark")
+                        } else {
+                            Text(label)
+                        }
+                    }
+                }
+                Divider()
+                ForEach([144, 120, 90, 60, 30], id: \.self) { fps in
+                    Button {
+                        sendLiveReconfigure(fps: fps)
+                    } label: {
+                        if activeTargetFps == fps {
+                            Label("\(fps) 帧", systemImage: "checkmark")
+                        } else {
+                            Text("\(fps) 帧")
+                        }
+                    }
+                }
+            }
+
+            // 声音
+            Menu("声音") {
+                Button {
+                    remoteAudioEnabled.toggle()
+                    remoteClient?.sendControl(.audioConfig(enabled: remoteAudioEnabled))
+                } label: {
+                    Label("开启远端系统声音", systemImage: remoteAudioEnabled ? "checkmark" : "speaker.wave.2")
+                }
+                Button {
+                    localAudioMuted.toggle()
+                    remoteClient?.setAudioMuted(localAudioMuted)
+                } label: {
+                    Label(localAudioMuted ? "取消本地静音" : "本地静音", systemImage: localAudioMuted ? "speaker.slash.fill" : "speaker.slash")
+                }
+            }
+
+            // 外设（键盘、鼠标形态、双向剪贴板）
+            Menu("外设") {
+                Button {
+                    clipboardSyncEnabled.toggle()
+                    clipboardSync.setEnabled(clipboardSyncEnabled)
+                } label: {
+                    Label("双向剪贴板自动同步", systemImage: clipboardSyncEnabled ? "checkmark" : "doc.on.clipboard")
+                }
+                Button {
+                    swapCtrlCmd.toggle()
+                } label: {
+                    Label("Ctrl ↔ Cmd 跨平台互换", systemImage: swapCtrlCmd ? "checkmark" : "keyboard")
+                }
+                Button {
+                    syncRemoteCursorShape.toggle()
+                } label: {
+                    Label("智能鼠标（同步远端光标形态）", systemImage: syncRemoteCursorShape ? "checkmark" : "cursorarrow")
+                }
+            }
+
+            // 安全
+            Menu("安全") {
+                Button {
+                    remotePrivacyEnabled.toggle()
+                    remoteClient?.sendControl(.privacyMode(enabled: remotePrivacyEnabled))
+                } label: {
+                    Label(remotePrivacyEnabled ? "关闭被控端隐私遮罩" : "开启被控端隐私遮罩", systemImage: "eye.slash")
+                }
+            }
+
+            // 工具
+            Menu("工具") {
+                Button {
+                    showTelemetryOsd.toggle()
+                } label: {
+                    Label(showTelemetryOsd ? "隐藏性能 OSD" : "显示性能 OSD", systemImage: "waveform.path.ecg")
+                }
+                Button {
+                    remoteClient?.requestKeyframeThrottled(reason: "manual_refresh")
+                } label: {
+                    Label("立即刷新画面 (发送 PLI 关键帧)", systemImage: "arrow.clockwise")
+                }
+            }
+
+            Divider()
+
+            Button {
+                streamWindowRef.window?.toggleFullScreen(nil)
+            } label: {
+                Label("进入 / 退出全屏幕", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+
+            Button(role: .destructive) {
+                triggerDisconnect()
+            } label: {
+                Label("退出远控", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+        } label: {
+            Label("控制中心", systemImage: "slider.horizontal.3")
+                .font(.system(size: 12.5, weight: .medium))
+        }
+        .menuStyle(.borderedButton)
+        .controlSize(.small)
+        .fixedSize()
     }
 
     private var telemetryOsdPanel: some View {
@@ -501,7 +680,23 @@ struct StreamSessionView: View {
 
         let client = MacRemoteMediaClient(
             rustCore: rustCore,
-            renderController: renderController
+            renderController: renderController,
+            onControlMessage: { json in
+                Task { @MainActor in
+                    guard let msg = SessionControlPayload.decodeJson(json) else { return }
+                    switch msg {
+                    case .clipboardText(_, let text):
+                        clipboardSync.applyRemoteText(text)
+                    case .displayList(let displays, let activeIndex):
+                        remoteDisplays = displays
+                        activeDisplayIndex = activeIndex
+                    case .cursorShape(let shape):
+                        remoteCursorShape = shape
+                    default:
+                        break
+                    }
+                }
+            }
         ) { state, detail in
             Task { @MainActor in
                 switch state {
@@ -522,18 +717,23 @@ struct StreamSessionView: View {
             }
         }
 
+        // Pass preferredWidth/Height = 0 so the host streams its full native physical resolution (e.g. 2560x1440).
         let ok = client.connect(
             endpointAddr: mediaEndpoint,
             spkiPinHex: spkiPin,
             sessionId: lanSessionId,
-            preferredWidth: 2560,
-            preferredHeight: 1440,
+            preferredWidth: 0,
+            preferredHeight: 0,
             preferredFps: UInt16(activeTargetFps),
-            bitrateKbps: UInt32(session.settings.bitrateKbps)
+            bitrateKbps: activeBitrateKbps
         )
         if ok {
+            client.setAudioMuted(localAudioMuted)
             remoteClient = client
             installRemoteKeyboardMonitor(client: client)
+            clipboardSync.start(enabled: clipboardSyncEnabled) { seq, text in
+                client.sendControl(.clipboardText(seq: seq, text: text))
+            }
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(4))
                 if presentedFrames == 0 && captureError == nil {
@@ -679,6 +879,7 @@ struct StreamSessionView: View {
 
     private func stopAllStreaming() async {
         removeRemoteKeyboardMonitor()
+        clipboardSync.stop()
         renderController.clearPendingFrame()
         if let rc = remoteClient {
             remoteClient = nil
@@ -703,6 +904,7 @@ private struct RemotePointerInputCaptureView: NSViewRepresentable {
     let windowRef: StreamWindowRef
     let videoWidth: Int
     let videoHeight: Int
+    let cursorShape: String
     let onMove: (Double, Double) -> Void
     let onButton: (Int32, Bool) -> Void
     let onWheel: (Int32, Int32) -> Void
@@ -713,6 +915,7 @@ private struct RemotePointerInputCaptureView: NSViewRepresentable {
         v.windowRef = windowRef
         v.videoWidth = videoWidth
         v.videoHeight = videoHeight
+        v.updateCursorShape(cursorShape)
         v.onMove = onMove
         v.onButton = onButton
         v.onWheel = onWheel
@@ -724,6 +927,7 @@ private struct RemotePointerInputCaptureView: NSViewRepresentable {
         nsView.windowRef = windowRef
         nsView.videoWidth = videoWidth
         nsView.videoHeight = videoHeight
+        nsView.updateCursorShape(cursorShape)
         nsView.onMove = onMove
         nsView.onButton = onButton
         nsView.onWheel = onWheel
@@ -740,12 +944,26 @@ private final class PointerCaptureNSView: NSView {
     var onWheel: ((Int32, Int32) -> Void)?
     var onFocusLost: (() -> Void)?
 
+    private var activeCursorShape: String = "arrow"
     private var leftHeld = false
     private var rightHeld = false
     private var middleHeld = false
     private var focusObservers: [NSObjectProtocol] = []
 
     override var acceptsFirstResponder: Bool { true }
+
+    func updateCursorShape(_ shape: String) {
+        guard shape != activeCursorShape else { return }
+        activeCursorShape = shape
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if let cursor = MacCursorShapeHelper.nsCursor(for: activeCursorShape) {
+            addCursorRect(bounds, cursor: cursor)
+        }
+    }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {

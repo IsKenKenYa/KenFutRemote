@@ -13,6 +13,182 @@ pub const DEFAULT_MEDIA_PORT: u16 = 52_888;
 pub const VIDEO_FRAME_HEADER_LEN: usize = 26;
 pub const MAX_VIDEO_FRAME_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard bound per frame
 pub const MAX_OPUS_DATAGRAM_BYTES: usize = 1200;
+pub const MAX_CONTROL_MSG_BYTES: usize = 256 * 1024; // 256 KiB bound for clipboard/control JSON
+
+pub const AUDIO_CODEC_OPUS: u8 = 0x00;
+pub const AUDIO_CODEC_IMA_ADPCM_48K_STEREO: u8 = 0x01;
+pub const AUDIO_CODEC_PCM16_48K_STEREO: u8 = 0x02;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayDescriptor {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u16,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorShapeKind {
+    Arrow,
+    IBeam,
+    PointingHand,
+    Crosshair,
+    ResizeLeftRight,
+    ResizeUpDown,
+    OpenHand,
+    ClosedHand,
+    NotAllowed,
+    Wait,
+    Hidden,
+}
+
+/// Reliable E2EE control-channel messages exchanged over the dedicated `kfr-media-v1` control stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionControlMsg {
+    /// Bidirectional UTF-8 clipboard sync (loop-guarded by sequence & content hash on endpoints).
+    ClipboardText { seq: u64, text: String },
+    /// Client -> Host: request an immediate IDR keyframe (PLI) after decode error or packet loss.
+    RequestKeyframe { reason: String },
+    /// Client -> Host: live stream quality / FPS / display switch request.
+    ReconfigureStream {
+        width: u32,
+        height: u32,
+        fps: u16,
+        bitrate_kbps: u32,
+        display_index: Option<u32>,
+    },
+    /// Host -> Client: current attached physical/virtual displays and active captured index.
+    DisplayList {
+        displays: Vec<DisplayDescriptor>,
+        active_index: u32,
+    },
+    /// Host -> Client: semantic remote cursor shape update for native local cursor rendering.
+    CursorShape { shape: CursorShapeKind },
+    /// Client -> Host: toggle live system audio capture/streaming.
+    AudioConfig { enabled: bool },
+    /// Client -> Host: toggle remote privacy mask overlay.
+    PrivacyMode { enabled: bool },
+}
+
+/// Pure-Rust 4:1 IMA-ADPCM encoder/decoder for 48 kHz interleaved stereo PCM16 (10 ms = 480 frames -> 488 bytes),
+/// enabling zero-dependency cross-platform low-latency audio inside a single 1200-byte QUIC DATAGRAM.
+const IMA_INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+fn ima_encode_sample(sample: i16, predictor: &mut i32, step_index: &mut i32) -> u8 {
+    let step = IMA_STEP_TABLE[*step_index as usize];
+    let mut diff = i32::from(sample) - *predictor;
+    let mut nibble: u8 = 0;
+    if diff < 0 {
+        nibble = 8;
+        diff = -diff;
+    }
+    let mut vpdiff = step >> 3;
+    if diff >= step {
+        nibble |= 4;
+        diff -= step;
+        vpdiff += step;
+    }
+    if diff >= (step >> 1) {
+        nibble |= 2;
+        diff -= step >> 1;
+        vpdiff += step >> 1;
+    }
+    if diff >= (step >> 2) {
+        nibble |= 1;
+        vpdiff += step >> 2;
+    }
+    if (nibble & 8) != 0 {
+        *predictor -= vpdiff;
+    } else {
+        *predictor += vpdiff;
+    }
+    *predictor = (*predictor).clamp(-32_768, 32_767);
+    *step_index = (*step_index + i32::from(IMA_INDEX_TABLE[nibble as usize])).clamp(0, 88);
+    nibble
+}
+
+fn ima_decode_sample(nibble: u8, predictor: &mut i32, step_index: &mut i32) -> i16 {
+    let step = IMA_STEP_TABLE[*step_index as usize];
+    let mut vpdiff = step >> 3;
+    if (nibble & 4) != 0 {
+        vpdiff += step;
+    }
+    if (nibble & 2) != 0 {
+        vpdiff += step >> 1;
+    }
+    if (nibble & 1) != 0 {
+        vpdiff += step >> 2;
+    }
+    if (nibble & 8) != 0 {
+        *predictor -= vpdiff;
+    } else {
+        *predictor += vpdiff;
+    }
+    *predictor = (*predictor).clamp(-32_768, 32_767);
+    *step_index = (*step_index + i32::from(IMA_INDEX_TABLE[(nibble & 0x0F) as usize])).clamp(0, 88);
+    *predictor as i16
+}
+
+/// Encodes interleaved stereo PCM16 (`[L0, R0, L1, R1, ...]`) into a self-contained packet
+/// prefixed with `[AUDIO_CODEC_IMA_ADPCM_48K_STEREO, predL(2), idxL(1), predR(2), idxR(1), nibbles...]`.
+pub fn encode_stereo_pcm16_adpcm(interleaved_pcm: &[i16]) -> Vec<u8> {
+    let frames = interleaved_pcm.len() / 2;
+    if frames == 0 {
+        return Vec::new();
+    }
+    let mut pred_l = i32::from(interleaved_pcm[0]);
+    let mut pred_r = i32::from(interleaved_pcm[1]);
+    let mut idx_l: i32 = 24;
+    let mut idx_r: i32 = 24;
+
+    let mut out = Vec::with_capacity(7 + frames);
+    out.push(AUDIO_CODEC_IMA_ADPCM_48K_STEREO);
+    out.extend_from_slice(&(pred_l as i16).to_le_bytes());
+    out.push(idx_l as u8);
+    out.extend_from_slice(&(pred_r as i16).to_le_bytes());
+    out.push(idx_r as u8);
+
+    for f in 1..frames {
+        let nl = ima_encode_sample(interleaved_pcm[f * 2], &mut pred_l, &mut idx_l);
+        let nr = ima_encode_sample(interleaved_pcm[f * 2 + 1], &mut pred_r, &mut idx_r);
+        out.push((nl & 0x0F) | ((nr & 0x0F) << 4));
+    }
+    out
+}
+
+/// Decodes a packet produced by `encode_stereo_pcm16_adpcm` back into interleaved stereo PCM16.
+pub fn decode_stereo_adpcm_to_pcm16(packet: &[u8]) -> Option<Vec<i16>> {
+    if packet.len() < 7 || packet[0] != AUDIO_CODEC_IMA_ADPCM_48K_STEREO {
+        return None;
+    }
+    let mut pred_l = i32::from(i16::from_le_bytes([packet[1], packet[2]]));
+    let mut idx_l = i32::from(packet[3].min(88));
+    let mut pred_r = i32::from(i16::from_le_bytes([packet[4], packet[5]]));
+    let mut idx_r = i32::from(packet[6].min(88));
+
+    let extra_frames = packet.len() - 7;
+    let mut out = Vec::with_capacity((extra_frames + 1) * 2);
+    out.push(pred_l as i16);
+    out.push(pred_r as i16);
+    for &byte in &packet[7..] {
+        let sl = ima_decode_sample(byte & 0x0F, &mut pred_l, &mut idx_l);
+        let sr = ima_decode_sample((byte >> 4) & 0x0F, &mut pred_r, &mut idx_r);
+        out.push(sl);
+        out.push(sr);
+    }
+    Some(out)
+}
 
 pub const FRAME_FLAG_IDR: u8 = 0x01;
 pub const FRAME_FLAG_CHROMA_444: u8 = 0x02;
@@ -337,5 +513,67 @@ mod tests {
         for pkt in packets {
             assert_eq!(DatagramPacket::decode(&pkt.encode()), Some(pkt));
         }
+    }
+
+    #[test]
+    fn session_control_messages_and_stereo_adpcm_round_trip() {
+        let msgs = [
+            SessionControlMsg::ClipboardText {
+                seq: 1,
+                text: "hello 剪贴板".into(),
+            },
+            SessionControlMsg::RequestKeyframe {
+                reason: "vt_decode_err".into(),
+            },
+            SessionControlMsg::ReconfigureStream {
+                width: 2560,
+                height: 1440,
+                fps: 144,
+                bitrate_kbps: 30_000,
+                display_index: Some(1),
+            },
+            SessionControlMsg::DisplayList {
+                displays: vec![DisplayDescriptor {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 2560,
+                    height: 1440,
+                    refresh_hz: 165,
+                    is_primary: true,
+                }],
+                active_index: 0,
+            },
+            SessionControlMsg::CursorShape {
+                shape: CursorShapeKind::IBeam,
+            },
+            SessionControlMsg::AudioConfig { enabled: true },
+            SessionControlMsg::PrivacyMode { enabled: false },
+        ];
+        for msg in msgs {
+            let json = serde_json::to_vec(&msg).expect("serialize control msg");
+            let back: SessionControlMsg = serde_json::from_slice(&json).expect("deserialize");
+            assert_eq!(back, msg);
+        }
+
+        // 10 ms at 48 kHz stereo = 480 frames = 960 i16 samples -> 486 bytes (< 1200-byte QUIC DATAGRAM!)
+        let mut pcm = Vec::with_capacity(480 * 2);
+        for i in 0..480 {
+            let t = i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0;
+            let s = (t.sin() * 12_000.0) as i16;
+            pcm.push(s);
+            pcm.push(-s);
+        }
+        let encoded = encode_stereo_pcm16_adpcm(&pcm);
+        assert_eq!(encoded.len(), 7 + 479);
+        assert!(encoded.len() <= MAX_OPUS_DATAGRAM_BYTES);
+        let decoded = decode_stereo_adpcm_to_pcm16(&encoded).expect("decode adpcm");
+        assert_eq!(decoded.len(), pcm.len());
+        let max_err = pcm
+            .iter()
+            .zip(decoded.iter())
+            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(max_err < 1200, "unexpected ADPCM distortion: {max_err}");
     }
 }

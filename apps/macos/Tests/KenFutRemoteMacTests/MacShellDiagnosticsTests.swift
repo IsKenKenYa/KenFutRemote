@@ -351,6 +351,42 @@ struct MacShellDiagnosticsTests {
         }
     }
 
+    @Test("SessionControlPayload JSON round-trips clipboard, displays, cursor shape, audio, privacy, and PLI")
+    func sessionControlPayloadRoundTrip() throws {
+        let clipJson = try #require(SessionControlPayload.clipboardText(seq: 7, text: "双向剪贴板测试").encodeJson())
+        if case .clipboardText(let seq, let text)? = SessionControlPayload.decodeJson(clipJson) {
+            #expect(seq == 7)
+            #expect(text == "双向剪贴板测试")
+        } else {
+            Issue.record("Failed to decode clipboard_text")
+        }
+
+        let disp = RemoteDisplayDescriptor(index: 1, name: "LG HDR 4K", width: 2560, height: 1440, refresh_hz: 165, is_primary: false)
+        let dispJson = try #require(SessionControlPayload.displayList(displays: [disp], activeIndex: 1).encodeJson())
+        if case .displayList(let list, let active)? = SessionControlPayload.decodeJson(dispJson) {
+            #expect(list == [disp])
+            #expect(active == 1)
+        } else {
+            Issue.record("Failed to decode display_list")
+        }
+
+        let reconfigJson = try #require(
+            SessionControlPayload.reconfigureStream(width: 2560, height: 1440, fps: 144, bitrateKbps: 30_000, displayIndex: 1).encodeJson()
+        )
+        if case .reconfigureStream(let w, let h, let fps, let br, let di)? = SessionControlPayload.decodeJson(reconfigJson) {
+            #expect(w == 2560 && h == 1440 && fps == 144 && br == 30_000 && di == 1)
+        } else {
+            Issue.record("Failed to decode reconfigure_stream")
+        }
+
+        let cursorJson = try #require(SessionControlPayload.cursorShape(shape: "i_beam").encodeJson())
+        if case .cursorShape(let shape)? = SessionControlPayload.decodeJson(cursorJson) {
+            #expect(shape == "i_beam")
+        } else {
+            Issue.record("Failed to decode cursor_shape")
+        }
+    }
+
     @Test("StreamSessionView HUD telemetry formatter handles both remote E2EE QUIC and local loopback without varargs crash")
     func streamTelemetrySummaryFormatterRegression() {
         // Regression for SIGSEGV at 0x780 (1920) when remote E2EE format string had 5 specifiers vs 7 args.

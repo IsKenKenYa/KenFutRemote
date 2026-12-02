@@ -123,6 +123,8 @@ typedef void (*KfrMediaInputCb)(void *ctx, uint8_t packet_type, int32_t a, int32
 typedef void (*KfrMediaHostSessionCb)(void *ctx, uint8_t state, uint8_t codec, uint32_t width, uint32_t height, uint16_t fps, uint32_t bitrate_kbps);
 typedef void (*KfrMediaFrameCb)(void *ctx, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags, uint16_t width, uint16_t height, const uint8_t *payload, uint32_t payload_len);
 typedef void (*KfrMediaClientStateCb)(void *ctx, uint8_t state, const char *detail_utf8);
+typedef void (*KfrMediaControlCb)(void *ctx, const char *json_utf8);
+typedef void (*KfrMediaAudioCb)(void *ctx, uint32_t seq, uint64_t timestamp_us, const int16_t *pcm16, uint32_t sample_count);
 
 KfrMediaHostHandle *kfr_media_host_start(
     const char *bind_addr, const char *cert_pem_path, const char *key_pem_path,
@@ -141,6 +143,12 @@ KfrMediaClientHandle *kfr_media_client_connect(
     KfrMediaFrameCb on_frame, KfrMediaClientStateCb on_state, void *user_ctx);
 int32_t kfr_media_client_send_input(
     KfrMediaClientHandle *handle, uint8_t packet_type, int32_t a, int32_t b, int32_t c, int32_t d);
+int32_t kfr_media_client_set_control_callback(
+    KfrMediaClientHandle *handle, KfrMediaControlCb on_control, void *user_ctx);
+int32_t kfr_media_client_set_audio_callback(
+    KfrMediaClientHandle *handle, KfrMediaAudioCb on_audio, void *user_ctx);
+int32_t kfr_media_client_send_control_json(
+    KfrMediaClientHandle *handle, const char *json_utf8);
 void kfr_media_client_disconnect(KfrMediaClientHandle *handle);
 
 /* Unified Single-Directory State Store + Single-Port (:52888) Single-Cert Host
@@ -169,6 +177,12 @@ int32_t kfr_core_host_set_assist_config(
 int32_t kfr_core_host_send_frame(
     KfrCoreHostHandle *host, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags,
     uint16_t width, uint16_t height, const uint8_t *payload_ptr, uint32_t payload_len);
+int32_t kfr_core_host_set_control_callback(
+    KfrCoreHostHandle *host, KfrMediaControlCb on_control, void *user_ctx);
+int32_t kfr_core_host_send_control_json(
+    KfrCoreHostHandle *host, const char *json_utf8);
+int32_t kfr_core_host_send_audio_pcm16(
+    KfrCoreHostHandle *host, uint32_t seq, uint64_t timestamp_us, const int16_t *pcm16_ptr, uint32_t sample_count);
 char *kfr_core_host_status_json(KfrCoreHostHandle *host);
 void kfr_core_host_stop(KfrCoreHostHandle *host);
 

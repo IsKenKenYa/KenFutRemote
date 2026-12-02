@@ -128,6 +128,16 @@ public static partial class KfrStreamNative
         IntPtr hostHandle, ulong frameId, ulong ptsUs, byte codec, byte flags,
         ushort width, ushort height, byte* payloadPtr, uint payloadLen);
 
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_set_control_callback")]
+    public static partial int CoreHostSetControlCallback(IntPtr hostHandle, IntPtr onControlCb, IntPtr userCtx);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_send_control_json", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int CoreHostSendControlJson(IntPtr hostHandle, string jsonUtf8);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_send_audio_pcm16")]
+    public static unsafe partial int CoreHostSendAudioPcm16(
+        IntPtr hostHandle, uint seq, ulong timestampUs, short* pcm16Ptr, uint sampleCount);
+
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_stop")]
     public static partial void CoreHostStop(IntPtr hostHandle);
 
@@ -145,6 +155,15 @@ public static partial class KfrStreamNative
 
     [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_send_input")]
     public static partial int MediaClientSendInput(IntPtr handle, byte packetType, int a, int b, int c, int d);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_set_control_callback")]
+    public static partial int MediaClientSetControlCallback(IntPtr handle, IntPtr onControlCb, IntPtr userCtx);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_set_audio_callback")]
+    public static partial int MediaClientSetAudioCallback(IntPtr handle, IntPtr onAudioCb, IntPtr userCtx);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_send_control_json", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int MediaClientSendControlJson(IntPtr handle, string jsonUtf8);
 
     [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_disconnect")]
     public static partial void MediaClientDisconnect(IntPtr handle);

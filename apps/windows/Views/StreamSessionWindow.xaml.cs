@@ -154,7 +154,7 @@ public sealed partial class StreamSessionWindow : Window
             if (client.StartAndConnect(
                 StreamSwapChainPanel, pxW, pxH,
                 StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY,
-                endpoint, spkiPin, sid, 2560, 1440,
+                endpoint, spkiPin, sid, 0, 0,
                 (ushort)Math.Clamp(_session.Settings.TargetFps, 30, 240),
                 (uint)Math.Clamp(_session.Settings.BitrateKbps, 2000, 500_000)))
             {

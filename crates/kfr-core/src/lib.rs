@@ -7,6 +7,7 @@ pub mod extensions;
 pub mod ffi;
 pub mod local_bridge;
 pub mod media_c_api;
+pub mod media_control;
 pub mod policy;
 pub mod session;
 pub mod signaling;

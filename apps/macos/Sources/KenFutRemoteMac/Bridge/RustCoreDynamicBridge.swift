@@ -70,6 +70,12 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
     public typealias MediaClientStateCallback = @convention(c) (
         UnsafeMutableRawPointer?, UInt8, UnsafePointer<CChar>?
     ) -> Void
+    public typealias MediaControlCallback = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?
+    ) -> Void
+    public typealias MediaAudioCallback = @convention(c) (
+        UnsafeMutableRawPointer?, UInt32, UInt64, UnsafePointer<Int16>?, UInt32
+    ) -> Void
 
     private typealias FnMediaHostStart = @convention(c) (
         UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
@@ -91,6 +97,15 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
     ) -> UnsafeMutableRawPointer?
     private typealias FnMediaClientSendInput = @convention(c) (
         UnsafeMutableRawPointer?, UInt8, Int32, Int32, Int32, Int32
+    ) -> Int32
+    private typealias FnMediaClientSetControlCb = @convention(c) (
+        UnsafeMutableRawPointer?, MediaControlCallback?, UnsafeMutableRawPointer?
+    ) -> Int32
+    private typealias FnMediaClientSetAudioCb = @convention(c) (
+        UnsafeMutableRawPointer?, MediaAudioCallback?, UnsafeMutableRawPointer?
+    ) -> Int32
+    private typealias FnMediaClientSendControlJson = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?
     ) -> Int32
     private typealias FnMediaClientDisconnect = @convention(c) (UnsafeMutableRawPointer?) -> Void
 
@@ -118,6 +133,9 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
     private let fnMediaHostStop: FnMediaHostStop?
     private let fnMediaClientConnect: FnMediaClientConnect?
     private let fnMediaClientSendInput: FnMediaClientSendInput?
+    private let fnMediaClientSetControlCb: FnMediaClientSetControlCb?
+    private let fnMediaClientSetAudioCb: FnMediaClientSetAudioCb?
+    private let fnMediaClientSendControlJson: FnMediaClientSendControlJson?
     private let fnMediaClientDisconnect: FnMediaClientDisconnect?
 
     public var rawDylibHandle: UnsafeMutableRawPointer? {
@@ -158,6 +176,9 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnMediaHostStop = nil
             self.fnMediaClientConnect = nil
             self.fnMediaClientSendInput = nil
+            self.fnMediaClientSetControlCb = nil
+            self.fnMediaClientSetAudioCb = nil
+            self.fnMediaClientSendControlJson = nil
             self.fnMediaClientDisconnect = nil
             self.isLoaded = false
             self.loadedPath = nil
@@ -205,6 +226,9 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnMediaHostStop = nil
             self.fnMediaClientConnect = nil
             self.fnMediaClientSendInput = nil
+            self.fnMediaClientSetControlCb = nil
+            self.fnMediaClientSetAudioCb = nil
+            self.fnMediaClientSendControlJson = nil
             self.fnMediaClientDisconnect = nil
             self.isLoaded = false
             self.loadedPath = nil
@@ -236,6 +260,9 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         self.fnMediaHostStop = sym("kfr_media_host_stop", as: FnMediaHostStop.self)
         self.fnMediaClientConnect = sym("kfr_media_client_connect", as: FnMediaClientConnect.self)
         self.fnMediaClientSendInput = sym("kfr_media_client_send_input", as: FnMediaClientSendInput.self)
+        self.fnMediaClientSetControlCb = sym("kfr_media_client_set_control_callback", as: FnMediaClientSetControlCb.self)
+        self.fnMediaClientSetAudioCb = sym("kfr_media_client_set_audio_callback", as: FnMediaClientSetAudioCb.self)
+        self.fnMediaClientSendControlJson = sym("kfr_media_client_send_control_json", as: FnMediaClientSendControlJson.self)
         self.fnMediaClientDisconnect = sym("kfr_media_client_disconnect", as: FnMediaClientDisconnect.self)
 
         self.coreAbiVersion = abi
@@ -507,6 +534,35 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
     ) -> Int32 {
         guard let fnMediaClientSendInput else { return -99 }
         return fnMediaClientSendInput(handle, packetType, a, b, c, d)
+    }
+
+    @discardableResult
+    public func setMediaClientControlCallback(
+        handle: UnsafeMutableRawPointer,
+        onControl: MediaControlCallback?,
+        userCtx: UnsafeMutableRawPointer?
+    ) -> Int32 {
+        guard let fnMediaClientSetControlCb else { return -99 }
+        return fnMediaClientSetControlCb(handle, onControl, userCtx)
+    }
+
+    @discardableResult
+    public func setMediaClientAudioCallback(
+        handle: UnsafeMutableRawPointer,
+        onAudio: MediaAudioCallback?,
+        userCtx: UnsafeMutableRawPointer?
+    ) -> Int32 {
+        guard let fnMediaClientSetAudioCb else { return -99 }
+        return fnMediaClientSetAudioCb(handle, onAudio, userCtx)
+    }
+
+    @discardableResult
+    public func sendMediaClientControlJson(
+        handle: UnsafeMutableRawPointer,
+        json: String
+    ) -> Int32 {
+        guard let fnMediaClientSendControlJson else { return -99 }
+        return json.withCString { fnMediaClientSendControlJson(handle, $0) }
     }
 
     public func disconnectMediaClient(handle: UnsafeMutableRawPointer) {

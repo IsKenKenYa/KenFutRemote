@@ -58,24 +58,30 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
     )
     private let onFrame: @Sendable (CVPixelBuffer) -> Void
     private let onTelemetry: (@Sendable (CaptureSourceTelemetry) -> Void)?
+    private let onAudioPcm16: (@Sendable ([Int16], UInt64) -> Void)?
     private let onError: @Sendable (String) -> Void
+    private let audioQueue = DispatchQueue(label: "com.iskenkenya.kfremote.sck-audio", qos: .userInteractive)
 
     private var stream: SCStream?
     private var activeDisplay: SCDisplay?
     private var activeDisplayRefreshHz: Double = 60.0
+    private var audioCaptureEnabled: Bool = false
 
-    // Accessed strictly on `sampleQueue`.
+    // Accessed strictly on `sampleQueue` / `audioQueue`.
     private var activeFramesInWindow = 0
     private var idleFramesInWindow = 0
     private var telemetryWindowStart = CFAbsoluteTimeGetCurrent()
+    private var audioAccumulator: [Int16] = []
 
     init(
         onFrame: @escaping @Sendable (CVPixelBuffer) -> Void,
         onTelemetry: (@Sendable (CaptureSourceTelemetry) -> Void)? = nil,
+        onAudioPcm16: (@Sendable ([Int16], UInt64) -> Void)? = nil,
         onError: @escaping @Sendable (String) -> Void
     ) {
         self.onFrame = onFrame
         self.onTelemetry = onTelemetry
+        self.onAudioPcm16 = onAudioPcm16
         self.onError = onError
         super.init()
     }
@@ -84,6 +90,8 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
         targetFps: Int,
         resolutionPreset: CaptureResolutionPreset,
         filterMode: CaptureFilterMode = .fastDisplayDirect,
+        displayIndex: Int = 0,
+        capturesAudio: Bool = false,
         bypassPreflight: Bool = false
     ) async throws {
         if !bypassPreflight && !CGPreflightScreenCaptureAccess() {
@@ -101,12 +109,18 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
         }
 
         let mainDisplayId = CGMainDisplayID()
-        guard let display = content.displays.first(where: { $0.displayID == mainDisplayId })
-            ?? content.displays.first
-        else {
+        let orderedDisplays = content.displays.sorted { lhs, rhs in
+            if lhs.displayID == mainDisplayId { return true }
+            if rhs.displayID == mainDisplayId { return false }
+            return lhs.displayID < rhs.displayID
+        }
+        guard !orderedDisplays.isEmpty else {
             throw LocalCaptureError.noDisplayFound
         }
+        let clampedIndex = max(0, min(displayIndex, orderedDisplays.count - 1))
+        let display = orderedDisplays[clampedIndex]
         self.activeDisplay = display
+        self.audioCaptureEnabled = capturesAudio && (onAudioPcm16 != nil)
         let refreshHz = Self.detectDisplayRefreshRate(displayID: display.displayID)
         self.activeDisplayRefreshHz = refreshHz
 
@@ -115,11 +129,15 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
             for: display,
             displayRefreshHz: refreshHz,
             targetFps: targetFps,
-            resolutionPreset: resolutionPreset
+            resolutionPreset: resolutionPreset,
+            capturesAudio: self.audioCaptureEnabled
         )
 
         let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+        if self.audioCaptureEnabled {
+            try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        }
         do {
             try await scStream.startCapture()
         } catch {
@@ -135,7 +153,8 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
             for: display,
             displayRefreshHz: activeDisplayRefreshHz,
             targetFps: targetFps,
-            resolutionPreset: resolutionPreset
+            resolutionPreset: resolutionPreset,
+            capturesAudio: audioCaptureEnabled
         )
         do {
             try await scStream.updateConfiguration(cfg)
@@ -171,6 +190,10 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
         didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
         of type: SCStreamOutputType
     ) {
+        if type == .audio {
+            handleAudioSampleBuffer(sampleBuffer)
+            return
+        }
         guard type == .screen, sampleBuffer.isValid else { return }
 
         var isIdle = false
@@ -244,11 +267,79 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
         }
     }
 
+    private func handleAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        guard sampleBuffer.isValid, let onAudioPcm16 else { return }
+        guard let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc)
+        else { return }
+        let asbd = asbdPtr.pointee
+        let numFrames = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard numFrames > 0, asbd.mFormatID == kAudioFormatLinearPCM else { return }
+
+        var blockBuffer: CMBlockBuffer?
+        // ScreenCaptureKit delivers non-interleaved float32 stereo (2 AudioBuffers) or interleaved float32.
+        let listSize = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.size
+        let rawList = UnsafeMutableRawPointer.allocate(byteCount: listSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawList.deallocate() }
+        let ablPtr = rawList.assumingMemoryBound(to: AudioBufferList.self)
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: listSize,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        guard isFloat, !buffers.isEmpty else { return }
+
+        audioAccumulator.reserveCapacity(audioAccumulator.count + numFrames * 2)
+        if buffers.count >= 2,
+           let leftRaw = buffers[0].mData?.assumingMemoryBound(to: Float.self),
+           let rightRaw = buffers[1].mData?.assumingMemoryBound(to: Float.self)
+        {
+            let count = min(numFrames, Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size)
+            for i in 0..<count {
+                let l = Int16(max(-32768.0, min(32767.0, (leftRaw[i] * 32767.0).rounded())))
+                let r = Int16(max(-32768.0, min(32767.0, (rightRaw[i] * 32767.0).rounded())))
+                audioAccumulator.append(l)
+                audioAccumulator.append(r)
+            }
+        } else if let raw = buffers[0].mData?.assumingMemoryBound(to: Float.self) {
+            let channels = max(1, Int(asbd.mChannelsPerFrame))
+            let totalFloats = Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size
+            let count = min(numFrames, totalFloats / channels)
+            for i in 0..<count {
+                let l = Int16(max(-32768.0, min(32767.0, (raw[i * channels] * 32767.0).rounded())))
+                let rVal = channels >= 2 ? raw[i * channels + 1] : raw[i * channels]
+                let r = Int16(max(-32768.0, min(32767.0, (rVal * 32767.0).rounded())))
+                audioAccumulator.append(l)
+                audioAccumulator.append(r)
+            }
+        }
+
+        // Emit crisp 10 ms chunks (480 stereo frames = 960 Int16 samples -> 486-byte ADPCM datagram).
+        let chunkSamples = 960
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let ptsUs = UInt64(max(0, (pts.seconds.isFinite ? pts.seconds : 0) * 1_000_000.0))
+        while audioAccumulator.count >= chunkSamples {
+            let chunk = Array(audioAccumulator.prefix(chunkSamples))
+            audioAccumulator.removeFirst(chunkSamples)
+            onAudioPcm16(chunk, ptsUs)
+        }
+    }
+
     private static func makeStreamConfiguration(
         for display: SCDisplay,
         displayRefreshHz: Double,
         targetFps: Int,
-        resolutionPreset: CaptureResolutionPreset
+        resolutionPreset: CaptureResolutionPreset,
+        capturesAudio: Bool = false
     ) -> SCStreamConfiguration {
         let captureSize = recommendedCaptureDimensions(for: display, preset: resolutionPreset)
         let cfg = SCStreamConfiguration()
@@ -270,7 +361,12 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
         cfg.queueDepth = 8
         // Local loopback already displays the hardware cursor; avoid double cursor compositing overhead.
         cfg.showsCursor = false
-        cfg.capturesAudio = false
+        cfg.capturesAudio = capturesAudio
+        if capturesAudio {
+            cfg.sampleRate = 48_000
+            cfg.channelCount = 2
+            cfg.excludesCurrentProcessAudio = true
+        }
         cfg.scalesToFit = false
         cfg.preservesAspectRatio = true
         cfg.shouldBeOpaque = true

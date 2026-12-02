@@ -8,6 +8,7 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 
 use crate::media_c_api::{KfrMediaHostSessionCb, KfrMediaInputCb, SendCtx};
+use crate::media_control::KfrMediaControlCb;
 use crate::store::{KfrPreferences, KfrStateStore, SavedDirectHost};
 
 use super::auth::{AssistCodePolicy, decode_platform};
@@ -314,6 +315,66 @@ pub unsafe extern "C" fn kfr_core_host_send_frame(
         }
         let bytes = unsafe { std::slice::from_raw_parts(payload_ptr, payload_len as usize) };
         h.send_frame(frame_id, pts_us, codec, flags, width, height, bytes)
+    }))
+    .unwrap_or(-99)
+}
+
+/// # Safety
+/// `host` must be live; `user_ctx` must remain valid until `kfr_core_host_stop` returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_host_set_control_callback(
+    host: *mut KfrCoreHostHandle,
+    on_control: Option<KfrMediaControlCb>,
+    user_ctx: *mut c_void,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return -1;
+        };
+        h.set_control_callback(on_control, SendCtx(user_ctx));
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+/// # Safety
+/// `host` must be live and `json_utf8` must be a valid NUL-terminated `SessionControlMsg` JSON string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_host_send_control_json(
+    host: *mut KfrCoreHostHandle,
+    json_utf8: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return -1;
+        };
+        let Some(json_s) = (unsafe { cstr_to_str(json_utf8) }) else {
+            return -2;
+        };
+        h.send_control_json(json_s)
+    }))
+    .unwrap_or(-99)
+}
+
+/// # Safety
+/// `host` must be live and `pcm16_ptr` must point to `sample_count` readable interleaved stereo i16 samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_host_send_audio_pcm16(
+    host: *mut KfrCoreHostHandle,
+    seq: u32,
+    timestamp_us: u64,
+    pcm16_ptr: *const i16,
+    sample_count: u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return -1;
+        };
+        if pcm16_ptr.is_null() || sample_count < 2 {
+            return -6;
+        }
+        let samples = unsafe { std::slice::from_raw_parts(pcm16_ptr, sample_count as usize) };
+        h.send_audio_pcm16(seq, timestamp_us, samples)
     }))
     .unwrap_or(-99)
 }

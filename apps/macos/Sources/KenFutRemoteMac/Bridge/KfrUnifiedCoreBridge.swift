@@ -121,6 +121,15 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
     private typealias FnHostSendFrame = @convention(c) (
         UnsafeMutableRawPointer?, UInt64, UInt64, UInt8, UInt8, UInt16, UInt16, UnsafePointer<UInt8>?, UInt32
     ) -> Int32
+    private typealias FnHostSetControlCb = @convention(c) (
+        UnsafeMutableRawPointer?, RustCoreDynamicClient.MediaControlCallback?, UnsafeMutableRawPointer?
+    ) -> Int32
+    private typealias FnHostSendControlJson = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?
+    ) -> Int32
+    private typealias FnHostSendAudioPcm16 = @convention(c) (
+        UnsafeMutableRawPointer?, UInt32, UInt64, UnsafePointer<Int16>?, UInt32
+    ) -> Int32
     private typealias FnHostStatusJson = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
     private typealias FnHostStop = @convention(c) (UnsafeMutableRawPointer?) -> Void
 
@@ -143,6 +152,9 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
     private let fnHostStart: FnHostStart?
     private let fnHostSetConfig: FnHostSetConfig?
     private let fnHostSendFrame: FnHostSendFrame?
+    private let fnHostSetControlCb: FnHostSetControlCb?
+    private let fnHostSendControlJson: FnHostSendControlJson?
+    private let fnHostSendAudioPcm16: FnHostSendAudioPcm16?
     private let fnHostStatusJson: FnHostStatusJson?
     private let fnHostStop: FnHostStop?
     private let fnDirectConnectJson: FnDirectConnectJson?
@@ -166,6 +178,9 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
             self.fnHostStart = nil
             self.fnHostSetConfig = nil
             self.fnHostSendFrame = nil
+            self.fnHostSetControlCb = nil
+            self.fnHostSendControlJson = nil
+            self.fnHostSendAudioPcm16 = nil
             self.fnHostStatusJson = nil
             self.fnHostStop = nil
             self.fnDirectConnectJson = nil
@@ -192,6 +207,9 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         self.fnHostStart = sym("kfr_core_host_start", as: FnHostStart.self)
         self.fnHostSetConfig = sym("kfr_core_host_set_assist_config", as: FnHostSetConfig.self)
         self.fnHostSendFrame = sym("kfr_core_host_send_frame", as: FnHostSendFrame.self)
+        self.fnHostSetControlCb = sym("kfr_core_host_set_control_callback", as: FnHostSetControlCb.self)
+        self.fnHostSendControlJson = sym("kfr_core_host_send_control_json", as: FnHostSendControlJson.self)
+        self.fnHostSendAudioPcm16 = sym("kfr_core_host_send_audio_pcm16", as: FnHostSendAudioPcm16.self)
         self.fnHostStatusJson = sym("kfr_core_host_status_json", as: FnHostStatusJson.self)
         self.fnHostStop = sym("kfr_core_host_stop", as: FnHostStop.self)
         self.fnDirectConnectJson = sym("kfr_core_direct_connect_json", as: FnDirectConnectJson.self)
@@ -360,6 +378,38 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         return payload.withUnsafeBytes { raw in
             let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
             return fnHostSendFrame(hostHandle, frameId, ptsUs, codec, flags, width, height, ptr, UInt32(payload.count))
+        }
+    }
+
+    @discardableResult
+    public func setHostControlCallback(
+        hostHandle: UnsafeMutableRawPointer,
+        onControl: RustCoreDynamicClient.MediaControlCallback?,
+        userCtx: UnsafeMutableRawPointer?
+    ) -> Int32 {
+        guard let fnHostSetControlCb else { return -99 }
+        return fnHostSetControlCb(hostHandle, onControl, userCtx)
+    }
+
+    @discardableResult
+    public func sendHostControlJson(
+        hostHandle: UnsafeMutableRawPointer,
+        json: String
+    ) -> Int32 {
+        guard let fnHostSendControlJson else { return -99 }
+        return json.withCString { fnHostSendControlJson(hostHandle, $0) }
+    }
+
+    @discardableResult
+    public func sendHostAudioPcm16(
+        hostHandle: UnsafeMutableRawPointer,
+        seq: UInt32,
+        timestampUs: UInt64,
+        samples: [Int16]
+    ) -> Int32 {
+        guard let fnHostSendAudioPcm16, samples.count >= 2 else { return -99 }
+        return samples.withUnsafeBufferPointer { buf in
+            fnHostSendAudioPcm16(hostHandle, seq, timestampUs, buf.baseAddress, UInt32(buf.count))
         }
     }
 

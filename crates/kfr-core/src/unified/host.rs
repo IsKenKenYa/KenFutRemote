@@ -22,6 +22,10 @@ use crate::media_c_api::{
     KfrMediaHostSessionCb, KfrMediaInputCb, OutgoingFrame, SendCtx, codec_from_code,
     codecs_from_mask, media_runtime, media_transport_config, run_host_connection,
 };
+use crate::media_control::{
+    ActiveMediaLink, ControlCallbackSlot, KfrMediaControlCb, send_audio_pcm16_datagram,
+    send_control_json_async,
+};
 use crate::store::{KfrStateStore, PersistentIdentity};
 
 use super::auth::{AssistCodePolicy, HostAuthState, evaluate_auth_request};
@@ -48,6 +52,8 @@ pub struct KfrCoreHostHandle {
     local_addr: SocketAddr,
     auth_state: Arc<Mutex<HostAuthState>>,
     active_sender: Arc<Mutex<Option<mpsc::Sender<OutgoingFrame>>>>,
+    active_link: ActiveMediaLink,
+    control_cb: ControlCallbackSlot,
     shutdown: Arc<Notify>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -88,6 +94,8 @@ impl KfrCoreHostHandle {
 
         let authorized = Arc::new(Mutex::new(HashMap::<String, Instant>::new()));
         let active_sender = Arc::new(Mutex::new(None::<mpsc::Sender<OutgoingFrame>>));
+        let active_link: ActiveMediaLink = Arc::new(Mutex::new(None));
+        let control_cb = ControlCallbackSlot::default();
         let shutdown = Arc::new(Notify::new());
 
         let store_c = Arc::clone(&store);
@@ -95,6 +103,8 @@ impl KfrCoreHostHandle {
         let auth_c = Arc::clone(&auth_state);
         let sess_c = Arc::clone(&authorized);
         let sender_c = Arc::clone(&active_sender);
+        let link_c = Arc::clone(&active_link);
+        let ctrl_c = control_cb.clone();
         let shut_c = Arc::clone(&shutdown);
         let host_name = if display_name.trim().is_empty() {
             snap.local_display_name.clone()
@@ -147,6 +157,8 @@ impl KfrCoreHostHandle {
                         let session_cancel = Arc::new(Notify::new());
                         let m_sess = Arc::clone(&sess_c);
                         let m_sender = Arc::clone(&sender_c);
+                        let m_link = Arc::clone(&link_c);
+                        let m_ctrl = ctrl_c.clone();
                         let m_cancel = Arc::clone(&session_cancel);
                         let m_codecs = host_codecs.clone();
                         let handle = tokio::spawn(async move {
@@ -154,6 +166,8 @@ impl KfrCoreHostHandle {
                                 media_conn,
                                 &m_sess,
                                 &m_sender,
+                                Some(&m_link),
+                                Some(&m_ctrl),
                                 &m_cancel,
                                 &m_codecs,
                                 native_w,
@@ -192,6 +206,8 @@ impl KfrCoreHostHandle {
             local_addr,
             auth_state,
             active_sender,
+            active_link,
+            control_cb,
             shutdown,
             worker: Mutex::new(Some(worker)),
         })
@@ -274,6 +290,21 @@ impl KfrCoreHostHandle {
             Err(mpsc::error::TrySendError::Full(_)) => 1,
             Err(mpsc::error::TrySendError::Closed(_)) => -4,
         }
+    }
+
+    pub(crate) fn set_control_callback(&self, cb: Option<KfrMediaControlCb>, ctx: SendCtx) {
+        self.control_cb.set(cb, ctx);
+    }
+
+    pub fn send_control_json(&self, json_utf8: &str) -> i32 {
+        let Ok(rt) = media_runtime() else {
+            return -3;
+        };
+        send_control_json_async(rt, &self.active_link, json_utf8)
+    }
+
+    pub fn send_audio_pcm16(&self, seq: u32, timestamp_us: u64, pcm16: &[i16]) -> i32 {
+        send_audio_pcm16_datagram(&self.active_link, seq, timestamp_us, pcm16)
     }
 
     pub fn stop(self) {

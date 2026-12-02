@@ -239,9 +239,14 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
     private var sps: Data?
     private var pps: Data?
     private let onDecoded: DecodedFrameCallback
+    private let onDecodeError: (@Sendable () -> Void)?
 
-    public init(onDecoded: @escaping DecodedFrameCallback) {
+    public init(
+        onDecoded: @escaping DecodedFrameCallback,
+        onDecodeError: (@Sendable () -> Void)? = nil
+    ) {
         self.onDecoded = onDecoded
+        self.onDecodeError = onDecodeError
     }
 
     deinit {
@@ -296,7 +301,11 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
         }
 
         guard let sess = session, let fmt = formatDesc, !frameNalus.isEmpty else {
+            let needsKeyframe = (session == nil && !frameNalus.isEmpty)
             lock.unlock()
+            if needsKeyframe {
+                onDecodeError?()
+            }
             return
         }
         lock.unlock()
@@ -354,14 +363,21 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
         guard sampleSt == noErr, let sample = sampleOpt else { return }
 
         let cb = onDecoded
-        _ = VTDecompressionSessionDecodeFrame(
+        let errCb = onDecodeError
+        let submitStatus = VTDecompressionSessionDecodeFrame(
             sess,
             sampleBuffer: sample,
             flags: [._EnableAsynchronousDecompression],
             infoFlagsOut: nil
         ) { status, _, imageBuffer, _, _ in
-            guard status == noErr, let imageBuffer else { return }
+            guard status == noErr, let imageBuffer else {
+                errCb?()
+                return
+            }
             cb(imageBuffer, ptsUs)
+        }
+        if submitStatus != noErr {
+            errCb?()
         }
     }
 

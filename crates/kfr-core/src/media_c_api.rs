@@ -21,7 +21,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use bytes::Bytes;
 use kfr_protocol::extensions::media::{
     DatagramPacket, FRAME_FLAG_ENCRYPTED, MAX_VIDEO_FRAME_BYTES, MEDIA_ALPN, MediaAccept,
-    MediaHello, VIDEO_FRAME_HEADER_LEN, VideoFrameHeader, negotiate_codec,
+    MediaHello, SessionControlMsg, VIDEO_FRAME_HEADER_LEN, VideoFrameHeader, negotiate_codec,
 };
 use kfr_protocol::stream::{ChromaFormat, VideoCodec};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -38,7 +38,10 @@ use rustls::{CertificateError, DigitallySignedStruct, Error as TlsError, Signatu
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
 
-use crate::e2ee::{E2eeKeyExchange, E2eeRole, E2eeSessionCipher, parse_x25519_hex};
+use crate::e2ee::{E2eeKeyExchange, E2eeRole, parse_x25519_hex};
+use crate::media_control::{
+    ActiveMediaLink, AudioCallbackSlot, ControlCallbackSlot, read_control_stream_json,
+};
 
 const MAX_CONTROL_JSON_BYTES: usize = 16 * 1024;
 const DATAGRAM_RECV_BUFFER_BYTES: usize = 256 * 1024;
@@ -148,7 +151,7 @@ pub(crate) fn media_transport_config() -> Arc<TransportConfig> {
     cfg.stream_receive_window(STREAM_RECV_WINDOW_BYTES.into());
     cfg.receive_window(CONN_RECV_WINDOW_BYTES.into());
     cfg.send_window(CONN_SEND_WINDOW_BYTES);
-    cfg.max_concurrent_bidi_streams(4u8.into());
+    cfg.max_concurrent_bidi_streams(32u8.into());
     cfg.max_concurrent_uni_streams(256u32.into());
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     cfg.max_idle_timeout(Some(Duration::from_secs(20).try_into().expect("valid idle timeout")));
@@ -316,6 +319,8 @@ impl KfrMediaHostHandle {
                             conn,
                             &auth_clone,
                             &sender_clone,
+                            None,
+                            None,
                             &shut_clone,
                             &supported_codecs,
                             native_w,
@@ -350,6 +355,8 @@ pub(crate) async fn run_host_connection(
     conn: Connection,
     authorized: &Arc<Mutex<HashMap<String, Instant>>>,
     active_sender: &Arc<Mutex<Option<mpsc::Sender<OutgoingFrame>>>>,
+    active_link: Option<&ActiveMediaLink>,
+    control_cb: Option<&ControlCallbackSlot>,
     shutdown: &Arc<Notify>,
     host_codecs: &[VideoCodec],
     native_w: u32,
@@ -448,17 +455,29 @@ pub(crate) async fn run_host_connection(
         None => (None, None),
     };
 
+    let max_w = native_w.max(640);
+    let max_h = native_h.max(360);
+    let neg_w = if hello.preferred_width == 0 {
+        max_w
+    } else {
+        hello.preferred_width.min(max_w).max(640)
+    };
+    let neg_h = if hello.preferred_height == 0 {
+        max_h
+    } else {
+        hello.preferred_height.min(max_h).max(360)
+    };
     let accept = MediaAccept {
         accepted: true,
         codec,
         chroma: ChromaFormat::Yuv420,
         hdr10: false,
-        width: hello.preferred_width.min(native_w.max(640)).max(640),
-        height: hello.preferred_height.min(native_h.max(360)).max(360),
+        width: neg_w,
+        height: neg_h,
         target_fps: hello.preferred_fps.clamp(30, max_fps.max(30)),
         static_fps: hello.static_fps.clamp(1, 15),
         bitrate_kbps: hello.bitrate_kbps.clamp(1_000, 500_000),
-        audio_enabled: false,
+        audio_enabled: hello.audio_opus_48k_stereo,
         e2ee_x25519_pub_hex: e2ee_pub_hex,
         reason: None,
     };
@@ -471,6 +490,11 @@ pub(crate) async fn run_host_connection(
     let (tx, mut rx) = mpsc::channel::<OutgoingFrame>(HOST_FRAME_QUEUE_CAPACITY);
     if let Ok(mut guard) = active_sender.lock() {
         *guard = Some(tx);
+    }
+    if let Some(link) = active_link
+        && let Ok(mut guard) = link.lock()
+    {
+        *guard = Some((conn.clone(), e2ee_cipher.clone()));
     }
 
     if let Some(cb) = on_session {
@@ -513,6 +537,35 @@ pub(crate) async fn run_host_connection(
         }
     });
 
+    // Concurrent control bi-stream reader (clipboard, PLI keyframe requests, live quality/display switch).
+    let ctrl_conn = conn.clone();
+    let ctrl_cipher = e2ee_cipher.clone();
+    let ctrl_shutdown = Arc::clone(shutdown);
+    let ctrl_slot = control_cb.cloned();
+    let ctrl_ctx = user_ctx;
+    let ctrl_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = ctrl_shutdown.notified() => break,
+                _ = ctrl_conn.closed() => break,
+                incoming_bi = ctrl_conn.accept_bi() => {
+                    let Ok((_send, recv)) = incoming_bi else { break };
+                    if let Some((text, parsed)) = read_control_stream_json(recv, ctrl_cipher.as_deref()).await {
+                        if matches!(parsed, SessionControlMsg::RequestKeyframe { .. })
+                            && let Some(cb) = on_session
+                        {
+                            let raw_ctx = ctrl_ctx;
+                            cb(raw_ctx.0, 3, 0, 0, 0, 0, 0); // force IDR immediately
+                        }
+                        if let Some(slot) = ctrl_slot.as_ref() {
+                            slot.notify_json(&text);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     loop {
         tokio::select! {
             _ = shutdown.notified() => {
@@ -548,8 +601,15 @@ pub(crate) async fn run_host_connection(
     }
 
     input_task.abort();
+    ctrl_task.abort();
     let _ = input_task.await;
+    let _ = ctrl_task.await;
 
+    if let Some(link) = active_link
+        && let Ok(mut guard) = link.lock()
+    {
+        *guard = None;
+    }
     if let Ok(mut guard) = active_sender.lock() {
         *guard = None;
     }
@@ -590,7 +650,9 @@ fn dispatch_input_cb(cb: Option<KfrMediaInputCb>, ctx: SendCtx, pkt: DatagramPac
 // MARK: - Client Handle & Async Loop
 
 pub struct KfrMediaClientHandle {
-    conn: Arc<Mutex<Option<(Connection, Option<Arc<E2eeSessionCipher>>)>>>,
+    pub(crate) conn: ActiveMediaLink,
+    pub(crate) control_cb: ControlCallbackSlot,
+    pub(crate) audio_cb: AudioCallbackSlot,
     shutdown: Arc<Notify>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -646,8 +708,12 @@ impl KfrMediaClientHandle {
         endpoint.set_default_client_config(quic_cfg);
 
         let conn_slot = Arc::new(Mutex::new(None));
+        let control_cb = ControlCallbackSlot::default();
+        let audio_cb = AudioCallbackSlot::default();
         let shutdown = Arc::new(Notify::new());
         let conn_clone = Arc::clone(&conn_slot);
+        let ctrl_clone = control_cb.clone();
+        let audio_clone = audio_cb.clone();
         let shut_clone = Arc::clone(&shutdown);
         let supported_codecs = codecs_from_mask(codecs_mask);
 
@@ -709,7 +775,7 @@ impl KfrMediaClientHandle {
                 preferred_fps: pref_fps,
                 static_fps: 5,
                 bitrate_kbps,
-                audio_opus_48k_stereo: false,
+                audio_opus_48k_stereo: true,
                 e2ee_x25519_pub_hex: pub_hex,
             };
 
@@ -769,6 +835,55 @@ impl KfrMediaClientHandle {
                 ),
             );
 
+            // Concurrent client control bi-stream & audio DATAGRAM receivers (zero video HOL blocking).
+            let c_bi_conn = connection.clone();
+            let c_bi_e2ee = e2ee.clone();
+            let c_bi_shut = Arc::clone(&shut_clone);
+            let c_bi_cb = ctrl_clone.clone();
+            let client_ctrl_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = c_bi_shut.notified() => break,
+                        _ = c_bi_conn.closed() => break,
+                        incoming_bi = c_bi_conn.accept_bi() => {
+                            let Ok((_send, recv)) = incoming_bi else { break };
+                            if let Some((text, _parsed)) = read_control_stream_json(recv, c_bi_e2ee.as_deref()).await {
+                                c_bi_cb.notify_json(&text);
+                            }
+                        }
+                    }
+                }
+            });
+
+            let c_dg_conn = connection.clone();
+            let c_dg_e2ee = e2ee.clone();
+            let c_dg_shut = Arc::clone(&shut_clone);
+            let c_dg_audio = audio_clone.clone();
+            let client_audio_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = c_dg_shut.notified() => break,
+                        _ = c_dg_conn.closed() => break,
+                        dgram = c_dg_conn.read_datagram() => {
+                            let Ok(raw_dgram) = dgram else { break };
+                            let plain = if let Some(cipher) = c_dg_e2ee.as_deref() {
+                                match cipher.open(E2EE_DATAGRAM_AAD, &raw_dgram) {
+                                    Ok(pt) => pt,
+                                    Err(_) => continue,
+                                }
+                            } else {
+                                raw_dgram.to_vec()
+                            };
+                            if let Some(DatagramPacket::OpusAudioFrame { seq, timestamp_us, payload }) =
+                                DatagramPacket::decode(&plain)
+                            {
+                                c_dg_audio.dispatch_encoded_audio(seq, timestamp_us, &payload);
+                            }
+                        }
+                    }
+                }
+            });
+
             loop {
                 tokio::select! {
                     _ = shut_clone.notified() => {
@@ -824,6 +939,11 @@ impl KfrMediaClientHandle {
                 }
             }
 
+            client_ctrl_task.abort();
+            client_audio_task.abort();
+            let _ = client_ctrl_task.await;
+            let _ = client_audio_task.await;
+
             if let Ok(mut guard) = conn_clone.lock() {
                 *guard = None;
             }
@@ -833,6 +953,8 @@ impl KfrMediaClientHandle {
 
         Ok(Self {
             conn: conn_slot,
+            control_cb,
+            audio_cb,
             shutdown,
             worker: Mutex::new(Some(worker)),
         })

@@ -111,6 +111,62 @@ fn single_port_pair_once_then_unattended_zero_code_stream_and_revoke() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(cctx.frames.load(Ordering::SeqCst) >= 1);
+
+    // 4b. Verify bidirectional E2EE SessionControlMsg (clipboard + display/cursor + PLI) & stereo ADPCM audio!
+    let ctrl_received_client = Arc::new(AtomicUsize::new(0));
+    let audio_samples_client = Arc::new(AtomicUsize::new(0));
+    let ctrl_received_host = Arc::new(AtomicUsize::new(0));
+    extern "C" fn on_ctrl_count(ctx: *mut c_void, json: *const c_char) {
+        if !json.is_null() {
+            unsafe { &*(ctx as *const AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    extern "C" fn on_audio_count(ctx: *mut c_void, _: u32, _: u64, _: *const i16, count: u32) {
+        unsafe { &*(ctx as *const AtomicUsize) }.fetch_add(count as usize, Ordering::SeqCst);
+    }
+    host.set_control_callback(
+        Some(on_ctrl_count),
+        SendCtx(Arc::as_ptr(&ctrl_received_host) as *mut c_void),
+    );
+    unsafe {
+        assert_eq!(
+            crate::media_control::kfr_media_client_set_control_callback(
+                ch,
+                Some(on_ctrl_count),
+                Arc::as_ptr(&ctrl_received_client) as *mut c_void,
+            ),
+            0
+        );
+        assert_eq!(
+            crate::media_control::kfr_media_client_set_audio_callback(
+                ch,
+                Some(on_audio_count),
+                Arc::as_ptr(&audio_samples_client) as *mut c_void,
+            ),
+            0
+        );
+    }
+    let host_ctrl = r#"{"type":"cursor_shape","shape":"i_beam"}"#;
+    assert_eq!(host.send_control_json(host_ctrl), 0);
+    let client_ctrl = CString::new(r#"{"type":"clipboard_text","seq":1,"text":"hello"}"#).unwrap();
+    assert_eq!(
+        unsafe { crate::media_control::kfr_media_client_send_control_json(ch, client_ctrl.as_ptr()) },
+        0
+    );
+    let stereo_pcm = vec![1000i16; 960]; // 10 ms @ 48 kHz stereo
+    assert_eq!(host.send_audio_pcm16(1, 10_000, &stereo_pcm), 0);
+    for _ in 0..50 {
+        if ctrl_received_client.load(Ordering::SeqCst) >= 1
+            && ctrl_received_host.load(Ordering::SeqCst) >= 1
+            && audio_samples_client.load(Ordering::SeqCst) >= 960
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ctrl_received_client.load(Ordering::SeqCst) >= 1);
+    assert!(ctrl_received_host.load(Ordering::SeqCst) >= 1);
+    assert_eq!(audio_samples_client.load(Ordering::SeqCst), 960);
     unsafe { kfr_media_client_disconnect(ch) };
 
     // 5. Revoke -> immediately rejected

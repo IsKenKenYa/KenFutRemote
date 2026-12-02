@@ -65,6 +65,19 @@ internal sealed class AppShellController : IDisposable
         if (!Store.IsOpen || UnifiedHost.IsRunning) return;
         uint w = (uint)Math.Max(1280, GpuReport.PrimaryDisplay.Width);
         uint h = (uint)Math.Max(720, GpuReport.PrimaryDisplay.Height);
+        // Prefer exact DXGI physical output pixels (e.g. 2560x1440) over DPI-scaled logical dimensions.
+        if (Rendering.D3D11VideoSurface.TryFindPrimaryHardwareOutput(
+            out IntPtr f, out IntPtr a, out IntPtr o, out _, out int physW, out int physH))
+        {
+            if (physW >= 640 && physH >= 360)
+            {
+                w = (uint)physW;
+                h = (uint)physH;
+            }
+            if (o != IntPtr.Zero) System.Runtime.InteropServices.Marshal.Release(o);
+            if (a != IntPtr.Zero) System.Runtime.InteropServices.Marshal.Release(a);
+            if (f != IntPtr.Zero) System.Runtime.InteropServices.Marshal.Release(f);
+        }
         ushort maxFps = (ushort)Math.Clamp(GpuReport.PrimaryDisplay.RefreshHz, 60, 240);
         UnifiedHost.Start(Store, Environment.MachineName, TempAssistCode, w, h, maxFps);
         SystemSetup.RefreshFast();

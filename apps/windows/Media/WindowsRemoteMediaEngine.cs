@@ -4,6 +4,7 @@
 
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Rendering;
 
@@ -35,14 +36,51 @@ public sealed class WindowsUnifiedHost : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void SessionCallbackDelegate(IntPtr ctx, byte state, byte codec, uint w, uint h, ushort fps, uint bitrateKbps);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void ControlCallbackDelegate(IntPtr ctx, IntPtr jsonUtf8);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CURSORINFO
+    {
+        public uint cbSize;
+        public uint flags;
+        public IntPtr hCursor;
+        public int ptX;
+        public int ptY;
+    }
+
+    private const uint CF_UNICODETEXT = 13;
+    private const uint GMEM_MOVEABLE = 0x0002;
+    private const uint CURSOR_SHOWING = 0x00000001;
+
+    [DllImport("user32.dll")] private static extern bool GetCursorInfo(ref CURSORINFO pci);
+    [DllImport("user32.dll")] private static extern IntPtr LoadCursorW(IntPtr hInstance, IntPtr lpCursorName);
+    [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+    [DllImport("user32.dll")] private static extern bool CloseClipboard();
+    [DllImport("user32.dll")] private static extern bool EmptyClipboard();
+    [DllImport("user32.dll")] private static extern IntPtr GetClipboardData(uint uFormat);
+    [DllImport("user32.dll")] private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+    [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalAlloc(uint uFlags, nuint dwBytes);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalLock(IntPtr hMem);
+    [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(IntPtr hMem);
+
     private readonly object _lock = new();
     private readonly Action<string>? _onLog;
     private IntPtr _hostHandle;
     private InputCallbackDelegate? _inputCbKeepAlive;
     private SessionCallbackDelegate? _sessionCbKeepAlive;
+    private ControlCallbackDelegate? _controlCbKeepAlive;
     private volatile bool _captureRunning;
     private volatile int _forceIdrFlag;
     private Thread? _captureThread;
+    private Thread? _peripheralsThread;
+    private byte _curCodec = 2;
+    private uint _curW = 2560, _curH = 1440, _curBitrateKbps = 24_000;
+    private ushort _curFps = 120;
+    private string _lastSyncedClipboard = "";
+    private uint _lastClipboardSeq;
+    private ulong _localClipMsgSeq;
 
     public bool IsRunning { get { lock (_lock) return _hostHandle != IntPtr.Zero; } }
     public string? LastError { get; private set; }
@@ -95,6 +133,8 @@ public sealed class WindowsUnifiedHost : IDisposable
             }
 
             _hostHandle = h;
+            _controlCbKeepAlive = OnNativeControl;
+            KfrStreamNative.CoreHostSetControlCallback(h, Marshal.GetFunctionPointerForDelegate(_controlCbKeepAlive), IntPtr.Zero);
             LastError = null;
         }
         _onLog?.Invoke($"统一单端口主机已就绪 ({bindAddr}，单证书零分裂)");
@@ -116,8 +156,12 @@ public sealed class WindowsUnifiedHost : IDisposable
         StopCaptureThread();
         IntPtr h;
         lock (_lock) { h = _hostHandle; _hostHandle = IntPtr.Zero; }
-        if (h != IntPtr.Zero) KfrStreamNative.CoreHostStop(h);
-        lock (_lock) { _inputCbKeepAlive = null; _sessionCbKeepAlive = null; }
+        if (h != IntPtr.Zero)
+        {
+            KfrStreamNative.CoreHostSetControlCallback(h, IntPtr.Zero, IntPtr.Zero);
+            KfrStreamNative.CoreHostStop(h);
+        }
+        lock (_lock) { _inputCbKeepAlive = null; _sessionCbKeepAlive = null; _controlCbKeepAlive = null; }
     }
 
     public void Dispose() => Stop();
@@ -138,6 +182,7 @@ public sealed class WindowsUnifiedHost : IDisposable
     {
         if (state == 1)
         {
+            _curCodec = codec; _curW = w; _curH = h; _curFps = fps; _curBitrateKbps = bitrateKbps;
             _onLog?.Invoke($"远端设备已接入 ({w}×{h} @ {fps} FPS, {bitrateKbps / 1000} Mbps)");
             StartCaptureThread(codec, w, h, fps, bitrateKbps);
         }
@@ -152,6 +197,35 @@ public sealed class WindowsUnifiedHost : IDisposable
         }
     }
 
+    private void OnNativeControl(IntPtr ctx, IntPtr jsonUtf8)
+    {
+        if (jsonUtf8 == IntPtr.Zero) return;
+        string? json = Marshal.PtrToStringUTF8(jsonUtf8);
+        if (string.IsNullOrWhiteSpace(json)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("type", out var typeProp)) return;
+            string? type = typeProp.GetString();
+            if (type == "clipboard_text" && doc.RootElement.TryGetProperty("text", out var txtProp))
+            {
+                string text = txtProp.GetString() ?? "";
+                ApplyRemoteClipboardText(text);
+            }
+            else if (type == "reconfigure_stream")
+            {
+                uint w = doc.RootElement.TryGetProperty("width", out var wp) && wp.GetUInt32() >= 640 ? wp.GetUInt32() : _curW;
+                uint h = doc.RootElement.TryGetProperty("height", out var hp) && hp.GetUInt32() >= 360 ? hp.GetUInt32() : _curH;
+                ushort fps = doc.RootElement.TryGetProperty("fps", out var fp) ? (ushort)Math.Clamp((int)fp.GetUInt16(), 30, 240) : _curFps;
+                uint br = doc.RootElement.TryGetProperty("bitrate_kbps", out var bp) ? Math.Clamp(bp.GetUInt32(), 2000u, 500_000u) : _curBitrateKbps;
+                _curW = w; _curH = h; _curFps = fps; _curBitrateKbps = br;
+                _onLog?.Invoke($"远端动态调整流参数：{w}×{h} @ {fps} FPS, {br / 1000} Mbps");
+                ThreadPool.QueueUserWorkItem(_ => StartCaptureThread(_curCodec, _curW, _curH, _curFps, _curBitrateKbps));
+            }
+        }
+        catch { /* ignore malformed control JSON */ }
+    }
+
     private void StartCaptureThread(byte codec, uint targetW, uint targetH, ushort fps, uint bitrateKbps)
     {
         StopCaptureThread();
@@ -162,14 +236,117 @@ public sealed class WindowsUnifiedHost : IDisposable
             IsBackground = true, Name = "KenFutRemote.HostEncoder", Priority = ThreadPriority.Highest,
         };
         _captureThread.Start();
+        _peripheralsThread = new Thread(PeripheralsLoop)
+        {
+            IsBackground = true, Name = "KenFutRemote.HostPeripherals",
+        };
+        _peripheralsThread.Start();
     }
 
     private void StopCaptureThread()
     {
         _captureRunning = false;
-        var t = _captureThread;
-        _captureThread = null;
+        var t = _captureThread; _captureThread = null;
         if (t is not null && t.IsAlive && t != Thread.CurrentThread) t.Join(1500);
+        var pt = _peripheralsThread; _peripheralsThread = null;
+        if (pt is not null && pt.IsAlive && pt != Thread.CurrentThread) pt.Join(500);
+    }
+
+    private void PeripheralsLoop()
+    {
+        SendHostControlJson($"{{\"type\":\"display_list\",\"active_index\":0,\"displays\":[{{\"index\":0,\"name\":\"主显示器\",\"width\":{_curW},\"height\":{_curH},\"refresh_hz\":{_curFps},\"is_primary\":true}}]}}");
+        IntPtr hArrow = LoadCursorW(IntPtr.Zero, (IntPtr)32512);
+        IntPtr hIBeam = LoadCursorW(IntPtr.Zero, (IntPtr)32513);
+        IntPtr hWait = LoadCursorW(IntPtr.Zero, (IntPtr)32514);
+        IntPtr hCross = LoadCursorW(IntPtr.Zero, (IntPtr)32515);
+        IntPtr hSizeWE = LoadCursorW(IntPtr.Zero, (IntPtr)32644);
+        IntPtr hSizeNS = LoadCursorW(IntPtr.Zero, (IntPtr)32645);
+        IntPtr hNo = LoadCursorW(IntPtr.Zero, (IntPtr)32648);
+        IntPtr hHand = LoadCursorW(IntPtr.Zero, (IntPtr)32649);
+        string lastShape = "";
+        _lastClipboardSeq = GetClipboardSequenceNumber();
+
+        while (_captureRunning)
+        {
+            var ci = new CURSORINFO { cbSize = (uint)Marshal.SizeOf<CURSORINFO>() };
+            if (GetCursorInfo(ref ci))
+            {
+                string shape = (ci.flags & CURSOR_SHOWING) == 0 ? "hidden"
+                    : ci.hCursor == hIBeam ? "i_beam"
+                    : ci.hCursor == hHand ? "pointing_hand"
+                    : ci.hCursor == hSizeWE ? "resize_left_right"
+                    : ci.hCursor == hSizeNS ? "resize_up_down"
+                    : ci.hCursor == hCross ? "crosshair"
+                    : ci.hCursor == hWait ? "wait"
+                    : ci.hCursor == hNo ? "not_allowed"
+                    : ci.hCursor == hArrow ? "arrow" : "arrow";
+                if (shape != lastShape)
+                {
+                    lastShape = shape;
+                    SendHostControlJson($"{{\"type\":\"cursor_shape\",\"shape\":\"{shape}\"}}");
+                }
+            }
+
+            uint seq = GetClipboardSequenceNumber();
+            if (seq != _lastClipboardSeq)
+            {
+                _lastClipboardSeq = seq;
+                string? clip = ReadLocalClipboardText();
+                if (!string.IsNullOrEmpty(clip) && clip != _lastSyncedClipboard && clip.Length <= 65536)
+                {
+                    _lastSyncedClipboard = clip;
+                    _localClipMsgSeq++;
+                    string payload = JsonSerializer.Serialize(new { type = "clipboard_text", seq = _localClipMsgSeq, text = clip });
+                    SendHostControlJson(payload);
+                }
+            }
+            Thread.Sleep(150);
+        }
+    }
+
+    private void SendHostControlJson(string json)
+    {
+        IntPtr h;
+        lock (_lock) h = _hostHandle;
+        if (h != IntPtr.Zero) KfrStreamNative.CoreHostSendControlJson(h, json);
+    }
+
+    private string? ReadLocalClipboardText()
+    {
+        if (!OpenClipboard(IntPtr.Zero)) return null;
+        try
+        {
+            IntPtr hData = GetClipboardData(CF_UNICODETEXT);
+            if (hData == IntPtr.Zero) return null;
+            IntPtr ptr = GlobalLock(hData);
+            if (ptr == IntPtr.Zero) return null;
+            try { return Marshal.PtrToStringUni(ptr); }
+            finally { GlobalUnlock(hData); }
+        }
+        finally { CloseClipboard(); }
+    }
+
+    private void ApplyRemoteClipboardText(string text)
+    {
+        if (string.IsNullOrEmpty(text) || text == _lastSyncedClipboard) return;
+        if (!OpenClipboard(IntPtr.Zero)) return;
+        try
+        {
+            EmptyClipboard();
+            int byteCount = (text.Length + 1) * 2;
+            IntPtr hMem = GlobalAlloc(GMEM_MOVEABLE, (nuint)byteCount);
+            if (hMem == IntPtr.Zero) return;
+            IntPtr ptr = GlobalLock(hMem);
+            if (ptr == IntPtr.Zero) return;
+            try { Marshal.Copy(text.ToCharArray(), 0, ptr, text.Length); Marshal.WriteInt16(ptr, text.Length * 2, 0); }
+            finally { GlobalUnlock(hMem); }
+            if (SetClipboardData(CF_UNICODETEXT, hMem) != IntPtr.Zero)
+            {
+                _lastSyncedClipboard = text;
+                _lastClipboardSeq = GetClipboardSequenceNumber();
+            }
+        }
+        finally { CloseClipboard(); }
     }
 
     private unsafe void CaptureAndEncodeLoop(byte codec, uint reqW, uint reqH, ushort fps, uint bitrateKbps)
@@ -241,7 +418,8 @@ public sealed class WindowsUnifiedHost : IDisposable
                                     lock (_lock) hostH = _hostHandle;
                                     if (hostH != IntPtr.Zero)
                                     {
-                                        KfrStreamNative.CoreHostSendFrame(hostH, frameId, ptsUs, codec, isIdr != 0 ? (byte)0x01 : (byte)0x00, (ushort)encW, (ushort)encH, pOut, outLen);
+                                        int sendRc = KfrStreamNative.CoreHostSendFrame(hostH, frameId, ptsUs, codec, isIdr != 0 ? (byte)0x01 : (byte)0x00, (ushort)encW, (ushort)encH, pOut, outLen);
+                                        if (sendRc == 1) Interlocked.Exchange(ref _forceIdrFlag, 1);
                                     }
                                 }
                             }
@@ -294,6 +472,8 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
 
     private readonly Stopwatch _statsSw = Stopwatch.StartNew();
     private double _lastStatsSec;
+    private double _lastPliSec;
+    private ulong _lastFrameId;
     private int _framesInWindow;
     private double _renderMsAccum;
 
@@ -401,7 +581,13 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
             }
             if (_decodedTex == IntPtr.Zero || _decodedSrv == IntPtr.Zero) return;
 
-            if (KfrStreamNative.WinDecDecode(_decoder, (byte*)payload, payloadLen, ptsUs, _decodedTex, out uint outW, out uint outH) == 1)
+            bool isIdr = (flags & 0x01) != 0;
+            if (_lastFrameId > 0 && frameId > _lastFrameId + 1 && !isIdr) RequestKeyframeThrottled("frame_gap");
+            if (frameId > _lastFrameId) _lastFrameId = frameId;
+
+            int decRc = KfrStreamNative.WinDecDecode(_decoder, (byte*)payload, payloadLen, ptsUs, _decodedTex, out uint outW, out uint outH);
+            if (decRc < 0) { RequestKeyframeThrottled("win_dec_err"); return; }
+            if (decRc == 1)
             {
                 _surface.WaitFrameLatency(32);
                 _surface.PresentSrv(_decodedSrv, outW > 0 ? outW : _decW, outH > 0 ? outH : _decH, vsync: true);
@@ -422,5 +608,16 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
                 }
             }
         }
+    }
+
+    private void RequestKeyframeThrottled(string reason)
+    {
+        double now = _statsSw.Elapsed.TotalSeconds;
+        if (now - _lastPliSec < 0.5) return;
+        _lastPliSec = now;
+        IntPtr h;
+        lock (_handleLock) h = _clientHandle;
+        if (h != IntPtr.Zero)
+            KfrStreamNative.MediaClientSendControlJson(h, $"{{\"type\":\"request_keyframe\",\"reason\":\"{reason}\"}}");
     }
 }

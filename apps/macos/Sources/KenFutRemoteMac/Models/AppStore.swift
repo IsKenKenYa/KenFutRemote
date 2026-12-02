@@ -186,7 +186,19 @@ final class AppStore {
         }
         if remoteMediaHost == nil {
             let diag = diagnostics
-            remoteMediaHost = MacRemoteMediaHost(unifiedCore: unified) { msg in
+            let priv = privacyScreen
+            remoteMediaHost = MacRemoteMediaHost(
+                unifiedCore: unified,
+                onPrivacyModeRequest: { enabled in
+                    Task { @MainActor in
+                        if enabled {
+                            priv.activate(muteLocalSpeaker: true)
+                        } else {
+                            priv.deactivate()
+                        }
+                    }
+                }
+            ) { msg in
                 Task { @MainActor in
                     diag.log(level: "INFO", category: "unified-host", msg)
                 }
