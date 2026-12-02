@@ -10,3 +10,5 @@ pub mod media_c_api;
 pub mod policy;
 pub mod session;
 pub mod signaling;
+#[cfg(target_os = "windows")]
+pub mod win_codec;
