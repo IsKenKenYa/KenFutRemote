@@ -267,6 +267,12 @@ async fn main() -> Result<()> {
                 .context("missing LAN Direct passcode")?,
             client_device_id: device_name(platform),
             client_platform: platform,
+            client_display_name: None,
+            client_ed25519_pub_hex: None,
+            pair_permanently: false,
+            auth_timestamp_unix: None,
+            auth_nonce_hex: None,
+            auth_signature_hex: None,
         };
         let (response, fingerprint) =
             bootstrap_lan_direct(endpoint, pin, &request, Duration::from_secs(5)).await?;

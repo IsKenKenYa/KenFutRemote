@@ -143,6 +143,40 @@ int32_t kfr_media_client_send_input(
     KfrMediaClientHandle *handle, uint8_t packet_type, int32_t a, int32_t b, int32_t c, int32_t d);
 void kfr_media_client_disconnect(KfrMediaClientHandle *handle);
 
+/* Unified Single-Directory State Store + In-Process Single-Cert Host (:52888 + :52889)
+ * + Zero-Code Ed25519 Unattended Pairing C ABI (shared by Windows & macOS). */
+typedef struct KfrCoreStoreHandle KfrCoreStoreHandle;
+typedef struct KfrCoreHostHandle KfrCoreHostHandle;
+
+KfrCoreStoreHandle *kfr_core_store_open(const char *data_dir_or_null);
+void kfr_core_store_close(KfrCoreStoreHandle *handle);
+char *kfr_core_store_info_json(KfrCoreStoreHandle *handle);
+char *kfr_core_store_get_state_json(KfrCoreStoreHandle *handle);
+int32_t kfr_core_store_update_preferences_json(KfrCoreStoreHandle *handle, const char *prefs_json);
+int32_t kfr_core_store_upsert_host_json(KfrCoreStoreHandle *handle, const char *host_json);
+int32_t kfr_core_store_remove_host(KfrCoreStoreHandle *handle, const char *endpoint_or_id);
+int32_t kfr_core_store_revoke_paired_client(KfrCoreStoreHandle *handle, const char *ed25519_pub_hex);
+
+KfrCoreHostHandle *kfr_core_host_start(
+    KfrCoreStoreHandle *store, const char *auth_bind_addr, const char *media_bind_addr,
+    const char *display_name, uint8_t platform_code, const char *temp_passcode,
+    uint32_t native_w, uint32_t native_h, uint16_t max_fps, uint8_t codecs_mask,
+    KfrMediaInputCb on_input, KfrMediaHostSessionCb on_session, void *user_ctx,
+    char **err_out);
+int32_t kfr_core_host_set_assist_config(
+    KfrCoreHostHandle *host, uint8_t allow_remote_assist, uint8_t allow_unattended_paired,
+    uint8_t policy_code, const char *temp_passcode, const char *custom_passcode);
+int32_t kfr_core_host_send_frame(
+    KfrCoreHostHandle *host, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags,
+    uint16_t width, uint16_t height, const uint8_t *payload_ptr, uint32_t payload_len);
+char *kfr_core_host_status_json(KfrCoreHostHandle *host);
+void kfr_core_host_stop(KfrCoreHostHandle *host);
+
+char *kfr_core_direct_connect_json(
+    KfrCoreStoreHandle *store, const char *endpoint_addr, const char *passcode_or_null,
+    uint8_t pair_permanently, const char *client_display_name, uint8_t client_platform_code,
+    uint32_t timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif

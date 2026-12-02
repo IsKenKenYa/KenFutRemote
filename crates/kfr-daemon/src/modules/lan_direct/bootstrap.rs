@@ -212,6 +212,7 @@ async fn respond(
         spki_sha256_hex: encode_hex(&fingerprint),
         session_id,
         reason,
+        paired: false,
     };
     send.write_all(&serde_json::to_vec(&response)?).await?;
     send.finish()?;

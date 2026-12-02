@@ -68,6 +68,12 @@ fn request(passcode: &str) -> LanBootstrapRequest {
         passcode: passcode.into(),
         client_device_id: "loopback-client".into(),
         client_platform: DevicePlatform::Macos,
+        client_display_name: None,
+        client_ed25519_pub_hex: None,
+        pair_permanently: false,
+        auth_timestamp_unix: None,
+        auth_nonce_hex: None,
+        auth_signature_hex: None,
     }
 }
 

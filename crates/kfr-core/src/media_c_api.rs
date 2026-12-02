@@ -73,12 +73,12 @@ pub type KfrMediaClientStateCb =
     extern "C" fn(ctx: *mut c_void, state: u8, detail_utf8: *const c_char);
 
 #[derive(Clone, Copy)]
-struct SendCtx(*mut c_void);
+pub(crate) struct SendCtx(pub(crate) *mut c_void);
 // SAFETY: Caller keeps `user_ctx` valid until stop/disconnect returns and handles thread safety.
 unsafe impl Send for SendCtx {}
 unsafe impl Sync for SendCtx {}
 
-fn media_runtime() -> Result<&'static Runtime> {
+pub(crate) fn media_runtime() -> Result<&'static Runtime> {
     static RT: OnceLock<Result<Runtime, String>> = OnceLock::new();
     match RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -100,7 +100,7 @@ unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
     unsafe { CStr::from_ptr(ptr) }.to_str().ok()
 }
 
-fn codec_from_code(code: u8) -> Option<VideoCodec> {
+pub(crate) fn codec_from_code(code: u8) -> Option<VideoCodec> {
     match code {
         1 => Some(VideoCodec::H264),
         2 => Some(VideoCodec::Hevc),
@@ -117,7 +117,7 @@ fn codec_to_code(codec: VideoCodec) -> u8 {
     }
 }
 
-fn codecs_from_mask(mask: u8) -> Vec<VideoCodec> {
+pub(crate) fn codecs_from_mask(mask: u8) -> Vec<VideoCodec> {
     let mut out = Vec::new();
     // Respect Q11 preference order: HEVC -> AV1 -> H.264
     if (mask & 0x02) != 0 {
@@ -136,7 +136,7 @@ fn codecs_from_mask(mask: u8) -> Vec<VideoCodec> {
     out
 }
 
-fn media_transport_config() -> Arc<TransportConfig> {
+pub(crate) fn media_transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
     cfg.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER_BYTES));
@@ -235,9 +235,9 @@ fn frame_header_aad(header: &VideoFrameHeader) -> [u8; VIDEO_FRAME_HEADER_LEN] {
     normalized.encode()
 }
 
-struct OutgoingFrame {
-    header: VideoFrameHeader,
-    payload: Vec<u8>,
+pub(crate) struct OutgoingFrame {
+    pub(crate) header: VideoFrameHeader,
+    pub(crate) payload: Vec<u8>,
 }
 
 // MARK: - Host Handle & Async Loop
@@ -338,7 +338,7 @@ impl KfrMediaHostHandle {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_host_connection(
+pub(crate) async fn run_host_connection(
     conn: Connection,
     authorized: &Arc<Mutex<HashMap<String, Instant>>>,
     active_sender: &Arc<Mutex<Option<mpsc::Sender<OutgoingFrame>>>>,
