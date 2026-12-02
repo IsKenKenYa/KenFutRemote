@@ -35,6 +35,10 @@
       <Link>Scripts\install-windows-service.ps1</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="..\..\scripts\setup-windows-firewall.ps1">
+      <Link>Scripts\setup-windows-firewall.ps1</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
 
     <!-- Prefer release kfr_core.dll when built, fall back to debug -->
     <None Include="..\..\target\release\kfr_core.dll" Condition="Exists('..\..\target\release\kfr_core.dll')">

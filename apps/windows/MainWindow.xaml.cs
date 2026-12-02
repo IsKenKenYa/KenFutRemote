@@ -62,6 +62,8 @@ public sealed partial class MainWindow : Window
     private readonly WindowsRemoteMediaHost _mediaHost;
     private readonly AccountAuthClient _accountAuth = new();
     private readonly WindowsDiagnosticsManager _diagnostics = new();
+    private readonly WindowsPermissionsManager _permissions = new();
+    private bool _firstRunCheckDispatched;
 
     private readonly List<DeviceItem> _ownedDevices;
     private readonly List<DeviceItem> _sharedDevices = [];
@@ -200,6 +202,17 @@ public sealed partial class MainWindow : Window
 
         // Milestone A: Automatically ensure local kfrd.exe :52888 listener + Named Pipe IPC is live
         _ = EnsureHostDaemonListeningAsync();
+
+        // First-run guided permission & firewall onboarding (once XamlRoot is loaded)
+        if (Content is FrameworkElement rootFe)
+        {
+            rootFe.Loaded += async (_, _) =>
+            {
+                if (_firstRunCheckDispatched) return;
+                _firstRunCheckDispatched = true;
+                await MaybePromptFirstRunPermissionsAsync();
+            };
+        }
     }
 
     private IEnumerable<DeviceItem> AllDevices => _ownedDevices.Concat(_sharedDevices);
@@ -526,6 +539,12 @@ public sealed partial class MainWindow : Window
     {
         _activeSessions.TryGetValue(device.Id, out var session);
         var root = new StackPanel { Spacing = 18 };
+
+        // Proactive Windows Firewall readiness banner (mirrors macOS permissionMissingBanner)
+        if (_permissions.Snapshot.MissingRequiredCount > 0)
+        {
+            root.Children.Add(BuildPermissionMissingBanner());
+        }
 
         if (session is not null)
         {
@@ -936,6 +955,11 @@ public sealed partial class MainWindow : Window
     {
         var root = new StackPanel { Spacing = 18 };
 
+        if (_permissions.Snapshot.MissingRequiredCount > 0)
+        {
+            root.Children.Add(BuildPermissionMissingBanner());
+        }
+
         // Card 1: 本设备（9位协助 ID + 验证方式切换 + 复制并分享）
         var localCard = CreateSectionCard("本设备（远程协助与局域网直连）");
         var localPanel = (StackPanel)localCard.Child;
@@ -988,6 +1012,11 @@ public sealed partial class MainWindow : Window
                         await ShowInfoDialogAsync("无法开启协助", "当前验证方式下未配置有效 6 位验证码或本地同步失败，已保持关闭。");
                         RenderStage();
                         return;
+                    }
+                    // Proactively offer 1-click firewall setup if UDP 52888/52889 is not allowed yet
+                    if (_permissions.RefreshNoPrompt().MissingRequiredCount > 0)
+                    {
+                        await PromptFirewallAuthorizationAsync("开启「允许协助」前建议放行局域网防火墙");
                     }
                 }
                 var res = await _daemonIpc.SetIncomingEnabledAsync(allowToggle.IsOn);
@@ -1587,6 +1616,33 @@ public sealed partial class MainWindow : Window
     private UIElement BuildSettingsHardwareTab()
     {
         var stack = new StackPanel { Spacing = 14 };
+        var perm = _permissions.RefreshNoPrompt();
+
+        // Windows Firewall & System Permission Readiness Card (mirrors macOS Permissions tab)
+        var permCard = CreateSectionCard("Windows 通信与系统权限检查");
+        var permPanel = (StackPanel)permCard.Child;
+        permPanel.Children.Add(CreateKeyValueRow("局域网验证端口 (UDP 52888)", perm.FirewallUdp52888Allowed ? "✓ 已放行（专用/域网络）" : "⚠ 未放行（对端可能连接超时）"));
+        permPanel.Children.Add(CreateKeyValueRow("局域网媒体流端口 (UDP 52889)", perm.FirewallUdp52889Allowed ? "✓ 已放行（专用/域网络）" : "⚠ 未放行（Mac 无法拉取 Windows 画面）"));
+        permPanel.Children.Add(CreateKeyValueRow("无人值守系统服务 (锁屏/UAC)", perm.UnattendedServiceInstalled ? "✓ 已安装 SYSTEM 服务" : "○ 未安装（当前为用户态按需运行）"));
+        permPanel.Children.Add(CreateKeyValueRow("当前进程权限", perm.IsProcessElevated ? "管理员权限" : "标准用户（推荐日常模式）"));
+
+        var permBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 4, 0, 0) };
+        var authFwBtn = new Button
+        {
+            Content = perm.AllLanFirewallRulesReady ? "重新校验并修复防火墙规则" : "一键放行局域网防火墙 (UAC)",
+            Background = new SolidColorBrush(perm.AllLanFirewallRulesReady ? Color.FromArgb(255, 39, 39, 42) : Color.FromArgb(255, 10, 132, 255)),
+            Foreground = new SolidColorBrush(Colors.White),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(14, 7, 14, 7),
+        };
+        authFwBtn.Click += async (_, _) => await RunFirewallAuthorizationAsync();
+        var refreshPermBtn = new Button { Content = "刷新状态", CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 7, 12, 7) };
+        refreshPermBtn.Click += (_, _) => { _permissions.RefreshNoPrompt(); RenderStage(); };
+        permBtnRow.Children.Add(authFwBtn);
+        permBtnRow.Children.Add(refreshPermBtn);
+        permPanel.Children.Add(permBtnRow);
+        stack.Children.Add(permCard);
+
         var gpuCard = CreateSectionCard("本机硬件加速摘要");
         var gpuPanel = (StackPanel)gpuCard.Child;
         gpuPanel.Children.Add(CreateKeyValueRow("主显卡", _gpuReport.PrimaryGpu?.Description ?? "未知"));
@@ -2614,6 +2670,104 @@ public sealed partial class MainWindow : Window
         g.Children.Add(k);
         g.Children.Add(v);
         return g;
+    }
+
+    private UIElement BuildPermissionMissingBanner()
+    {
+        var snap = _permissions.Snapshot;
+        var missingPorts = new List<string>();
+        if (!snap.FirewallUdp52888Allowed) missingPorts.Add("UDP 52888 (验证)");
+        if (!snap.FirewallUdp52889Allowed) missingPorts.Add("UDP 52889 (媒体流)");
+
+        var banner = new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            Background = new SolidColorBrush(Color.FromArgb(28, 251, 146, 60)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(85, 251, 146, 60)),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(16, 11, 16, 11),
+        };
+        var grid = new Grid { ColumnSpacing = 12 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var textCol = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        textCol.Children.Add(new TextBlock
+        {
+            Text = $"尚有 {snap.MissingRequiredCount} 项 Windows 局域网防火墙权限未放行",
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 253, 186, 116)),
+        });
+        textCol.Children.Add(new TextBlock
+        {
+            Text = $"缺少 {string.Join("、", missingPorts)}，其他设备（如 Mac）将无法直连本机。仅放行专用/家庭网络，不开放公共 Wi-Fi。",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 212, 212, 216)),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        Grid.SetColumn(textCol, 0);
+        grid.Children.Add(textCol);
+
+        var fixBtn = new Button
+        {
+            Content = "一键授权放行",
+            Background = new SolidColorBrush(Color.FromArgb(255, 234, 88, 12)),
+            Foreground = new SolidColorBrush(Colors.White),
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            CornerRadius = new CornerRadius(7),
+            Padding = new Thickness(14, 6, 14, 6),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        fixBtn.Click += async (_, _) => await RunFirewallAuthorizationAsync();
+        Grid.SetColumn(fixBtn, 1);
+        grid.Children.Add(fixBtn);
+
+        banner.Child = grid;
+        return banner;
+    }
+
+    private async Task MaybePromptFirstRunPermissionsAsync()
+    {
+        var snap = _permissions.RefreshNoPrompt();
+        if (snap.AllLanFirewallRulesReady || _permissions.FirstRunPromptCompleted)
+        {
+            return;
+        }
+        _permissions.MarkFirstRunPromptCompleted();
+        await PromptFirewallAuthorizationAsync("首次使用：一键配置 Windows 局域网通信权限");
+    }
+
+    private async Task PromptFirewallAuthorizationAsync(string title)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content =
+                "为了让局域网内的其他设备（例如 Mac）能顺利发现并连接本机，KenFutRemote 需要在 Windows 防火墙中仅针对「专用 / 家庭网络」放行以下端口：\n\n" +
+                "• UDP 52888 — TLS 1.3 指纹认证与 6 位验证码校验\n" +
+                "• UDP 52889 — 端到端加密（E2EE）实时视频与键鼠流\n\n" +
+                "点击「立即授权」将弹出一次 Windows UAC 确认框，全程自动配置（绝不开放公共 Wi-Fi）。",
+            PrimaryButtonText = "立即一键授权",
+            CloseButtonText = "稍后在设置中配置",
+            DefaultButton = ContentDialogButton.Primary,
+            RequestedTheme = ElementTheme.Dark,
+            XamlRoot = Content.XamlRoot,
+        };
+        var res = await dialog.ShowAsync();
+        if (res == ContentDialogResult.Primary)
+        {
+            await RunFirewallAuthorizationAsync();
+        }
+    }
+
+    private async Task RunFirewallAuthorizationAsync()
+    {
+        var (ok, msg) = await _permissions.RequestLanFirewallAuthorizationAsync();
+        _diagnostics.Log(ok ? "INFO" : "WARN", "permissions", msg, _rustCore);
+        RenderStage();
+        await ShowInfoDialogAsync(ok ? "防火墙权限已就绪" : "防火墙配置未完成", msg);
     }
 
     private async Task ShowInfoDialogAsync(string title, string content)
