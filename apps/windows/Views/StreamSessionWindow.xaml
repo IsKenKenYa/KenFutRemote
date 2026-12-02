@@ -126,6 +126,7 @@
             PointerMoved="OnVideoPointerMoved"
             PointerPressed="OnVideoPointerPressed"
             PointerReleased="OnVideoPointerReleased"
+            PointerCaptureLost="OnVideoPointerCaptureLost"
             PointerWheelChanged="OnVideoPointerWheelChanged"
             KeyDown="OnVideoKeyDown"
             KeyUp="OnVideoKeyUp">

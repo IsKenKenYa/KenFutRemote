@@ -1,0 +1,213 @@
+// KenFutRemote Windows Native Shell (AGPL-3.0-only)
+// Lightweight extensible localization table (zh-CN + en-US built-in; community locales can be added cleanly).
+
+namespace KenFutRemote.WinUI.Localization;
+
+public static class AppStrings
+{
+    public const string ZhCn = "zh-CN";
+    public const string EnUs = "en-US";
+
+    public static string CurrentLanguage { get; set; } = ZhCn;
+
+    public static bool IsEnglish => string.Equals(CurrentLanguage, EnUs, StringComparison.OrdinalIgnoreCase);
+
+    public static string T(string key) =>
+        (IsEnglish ? EnTable : ZhTable).TryGetValue(key, out string? val)
+            ? val
+            : (ZhTable.TryGetValue(key, out string? fallback) ? fallback : key);
+
+    public static string F(string key, params object[] args) => string.Format(T(key), args);
+
+    private static readonly Dictionary<string, string> ZhTable = new()
+    {
+        // Sidebar & Navigation
+        ["nav.my_devices"] = "我的设备",
+        ["nav.all_devices"] = "全部设备",
+        ["nav.shared_devices"] = "好友共享",
+        ["nav.no_shared"] = "暂无好友共享设备",
+        ["nav.remote_assist"] = "远程协助",
+        ["nav.start_assist"] = "远程协助与局域网直连",
+        ["nav.settings"] = "权限与系统设置",
+        ["nav.gpu_diag"] = "显卡与硬件诊断",
+        ["nav.preferences"] = "偏好设置",
+
+        // Header & Status
+        ["status.online"] = "在线",
+        ["status.offline"] = "离线",
+        ["status.connected"] = "已连接",
+        ["status.watching"] = "观看中",
+        ["status.local_mode"] = "局域网独立模式",
+        ["action.enter_control"] = "进入远控",
+        ["action.watch_mode"] = "观看模式",
+        ["action.show_window"] = "显示远控窗口",
+        ["action.disconnect"] = "断开连接",
+        ["action.details"] = "详情",
+        ["action.copy_id"] = "复制设备 ID",
+        ["action.file_transfer"] = "文件传输",
+        ["action.terminal"] = "终端",
+        ["action.port_forward"] = "端口映射",
+        ["action.ok"] = "好",
+        ["action.cancel"] = "取消",
+        ["action.save"] = "保存",
+        ["action.close"] = "关闭",
+
+        // Device Stage
+        ["stage.connected_title"] = "已建立远程连接",
+        ["stage.connected_banner"] = "本机正在通过{0}控制此设备",
+        ["stage.connection_info"] = "连接信息",
+        ["stage.lan_direct"] = "局域网直连",
+        ["stage.relay"] = "加密中转",
+        ["stage.tls_fallback"] = "加密通道",
+        ["stage.lan_ready_hint"] = "局域网设备 · 已信任",
+
+        // Remote Assist
+        ["assist.local_card"] = "本机协助信息",
+        ["assist.status_ready_on"] = "已允许远控 · 局域网地址：{0} · 加密服务已就绪",
+        ["assist.status_ready_off"] = "等待开启 · 打开右侧开关后，局域网设备即可通过地址 {0} 连接本机",
+        ["assist.status_starting"] = "正在准备本机远程协助服务…",
+        ["assist.status_error"] = "本地服务未就绪：{0}",
+        ["assist.allow_on"] = "允许协助",
+        ["assist.allow_off"] = "已关闭",
+        ["assist.start_service"] = "启动本地服务",
+        ["assist.device_id"] = "本设备 ID",
+        ["assist.verify_mode"] = "验证方式：",
+        ["assist.policy_temp"] = "仅使用临时验证码",
+        ["assist.policy_custom"] = "仅使用自定义验证码",
+        ["assist.policy_both"] = "同时使用两种验证码",
+        ["assist.custom_code_btn"] = "自定义验证码…",
+        ["assist.copy_share"] = "复制并分享",
+        ["assist.copied"] = "已复制 ✓",
+        ["assist.partner_card"] = "连接伙伴设备",
+        ["assist.tab_partner"] = "伙伴设备 ID",
+        ["assist.tab_lan"] = "局域网直连",
+        ["assist.lan_desc"] = "无需服务器，输入对方局域网 IP 和 6 位验证码即可加密连接并自动保存到「我的设备」。",
+        ["assist.ip_placeholder"] = "对方局域网 IP（如 192.168.5.9）",
+        ["assist.code_placeholder"] = "6 位验证码",
+        ["assist.add_device"] = "连接并添加设备",
+        ["assist.connecting"] = "正在连接…",
+        ["assist.trusted_device"] = "✓ 已信任设备 {0}（加密指纹已锚定）",
+        ["assist.clear_trust"] = "取消信任",
+        ["assist.added_title"] = "已添加「{0}」到我的设备",
+        ["assist.open_device"] = "立即进入控制",
+
+        // Settings Tabs
+        ["settings.tab_general"] = "常规",
+        ["settings.tab_hardware"] = "权限与硬件",
+        ["settings.tab_stream"] = "画质与串流",
+        ["settings.tab_network"] = "账户与网络",
+        ["settings.tab_diagnostics"] = "诊断与日志",
+        ["settings.language"] = "界面语言 / Language",
+
+        // Firewall Banner
+        ["fw.banner_title"] = "需要放行局域网防火墙，其他设备才能连接本机",
+        ["fw.banner_desc"] = "仅在「专用 / 家庭局域网」放行远程通信端口，不会开放公共 Wi-Fi。",
+        ["fw.banner_btn"] = "一键授权放行",
+
+        // Stream Window
+        ["stream.title"] = "远控画面 — {0}",
+        ["stream.osd_show"] = "性能 OSD",
+        ["stream.osd_hide"] = "隐藏 OSD",
+        ["stream.disconnect"] = "断开",
+        ["stream.retry"] = "重试连接",
+        ["stream.reauth_title"] = "输入「{0}」的 6 位验证码",
+        ["stream.reauth_desc"] = "为保障安全，每次重新连接需要核对对方屏幕上的 6 位验证码。",
+        ["stream.reauth_btn"] = "立即连接",
+    };
+
+    private static readonly Dictionary<string, string> EnTable = new()
+    {
+        // Sidebar & Navigation
+        ["nav.my_devices"] = "My Devices",
+        ["nav.all_devices"] = "All Devices",
+        ["nav.shared_devices"] = "Shared With Me",
+        ["nav.no_shared"] = "No shared devices yet",
+        ["nav.remote_assist"] = "Remote Assist",
+        ["nav.start_assist"] = "Assist & LAN Direct",
+        ["nav.settings"] = "Permissions & Settings",
+        ["nav.gpu_diag"] = "GPU & Hardware Diagnostics",
+        ["nav.preferences"] = "Preferences",
+
+        // Header & Status
+        ["status.online"] = "Online",
+        ["status.offline"] = "Offline",
+        ["status.connected"] = "Connected",
+        ["status.watching"] = "Viewing",
+        ["status.local_mode"] = "Standalone LAN Mode",
+        ["action.enter_control"] = "Connect",
+        ["action.watch_mode"] = "View Only",
+        ["action.show_window"] = "Show Stream Window",
+        ["action.disconnect"] = "Disconnect",
+        ["action.details"] = "Details",
+        ["action.copy_id"] = "Copy Device ID",
+        ["action.file_transfer"] = "File Transfer",
+        ["action.terminal"] = "Terminal",
+        ["action.port_forward"] = "Port Forward",
+        ["action.ok"] = "OK",
+        ["action.cancel"] = "Cancel",
+        ["action.save"] = "Save",
+        ["action.close"] = "Close",
+
+        // Device Stage
+        ["stage.connected_title"] = "Remote Session Active",
+        ["stage.connected_banner"] = "Streaming this device via {0}",
+        ["stage.connection_info"] = "Connection Info",
+        ["stage.lan_direct"] = "LAN Direct",
+        ["stage.relay"] = "Encrypted Relay",
+        ["stage.tls_fallback"] = "Encrypted Tunnel",
+        ["stage.lan_ready_hint"] = "LAN Device · Trusted",
+
+        // Remote Assist
+        ["assist.local_card"] = "This Device",
+        ["assist.status_ready_on"] = "Ready for incoming assist · LAN: {0} · Encrypted stream ready",
+        ["assist.status_ready_off"] = "Paused · Turn on the switch to allow LAN devices to connect via {0}",
+        ["assist.status_starting"] = "Starting local remote assist service…",
+        ["assist.status_error"] = "Local service not ready: {0}",
+        ["assist.allow_on"] = "Allow Assist",
+        ["assist.allow_off"] = "Off",
+        ["assist.start_service"] = "Start Local Service",
+        ["assist.device_id"] = "Device ID",
+        ["assist.verify_mode"] = "Verification:",
+        ["assist.policy_temp"] = "Temporary Code Only",
+        ["assist.policy_custom"] = "Custom Code Only",
+        ["assist.policy_both"] = "Both Temporary & Custom",
+        ["assist.custom_code_btn"] = "Custom Code…",
+        ["assist.copy_share"] = "Copy & Share",
+        ["assist.copied"] = "Copied ✓",
+        ["assist.partner_card"] = "Connect to Partner",
+        ["assist.tab_partner"] = "Partner Device ID",
+        ["assist.tab_lan"] = "LAN Direct",
+        ["assist.lan_desc"] = "No server required. Enter your partner's LAN IP and 6-digit code to verify and save to My Devices.",
+        ["assist.ip_placeholder"] = "Host LAN IP (e.g. 192.168.5.9)",
+        ["assist.code_placeholder"] = "6-digit code",
+        ["assist.add_device"] = "Connect & Save",
+        ["assist.connecting"] = "Connecting…",
+        ["assist.trusted_device"] = "✓ Trusted host {0} (fingerprint pinned)",
+        ["assist.clear_trust"] = "Forget Trust",
+        ["assist.added_title"] = "Added \"{0}\" to My Devices",
+        ["assist.open_device"] = "Open & Control",
+
+        // Settings Tabs
+        ["settings.tab_general"] = "General",
+        ["settings.tab_hardware"] = "Permissions & GPU",
+        ["settings.tab_stream"] = "Video & Stream",
+        ["settings.tab_network"] = "Account & Network",
+        ["settings.tab_diagnostics"] = "Diagnostics & Logs",
+        ["settings.language"] = "Language / 界面语言",
+
+        // Firewall Banner
+        ["fw.banner_title"] = "Allow Windows Firewall so other LAN devices can reach this PC",
+        ["fw.banner_desc"] = "Opens Private/Home LAN ports only — Public Wi-Fi remains protected.",
+        ["fw.banner_btn"] = "Allow Automatically",
+
+        // Stream Window
+        ["stream.title"] = "Remote View — {0}",
+        ["stream.osd_show"] = "Perf OSD",
+        ["stream.osd_hide"] = "Hide OSD",
+        ["stream.disconnect"] = "Disconnect",
+        ["stream.retry"] = "Retry",
+        ["stream.reauth_title"] = "Enter 6-Digit Code for \"{0}\"",
+        ["stream.reauth_desc"] = "For security, enter the 6-digit verification code shown on the remote device to start streaming.",
+        ["stream.reauth_btn"] = "Connect Now",
+    };
+}

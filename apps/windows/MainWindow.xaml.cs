@@ -5,6 +5,7 @@
 using System.Diagnostics;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Diagnostics;
+using KenFutRemote.WinUI.Localization;
 using KenFutRemote.WinUI.Media;
 using KenFutRemote.WinUI.Models;
 using KenFutRemote.WinUI.Views;
@@ -63,6 +64,7 @@ public sealed partial class MainWindow : Window
     private readonly AccountAuthClient _accountAuth = new();
     private readonly WindowsDiagnosticsManager _diagnostics = new();
     private readonly WindowsPermissionsManager _permissions = new();
+    private readonly WindowsPreferencesStore _prefs = new();
     private bool _firstRunCheckDispatched;
 
     private readonly List<DeviceItem> _ownedDevices;
@@ -151,6 +153,27 @@ public sealed partial class MainWindow : Window
         }
 
         (_localAssistId, _customAssistCode) = _lanDirect.LoadOrCreateAssistPrefs();
+
+        // Restore persisted user preferences (language, stream settings, passcode policy, saved LAN devices)
+        AppStrings.CurrentLanguage = _prefs.Data.Language;
+        _settings.Codec = Enum.IsDefined(typeof(VideoCodec), _prefs.Data.CodecIndex)
+            ? (VideoCodec)_prefs.Data.CodecIndex
+            : VideoCodec.Hevc;
+        _settings.TargetFps = Math.Clamp(_prefs.Data.TargetFps, 30, 240);
+        _settings.BitrateKbps = Math.Clamp(_prefs.Data.BitrateKbps, 4_000, 500_000);
+        if (!string.IsNullOrWhiteSpace(_prefs.Data.ServerUrl))
+        {
+            _settings.ServerUrl = _prefs.Data.ServerUrl;
+        }
+        _passcodePolicy = Enum.IsDefined(typeof(AssistPasscodePolicy), _prefs.Data.PasscodePolicyIndex)
+            ? (AssistPasscodePolicy)_prefs.Data.PasscodePolicyIndex
+            : AssistPasscodePolicy.Both;
+        if (!string.IsNullOrWhiteSpace(_prefs.Data.LastLanTargetAddress))
+        {
+            _lanTargetAddress = _prefs.Data.LastLanTargetAddress;
+        }
+        _syncStatus = AppStrings.T("status.local_mode");
+
         _mediaHost = new WindowsRemoteMediaHost(_daemonIpc, msg =>
             _diagnostics.Log("INFO", "media_host", msg, _rustCore));
 
@@ -176,6 +199,7 @@ public sealed partial class MainWindow : Window
                 GpuHint = string.IsNullOrEmpty(gpuName) ? "Hardware GPU" : gpuName,
             },
         ];
+        _ownedDevices.AddRange(_prefs.RestoreLanDevices());
 
         _selectedDeviceId = _ownedDevices[0].Id;
 
@@ -194,7 +218,9 @@ public sealed partial class MainWindow : Window
         if (_accountAuth.CurrentSession is { } saved)
         {
             _settings.ServerUrl = saved.ServerUrl;
-            _syncStatus = $"已登录账号：{saved.User.Username}（DPAPI 加密会话）";
+            _syncStatus = AppStrings.IsEnglish
+                ? $"Signed in: {saved.User.Username}"
+                : $"已登录账号：{saved.User.Username}";
         }
 
         RebuildSidebar();
@@ -224,6 +250,10 @@ public sealed partial class MainWindow : Window
 
     private void RebuildSidebar()
     {
+        OwnedSectionTitle.Text = AppStrings.T("nav.my_devices");
+        SharedSectionTitle.Text = AppStrings.T("nav.shared_devices");
+        AssistSectionTitle.Text = AppStrings.T("nav.remote_assist");
+
         OwnedDevicesPanel.Children.Clear();
         OwnedDevicesPanel.Visibility = _ownedExpanded ? Visibility.Visible : Visibility.Collapsed;
         OwnedChevron.Glyph = _ownedExpanded ? "\uE70E" : "\uE70D";
@@ -233,7 +263,7 @@ public sealed partial class MainWindow : Window
             OwnedDevicesPanel.Children.Add(CreateDeviceSidebarRow(device));
         }
         OwnedDevicesPanel.Children.Add(CreateSidebarActionRow(
-            "全部设备",
+            AppStrings.T("nav.all_devices"),
             "\uF0E2",
             Color.FromArgb(255, 59, 130, 246),
             _stageMode == StageMode.AllDevices,
@@ -247,7 +277,7 @@ public sealed partial class MainWindow : Window
         {
             SharedDevicesPanel.Children.Add(new TextBlock
             {
-                Text = "暂无好友共享设备",
+                Text = AppStrings.T("nav.no_shared"),
                 FontSize = 12,
                 Foreground = new SolidColorBrush(Color.FromArgb(255, 113, 113, 122)),
                 Margin = new Thickness(30, 4, 0, 4),
@@ -266,14 +296,14 @@ public sealed partial class MainWindow : Window
         AssistChevron.Glyph = _assistExpanded ? "\uE70E" : "\uE70D";
 
         AssistPanel.Children.Add(CreateSidebarActionRow(
-            "开始协助 / 局域网直连",
+            AppStrings.T("nav.start_assist"),
             "\uE710",
             Color.FromArgb(255, 59, 130, 246),
             _stageMode == StageMode.RemoteAssist,
             () => { _stageMode = StageMode.RemoteAssist; RebuildSidebar(); RenderStage(); }));
 
         AssistPanel.Children.Add(CreateSidebarActionRow(
-            "权限与系统设置",
+            AppStrings.T("nav.settings"),
             "\uE713",
             Color.FromArgb(255, 161, 161, 170),
             _stageMode == StageMode.Settings,
@@ -455,7 +485,7 @@ public sealed partial class MainWindow : Window
             });
             pillRow.Children.Add(new TextBlock
             {
-                Text = device.IsOnline ? "在线" : "离线",
+                Text = device.IsOnline ? AppStrings.T("status.online") : AppStrings.T("status.offline"),
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = new SolidColorBrush(device.IsOnline
@@ -483,16 +513,29 @@ public sealed partial class MainWindow : Window
                 VerticalAlignment = VerticalAlignment.Center,
             };
             var flyout = new MenuFlyout();
-            var itemControl = new MenuFlyoutItem { Text = "进入控制" };
-            itemControl.Click += (_, _) => LaunchSession(device, viewOnly: false);
-            var itemView = new MenuFlyoutItem { Text = "仅观看模式" };
-            itemView.Click += (_, _) => LaunchSession(device, viewOnly: true);
-            var itemCopy = new MenuFlyoutItem { Text = "复制设备 ID" };
+            var itemControl = new MenuFlyoutItem { Text = AppStrings.T("action.enter_control") };
+            itemControl.Click += async (_, _) => await LaunchSessionAsync(device, viewOnly: false);
+            var itemView = new MenuFlyoutItem { Text = AppStrings.T("action.watch_mode") };
+            itemView.Click += async (_, _) => await LaunchSessionAsync(device, viewOnly: true);
+            var itemCopy = new MenuFlyoutItem { Text = AppStrings.T("action.copy_id") };
             itemCopy.Click += (_, _) => CopyTextToClipboard(device.Id);
             flyout.Items.Add(itemControl);
             flyout.Items.Add(itemView);
             flyout.Items.Add(new MenuFlyoutSeparator());
             flyout.Items.Add(itemCopy);
+            if (device.Id.StartsWith("lan-", StringComparison.Ordinal))
+            {
+                var itemRemove = new MenuFlyoutItem { Text = AppStrings.IsEnglish ? "Remove Saved Device" : "从列表移除此设备" };
+                itemRemove.Click += (_, _) =>
+                {
+                    _ownedDevices.RemoveAll(d => d.Id == device.Id);
+                    _prefs.RemoveLanDevice(device.Id);
+                    _selectedDeviceId = _ownedDevices.FirstOrDefault()?.Id;
+                    RebuildSidebar();
+                    RenderStage();
+                };
+                flyout.Items.Add(itemRemove);
+            }
             moreBtn.Flyout = flyout;
             HeaderLeftHost.Children.Add(moreBtn);
         }
@@ -500,10 +543,10 @@ public sealed partial class MainWindow : Window
         {
             string title = _stageMode switch
             {
-                StageMode.AllDevices => "全部设备",
-                StageMode.RemoteAssist => "远程协助与局域网直连",
-                StageMode.GpuDiagnostics => "显卡与硬件诊断",
-                StageMode.Settings => "偏好设置",
+                StageMode.AllDevices => AppStrings.T("nav.all_devices"),
+                StageMode.RemoteAssist => AppStrings.T("nav.start_assist"),
+                StageMode.GpuDiagnostics => AppStrings.T("nav.gpu_diag"),
+                StageMode.Settings => AppStrings.T("nav.preferences"),
                 _ => "KenFutRemote",
             };
             HeaderLeftHost.Children.Add(new TextBlock
@@ -758,7 +801,7 @@ public sealed partial class MainWindow : Window
             btnContent.Children.Add(new FontIcon { Glyph = canPlay ? "\uE768" : "\uE838", FontSize = 11, Foreground = new SolidColorBrush(Colors.White) });
             btnContent.Children.Add(new TextBlock
             {
-                Text = canPlay ? "进入远控" : "待认证连接",
+                Text = AppStrings.T("action.enter_control"),
                 FontSize = 13.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = new SolidColorBrush(Colors.White),
@@ -775,7 +818,7 @@ public sealed partial class MainWindow : Window
                 Padding = new Thickness(18, 9, 18, 9),
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            connectBtn.Click += (_, _) => LaunchSession(device, viewOnly: false);
+            connectBtn.Click += async (_, _) => await LaunchSessionAsync(device, viewOnly: false);
             Grid.SetColumn(connectBtn, 1);
             bGrid.Children.Add(connectBtn);
 
@@ -799,12 +842,16 @@ public sealed partial class MainWindow : Window
         }
         actionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
 
-        actionBar.Children.Add(CreateActionBarCell(0, "\uE8B7", "文件传输", () =>
-            _ = ShowInfoDialogAsync("文件传输", "共享 Rust QUIC Sidecar（kfr-sidecar-v1）延迟物化与 CRC32 断点续传内核已就绪，Windows OLE 剪贴板适配器将在下一阶段接线。")));
-        actionBar.Children.Add(CreateActionBarCell(1, "\uE768", "观看模式", () => LaunchSession(device, viewOnly: true)));
-        actionBar.Children.Add(CreateActionBarCell(2, "\uE756", "终端", () =>
-            _ = ShowInfoDialogAsync("远程终端", "共享 Rust 终端契约（含 KFR_IN_MUX=1 防套娃）已就绪；可使用 kfr-cli term --json 进行脚本与 Agent 控制。")));
-        actionBar.Children.Add(CreateActionBarCell(3, "\uE968", "端口映射", async () => await ShowPortForwardCheckDialogAsync()));
+        actionBar.Children.Add(CreateActionBarCell(0, "\uE8B7", AppStrings.T("action.file_transfer"), () =>
+            _ = ShowInfoDialogAsync(AppStrings.T("action.file_transfer"), AppStrings.IsEnglish
+                ? "Drag-and-drop file transfer & clipboard sync is coming in the next update."
+                : "文件传输与跨机剪贴板同步将在下个版本开放。")));
+        actionBar.Children.Add(CreateActionBarCell(1, "\uE768", AppStrings.T("action.watch_mode"), async () => await LaunchSessionAsync(device, viewOnly: true)));
+        actionBar.Children.Add(CreateActionBarCell(2, "\uE756", AppStrings.T("action.terminal"), () =>
+            _ = ShowInfoDialogAsync(AppStrings.T("action.terminal"), AppStrings.IsEnglish
+                ? "Remote terminal UI will open in the next update."
+                : "远程终端界面将在下个版本开放。")));
+        actionBar.Children.Add(CreateActionBarCell(3, "\uE968", AppStrings.T("action.port_forward"), async () => await ShowPortForwardCheckDialogAsync()));
 
         var quickParamsBtn = new Button
         {
@@ -838,14 +885,20 @@ public sealed partial class MainWindow : Window
         var leftMeta = new StackPanel { Spacing = 3 };
         leftMeta.Children.Add(new TextBlock
         {
-            Text = "连接信息",
+            Text = AppStrings.T("stage.connection_info"),
             FontSize = 13,
             FontWeight = FontWeights.SemiBold,
             Foreground = new SolidColorBrush(Color.FromArgb(255, 244, 244, 245)),
         });
+        string routeLabel = device.Route switch
+        {
+            ConnectionRoute.L1DirectUdp => AppStrings.T("stage.lan_direct"),
+            ConnectionRoute.L2QuicRelay => AppStrings.T("stage.relay"),
+            _ => AppStrings.T("stage.tls_fallback"),
+        };
         leftMeta.Children.Add(new TextBlock
         {
-            Text = $"{device.RouteShortLabel} · {device.ResolutionHint} · {_settings.CodecDisplayName} {_settings.TargetFps} FPS · {_settings.BitrateMbps}M · kfr_core.dll ABI v{_rustCore.CoreAbiVersion} ({_rustSessionSnapshot.State})",
+            Text = $"{routeLabel} · {device.ResolutionHint} · {_settings.CodecDisplayName} {_settings.TargetFps} FPS · {_settings.BitrateMbps} Mbps",
             FontSize = 12,
             Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
         });
@@ -960,8 +1013,8 @@ public sealed partial class MainWindow : Window
             root.Children.Add(BuildPermissionMissingBanner());
         }
 
-        // Card 1: 本设备（9位协助 ID + 验证方式切换 + 复制并分享）
-        var localCard = CreateSectionCard("本设备（远程协助与局域网直连）");
+        // Card 1: 本机协助信息
+        var localCard = CreateSectionCard(AppStrings.T("assist.local_card"));
         var localPanel = (StackPanel)localCard.Child;
 
         var topToggleRow = new Grid();
@@ -971,19 +1024,22 @@ public sealed partial class MainWindow : Window
         bool isListening = _daemonStatus is { Running: true };
         bool incomingOn = _daemonStatus?.IncomingEnabled ?? false;
         string shareEndpoint = DaemonIpcClient.ResolveShareEndpoint(_daemonStatus);
-        string spkiShort = _daemonStatus?.SpkiSha256Hex is { Length: >= 16 } hex ? $"{hex[..12]}…{hex[^6..]}" : "-";
 
         topToggleRow.Children.Add(new TextBlock
         {
             Text = isListening
                 ? (incomingOn
-                    ? $"已开启被控接收 · 局域网地址：{shareEndpoint} · SPKI：{spkiShort}"
-                    : $"kfrd 已就绪（默认暂停接收，需手动开启右侧开关后才允许外部连入）· 地址：{shareEndpoint}")
+                    ? (_mediaHost.IsRunning
+                        ? AppStrings.F("assist.status_ready_on", shareEndpoint)
+                        : (AppStrings.IsEnglish
+                            ? $"Auth ready ({shareEndpoint}), media stream port :52889 failed to start — check diagnostics."
+                            : $"验证服务已开启（{shareEndpoint}），但画面推流服务未启动，请检查诊断日志。"))
+                    : AppStrings.F("assist.status_ready_off", shareEndpoint))
                 : (_isDaemonStarting
-                    ? "正在自动生成本机持久化 TLS 1.3 证书并启动 kfrd :52888 监听…"
-                    : $"kfrd 本地监听未就绪：{_daemonStartupError ?? "点击右侧重试启动"}"),
+                    ? AppStrings.T("assist.status_starting")
+                    : AppStrings.F("assist.status_error", _daemonStartupError ?? "")),
             FontSize = 12,
-            Foreground = new SolidColorBrush(isListening && incomingOn
+            Foreground = new SolidColorBrush(isListening && incomingOn && _mediaHost.IsRunning
                 ? Color.FromArgb(255, 134, 239, 172)
                 : Color.FromArgb(255, 251, 146, 60)),
             VerticalAlignment = VerticalAlignment.Center,
@@ -996,8 +1052,8 @@ public sealed partial class MainWindow : Window
             var allowToggle = new ToggleSwitch
             {
                 Header = null,
-                OnContent = "允许协助",
-                OffContent = "默认关闭",
+                OnContent = AppStrings.T("assist.allow_on"),
+                OffContent = AppStrings.T("assist.allow_off"),
                 IsOn = incomingOn,
                 MinWidth = 0,
             };
@@ -1005,7 +1061,6 @@ public sealed partial class MainWindow : Window
             {
                 if (allowToggle.IsOn)
                 {
-                    // Ensure daemon holds the current UI passcode BEFORE enabling incoming connections
                     bool synced = await SyncActivePasscodeToDaemonAsync();
                     if (!synced)
                     {
@@ -1013,7 +1068,6 @@ public sealed partial class MainWindow : Window
                         RenderStage();
                         return;
                     }
-                    // Proactively offer 1-click firewall setup if UDP 52888/52889 is not allowed yet
                     if (_permissions.RefreshNoPrompt().MissingRequiredCount > 0)
                     {
                         await PromptFirewallAuthorizationAsync("开启「允许协助」前建议放行局域网防火墙");
@@ -1023,20 +1077,17 @@ public sealed partial class MainWindow : Window
                 if (res.Ok && res.Status is not null)
                 {
                     _daemonStatus = res.Status;
+                    _prefs.Data.IncomingAssistEnabled = allowToggle.IsOn;
+                    _prefs.Save();
                     if (allowToggle.IsOn)
                     {
-                        _mediaHost.Start(
-                            _daemonStatus.CertPath,
-                            _daemonStatus.KeyPath,
-                            (uint)_gpuReport.PrimaryDisplay.Width,
-                            (uint)_gpuReport.PrimaryDisplay.Height,
-                            (ushort)Math.Clamp(_gpuReport.PrimaryDisplay.RefreshHz, 60, 165));
+                        StartMediaHostIfReady();
                     }
                     else
                     {
                         _mediaHost.Stop();
                     }
-                    _diagnostics.Log("INFO", "daemon_ipc", $"已通过 Named Pipe IPC 切换允许被控={allowToggle.IsOn} (mediaHost={_mediaHost.IsRunning})", _rustCore);
+                    _diagnostics.Log("INFO", "daemon_ipc", $"已切换允许被控={allowToggle.IsOn} (mediaHost={_mediaHost.IsRunning})", _rustCore);
                 }
                 RenderStage();
             };
@@ -1046,7 +1097,7 @@ public sealed partial class MainWindow : Window
         {
             var startBtn = new Button
             {
-                Content = _isDaemonStarting ? "启动中…" : "启动 :52888 监听",
+                Content = _isDaemonStarting ? AppStrings.T("assist.connecting") : AppStrings.T("assist.start_service"),
                 IsEnabled = !_isDaemonStarting,
                 CornerRadius = new CornerRadius(7),
                 Padding = new Thickness(12, 5, 12, 5),
@@ -1276,7 +1327,7 @@ public sealed partial class MainWindow : Window
         {
             outPanel.Children.Add(new TextBlock
             {
-                Text = "无需公网服务器，输入对方局域网 IP 与 6 位验证码即可完成 TLS 1.3 指纹认证并自动添加到「我的设备」（默认端口 :52888）。",
+                Text = AppStrings.T("assist.lan_desc"),
                 FontSize = 12,
                 Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
                 TextWrapping = TextWrapping.Wrap,
@@ -1287,12 +1338,12 @@ public sealed partial class MainWindow : Window
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var addrBox = new TextBox { PlaceholderText = "主机 IP（如 192.168.5.9:52888 或 Tailscale IP）", Text = _lanTargetAddress };
-            var codeBox = new TextBox { PlaceholderText = "6 位验证码", Text = _lanPasscode, MaxLength = 6 };
+            var addrBox = new TextBox { PlaceholderText = AppStrings.T("assist.ip_placeholder"), Text = _lanTargetAddress };
+            var codeBox = new TextBox { PlaceholderText = AppStrings.T("assist.code_placeholder"), Text = _lanPasscode, MaxLength = 6 };
 
             var bootstrapBtn = new Button
             {
-                Content = _isLanConnecting ? "连接验证中…" : "添加到设备列表",
+                Content = _isLanConnecting ? AppStrings.T("assist.connecting") : AppStrings.T("assist.add_device"),
                 IsEnabled = !_isLanConnecting && LanDirectClient.IsValidSixDigitCode(_lanPasscode.Trim()),
                 Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
                 Foreground = new SolidColorBrush(Colors.White),
@@ -1342,12 +1393,10 @@ public sealed partial class MainWindow : Window
                     pinGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     pinGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-                    string shortPin = pinned.Length > 24 ? $"{pinned[..16]}…{pinned[^8..]}" : pinned;
                     pinGrid.Children.Add(new TextBlock
                     {
-                        Text = $"✓ [{endpointKey}] 已固定 TOFU SPKI 指纹：{shortPin}",
+                        Text = AppStrings.F("assist.trusted_device", endpointKey),
                         FontSize = 12,
-                        FontFamily = new FontFamily("Cascadia Mono, Consolas"),
                         Foreground = new SolidColorBrush(Color.FromArgb(255, 134, 239, 172)),
                         VerticalAlignment = VerticalAlignment.Center,
                         TextWrapping = TextWrapping.Wrap,
@@ -1357,7 +1406,7 @@ public sealed partial class MainWindow : Window
                     string boundKey = endpointKey;
                     var clearPinBtn = new Button
                     {
-                        Content = "清除指纹",
+                        Content = AppStrings.T("assist.clear_trust"),
                         FontSize = 11.5,
                         Padding = new Thickness(10, 3, 10, 3),
                         CornerRadius = new CornerRadius(6),
@@ -1532,8 +1581,7 @@ public sealed partial class MainWindow : Window
             _ => DevicePlatform.Windows,
         };
         string deviceId = $"lan-{hostIp}-52889";
-        _ownedDevices.RemoveAll(d => d.Id == deviceId);
-        _ownedDevices.Add(new DeviceItem
+        var item = new DeviceItem
         {
             Id = deviceId,
             DisplayName = string.IsNullOrWhiteSpace(response.HostDisplayName) ? hostIp : response.HostDisplayName,
@@ -1543,8 +1591,12 @@ public sealed partial class MainWindow : Window
             ObservedAddress = $"{hostIp}:52889",
             LanDirectSpkiPin = response.SpkiSha256Hex,
             LanDirectSessionId = response.SessionId,
-            ResolutionHint = "局域网直连 (:52889) · 指纹已认证",
-        });
+            ResolutionHint = AppStrings.T("stage.lan_ready_hint"),
+        };
+        _ownedDevices.RemoveAll(d => d.Id == deviceId);
+        _ownedDevices.Add(item);
+        _prefs.Data.LastLanTargetAddress = verifiedEndpoint;
+        _prefs.UpsertLanDevice(item, hostIp, response.SpkiSha256Hex);
         if (navigateToDetail)
         {
             _selectedDeviceId = deviceId;
@@ -1561,11 +1613,11 @@ public sealed partial class MainWindow : Window
         var root = new StackPanel { Spacing = 16 };
 
         var tabBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-        tabBar.Children.Add(CreateSegmentButton("常规", _settingsTab == SettingsTab.General, () => { _settingsTab = SettingsTab.General; RenderStage(); }));
-        tabBar.Children.Add(CreateSegmentButton("硬件与权限", _settingsTab == SettingsTab.Hardware, () => { _settingsTab = SettingsTab.Hardware; RenderStage(); }));
-        tabBar.Children.Add(CreateSegmentButton("串流", _settingsTab == SettingsTab.Stream, () => { _settingsTab = SettingsTab.Stream; RenderStage(); }));
-        tabBar.Children.Add(CreateSegmentButton("网络", _settingsTab == SettingsTab.Network, () => { _settingsTab = SettingsTab.Network; RenderStage(); }));
-        tabBar.Children.Add(CreateSegmentButton("诊断与日志", _settingsTab == SettingsTab.Diagnostics, () => { _settingsTab = SettingsTab.Diagnostics; RenderStage(); }));
+        tabBar.Children.Add(CreateSegmentButton(AppStrings.T("settings.tab_general"), _settingsTab == SettingsTab.General, () => { _settingsTab = SettingsTab.General; RenderStage(); }));
+        tabBar.Children.Add(CreateSegmentButton(AppStrings.T("settings.tab_hardware"), _settingsTab == SettingsTab.Hardware, () => { _settingsTab = SettingsTab.Hardware; RenderStage(); }));
+        tabBar.Children.Add(CreateSegmentButton(AppStrings.T("settings.tab_stream"), _settingsTab == SettingsTab.Stream, () => { _settingsTab = SettingsTab.Stream; RenderStage(); }));
+        tabBar.Children.Add(CreateSegmentButton(AppStrings.T("settings.tab_network"), _settingsTab == SettingsTab.Network, () => { _settingsTab = SettingsTab.Network; RenderStage(); }));
+        tabBar.Children.Add(CreateSegmentButton(AppStrings.T("settings.tab_diagnostics"), _settingsTab == SettingsTab.Diagnostics, () => { _settingsTab = SettingsTab.Diagnostics; RenderStage(); }));
         root.Children.Add(tabBar);
 
         UIElement tabContent = _settingsTab switch
@@ -1584,12 +1636,34 @@ public sealed partial class MainWindow : Window
     private UIElement BuildSettingsGeneralTab()
     {
         var stack = new StackPanel { Spacing = 14 };
-        var card = CreateSectionCard("本机 Windows 壳与守护进程");
+
+        // Language selector card (zh-CN + en-US built-in, extensible for community locales)
+        var langCard = CreateSectionCard(AppStrings.T("settings.language"));
+        var langPanel = (StackPanel)langCard.Child;
+        var langCombo = new ComboBox { MinWidth = 240 };
+        langCombo.Items.Add("简体中文 (zh-CN)");
+        langCombo.Items.Add("English - United States (en-US)");
+        langCombo.SelectedIndex = AppStrings.IsEnglish ? 1 : 0;
+        langCombo.SelectionChanged += (_, _) =>
+        {
+            string nextLang = langCombo.SelectedIndex == 1 ? AppStrings.EnUs : AppStrings.ZhCn;
+            if (!string.Equals(AppStrings.CurrentLanguage, nextLang, StringComparison.OrdinalIgnoreCase))
+            {
+                AppStrings.CurrentLanguage = nextLang;
+                _prefs.Data.Language = nextLang;
+                _prefs.Save();
+                RebuildSidebar();
+                RenderStage();
+            }
+        };
+        langPanel.Children.Add(langCombo);
+        stack.Children.Add(langCard);
+
+        var card = CreateSectionCard(AppStrings.IsEnglish ? "Host Service & Unattended Mode" : "本机服务与无人值守模式");
         var panel = (StackPanel)card.Child;
-        panel.Children.Add(CreateKeyValueRow("本机主机名", Environment.MachineName));
-        panel.Children.Add(CreateKeyValueRow("共享 Rust 核心", _rustCore.IsLoaded ? $"kfr_core.dll (ABI v{_rustCore.CoreAbiVersion})" : $"未加载 ({_rustCore.LastError})"));
-        panel.Children.Add(CreateKeyValueRow("kfrd 守护进程", _daemonStatus is { Running: true } st ? $"运行中 (PID {st.Pid}, {st.BindAddr}, IPC=NamedPipe)" : (LanDirectClient.LocateKfrdBinary() ?? "未检测到 kfrd.exe")));
-        panel.Children.Add(CreateKeyValueRow("数据与配置目录", _diagnostics.AppDataDirectory));
+        panel.Children.Add(CreateKeyValueRow(AppStrings.IsEnglish ? "Device Name" : "本机名称", Environment.MachineName));
+        panel.Children.Add(CreateKeyValueRow(AppStrings.IsEnglish ? "Media Stream Service" : "画面推流服务", _mediaHost.IsRunning ? (AppStrings.IsEnglish ? "Active (UDP :52889)" : "运行中（UDP :52889）") : (AppStrings.IsEnglish ? "Standby (starts when Assist is ON)" : "待机中（开启「允许协助」后自动启动）")));
+        panel.Children.Add(CreateKeyValueRow(AppStrings.IsEnglish ? "Local Data Folder" : "本地配置目录", _diagnostics.AppDataDirectory));
 
         var serviceRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 6, 0, 0) };
         var installSvcBtn = new Button
@@ -2115,7 +2189,7 @@ public sealed partial class MainWindow : Window
                 CornerRadius = new CornerRadius(7),
                 IsEnabled = device.IsOnline && canPlay,
             };
-            connectBtn.Click += (_, _) => LaunchSession(device, viewOnly: false);
+            connectBtn.Click += async (_, _) => await LaunchSessionAsync(device, viewOnly: false);
 
             var openBtn = new Button { Content = "详情", CornerRadius = new CornerRadius(7) };
             openBtn.Click += (_, _) =>
@@ -2144,29 +2218,39 @@ public sealed partial class MainWindow : Window
     private static bool CanLaunchDevice(DeviceItem device) =>
         IsLocalLoopbackDevice(device)
         || (!string.IsNullOrWhiteSpace(device.ObservedAddress)
-            && !string.IsNullOrWhiteSpace(device.LanDirectSpkiPin)
-            && !string.IsNullOrWhiteSpace(device.LanDirectSessionId));
+            && !string.IsNullOrWhiteSpace(device.LanDirectSpkiPin));
 
-    private void LaunchSession(DeviceItem device, bool viewOnly)
+    private async Task LaunchSessionAsync(DeviceItem device, bool viewOnly)
     {
         if (!device.IsOnline) return;
         if (!CanLaunchDevice(device))
         {
-            _ = ShowInfoDialogAsync(
-                "尚未完成设备认证",
-                $"请先在「开始协助 / 局域网直连」中通过 6 位验证码连接「{device.DisplayName}」，完成指纹认证与会话授权后再进入远控。");
+            await ShowInfoDialogAsync(
+                AppStrings.IsEnglish ? "Device Not Verified" : "尚未完成设备验证",
+                AppStrings.IsEnglish
+                    ? $"Please verify \"{device.DisplayName}\" in Assist & LAN Direct first."
+                    : $"请先在「远程协助与局域网直连」中通过 6 位验证码连接「{device.DisplayName}」。");
             return;
+        }
+
+        // For saved LAN devices restored after restart (whose 60s single-use session_id expired),
+        // prompt seamlessly for the remote 6-digit code and re-verify against the pinned fingerprint!
+        if (!IsLocalLoopbackDevice(device) && string.IsNullOrWhiteSpace(device.LanDirectSessionId))
+        {
+            string hostIp = LanDirectClient.ExtractHostPart(device.ObservedAddress ?? "");
+            var refreshed = await PromptReauthLanDeviceAsync(device, hostIp);
+            if (refreshed is null) return;
+            device = refreshed;
         }
 
         if (!_activeSessions.TryGetValue(device.Id, out var session))
         {
-            // Enforce single active session invariant matching Rust `CoreController`
             foreach (var oldId in _activeSessions.Keys.ToList())
             {
                 DisconnectDevice(oldId);
             }
 
-            string sid = $"sess-{Guid.NewGuid():N}";
+            string sid = device.LanDirectSessionId ?? $"sess-{Guid.NewGuid():N}";
             _rustSessionSnapshot = _rustCore.BeginLocalSession(
                 device.Id,
                 sid,
@@ -2193,6 +2277,67 @@ public sealed partial class MainWindow : Window
         RenderStage();
 
         OpenOrActivateStreamWindow(session);
+    }
+
+    private async Task<DeviceItem?> PromptReauthLanDeviceAsync(DeviceItem device, string hostIp)
+    {
+        var codeBox = new TextBox
+        {
+            PlaceholderText = AppStrings.T("assist.code_placeholder"),
+            MaxLength = 6,
+        };
+        var body = new StackPanel { Spacing = 10 };
+        body.Children.Add(new TextBlock
+        {
+            Text = AppStrings.T("stream.reauth_desc"),
+            FontSize = 12.5,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        body.Children.Add(codeBox);
+
+        var dialog = new ContentDialog
+        {
+            Title = AppStrings.F("stream.reauth_title", device.DisplayName),
+            Content = body,
+            PrimaryButtonText = AppStrings.T("stream.reauth_btn"),
+            CloseButtonText = AppStrings.T("action.cancel"),
+            DefaultButton = ContentDialogButton.Primary,
+            RequestedTheme = ElementTheme.Dark,
+            XamlRoot = Content.XamlRoot,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return null;
+
+        string code = codeBox.Text.Trim();
+        var res = await _lanDirect.ConnectAsync($"{hostIp}:52888", code);
+        if (!res.Ok || res.Response is not { Accepted: true } resp)
+        {
+            string msg = res.Response?.Reason switch
+            {
+                "incoming_disabled" => "对方暂未开启「允许协助」。",
+                "incorrect_passcode" => "6 位验证码错误，请核对对方屏幕上的验证码。",
+                "rate_limited" => "连续错误过多，请 30 秒后再试。",
+                _ => res.ErrorMessage ?? "连接验证失败。",
+            };
+            await ShowInfoDialogAsync(AppStrings.IsEnglish ? "Verification Failed" : "连接验证失败", msg);
+            return null;
+        }
+
+        var updated = new DeviceItem
+        {
+            Id = device.Id,
+            DisplayName = string.IsNullOrWhiteSpace(resp.HostDisplayName) ? device.DisplayName : resp.HostDisplayName,
+            Platform = device.Platform,
+            IsOnline = true,
+            Route = ConnectionRoute.L1DirectUdp,
+            ObservedAddress = $"{hostIp}:52889",
+            LanDirectSpkiPin = resp.SpkiSha256Hex,
+            LanDirectSessionId = resp.SessionId,
+            ResolutionHint = AppStrings.T("stage.lan_ready_hint"),
+        };
+        _ownedDevices.RemoveAll(d => d.Id == updated.Id);
+        _ownedDevices.Add(updated);
+        _prefs.UpsertLanDevice(updated, hostIp, resp.SpkiSha256Hex);
+        return updated;
     }
 
     private void OpenOrActivateStreamWindow(ActiveStreamSession session)
@@ -2244,6 +2389,13 @@ public sealed partial class MainWindow : Window
 
     private string ApplyStreamSettingsToCore()
     {
+        // Persist stream settings cleanly across app restarts
+        _prefs.Data.CodecIndex = (int)_settings.Codec;
+        _prefs.Data.TargetFps = _settings.TargetFps;
+        _prefs.Data.BitrateKbps = _settings.BitrateKbps;
+        _prefs.Data.ServerUrl = _settings.ServerUrl;
+        _prefs.Save();
+
         // Propagate target FPS immediately to any live SwapChainPanel / DirectFlip capture loop
         foreach (var win in _openStreamWindows.Values)
         {
@@ -2381,8 +2533,8 @@ public sealed partial class MainWindow : Window
         try
         {
             string bootCode = GetActiveEffectivePasscode() ?? _temporaryAssistCode;
-            // Start with incoming disabled by default (strict explicit opt-in per ADR Q13!)
-            var (status, err) = await _daemonIpc.EnsureListeningAsync(bootCode, "0.0.0.0:52888", startIncomingDisabled: true);
+            bool wantIncomingOn = _prefs.Data.IncomingAssistEnabled;
+            var (status, err) = await _daemonIpc.EnsureListeningAsync(bootCode, "0.0.0.0:52888", startIncomingDisabled: !wantIncomingOn);
             _daemonStatus = status;
             _daemonStartupError = err;
             if (status is { Running: true })
@@ -2391,17 +2543,79 @@ public sealed partial class MainWindow : Window
                 {
                     _daemonSyncedPasscode = bootCode;
                 }
-                _diagnostics.Log("INFO", "daemon_ipc", $"本机 kfrd :52888 就绪 (PID={status.Pid}, incoming={status.IncomingEnabled}, SPKI={status.SpkiSha256Hex[..Math.Min(16, status.SpkiSha256Hex.Length)]}...)", _rustCore);
+                else if (wantIncomingOn && !status.IncomingEnabled)
+                {
+                    var en = await _daemonIpc.SetIncomingEnabledAsync(true);
+                    if (en.Ok && en.Status is not null) _daemonStatus = en.Status;
+                }
+
+                // Always start UDP :52889 media publisher whenever incoming assist is active!
+                if (_daemonStatus is { IncomingEnabled: true })
+                {
+                    await SyncActivePasscodeToDaemonAsync();
+                    StartMediaHostIfReady();
+                }
+
+                _diagnostics.Log("INFO", "daemon_ipc", $"本机服务就绪 (PID={_daemonStatus!.Pid}, incoming={_daemonStatus.IncomingEnabled}, mediaHost={_mediaHost.IsRunning})", _rustCore);
             }
             else if (!string.IsNullOrEmpty(err))
             {
-                _diagnostics.Log("WARN", "daemon_ipc", $"本机 kfrd :52888 自动启动失败：{err}", _rustCore);
+                _diagnostics.Log("WARN", "daemon_ipc", $"本机服务启动失败：{err}", _rustCore);
             }
         }
         finally
         {
             _isDaemonStarting = false;
             if (_stageMode is StageMode.RemoteAssist or StageMode.Settings) RenderStage();
+        }
+    }
+
+    private (string CertPath, string KeyPath) ResolveHostIdentityPaths()
+    {
+        if (!string.IsNullOrWhiteSpace(_daemonStatus?.CertPath) &&
+            !string.IsNullOrWhiteSpace(_daemonStatus?.KeyPath) &&
+            File.Exists(_daemonStatus.CertPath) &&
+            File.Exists(_daemonStatus.KeyPath))
+        {
+            return (_daemonStatus.CertPath, _daemonStatus.KeyPath);
+        }
+
+        string userIdDir = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "KenFutRemote",
+            "identity");
+        string uCert = System.IO.Path.Combine(userIdDir, "lan-direct-cert.pem");
+        string uKey = System.IO.Path.Combine(userIdDir, "lan-direct-key.pem");
+        if (File.Exists(uCert) && File.Exists(uKey)) return (uCert, uKey);
+
+        string sysIdDir = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "KenFutRemote",
+            "identity");
+        string sCert = System.IO.Path.Combine(sysIdDir, "lan-direct-cert.pem");
+        string sKey = System.IO.Path.Combine(sysIdDir, "lan-direct-key.pem");
+        if (File.Exists(sCert) && File.Exists(sKey)) return (sCert, sKey);
+
+        return ("", "");
+    }
+
+    private void StartMediaHostIfReady()
+    {
+        var (certPath, keyPath) = ResolveHostIdentityPaths();
+        if (string.IsNullOrWhiteSpace(certPath) || string.IsNullOrWhiteSpace(keyPath))
+        {
+            _diagnostics.Log("ERROR", "media_host", "无法启动 UDP :52889 媒体推流：未找到本机 TLS 证书文件", _rustCore);
+            return;
+        }
+        bool ok = _mediaHost.Start(
+            certPath,
+            keyPath,
+            (uint)_gpuReport.PrimaryDisplay.Width,
+            (uint)_gpuReport.PrimaryDisplay.Height,
+            (ushort)Math.Clamp(_gpuReport.PrimaryDisplay.RefreshHz, 60, 165));
+        if (!ok)
+        {
+            _diagnostics.Log("ERROR", "media_host", $"启动 UDP :52889 媒体推流失败 (cert={certPath})", _rustCore);
         }
     }
 

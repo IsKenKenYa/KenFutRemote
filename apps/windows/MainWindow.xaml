@@ -73,6 +73,7 @@
                                     Foreground="#9CA3AF"
                                     Margin="0,0,8,0" />
                                 <TextBlock
+                                    x:Name="OwnedSectionTitle"
                                     Grid.Column="1"
                                     Text="我的设备"
                                     FontSize="13"
@@ -111,6 +112,7 @@
                                     Foreground="#9CA3AF"
                                     Margin="0,0,8,0" />
                                 <TextBlock
+                                    x:Name="SharedSectionTitle"
                                     Grid.Column="1"
                                     Text="好友共享"
                                     FontSize="13"
@@ -149,6 +151,7 @@
                                     Foreground="#9CA3AF"
                                     Margin="0,0,8,0" />
                                 <TextBlock
+                                    x:Name="AssistSectionTitle"
                                     Grid.Column="1"
                                     Text="远程协助"
                                     FontSize="13"

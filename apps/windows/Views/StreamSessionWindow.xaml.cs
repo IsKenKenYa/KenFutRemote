@@ -6,14 +6,18 @@
 using System.Runtime.InteropServices;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Diagnostics;
+using KenFutRemote.WinUI.Localization;
 using KenFutRemote.WinUI.Media;
 using KenFutRemote.WinUI.Models;
 using KenFutRemote.WinUI.NativeStream;
 using KenFutRemote.WinUI.Rendering;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Windows.Graphics;
+using Windows.System;
+using Windows.UI.Core;
 using WinRT.Interop;
 
 namespace KenFutRemote.WinUI.Views;
@@ -45,6 +49,11 @@ public sealed partial class StreamSessionWindow : Window
     private bool _showTelemetryOsd;
     private bool _disconnectNotified;
     private bool _started;
+    private int _remoteVideoWidth = 1920;
+    private int _remoteVideoHeight = 1080;
+    private bool _leftButtonHeld;
+    private bool _rightButtonHeld;
+    private bool _middleButtonHeld;
 
     private bool IsLocalLoopback => string.Equals(_session.Device.Id, "local-this-windows", StringComparison.Ordinal);
     private bool AllowRemoteInput => !IsLocalLoopback && _session.EffectivePermission != SharePermission.ViewOnly;
@@ -68,7 +77,8 @@ public sealed partial class StreamSessionWindow : Window
 
         InitializeComponent();
 
-        Title = $"远控画面 — {session.Device.DisplayName}";
+        Title = AppStrings.F("stream.title", session.Device.DisplayName);
+        OsdToggleButton.Content = AppStrings.T("stream.osd_show");
         AppWindow.Resize(new SizeInt32(1280, 760));
         string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
         if (File.Exists(icoPath))
@@ -157,6 +167,11 @@ public sealed partial class StreamSessionWindow : Window
             },
             onTelemetry: telemetry =>
             {
+                if (telemetry.CaptureWidth > 0 && telemetry.CaptureHeight > 0)
+                {
+                    _remoteVideoWidth = telemetry.CaptureWidth;
+                    _remoteVideoHeight = telemetry.CaptureHeight;
+                }
                 string jankCause = ClassifyLoopbackJank(_rustCore, telemetry);
                 _diagnostics?.RecordPerfSample(
                     telemetry.RenderFps, telemetry.CaptureFps, telemetry.RenderMs, telemetry.CaptureMs,
@@ -341,34 +356,130 @@ public sealed partial class StreamSessionWindow : Window
         _remoteClient?.RequestResize(pxW, pxH, sender.CompositionScaleX, sender.CompositionScaleY);
     }
 
+    private bool TryMapPointerToVideo(Windows.Foundation.Point pt, bool isDragging, out double normX, out double normY)
+    {
+        normX = 0;
+        normY = 0;
+        double surfW = VideoInputSurface.ActualWidth;
+        double surfH = VideoInputSurface.ActualHeight;
+        if (surfW <= 1 || surfH <= 1) return false;
+
+        double srcAspect = (double)Math.Max(1, _remoteVideoWidth) / Math.Max(1, _remoteVideoHeight);
+        double dstAspect = surfW / surfH;
+
+        double vidW, vidH, vidLeft, vidTop;
+        if (dstAspect > srcAspect)
+        {
+            vidH = surfH;
+            vidW = surfH * srcAspect;
+            vidLeft = (surfW - vidW) * 0.5;
+            vidTop = 0;
+        }
+        else
+        {
+            vidW = surfW;
+            vidH = surfW / srcAspect;
+            vidLeft = 0;
+            vidTop = (surfH - vidH) * 0.5;
+        }
+
+        double rawX = (pt.X - vidLeft) / vidW;
+        double rawY = (pt.Y - vidTop) / vidH;
+
+        if (!isDragging && (rawX < 0 || rawX > 1 || rawY < 0 || rawY > 1))
+        {
+            return false;
+        }
+
+        // Prevent accidental macOS Sequoia edge-tiling snap when dragging near letterbox border:
+        // keep dragged coordinates cleanly inside [0.004, 0.996] unless cursor is inside valid rect.
+        double margin = isDragging ? 0.004 : 0.0;
+        normX = Math.Clamp(rawX, margin, 1.0 - margin);
+        normY = Math.Clamp(rawY, margin, 1.0 - margin);
+        return true;
+    }
+
     private void OnVideoPointerMoved(object sender, PointerRoutedEventArgs e)
     {
         if (!AllowRemoteInput || _remoteClient is null) return;
-        double w = VideoInputSurface.ActualWidth;
-        double h = VideoInputSurface.ActualHeight;
-        if (w <= 1 || h <= 1) return;
         var pt = e.GetCurrentPoint(VideoInputSurface).Position;
-        _remoteClient.SendMouseAbs(pt.X / w, pt.Y / h);
+        bool dragging = _leftButtonHeld || _rightButtonHeld || _middleButtonHeld;
+        if (TryMapPointerToVideo(pt, dragging, out double nx, out double ny))
+        {
+            _remoteClient.SendMouseAbs(nx, ny);
+        }
     }
 
     private void OnVideoPointerPressed(object sender, PointerRoutedEventArgs e)
     {
         if (!AllowRemoteInput || _remoteClient is null) return;
         VideoInputSurface.Focus(FocusState.Pointer);
-        var props = e.GetCurrentPoint(VideoInputSurface).Properties;
-        if (props.IsLeftButtonPressed) _remoteClient.SendMouseButton(0, true);
-        if (props.IsRightButtonPressed) _remoteClient.SendMouseButton(1, true);
-        if (props.IsMiddleButtonPressed) _remoteClient.SendMouseButton(2, true);
+        var point = e.GetCurrentPoint(VideoInputSurface);
+        if (!TryMapPointerToVideo(point.Position, isDragging: false, out double nx, out double ny))
+        {
+            return;
+        }
+
+        // Always sync exact pointer coordinates BEFORE button down so remote drag starts at the exact spot
+        _remoteClient.SendMouseAbs(nx, ny);
+        VideoInputSurface.CapturePointer(e.Pointer);
+
+        var props = point.Properties;
+        if (props.IsLeftButtonPressed && !_leftButtonHeld)
+        {
+            _leftButtonHeld = true;
+            _remoteClient.SendMouseButton(0, true);
+        }
+        if (props.IsRightButtonPressed && !_rightButtonHeld)
+        {
+            _rightButtonHeld = true;
+            _remoteClient.SendMouseButton(1, true);
+        }
+        if (props.IsMiddleButtonPressed && !_middleButtonHeld)
+        {
+            _middleButtonHeld = true;
+            _remoteClient.SendMouseButton(2, true);
+        }
     }
 
     private void OnVideoPointerReleased(object sender, PointerRoutedEventArgs e)
     {
         if (!AllowRemoteInput || _remoteClient is null) return;
-        var props = e.GetCurrentPoint(VideoInputSurface).Properties;
-        var kind = props.PointerUpdateKind;
-        if (kind == Microsoft.UI.Input.PointerUpdateKind.LeftButtonReleased) _remoteClient.SendMouseButton(0, false);
-        else if (kind == Microsoft.UI.Input.PointerUpdateKind.RightButtonReleased) _remoteClient.SendMouseButton(1, false);
-        else if (kind == Microsoft.UI.Input.PointerUpdateKind.MiddleButtonReleased) _remoteClient.SendMouseButton(2, false);
+        var point = e.GetCurrentPoint(VideoInputSurface);
+        if (TryMapPointerToVideo(point.Position, isDragging: true, out double nx, out double ny))
+        {
+            _remoteClient.SendMouseAbs(nx, ny);
+        }
+
+        var kind = point.Properties.PointerUpdateKind;
+        if (kind == PointerUpdateKind.LeftButtonReleased && _leftButtonHeld)
+        {
+            _leftButtonHeld = false;
+            _remoteClient.SendMouseButton(0, false);
+        }
+        else if (kind == PointerUpdateKind.RightButtonReleased && _rightButtonHeld)
+        {
+            _rightButtonHeld = false;
+            _remoteClient.SendMouseButton(1, false);
+        }
+        else if (kind == PointerUpdateKind.MiddleButtonReleased && _middleButtonHeld)
+        {
+            _middleButtonHeld = false;
+            _remoteClient.SendMouseButton(2, false);
+        }
+
+        if (!_leftButtonHeld && !_rightButtonHeld && !_middleButtonHeld)
+        {
+            VideoInputSurface.ReleasePointerCapture(e.Pointer);
+        }
+    }
+
+    private void OnVideoPointerCaptureLost(object sender, PointerRoutedEventArgs e)
+    {
+        if (!AllowRemoteInput || _remoteClient is null) return;
+        if (_leftButtonHeld) { _leftButtonHeld = false; _remoteClient.SendMouseButton(0, false); }
+        if (_rightButtonHeld) { _rightButtonHeld = false; _remoteClient.SendMouseButton(1, false); }
+        if (_middleButtonHeld) { _middleButtonHeld = false; _remoteClient.SendMouseButton(2, false); }
     }
 
     private void OnVideoPointerWheelChanged(object sender, PointerRoutedEventArgs e)
@@ -380,18 +491,32 @@ public sealed partial class StreamSessionWindow : Window
         else _remoteClient.SendMouseWheel(0, delta);
     }
 
+    private byte BuildModifierFlags()
+    {
+        byte mods = 0;
+        if (IsKeyDown(VirtualKey.Shift)) mods |= 0x01;
+        if (IsKeyDown(VirtualKey.Control)) mods |= 0x02;
+        if (IsKeyDown(VirtualKey.Menu)) mods |= 0x04;
+        if (IsKeyDown(VirtualKey.LeftWindows) || IsKeyDown(VirtualKey.RightWindows)) mods |= 0x08;
+        if (_session.Device.Platform == DevicePlatform.Macos) mods |= 0x10; // Ctrl <-> Cmd friendly mapping
+        return mods;
+    }
+
+    private static bool IsKeyDown(VirtualKey key) =>
+        (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
+
     private void OnVideoKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (!AllowRemoteInput || _remoteClient is null) return;
         ushort sc = (ushort)((uint)e.KeyStatus.ScanCode | (e.KeyStatus.IsExtendedKey ? 0xE000u : 0u));
-        _remoteClient.SendKey(sc, true, 0);
+        _remoteClient.SendKey(sc, true, BuildModifierFlags());
     }
 
     private void OnVideoKeyUp(object sender, KeyRoutedEventArgs e)
     {
         if (!AllowRemoteInput || _remoteClient is null) return;
         ushort sc = (ushort)((uint)e.KeyStatus.ScanCode | (e.KeyStatus.IsExtendedKey ? 0xE000u : 0u));
-        _remoteClient.SendKey(sc, false, 0);
+        _remoteClient.SendKey(sc, false, BuildModifierFlags());
     }
 
     private void OnToggleOsdClick(object sender, RoutedEventArgs e)
