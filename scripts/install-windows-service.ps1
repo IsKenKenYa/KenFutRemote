@@ -85,14 +85,19 @@ if (-not [string]::IsNullOrWhiteSpace($SourceIdentityDir)) {
     }
 }
 
-# 4. Keep parent ProgramData\KenFutRemote traversable by Users for public state/fingerprint,
-#    and strictly lock down ONLY passcode.txt and private key to SYSTEM/Administrators (AGENTS.md Rule 3).
+# 4. Keep parent ProgramData\KenFutRemote and identity\ traversable by Users (folder-only RX, NO inheritance),
+#    so newly generated private keys inherit ONLY SYSTEM:F and Administrators:F (AGENTS.md Rule 3).
 [System.IO.File]::WriteAllText($PasscodeFile, $Passcode, (New-Object System.Text.UTF8Encoding($false)))
-& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" | Out-Null
+& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(RX)" | Out-Null
+& icacls $IdentityDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(RX)" | Out-Null
 & icacls $PasscodeFile /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" | Out-Null
 $privKey = Join-Path $IdentityDir "lan-direct-key.pem"
 if (Test-Path $privKey) {
     & icacls $privKey /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" | Out-Null
+}
+$pubCert = Join-Path $IdentityDir "lan-direct-cert.pem"
+if (Test-Path $pubCert) {
+    & icacls $pubCert /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" "Users:R" | Out-Null
 }
 
 # 5. Open SINGLE unified UDP :52888 port on Private/Domain profiles only
