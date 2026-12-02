@@ -2,6 +2,7 @@
 
 pub mod c_api;
 pub mod diagnostics;
+pub mod e2ee;
 pub mod extensions;
 pub mod ffi;
 pub mod local_bridge;
