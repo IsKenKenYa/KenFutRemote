@@ -980,7 +980,7 @@ public sealed partial class MainWindow : Window
                     bool synced = await SyncActivePasscodeToDaemonAsync();
                     if (!synced)
                     {
-                        await ShowInfoDialogAsync("无法开启协助", "当前验证策略下未配置有效 6 位口令或 IPC 同步失败，已保持关闭。");
+                        await ShowInfoDialogAsync("无法开启协助", "当前验证方式下未配置有效 6 位验证码或本地同步失败，已保持关闭。");
                         RenderStage();
                         return;
                     }
@@ -1011,15 +1011,28 @@ public sealed partial class MainWindow : Window
         topToggleRow.Children.Add(rightControls);
         localPanel.Children.Add(topToggleRow);
 
-        var idCodeGrid = new Grid { ColumnSpacing = 28 };
+        // 2-row Grid guarantees exact horizontal baseline alignment between Device ID and 6-digit verification code
+        var idCodeGrid = new Grid { ColumnSpacing = 28, RowSpacing = 6 };
+        idCodeGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(34) });
+        idCodeGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         idCodeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         idCodeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         idCodeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        // Column 0: Formatted 9-digit Assist ID
-        var idCol = new StackPanel { Spacing = 4 };
-        idCol.Children.Add(new TextBlock { Text = "本设备 ID", FontSize = 12, Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)) });
-        idCol.Children.Add(new TextBlock
+        // Row 0, Col 0: "本设备 ID" label aligned vertically with the ComboBox row
+        var idHeader = new TextBlock
+        {
+            Text = "本设备 ID",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetRow(idHeader, 0);
+        Grid.SetColumn(idHeader, 0);
+        idCodeGrid.Children.Add(idHeader);
+
+        // Row 1, Col 0: Formatted 9-digit Assist ID (FontSize 26, aligned with 6-digit verification code)
+        var idValue = new TextBlock
         {
             Text = FormatAssistId(_localAssistId),
             FontSize = 26,
@@ -1027,13 +1040,19 @@ public sealed partial class MainWindow : Window
             FontFamily = new FontFamily("Cascadia Mono, Consolas"),
             IsTextSelectionEnabled = true,
             Foreground = new SolidColorBrush(Color.FromArgb(255, 244, 244, 245)),
-        });
-        Grid.SetColumn(idCol, 0);
-        idCodeGrid.Children.Add(idCol);
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetRow(idValue, 1);
+        Grid.SetColumn(idValue, 0);
+        idCodeGrid.Children.Add(idValue);
 
-        // Column 1: Passcode Policy + 6-digit code
-        var codeCol = new StackPanel { Spacing = 4 };
-        var policyRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        // Row 0, Col 1: Verification policy selector + custom code button
+        var policyRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         policyRow.Children.Add(new TextBlock
         {
             Text = "验证方式：",
@@ -1041,7 +1060,7 @@ public sealed partial class MainWindow : Window
             Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
             VerticalAlignment = VerticalAlignment.Center,
         });
-        var policyCombo = new ComboBox { MinWidth = 170, FontSize = 12 };
+        var policyCombo = new ComboBox { MinWidth = 170, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
         policyCombo.Items.Add("仅使用临时验证码");
         policyCombo.Items.Add("仅使用自定义验证码");
         policyCombo.Items.Add("同时使用两种验证码");
@@ -1059,20 +1078,29 @@ public sealed partial class MainWindow : Window
 
         var editCustomBtn = new Button
         {
-            Content = "自定义口令…",
+            Content = "自定义验证码…",
             FontSize = 11.5,
-            Padding = new Thickness(10, 4, 10, 4),
+            Padding = new Thickness(10, 5, 10, 5),
             CornerRadius = new CornerRadius(6),
+            VerticalAlignment = VerticalAlignment.Center,
         };
         editCustomBtn.Click += async (_, _) => await ShowCustomCodeDialogAsync();
         policyRow.Children.Add(editCustomBtn);
-        codeCol.Children.Add(policyRow);
+        Grid.SetRow(policyRow, 0);
+        Grid.SetColumn(policyRow, 1);
+        idCodeGrid.Children.Add(policyRow);
 
-        var codeValueRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        // Row 1, Col 1: 6-digit verification code (same FontSize 26 + Center baseline as Device ID!)
+        var codeValueRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         codeValueRow.Children.Add(new TextBlock
         {
             Text = GetDisplayedAssistCode(),
-            FontSize = 24,
+            FontSize = 26,
             FontWeight = FontWeights.Bold,
             FontFamily = new FontFamily("Cascadia Mono, Consolas"),
             Foreground = new SolidColorBrush(isListening && incomingOn
@@ -1087,6 +1115,7 @@ public sealed partial class MainWindow : Window
             Background = new SolidColorBrush(Colors.Transparent),
             BorderThickness = new Thickness(0),
             Padding = new Thickness(6),
+            VerticalAlignment = VerticalAlignment.Center,
         };
         eyeBtn.Click += (_, _) => { _showCodePlaintext = !_showCodePlaintext; RenderStage(); };
         codeValueRow.Children.Add(eyeBtn);
@@ -1097,6 +1126,7 @@ public sealed partial class MainWindow : Window
             Background = new SolidColorBrush(Colors.Transparent),
             BorderThickness = new Thickness(0),
             Padding = new Thickness(6),
+            VerticalAlignment = VerticalAlignment.Center,
         };
         refreshBtn.Click += async (_, _) =>
         {
@@ -1105,12 +1135,11 @@ public sealed partial class MainWindow : Window
             RenderStage();
         };
         codeValueRow.Children.Add(refreshBtn);
-        codeCol.Children.Add(codeValueRow);
+        Grid.SetRow(codeValueRow, 1);
+        Grid.SetColumn(codeValueRow, 1);
+        idCodeGrid.Children.Add(codeValueRow);
 
-        Grid.SetColumn(codeCol, 1);
-        idCodeGrid.Children.Add(codeCol);
-
-        // Column 2: Copy ONLY the daemon-acknowledged passcode + real bound endpoint
+        // Col 2 (spans Row 0..1): Copy ONLY the daemon-acknowledged verification code + real bound endpoint
         var copyBtn = new Button
         {
             Content = _copiedAssistToast ? "已复制 ✓" : "复制并分享",
@@ -1119,21 +1148,23 @@ public sealed partial class MainWindow : Window
             Padding = new Thickness(14, 8, 14, 8),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        ToolTipService.SetToolTip(copyBtn, "复制已由本地 kfrd 确认生效的局域网直连地址与 6 位口令");
+        ToolTipService.SetToolTip(copyBtn, "复制已与本地 kfrd 确认生效的局域网直连地址与 6 位验证码");
         copyBtn.Click += async (_, _) =>
         {
             if (!LanDirectClient.IsValidSixDigitCode(_daemonSyncedPasscode))
             {
-                await ShowInfoDialogAsync("口令尚未同步", "请先刷新或确认 6 位口令并开启「允许协助」。");
+                await ShowInfoDialogAsync("验证码尚未同步", "请先刷新或确认 6 位验证码并开启「允许协助」。");
                 return;
             }
-            CopyTextToClipboard($"KenFutRemote 局域网直连\n地址：{shareEndpoint}\n6 位口令：{_daemonSyncedPasscode}\n设备 ID：{FormatAssistId(_localAssistId)}");
+            CopyTextToClipboard($"KenFutRemote 局域网直连\n地址：{shareEndpoint}\n6 位验证码：{_daemonSyncedPasscode}\n设备 ID：{FormatAssistId(_localAssistId)}");
             _copiedAssistToast = true;
             RenderStage();
             await Task.Delay(1500);
             _copiedAssistToast = false;
             if (_stageMode == StageMode.RemoteAssist) RenderStage();
         };
+        Grid.SetRow(copyBtn, 0);
+        Grid.SetRowSpan(copyBtn, 2);
         Grid.SetColumn(copyBtn, 2);
         idCodeGrid.Children.Add(copyBtn);
 
@@ -1198,7 +1229,7 @@ public sealed partial class MainWindow : Window
         {
             outPanel.Children.Add(new TextBlock
             {
-                Text = "去中心化无中转直连：调用 kfrd.exe 通过 UDP :52888（QUIC + TLS 1.3 SPKI SHA-256 TOFU 指纹锚定 + Argon2id 6 位口令，口令仅经环境变量传递）直连 Windows / macOS 主机。",
+                Text = "无需公网服务器，输入对方局域网 IP 与 6 位验证码即可完成 TLS 1.3 指纹认证并自动添加到「我的设备」（默认端口 :52888）。",
                 FontSize = 12,
                 Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
                 TextWrapping = TextWrapping.Wrap,
@@ -1209,12 +1240,12 @@ public sealed partial class MainWindow : Window
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var addrBox = new TextBox { PlaceholderText = "主机 IP（如 192.168.1.20:52888 或 Tailscale IP）", Text = _lanTargetAddress };
-            var codeBox = new TextBox { PlaceholderText = "6 位口令", Text = _lanPasscode, MaxLength = 6 };
+            var addrBox = new TextBox { PlaceholderText = "主机 IP（如 192.168.5.9:52888 或 Tailscale IP）", Text = _lanTargetAddress };
+            var codeBox = new TextBox { PlaceholderText = "6 位验证码", Text = _lanPasscode, MaxLength = 6 };
 
             var bootstrapBtn = new Button
             {
-                Content = _isLanConnecting ? "引导中…" : "直连引导",
+                Content = _isLanConnecting ? "连接验证中…" : "添加到设备列表",
                 IsEnabled = !_isLanConnecting && LanDirectClient.IsValidSixDigitCode(_lanPasscode.Trim()),
                 Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
                 Foreground = new SolidColorBrush(Colors.White),
@@ -1361,16 +1392,16 @@ public sealed partial class MainWindow : Window
 
             if (_lastVerifiedLan is { Response.Accepted: true } verified)
             {
-                var addBtn = new Button
+                var openDevBtn = new Button
                 {
-                    Content = $"添加已认证主机 ({LanDirectClient.ExtractHostPart(verified.Endpoint)}) 到设备列表",
+                    Content = $"立即查看「{verified.Response.HostDisplayName}」",
                     Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
                     Foreground = new SolidColorBrush(Colors.White),
                     CornerRadius = new CornerRadius(7),
                     Padding = new Thickness(14, 6, 14, 6),
                 };
-                addBtn.Click += (_, _) => RegisterVerifiedLanDevice(verified.Endpoint, verified.Response);
-                sPanel.Children.Add(addBtn);
+                openDevBtn.Click += (_, _) => RegisterVerifiedLanDevice(verified.Endpoint, verified.Response, navigateToDetail: true);
+                sPanel.Children.Add(openDevBtn);
             }
 
             statusCard.Child = sPanel;
@@ -1397,22 +1428,25 @@ public sealed partial class MainWindow : Window
                 if (resp.Accepted)
                 {
                     _lastVerifiedLan = (requestedEndpoint, resp);
-                    _diagnostics.Log("INFO", "lan_direct", $"LAN Direct TOFU 认证成功：{resp.HostDisplayName} ({resp.HostPlatform}) endpoint={requestedEndpoint} port={resp.GameStreamPort}", _rustCore);
+                    // Automatically add the authenticated host into "我的设备" immediately!
+                    RegisterVerifiedLanDevice(requestedEndpoint, resp, navigateToDetail: false);
+                    _diagnostics.Log("INFO", "lan_direct", $"LAN Direct TOFU 认证成功并已添加到设备列表：{resp.HostDisplayName} ({resp.HostPlatform}) endpoint={requestedEndpoint} port={resp.GameStreamPort}", _rustCore);
                     _assistStatusBanner = (
                         false,
-                        $"TLS 1.3 SPKI TOFU 校验通过：已连接到 {resp.HostDisplayName}",
-                        $"目标：{requestedEndpoint} · 平台：{resp.HostPlatform} · GameStream 端口：:{resp.GameStreamPort} · Session：{resp.SessionId ?? "-"} · SPKI：{resp.SpkiSha256Hex}");
+                        $"验证成功：已自动添加「{resp.HostDisplayName}」到我的设备",
+                        $"地址：{requestedEndpoint} · 平台：{resp.HostPlatform} · 指纹已固定：{resp.SpkiSha256Hex[..Math.Min(16, resp.SpkiSha256Hex.Length)]}…");
                 }
                 else
                 {
                     string reasonText = resp.Reason switch
                     {
-                        "incorrect_passcode" => "6 位连接口令错误，请核对被控端屏幕上的口令。",
-                        "rate_limited" => "连续错误次数过多，已被被控端限流锁定 30 秒。",
-                        _ => resp.Reason ?? "被控端拒绝了引导请求。",
+                        "incoming_disabled" => "对方暂未开启「允许协助」，请在对方设备的远程协助页面打开开关后重试。",
+                        "incorrect_passcode" => "6 位验证码错误，请核对对方屏幕上的验证码。",
+                        "rate_limited" => "连续验证错误次数过多，已被对方限流锁定 30 秒。",
+                        _ => resp.Reason ?? "对方拒绝了连接请求。",
                     };
-                    _diagnostics.Log("WARN", "lan_direct", $"LAN Direct 引导被拒绝：{resp.Reason}", _rustCore);
-                    _assistStatusBanner = (true, "引导被拒绝", reasonText);
+                    _diagnostics.Log("WARN", "lan_direct", $"LAN Direct 连接被拒绝：{resp.Reason}", _rustCore);
+                    _assistStatusBanner = (true, "连接被拒绝", reasonText);
                 }
             }
             else if (result.IsSpkiMismatch)
@@ -1421,15 +1455,15 @@ public sealed partial class MainWindow : Window
                 _assistStatusBanner = (
                     true,
                     "安全告警：远端证书指纹（SPKI）发生变化！",
-                    $"当前主机 ({requestedEndpoint}) 证书与已固定的 TOFU 指纹不匹配，已阻止发送口令。若确认主机重新生成了证书，请点击上方「清除指纹」后重试。\n详情：{result.ErrorMessage}");
+                    $"当前主机 ({requestedEndpoint}) 证书与已固定的 TOFU 指纹不匹配，已阻止发送验证码。若确认主机重新生成了证书，请点击上方「清除指纹」后重试。\n详情：{result.ErrorMessage}");
                 await ShowInfoDialogAsync(
                     "安全告警：SPKI 证书指纹变更",
-                    $"目标主机 {requestedEndpoint} 的 TLS 1.3 证书指纹与本地固定记录不一致，已中止握手并阻止发送口令。\n\n如确认是主机重装/重新生成证书，请在界面点击「清除指纹」后重试。");
+                    $"目标主机 {requestedEndpoint} 的 TLS 1.3 证书指纹与本地固定记录不一致，已中止握手并阻止发送验证码。\n\n如确认是主机重装/重新生成证书，请在界面点击「清除指纹」后重试。");
             }
             else
             {
                 _diagnostics.Log("WARN", "lan_direct", $"LAN Direct 失败：{result.ErrorMessage}", _rustCore);
-                _assistStatusBanner = (true, "局域网直连引导失败", result.ErrorMessage ?? "未知错误");
+                _assistStatusBanner = (true, "局域网连接失败", result.ErrorMessage ?? "未知错误");
             }
         }
         finally
@@ -1439,7 +1473,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void RegisterVerifiedLanDevice(string verifiedEndpoint, LanBootstrapResponseDto response)
+    private void RegisterVerifiedLanDevice(string verifiedEndpoint, LanBootstrapResponseDto response, bool navigateToDetail = true)
     {
         string hostIp = LanDirectClient.ExtractHostPart(verifiedEndpoint);
         var platform = response.HostPlatform.ToLowerInvariant() switch
@@ -1460,10 +1494,13 @@ public sealed partial class MainWindow : Window
             IsOnline = true,
             Route = ConnectionRoute.L1DirectUdp,
             ObservedAddress = $"{hostIp}:{response.GameStreamPort}",
-            ResolutionHint = "LAN Direct · TOFU 已认证（等待跨机媒体传输接入）",
+            ResolutionHint = "局域网直连 · 指纹已认证",
         });
-        _selectedDeviceId = deviceId;
-        _stageMode = StageMode.DeviceDetail;
+        if (navigateToDetail)
+        {
+            _selectedDeviceId = deviceId;
+            _stageMode = StageMode.DeviceDetail;
+        }
         RebuildSidebar();
         RenderStage();
     }
