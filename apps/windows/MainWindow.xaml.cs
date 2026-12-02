@@ -1,7 +1,8 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// Faithful WinUI 3 port of apps/macos MainSidebarView + real Zero-Copy DXGI/D3D11 loopback streaming
-// and live Intel Arc B580 hardware diagnostics (D3D11VA + QSV + DirectFlip).
+// Faithful WinUI 3 port of apps/macos MainSidebarView + M2 Remote Assist (:52888 LAN Direct IP),
+// 5-tab Settings (with opt-in Diagnostics & Redacted Bundle Export), and Zero-Copy DXGI/D3D11 loopback.
 
+using System.Diagnostics;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Diagnostics;
 using KenFutRemote.WinUI.Models;
@@ -31,29 +32,73 @@ public sealed partial class MainWindow : Window
         Settings,
     }
 
+    private enum SettingsTab
+    {
+        General,
+        Hardware,
+        Stream,
+        Network,
+        Diagnostics,
+    }
+
+    private enum AssistPasscodePolicy
+    {
+        TemporaryOnly,
+        CustomOnly,
+        Both,
+    }
+
+    private enum AssistConnectMode
+    {
+        PartnerId,
+        LanDirect,
+    }
+
     private readonly LocalKfrCoreBridge _bridge = new();
     private readonly RustCoreControllerClient _rustCore = new();
+    private readonly LanDirectClient _lanDirect = new();
+    private readonly WindowsDiagnosticsManager _diagnostics = new();
+
     private readonly List<DeviceItem> _ownedDevices;
     private readonly List<DeviceItem> _sharedDevices = [];
     private readonly StreamSettings _settings = new()
     {
         Codec = VideoCodec.Av1,
         TargetFps = 120,
-        BitrateKbps = 20_000,
+        BitrateKbps = 24_000,
         ServerUrl = "http://127.0.0.1:4432",
     };
     private readonly Dictionary<string, ActiveStreamSession> _activeSessions = new();
     private readonly Dictionary<string, StreamSessionWindow> _openStreamWindows = new();
 
     private StageMode _stageMode = StageMode.DeviceDetail;
+    private SettingsTab _settingsTab = SettingsTab.General;
     private string? _selectedDeviceId;
     private GpuDiagnosticReport _gpuReport;
-    private RustPolicyVerdictDto _rustPolicyVerdict;
+    private RustPolicyVerdictDto _rustClientPolicyVerdict;
+    private RustPolicyVerdictDto _rustHostPolicyVerdict;
     private RustSessionSnapshotDto _rustSessionSnapshot;
+
     private string _serverUserId = "";
     private string _serverAdminToken = "";
     private string _syncStatus = "本机模式（未连接信令服务器）";
     private bool _isSyncing;
+
+    // Remote Assist state (matching apps/macos RemoteAssistView.swift)
+    private AssistPasscodePolicy _passcodePolicy = AssistPasscodePolicy.Both;
+    private string _localAssistId;
+    private string _temporaryAssistCode = LanDirectClient.GenerateSixDigitCode();
+    private string _customAssistCode;
+    private bool _showCodePlaintext = true;
+    private bool _copiedAssistToast;
+    private AssistConnectMode _assistConnectMode = AssistConnectMode.LanDirect;
+    private string _partnerDeviceId = "";
+    private string _partnerPasscode = "";
+    private string _lanTargetAddress = "127.0.0.1:52888";
+    private string _lanPasscode = "";
+    private bool _isLanConnecting;
+    private (bool IsError, string Title, string Detail)? _assistStatusBanner;
+    private (string Endpoint, LanBootstrapResponseDto Response)? _lastVerifiedLan;
 
     private bool _ownedExpanded = true;
     private bool _sharedExpanded = true;
@@ -67,17 +112,18 @@ public sealed partial class MainWindow : Window
         SetTitleBar(HeaderDragSpacer);
 
         var appWindow = AppWindow;
-        appWindow.Resize(new SizeInt32(1060, 680));
+        appWindow.Resize(new SizeInt32(1080, 700));
         string icoPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
-        if (System.IO.File.Exists(icoPath))
+        if (File.Exists(icoPath))
         {
             appWindow.SetIcon(icoPath);
         }
         string svgPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "logo.svg");
-        if (System.IO.File.Exists(svgPath))
+        if (File.Exists(svgPath))
         {
             BrandLogoImage.Source = new SvgImageSource(new Uri(svgPath));
         }
+
         if (AppWindowTitleBar.IsCustomizationSupported())
         {
             var tb = appWindow.TitleBar;
@@ -88,12 +134,16 @@ public sealed partial class MainWindow : Window
             tb.ButtonHoverBackgroundColor = Color.FromArgb(40, 255, 255, 255);
         }
 
-        // Run live Intel Arc / DXGI / D3D11 / D3D11VA / Media Foundation diagnostics + evaluate shared Rust policy engine
-        _gpuReport = IntelGpuDiagnostics.Run();
-        _rustPolicyVerdict = _rustCore.EvaluateGpuPolicy("client", "windows", _gpuReport.PrimaryGpu?.Description ?? "");
-        _rustSessionSnapshot = _rustCore.GetSnapshot();
+        (_localAssistId, _customAssistCode) = _lanDirect.LoadOrCreateAssistPrefs();
 
-        string localGpuName = _gpuReport.PrimaryGpu?.Description ?? "Hardware GPU";
+        // Run live DXGI / D3D11 / D3D11VA / Media Foundation diagnostics + evaluate shared Rust policy engine
+        _gpuReport = IntelGpuDiagnostics.Run();
+        string gpuName = _gpuReport.PrimaryGpu?.Description ?? "";
+        _rustClientPolicyVerdict = _rustCore.EvaluateGpuPolicy("client", "windows", gpuName);
+        _rustHostPolicyVerdict = _rustCore.EvaluateGpuPolicy("host", "windows", gpuName);
+        _rustSessionSnapshot = _rustCore.GetSnapshot();
+        _diagnostics.RefreshHardwareProfile(_gpuReport, _rustCore);
+
         _ownedDevices =
         [
             new DeviceItem
@@ -103,8 +153,9 @@ public sealed partial class MainWindow : Window
                 Platform = DevicePlatform.Windows,
                 IsOnline = true,
                 Route = ConnectionRoute.L1DirectUdp,
+                ObservedAddress = "127.0.0.1:47989",
                 ResolutionHint = _gpuReport.PrimaryDisplay.DisplayLabel,
-                GpuHint = localGpuName,
+                GpuHint = string.IsNullOrEmpty(gpuName) ? "Hardware GPU" : gpuName,
             },
         ];
 
@@ -397,12 +448,7 @@ public sealed partial class MainWindow : Window
             var itemView = new MenuFlyoutItem { Text = "仅观看模式" };
             itemView.Click += (_, _) => LaunchSession(device, viewOnly: true);
             var itemCopy = new MenuFlyoutItem { Text = "复制设备 ID" };
-            itemCopy.Click += (_, _) =>
-            {
-                var pkg = new DataPackage();
-                pkg.SetText(device.Id);
-                Clipboard.SetContent(pkg);
-            };
+            itemCopy.Click += (_, _) => CopyTextToClipboard(device.Id);
             flyout.Items.Add(itemControl);
             flyout.Items.Add(itemView);
             flyout.Items.Add(new MenuFlyoutSeparator());
@@ -416,7 +462,7 @@ public sealed partial class MainWindow : Window
             {
                 StageMode.AllDevices => "全部设备",
                 StageMode.RemoteAssist => "远程协助与局域网直连",
-                StageMode.GpuDiagnostics => "Intel 显卡与硬件诊断",
+                StageMode.GpuDiagnostics => "显卡与硬件诊断",
                 StageMode.Settings => "偏好设置",
                 _ => "KenFutRemote",
             };
@@ -447,14 +493,13 @@ public sealed partial class MainWindow : Window
         MainStageHost.Children.Add(content);
     }
 
-    // MARK: - Single Device Hero Stage (1:1 macOS MainSidebarView.swift)
+    // MARK: - Single Device Hero Stage
 
     private UIElement BuildDeviceDetailStage(DeviceItem device)
     {
         _activeSessions.TryGetValue(device.Id, out var session);
         var root = new StackPanel { Spacing = 18 };
 
-        // Active Connection Banner
         if (session is not null)
         {
             var banner = new Border
@@ -619,7 +664,6 @@ public sealed partial class MainWindow : Window
                 Padding = new Thickness(20, 9, 20, 9),
                 HorizontalAlignment = HorizontalAlignment.Center,
             };
-            // Opens or brings to front the REAL Zero-Copy D3D11 StreamSessionWindow!
             showWinBtn.Click += (_, _) => OpenOrActivateStreamWindow(session);
             centerOverlay.Children.Add(showWinBtn);
             previewGrid.Children.Add(centerOverlay);
@@ -664,16 +708,23 @@ public sealed partial class MainWindow : Window
             bGrid.Children.Add(metaStack);
 
             var btnContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7 };
-            btnContent.Children.Add(new FontIcon { Glyph = "\uE768", FontSize = 11, Foreground = new SolidColorBrush(Colors.White) });
-            btnContent.Children.Add(new TextBlock { Text = "进入远控", FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(Colors.White) });
+            bool canPlayLocal = IsLocalLoopbackDevice(device);
+            btnContent.Children.Add(new FontIcon { Glyph = canPlayLocal ? "\uE768" : "\uE838", FontSize = 11, Foreground = new SolidColorBrush(Colors.White) });
+            btnContent.Children.Add(new TextBlock
+            {
+                Text = canPlayLocal ? "进入远控" : "已认证（跨机串流待接入）",
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Colors.White),
+            });
 
             var connectBtn = new Button
             {
                 Content = btnContent,
-                Background = new SolidColorBrush(device.IsOnline
+                Background = new SolidColorBrush(device.IsOnline && canPlayLocal
                     ? Color.FromArgb(255, 10, 132, 255)
-                    : Color.FromArgb(255, 113, 113, 122)),
-                IsEnabled = device.IsOnline,
+                    : Color.FromArgb(255, 82, 82, 91)),
+                IsEnabled = device.IsOnline && canPlayLocal,
                 CornerRadius = new CornerRadius(9),
                 Padding = new Thickness(18, 9, 18, 9),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -703,12 +754,11 @@ public sealed partial class MainWindow : Window
         actionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
 
         actionBar.Children.Add(CreateActionBarCell(0, "\uE8B7", "文件传输", () =>
-            _ = ShowInfoDialogAsync("文件传输", "延迟物化文件传输（Sidecar）将在 M2 接入，当前 M1 聚焦零拷贝低延迟画面与 QUIC 中转。")));
+            _ = ShowInfoDialogAsync("文件传输", "共享 Rust QUIC Sidecar（kfr-sidecar-v1）延迟物化与 CRC32 断点续传内核已就绪，Windows OLE 剪贴板适配器将在下一阶段接线。")));
         actionBar.Children.Add(CreateActionBarCell(1, "\uE768", "观看模式", () => LaunchSession(device, viewOnly: true)));
         actionBar.Children.Add(CreateActionBarCell(2, "\uE756", "终端", () =>
-            _ = ShowInfoDialogAsync("远程终端", "远程终端（含 KFR_IN_MUX=1 防套娃）将在 M2 接入。")));
-        actionBar.Children.Add(CreateActionBarCell(3, "\uE968", "端口映射", () =>
-            _ = ShowInfoDialogAsync("端口映射", "QUIC 可靠流端口映射将在 M2 接入。")));
+            _ = ShowInfoDialogAsync("远程终端", "共享 Rust 终端契约（含 KFR_IN_MUX=1 防套娃）已就绪；可使用 kfr-cli term --json 进行脚本与 Agent 控制。")));
+        actionBar.Children.Add(CreateActionBarCell(3, "\uE968", "端口映射", async () => await ShowPortForwardCheckDialogAsync()));
 
         var quickParamsBtn = new Button
         {
@@ -726,7 +776,7 @@ public sealed partial class MainWindow : Window
         heroCard.Child = heroStack;
         root.Children.Add(heroCard);
 
-        // Secondary Info Card (1:1 macOS "连接信息" card)
+        // Secondary Info Card
         var infoCard = new Border
         {
             CornerRadius = new CornerRadius(12),
@@ -749,7 +799,7 @@ public sealed partial class MainWindow : Window
         });
         leftMeta.Children.Add(new TextBlock
         {
-            Text = $"{device.RouteShortLabel} · {device.ResolutionHint} · {_settings.CodecDisplayName} {_settings.TargetFps} FPS · kfr_core.dll ABI v{_rustCore.CoreAbiVersion} ({_rustSessionSnapshot.State})",
+            Text = $"{device.RouteShortLabel} · {device.ResolutionHint} · {_settings.CodecDisplayName} {_settings.TargetFps} FPS · {_settings.BitrateMbps}M · kfr_core.dll ABI v{_rustCore.CoreAbiVersion} ({_rustSessionSnapshot.State})",
             FontSize = 12,
             Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
         });
@@ -801,8 +851,8 @@ public sealed partial class MainWindow : Window
 
     private Flyout CreateQuickParamsFlyout()
     {
-        var panel = new StackPanel { Spacing = 12, Width = 260 };
-        panel.Children.Add(new TextBlock { Text = "快捷采集参数", FontSize = 14, FontWeight = FontWeights.SemiBold });
+        var panel = new StackPanel { Spacing = 12, Width = 280 };
+        panel.Children.Add(new TextBlock { Text = "快捷采集参数（最高 240 FPS / 500 Mbps）", FontSize = 13.5, FontWeight = FontWeights.SemiBold });
 
         var codecBox = new ComboBox { Header = "编码", HorizontalAlignment = HorizontalAlignment.Stretch };
         codecBox.Items.Add("H.264");
@@ -814,22 +864,21 @@ public sealed partial class MainWindow : Window
             if (codecBox.SelectedIndex >= 0)
             {
                 _settings.Codec = (VideoCodec)codecBox.SelectedIndex;
-                _rustCore.UpdateCaptureSettings(_settings, _gpuReport.PrimaryDisplay.Width, _gpuReport.PrimaryDisplay.Height);
+                ApplyStreamSettingsToCore();
                 RenderStage();
             }
         };
         panel.Children.Add(codecBox);
 
         var fpsBox = new ComboBox { Header = "帧率", HorizontalAlignment = HorizontalAlignment.Stretch };
-        int[] rates = [60, 120, 144];
-        foreach (int r in rates) fpsBox.Items.Add($"{r} FPS");
-        fpsBox.SelectedIndex = Array.IndexOf(rates, _settings.TargetFps);
+        foreach (int r in StreamSettings.SupportedFrameRates) fpsBox.Items.Add($"{r} FPS");
+        fpsBox.SelectedIndex = Math.Max(0, Array.IndexOf(StreamSettings.SupportedFrameRates, _settings.TargetFps));
         fpsBox.SelectionChanged += (_, _) =>
         {
             if (fpsBox.SelectedIndex >= 0)
             {
-                _settings.TargetFps = rates[fpsBox.SelectedIndex];
-                _rustCore.UpdateCaptureSettings(_settings, _gpuReport.PrimaryDisplay.Width, _gpuReport.PrimaryDisplay.Height);
+                _settings.TargetFps = StreamSettings.SupportedFrameRates[fpsBox.SelectedIndex];
+                ApplyStreamSettingsToCore();
                 RenderStage();
             }
         };
@@ -837,211 +886,651 @@ public sealed partial class MainWindow : Window
 
         var bitrateSlider = new Slider
         {
-            Header = $"码率 ({_settings.BitrateMbps}M)",
-            Minimum = 4,
-            Maximum = 80,
-            StepFrequency = 2,
-            Value = _settings.BitrateMbps,
+            Header = $"码率 ({_settings.BitrateMbps} Mbps)",
+            Minimum = StreamSettings.MinBitrateMbps,
+            Maximum = StreamSettings.MaxBitrateMbps,
+            StepFrequency = 4,
+            Value = Math.Clamp(_settings.BitrateMbps, StreamSettings.MinBitrateMbps, StreamSettings.MaxBitrateMbps),
         };
         bitrateSlider.ValueChanged += (_, e) =>
         {
-            _settings.BitrateKbps = (int)e.NewValue * 1000;
-            _rustCore.UpdateCaptureSettings(_settings, _gpuReport.PrimaryDisplay.Width, _gpuReport.PrimaryDisplay.Height);
-            bitrateSlider.Header = $"码率 ({_settings.BitrateMbps}M)";
+            _settings.BitrateKbps = (int)Math.Round(e.NewValue) * 1000;
+            ApplyStreamSettingsToCore();
+            bitrateSlider.Header = $"码率 ({_settings.BitrateMbps} Mbps)";
         };
         panel.Children.Add(bitrateSlider);
 
         return new Flyout { Content = panel };
     }
 
-    // MARK: - Intel Arc GPU Hardware Diagnostics Stage
-
-    private UIElement BuildGpuDiagnosticsStage()
-    {
-        var root = new StackPanel { Spacing = 16 };
-
-        var topRow = new Grid();
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var subtitle = new TextBlock
-        {
-            Text = $"DXGI 1.6 · D3D11 · D3D11VA 解码 · QSV 编码 · DirectFlip 实测（{_gpuReport.TestedAt:HH:mm:ss}）",
-            FontSize = 12.5,
-            Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        Grid.SetColumn(subtitle, 0);
-        topRow.Children.Add(subtitle);
-
-        var retestBtn = new Button
-        {
-            Content = "重新检测",
-            Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
-            Foreground = new SolidColorBrush(Colors.White),
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(14, 7, 14, 7),
-        };
-        retestBtn.Click += (_, _) =>
-        {
-            _gpuReport = IntelGpuDiagnostics.Run();
-            _rustPolicyVerdict = _rustCore.EvaluateGpuPolicy("client", "windows", _gpuReport.PrimaryGpu?.Description ?? "");
-            RenderStage();
-        };
-        Grid.SetColumn(retestBtn, 1);
-        topRow.Children.Add(retestBtn);
-        root.Children.Add(topRow);
-
-        var verdictBanner = new Border
-        {
-            CornerRadius = new CornerRadius(11),
-            Background = new SolidColorBrush(Color.FromArgb(30, 34, 197, 94)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(80, 34, 197, 94)),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(16, 12, 16, 12),
-            Child = new TextBlock
-            {
-                Text = _gpuReport.PolicyVerdict,
-                FontSize = 13,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(Color.FromArgb(255, 134, 239, 172)),
-                TextWrapping = TextWrapping.Wrap,
-            },
-        };
-        root.Children.Add(verdictBanner);
-
-        var d3dCard = CreateSectionCard("D3D11 与 DirectFlip 呈现链路");
-        var d3dPanel = (StackPanel)d3dCard.Child;
-        d3dPanel.Children.Add(CreateKeyValueRow("主显卡适配器", _gpuReport.PrimaryGpu?.Description ?? "未检测到"));
-        d3dPanel.Children.Add(CreateKeyValueRow("当前显示模式", _gpuReport.PrimaryDisplay.DisplayLabel));
-        d3dPanel.Children.Add(CreateKeyValueRow("厂商 / 设备 ID", _gpuReport.PrimaryGpu is { } g ? $"{g.VendorName} (0x{g.VendorId:X4} / 0x{g.DeviceId:X4})" : "N/A"));
-        d3dPanel.Children.Add(CreateKeyValueRow("独立显存 (VRAM)", _gpuReport.PrimaryGpu is { } g2 ? $"{g2.DedicatedVramGb:F2} GB" : "N/A"));
-        d3dPanel.Children.Add(CreateKeyValueRow("D3D11 硬件设备", _gpuReport.D3D11HardwareDeviceOk ? $"通过 ({_gpuReport.D3D11FeatureLevel})" : $"失败 ({_gpuReport.ErrorMessage})"));
-        d3dPanel.Children.Add(CreateKeyValueRow("DXGI Allow Tearing (DirectFlip)", _gpuReport.AllowTearingDirectFlipReady ? "支持（可启用零拷贝 Independent Flip）" : "未支持"));
-        d3dPanel.Children.Add(CreateKeyValueRow("D3D11VA 解码配置总数", $"{_gpuReport.D3D11VideoDecoderProfileCount} 个硬件解码 Profile"));
-        d3dPanel.Children.Add(CreateKeyValueRow("共享 Rust 核心 (kfr_core.dll)", $"ABI v{_rustCore.CoreAbiVersion} · StreamAPI={(_rustCore.StreamApiReady ? "已就绪" : "未就绪")} · MTU L1={_rustCore.LanPacketSizeBytes}B / L2={_rustCore.RelayPacketSizeBytes}B"));
-        d3dPanel.Children.Add(CreateKeyValueRow("Rust 策略引擎匹配规则", $"{_rustPolicyVerdict.MatchedRuleId ?? "DefaultProfile"} (Max {_rustPolicyVerdict.MaxFps} FPS) — {_rustPolicyVerdict.Note}"));
-        root.Children.Add(d3dCard);
-
-        var codecCard = CreateSectionCard("硬件编解码能力矩阵 (Media Foundation QSV 编码 + D3D11VA 解码)");
-        var codecPanel = (StackPanel)codecCard.Child;
-        foreach (var c in _gpuReport.Codecs)
-        {
-            codecPanel.Children.Add(CreateKeyValueRow(
-                c.CodecName,
-                $"编码: {(c.HardwareEncode ? "✓ " + c.EncoderName : "✗ 不支持")}\n解码: {(c.HardwareDecode ? "✓ " + c.DecoderName : "✗ 不支持")}"));
-        }
-        root.Children.Add(codecCard);
-
-        return root;
-    }
-
-    // MARK: - All Devices / Remote Assist / Settings Stages
-
-    private UIElement BuildAllDevicesStage()
-    {
-        var root = new StackPanel { Spacing = 14 };
-        foreach (var device in AllDevices)
-        {
-            var card = new Border
-            {
-                CornerRadius = new CornerRadius(12),
-                Background = new SolidColorBrush(Color.FromArgb(255, 32, 32, 34)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(24, 255, 255, 255)),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(16, 12, 16, 12),
-            };
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var info = new StackPanel { Spacing = 3 };
-            info.Children.Add(new TextBlock
-            {
-                Text = $"{device.DisplayName}  {(device.IsOnline ? "● 在线" : "○ 离线")}",
-                FontSize = 14,
-                FontWeight = FontWeights.SemiBold,
-            });
-            info.Children.Add(new TextBlock
-            {
-                Text = $"{device.PlatformDisplayName} · {device.RouteShortLabel} · {device.ResolutionHint}",
-                FontSize = 12,
-                Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
-            });
-            Grid.SetColumn(info, 0);
-            grid.Children.Add(info);
-
-            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-            var connectBtn = new Button
-            {
-                Content = "进入远控",
-                Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
-                Foreground = new SolidColorBrush(Colors.White),
-                CornerRadius = new CornerRadius(7),
-                IsEnabled = device.IsOnline,
-            };
-            connectBtn.Click += (_, _) => LaunchSession(device, viewOnly: false);
-
-            var openBtn = new Button
-            {
-                Content = "详情",
-                CornerRadius = new CornerRadius(7),
-            };
-            openBtn.Click += (_, _) =>
-            {
-                _selectedDeviceId = device.Id;
-                _stageMode = StageMode.DeviceDetail;
-                RebuildSidebar();
-                RenderStage();
-            };
-            btnRow.Children.Add(openBtn);
-            btnRow.Children.Add(connectBtn);
-            Grid.SetColumn(btnRow, 1);
-            grid.Children.Add(btnRow);
-
-            card.Child = grid;
-            root.Children.Add(card);
-        }
-        return root;
-    }
+    // MARK: - Dual-Mode Remote Assist + Live :52888 LAN Direct IP (mirrors apps/macos RemoteAssistView.swift)
 
     private UIElement BuildRemoteAssistStage()
     {
-        var root = new StackPanel { Spacing = 16 };
-        var card = CreateSectionCard("局域网直连（LAN Direct IP）");
-        var panel = (StackPanel)card.Child;
-        panel.Children.Add(new TextBlock
+        var root = new StackPanel { Spacing = 18 };
+
+        // Card 1: 本设备（9位协助 ID + 验证方式切换 + 复制并分享）
+        var localCard = CreateSectionCard("本设备（远程协助与局域网直连）");
+        var localPanel = (StackPanel)localCard.Child;
+
+        var topToggleRow = new Grid();
+        topToggleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topToggleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        topToggleRow.Children.Add(new TextBlock
         {
-            Text = "无需公网服务器，直接通过 TLS 1.3 SPKI TOFU + 6 位口令连接局域网内的 Windows / macOS 被控端（默认端口 :52888）。",
+            Text = "本机作为被控端时由独立 kfrd.exe 进程托管监听（:52888）；下方 ID 与 6 位口令可用于分享或与外部 kfrd 保持一致。",
             FontSize = 12,
             Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+            VerticalAlignment = VerticalAlignment.Center,
             TextWrapping = TextWrapping.Wrap,
         });
-        var hostBox = new TextBox { Header = "主机地址", Text = "127.0.0.1:52888" };
-        var codeBox = new TextBox { Header = "6 位口令", PlaceholderText = "例如 482910", Width = 180, HorizontalAlignment = HorizontalAlignment.Left };
-        panel.Children.Add(hostBox);
-        panel.Children.Add(codeBox);
-        var btn = new Button
+
+        bool kfrdRunning = IsKfrdHostListenerRunning();
+        var listenerBadge = new Border
         {
-            Content = "发起直连",
-            Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
-            Foreground = new SolidColorBrush(Colors.White),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(10, 4, 10, 4),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = new SolidColorBrush(kfrdRunning
+                ? Color.FromArgb(30, 34, 197, 94)
+                : Color.FromArgb(30, 161, 161, 170)),
+            BorderBrush = new SolidColorBrush(kfrdRunning
+                ? Color.FromArgb(80, 34, 197, 94)
+                : Color.FromArgb(60, 161, 161, 170)),
+            BorderThickness = new Thickness(1),
+            Child = new TextBlock
+            {
+                Text = kfrdRunning ? "● kfrd 进程运行中" : "○ kfrd 进程未运行（独立托管）",
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(kfrdRunning
+                    ? Color.FromArgb(255, 134, 239, 172)
+                    : Color.FromArgb(255, 161, 161, 170)),
+            },
+        };
+        Grid.SetColumn(listenerBadge, 1);
+        topToggleRow.Children.Add(listenerBadge);
+        localPanel.Children.Add(topToggleRow);
+
+        var idCodeGrid = new Grid { ColumnSpacing = 28 };
+        idCodeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        idCodeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        idCodeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        // Column 0: Formatted 9-digit Assist ID
+        var idCol = new StackPanel { Spacing = 4 };
+        idCol.Children.Add(new TextBlock { Text = "本设备 ID", FontSize = 12, Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)) });
+        idCol.Children.Add(new TextBlock
+        {
+            Text = FormatAssistId(_localAssistId),
+            FontSize = 26,
+            FontWeight = FontWeights.Bold,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            IsTextSelectionEnabled = true,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 244, 244, 245)),
+        });
+        Grid.SetColumn(idCol, 0);
+        idCodeGrid.Children.Add(idCol);
+
+        // Column 1: Passcode Policy + 6-digit code
+        var codeCol = new StackPanel { Spacing = 4 };
+        var policyRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        policyRow.Children.Add(new TextBlock
+        {
+            Text = "验证方式：",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var policyCombo = new ComboBox { MinWidth = 170, FontSize = 12 };
+        policyCombo.Items.Add("仅使用临时验证码");
+        policyCombo.Items.Add("仅使用自定义验证码");
+        policyCombo.Items.Add("同时使用两种验证码");
+        policyCombo.SelectedIndex = (int)_passcodePolicy;
+        policyCombo.SelectionChanged += (_, _) =>
+        {
+            if (policyCombo.SelectedIndex >= 0 && policyCombo.SelectedIndex != (int)_passcodePolicy)
+            {
+                _passcodePolicy = (AssistPasscodePolicy)policyCombo.SelectedIndex;
+                RenderStage();
+            }
+        };
+        policyRow.Children.Add(policyCombo);
+
+        var editCustomBtn = new Button
+        {
+            Content = "自定义口令…",
+            FontSize = 11.5,
+            Padding = new Thickness(10, 4, 10, 4),
+            CornerRadius = new CornerRadius(6),
+        };
+        editCustomBtn.Click += async (_, _) => await ShowCustomCodeDialogAsync();
+        policyRow.Children.Add(editCustomBtn);
+        codeCol.Children.Add(policyRow);
+
+        var codeValueRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        codeValueRow.Children.Add(new TextBlock
+        {
+            Text = GetDisplayedAssistCode(),
+            FontSize = 24,
+            FontWeight = FontWeights.Bold,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            Foreground = new SolidColorBrush(kfrdRunning
+                ? Color.FromArgb(255, 244, 244, 245)
+                : Color.FromArgb(255, 161, 161, 170)),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+
+        var eyeBtn = new Button
+        {
+            Content = new FontIcon { Glyph = _showCodePlaintext ? "\uE7B3" : "\uED1A", FontSize = 14 },
+            Background = new SolidColorBrush(Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(6),
+        };
+        eyeBtn.Click += (_, _) => { _showCodePlaintext = !_showCodePlaintext; RenderStage(); };
+        codeValueRow.Children.Add(eyeBtn);
+
+        var refreshBtn = new Button
+        {
+            Content = new FontIcon { Glyph = "\uE72C", FontSize = 14 },
+            Background = new SolidColorBrush(Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(6),
+        };
+        refreshBtn.Click += (_, _) => { _temporaryAssistCode = LanDirectClient.GenerateSixDigitCode(); RenderStage(); };
+        codeValueRow.Children.Add(refreshBtn);
+        codeCol.Children.Add(codeValueRow);
+
+        Grid.SetColumn(codeCol, 1);
+        idCodeGrid.Children.Add(codeCol);
+
+        // Column 2: Copy kfrd host launch command with this draft passcode (honest until local IPC binds live daemon)
+        var copyBtn = new Button
+        {
+            Content = _copiedAssistToast ? "已复制命令 ✓" : "复制 kfrd 启动命令",
             CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(18, 8, 18, 8),
+            Padding = new Thickness(14, 8, 14, 8),
+            VerticalAlignment = VerticalAlignment.Center,
         };
-        btn.Click += async (_, _) =>
+        ToolTipService.SetToolTip(copyBtn, "复制使用此 6 位口令启动本机 kfrd.exe :52888 监听的 PowerShell 命令（避免分享未生效的口令）");
+        copyBtn.Click += async (_, _) =>
         {
-            await ShowInfoDialogAsync("局域网直连", "LAN Direct IP (:52888) 引导将在 M2 接入，当前 M1 先通过本机零拷贝环回与 kfr-server 完成设备发现与中转。");
+            string shareCode = _passcodePolicy == AssistPasscodePolicy.CustomOnly
+                ? (LanDirectClient.IsValidSixDigitCode(_customAssistCode) ? _customAssistCode : "")
+                : _temporaryAssistCode;
+            if (!LanDirectClient.IsValidSixDigitCode(shareCode))
+            {
+                await ShowInfoDialogAsync("请先设置 6 位口令", "当前选择了「仅使用自定义验证码」，请先点击「自定义口令…」设置 6 位纯数字口令。");
+                return;
+            }
+            string kfrdExe = LanDirectClient.LocateKfrdBinary() ?? ".\\kfrd.exe";
+            CopyTextToClipboard($"$env:KFR_LAN_DIRECT_PASSCODE=\"{shareCode}\"; & \"{kfrdExe}\" --lan-direct-bind 0.0.0.0:52888 --lan-direct-cert cert.pem --lan-direct-key key.pem --skip-host-check");
+            _copiedAssistToast = true;
+            RenderStage();
+            await Task.Delay(1500);
+            _copiedAssistToast = false;
+            if (_stageMode == StageMode.RemoteAssist) RenderStage();
         };
-        panel.Children.Add(btn);
-        root.Children.Add(card);
+        Grid.SetColumn(copyBtn, 2);
+        idCodeGrid.Children.Add(copyBtn);
+
+        localPanel.Children.Add(idCodeGrid);
+        root.Children.Add(localCard);
+
+        // Card 2: 远控伙伴设备 / 去中心化局域网直连 (:52888)
+        var outCard = CreateSectionCard("远控伙伴设备");
+        var outPanel = (StackPanel)outCard.Child;
+
+        var modeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var partnerModeBtn = CreateSegmentButton("伙伴设备 ID", _assistConnectMode == AssistConnectMode.PartnerId, () =>
+        {
+            _assistConnectMode = AssistConnectMode.PartnerId;
+            RenderStage();
+        });
+        var lanModeBtn = CreateSegmentButton("局域网直连 (:52888)", _assistConnectMode == AssistConnectMode.LanDirect, () =>
+        {
+            _assistConnectMode = AssistConnectMode.LanDirect;
+            RenderStage();
+        });
+        modeRow.Children.Add(partnerModeBtn);
+        modeRow.Children.Add(lanModeBtn);
+        outPanel.Children.Add(modeRow);
+
+        if (_assistConnectMode == AssistConnectMode.PartnerId)
+        {
+            outPanel.Children.Add(new TextBlock
+            {
+                Text = "伙伴设备 ID 信令协助模式将在跨机媒体传输与信令打通后开放；当前请切换到右侧「局域网直连 (:52888)」进行真实的 QUIC/TLS 1.3 TOFU 引导连接。",
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 251, 146, 60)),
+                TextWrapping = TextWrapping.Wrap,
+            });
+            var row = new Grid { ColumnSpacing = 10 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var pidBox = new TextBox { PlaceholderText = "伙伴 9 位设备 ID（暂未开放）", Text = _partnerDeviceId, IsEnabled = false };
+            var pcodeBox = new TextBox { PlaceholderText = "6 位验证码", Text = _partnerPasscode, MaxLength = 6, IsEnabled = false };
+
+            var connectPartnerBtn = new Button
+            {
+                Content = "暂未开放",
+                IsEnabled = false,
+                Background = new SolidColorBrush(Color.FromArgb(255, 63, 63, 70)),
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(18, 7, 18, 7),
+            };
+
+            Grid.SetColumn(pidBox, 0);
+            Grid.SetColumn(pcodeBox, 1);
+            Grid.SetColumn(connectPartnerBtn, 2);
+            row.Children.Add(pidBox);
+            row.Children.Add(pcodeBox);
+            row.Children.Add(connectPartnerBtn);
+            outPanel.Children.Add(row);
+        }
+        else
+        {
+            outPanel.Children.Add(new TextBlock
+            {
+                Text = "去中心化无中转直连：调用 kfrd.exe 通过 UDP :52888（QUIC + TLS 1.3 SPKI SHA-256 TOFU 指纹锚定 + Argon2id 6 位口令，口令仅经环境变量传递）直连 Windows / macOS 主机。",
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+                TextWrapping = TextWrapping.Wrap,
+            });
+
+            var row = new Grid { ColumnSpacing = 10 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var addrBox = new TextBox { PlaceholderText = "主机 IP（如 192.168.1.20:52888 或 Tailscale IP）", Text = _lanTargetAddress };
+            var codeBox = new TextBox { PlaceholderText = "6 位口令", Text = _lanPasscode, MaxLength = 6 };
+
+            var bootstrapBtn = new Button
+            {
+                Content = _isLanConnecting ? "引导中…" : "直连引导",
+                IsEnabled = !_isLanConnecting && LanDirectClient.IsValidSixDigitCode(_lanPasscode.Trim()),
+                Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
+                Foreground = new SolidColorBrush(Colors.White),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(18, 7, 18, 7),
+            };
+
+            // Live container for TOFU pin status bound strictly to the exact displayed endpoint
+            var pinRowHost = new StackPanel();
+            void RefreshPinRow(string currentAddr)
+            {
+                pinRowHost.Children.Clear();
+                string endpointKey = LanDirectClient.NormalizeEndpointKey(currentAddr);
+                if (string.IsNullOrEmpty(endpointKey)) return;
+
+                if (!_lanDirect.TryLoadStoredPin(endpointKey, out string? pinned, out string? readError))
+                {
+                    pinRowHost.Children.Add(new Border
+                    {
+                        CornerRadius = new CornerRadius(8),
+                        Background = new SolidColorBrush(Color.FromArgb(28, 251, 146, 60)),
+                        BorderBrush = new SolidColorBrush(Color.FromArgb(80, 251, 146, 60)),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(10, 7, 10, 7),
+                        Child = new TextBlock
+                        {
+                            Text = $"⚠ {readError}",
+                            FontSize = 12,
+                            Foreground = new SolidColorBrush(Color.FromArgb(255, 253, 186, 116)),
+                            TextWrapping = TextWrapping.Wrap,
+                        },
+                    });
+                    return;
+                }
+
+                if (!string.IsNullOrEmpty(pinned))
+                {
+                    var pinBar = new Border
+                    {
+                        CornerRadius = new CornerRadius(8),
+                        Background = new SolidColorBrush(Color.FromArgb(24, 34, 197, 94)),
+                        BorderBrush = new SolidColorBrush(Color.FromArgb(70, 34, 197, 94)),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(10, 7, 10, 7),
+                    };
+                    var pinGrid = new Grid();
+                    pinGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    pinGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    string shortPin = pinned.Length > 24 ? $"{pinned[..16]}…{pinned[^8..]}" : pinned;
+                    pinGrid.Children.Add(new TextBlock
+                    {
+                        Text = $"✓ [{endpointKey}] 已固定 TOFU SPKI 指纹：{shortPin}",
+                        FontSize = 12,
+                        FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                        Foreground = new SolidColorBrush(Color.FromArgb(255, 134, 239, 172)),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        TextWrapping = TextWrapping.Wrap,
+                    });
+
+                    // Capture the exact endpointKey displayed in this row (never read mutable text field!)
+                    string boundKey = endpointKey;
+                    var clearPinBtn = new Button
+                    {
+                        Content = "清除指纹",
+                        FontSize = 11.5,
+                        Padding = new Thickness(10, 3, 10, 3),
+                        CornerRadius = new CornerRadius(6),
+                    };
+                    clearPinBtn.Click += (_, _) =>
+                    {
+                        try
+                        {
+                            _lanDirect.ClearStoredPin(boundKey);
+                            _diagnostics.Log("WARN", "lan_direct", $"用户手动清除了 {boundKey} 的 TOFU SPKI 指纹", _rustCore);
+                        }
+                        catch (Exception ex)
+                        {
+                            _assistStatusBanner = (true, "清除指纹失败", ex.Message);
+                        }
+                        RefreshPinRow(_lanTargetAddress);
+                    };
+                    Grid.SetColumn(clearPinBtn, 1);
+                    pinGrid.Children.Add(clearPinBtn);
+                    pinBar.Child = pinGrid;
+                    pinRowHost.Children.Add(pinBar);
+                }
+            }
+
+            addrBox.TextChanged += (_, _) =>
+            {
+                _lanTargetAddress = addrBox.Text;
+                RefreshPinRow(_lanTargetAddress);
+            };
+            codeBox.TextChanged += (_, _) =>
+            {
+                _lanPasscode = codeBox.Text;
+                bootstrapBtn.IsEnabled = !_isLanConnecting && LanDirectClient.IsValidSixDigitCode(_lanPasscode.Trim());
+            };
+            bootstrapBtn.Click += async (_, _) => await PerformLanDirectBootstrapAsync();
+
+            Grid.SetColumn(addrBox, 0);
+            Grid.SetColumn(codeBox, 1);
+            Grid.SetColumn(bootstrapBtn, 2);
+            row.Children.Add(addrBox);
+            row.Children.Add(codeBox);
+            row.Children.Add(bootstrapBtn);
+            outPanel.Children.Add(row);
+
+            RefreshPinRow(_lanTargetAddress);
+            outPanel.Children.Add(pinRowHost);
+        }
+
+        root.Children.Add(outCard);
+
+        // Status result card (with SPKI mismatch security warning or "添加到设备列表并选中")
+        if (_assistStatusBanner is { } banner)
+        {
+            Color accent = banner.IsError ? Color.FromArgb(255, 251, 146, 60) : Color.FromArgb(255, 34, 197, 94);
+            var statusCard = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Background = new SolidColorBrush(Color.FromArgb(26, accent.R, accent.G, accent.B)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(85, accent.R, accent.G, accent.B)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(16, 14, 16, 14),
+            };
+            var sPanel = new StackPanel { Spacing = 8 };
+            sPanel.Children.Add(new TextBlock
+            {
+                Text = banner.Title,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(accent),
+            });
+            sPanel.Children.Add(new TextBlock
+            {
+                Text = banner.Detail,
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 212, 212, 216)),
+                TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
+            });
+
+            if (_lastVerifiedLan is { Response.Accepted: true } verified)
+            {
+                var addBtn = new Button
+                {
+                    Content = $"添加已认证主机 ({LanDirectClient.ExtractHostPart(verified.Endpoint)}) 到设备列表",
+                    Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
+                    Foreground = new SolidColorBrush(Colors.White),
+                    CornerRadius = new CornerRadius(7),
+                    Padding = new Thickness(14, 6, 14, 6),
+                };
+                addBtn.Click += (_, _) => RegisterVerifiedLanDevice(verified.Endpoint, verified.Response);
+                sPanel.Children.Add(addBtn);
+            }
+
+            statusCard.Child = sPanel;
+            root.Children.Add(statusCard);
+        }
+
         return root;
     }
+
+    private async Task PerformLanDirectBootstrapAsync()
+    {
+        if (_isLanConnecting) return;
+        _isLanConnecting = true;
+        _lastVerifiedLan = null;
+        string requestedEndpoint = _lanTargetAddress.Trim();
+        string requestedPasscode = _lanPasscode.Trim();
+        RenderStage();
+
+        try
+        {
+            var result = await _lanDirect.ConnectAsync(requestedEndpoint, requestedPasscode);
+            if (result.Ok && result.Response is { } resp)
+            {
+                if (resp.Accepted)
+                {
+                    _lastVerifiedLan = (requestedEndpoint, resp);
+                    _diagnostics.Log("INFO", "lan_direct", $"LAN Direct TOFU 认证成功：{resp.HostDisplayName} ({resp.HostPlatform}) endpoint={requestedEndpoint} port={resp.GameStreamPort}", _rustCore);
+                    _assistStatusBanner = (
+                        false,
+                        $"TLS 1.3 SPKI TOFU 校验通过：已连接到 {resp.HostDisplayName}",
+                        $"目标：{requestedEndpoint} · 平台：{resp.HostPlatform} · GameStream 端口：:{resp.GameStreamPort} · Session：{resp.SessionId ?? "-"} · SPKI：{resp.SpkiSha256Hex}");
+                }
+                else
+                {
+                    string reasonText = resp.Reason switch
+                    {
+                        "incorrect_passcode" => "6 位连接口令错误，请核对被控端屏幕上的口令。",
+                        "rate_limited" => "连续错误次数过多，已被被控端限流锁定 30 秒。",
+                        _ => resp.Reason ?? "被控端拒绝了引导请求。",
+                    };
+                    _diagnostics.Log("WARN", "lan_direct", $"LAN Direct 引导被拒绝：{resp.Reason}", _rustCore);
+                    _assistStatusBanner = (true, "引导被拒绝", reasonText);
+                }
+            }
+            else if (result.IsSpkiMismatch)
+            {
+                _diagnostics.Log("ERROR", "lan_direct", $"安全告警：{requestedEndpoint} 证书 SPKI 指纹不匹配！", _rustCore);
+                _assistStatusBanner = (
+                    true,
+                    "安全告警：远端证书指纹（SPKI）发生变化！",
+                    $"当前主机 ({requestedEndpoint}) 证书与已固定的 TOFU 指纹不匹配，已阻止发送口令。若确认主机重新生成了证书，请点击上方「清除指纹」后重试。\n详情：{result.ErrorMessage}");
+                await ShowInfoDialogAsync(
+                    "安全告警：SPKI 证书指纹变更",
+                    $"目标主机 {requestedEndpoint} 的 TLS 1.3 证书指纹与本地固定记录不一致，已中止握手并阻止发送口令。\n\n如确认是主机重装/重新生成证书，请在界面点击「清除指纹」后重试。");
+            }
+            else
+            {
+                _diagnostics.Log("WARN", "lan_direct", $"LAN Direct 失败：{result.ErrorMessage}", _rustCore);
+                _assistStatusBanner = (true, "局域网直连引导失败", result.ErrorMessage ?? "未知错误");
+            }
+        }
+        finally
+        {
+            _isLanConnecting = false;
+            RenderStage();
+        }
+    }
+
+    private void RegisterVerifiedLanDevice(string verifiedEndpoint, LanBootstrapResponseDto response)
+    {
+        string hostIp = LanDirectClient.ExtractHostPart(verifiedEndpoint);
+        var platform = response.HostPlatform.ToLowerInvariant() switch
+        {
+            "macos" => DevicePlatform.Macos,
+            "linux" => DevicePlatform.Linux,
+            "ios" => DevicePlatform.Ios,
+            "android" => DevicePlatform.Android,
+            _ => DevicePlatform.Windows,
+        };
+        string deviceId = $"lan-{hostIp}-{response.GameStreamPort}";
+        _ownedDevices.RemoveAll(d => d.Id == deviceId);
+        _ownedDevices.Add(new DeviceItem
+        {
+            Id = deviceId,
+            DisplayName = string.IsNullOrWhiteSpace(response.HostDisplayName) ? hostIp : response.HostDisplayName,
+            Platform = platform,
+            IsOnline = true,
+            Route = ConnectionRoute.L1DirectUdp,
+            ObservedAddress = $"{hostIp}:{response.GameStreamPort}",
+            ResolutionHint = "LAN Direct · TOFU 已认证（等待跨机媒体传输接入）",
+        });
+        _selectedDeviceId = deviceId;
+        _stageMode = StageMode.DeviceDetail;
+        RebuildSidebar();
+        RenderStage();
+    }
+
+    // MARK: - 5-Tab Settings Stage (mirrors macOS SettingsSheetView.swift including Tab 5 「诊断与日志」)
 
     private UIElement BuildSettingsStage()
     {
         var root = new StackPanel { Spacing = 16 };
 
+        var tabBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        tabBar.Children.Add(CreateSegmentButton("常规", _settingsTab == SettingsTab.General, () => { _settingsTab = SettingsTab.General; RenderStage(); }));
+        tabBar.Children.Add(CreateSegmentButton("硬件与权限", _settingsTab == SettingsTab.Hardware, () => { _settingsTab = SettingsTab.Hardware; RenderStage(); }));
+        tabBar.Children.Add(CreateSegmentButton("串流", _settingsTab == SettingsTab.Stream, () => { _settingsTab = SettingsTab.Stream; RenderStage(); }));
+        tabBar.Children.Add(CreateSegmentButton("网络", _settingsTab == SettingsTab.Network, () => { _settingsTab = SettingsTab.Network; RenderStage(); }));
+        tabBar.Children.Add(CreateSegmentButton("诊断与日志", _settingsTab == SettingsTab.Diagnostics, () => { _settingsTab = SettingsTab.Diagnostics; RenderStage(); }));
+        root.Children.Add(tabBar);
+
+        UIElement tabContent = _settingsTab switch
+        {
+            SettingsTab.General => BuildSettingsGeneralTab(),
+            SettingsTab.Hardware => BuildSettingsHardwareTab(),
+            SettingsTab.Stream => BuildSettingsStreamTab(),
+            SettingsTab.Network => BuildSettingsNetworkTab(),
+            SettingsTab.Diagnostics => BuildSettingsDiagnosticsTab(),
+            _ => BuildSettingsGeneralTab(),
+        };
+        root.Children.Add(tabContent);
+        return root;
+    }
+
+    private UIElement BuildSettingsGeneralTab()
+    {
+        var stack = new StackPanel { Spacing = 14 };
+        var card = CreateSectionCard("本机 Windows 壳与守护进程");
+        var panel = (StackPanel)card.Child;
+        panel.Children.Add(CreateKeyValueRow("本机主机名", Environment.MachineName));
+        panel.Children.Add(CreateKeyValueRow("共享 Rust 核心", _rustCore.IsLoaded ? $"kfr_core.dll (ABI v{_rustCore.CoreAbiVersion})" : $"未加载 ({_rustCore.LastError})"));
+        panel.Children.Add(CreateKeyValueRow("kfrd 守护进程", LanDirectClient.LocateKfrdBinary() ?? "未检测到 kfrd.exe"));
+        panel.Children.Add(CreateKeyValueRow("数据与配置目录", _diagnostics.AppDataDirectory));
+        stack.Children.Add(card);
+        return stack;
+    }
+
+    private UIElement BuildSettingsHardwareTab()
+    {
+        var stack = new StackPanel { Spacing = 14 };
+        var gpuCard = CreateSectionCard("本机硬件加速摘要");
+        var gpuPanel = (StackPanel)gpuCard.Child;
+        gpuPanel.Children.Add(CreateKeyValueRow("主显卡", _gpuReport.PrimaryGpu?.Description ?? "未知"));
+        gpuPanel.Children.Add(CreateKeyValueRow("Adapter LUID", _gpuReport.PrimaryGpu?.AdapterLuidHex ?? "N/A"));
+        gpuPanel.Children.Add(CreateKeyValueRow("显示模式", _gpuReport.PrimaryDisplay.DisplayLabel));
+        gpuPanel.Children.Add(CreateKeyValueRow("DirectFlip Tearing", _gpuReport.AllowTearingDirectFlipReady ? "支持" : "未支持"));
+        gpuPanel.Children.Add(CreateKeyValueRow("D3D11VA 解码配置", $"{_gpuReport.D3D11VideoDecoderProfileCount} 项"));
+        gpuPanel.Children.Add(CreateKeyValueRow("Rust Client 策略", $"{_rustClientPolicyVerdict.MatchedRuleId ?? "DefaultProfile"} (Max {_rustClientPolicyVerdict.MaxFps} FPS)"));
+        gpuPanel.Children.Add(CreateKeyValueRow("Rust Host 策略", $"{_rustHostPolicyVerdict.MatchedRuleId ?? "DefaultProfile"} (Max {_rustHostPolicyVerdict.MaxFps} FPS)"));
+
+        var openDiagBtn = new Button { Content = "打开完整显卡诊断页", CornerRadius = new CornerRadius(7) };
+        openDiagBtn.Click += (_, _) => { _stageMode = StageMode.GpuDiagnostics; RebuildSidebar(); RenderStage(); };
+        gpuPanel.Children.Add(openDiagBtn);
+        stack.Children.Add(gpuCard);
+        return stack;
+    }
+
+    private UIElement BuildSettingsStreamTab()
+    {
+        var stack = new StackPanel { Spacing = 14 };
+        var card = CreateSectionCard("串流参数（与共享 Rust 核心对齐：最高 240 FPS / 500 Mbps）");
+        var panel = (StackPanel)card.Child;
+
+        var codecBox = new ComboBox { Header = "视频编码格式", HorizontalAlignment = HorizontalAlignment.Stretch };
+        codecBox.Items.Add("H.264");
+        codecBox.Items.Add("HEVC");
+        codecBox.Items.Add("AV1");
+        codecBox.SelectedIndex = (int)_settings.Codec;
+        codecBox.SelectionChanged += (_, _) =>
+        {
+            if (codecBox.SelectedIndex >= 0) _settings.Codec = (VideoCodec)codecBox.SelectedIndex;
+        };
+        panel.Children.Add(codecBox);
+
+        var fpsBox = new ComboBox { Header = "目标帧率", HorizontalAlignment = HorizontalAlignment.Stretch };
+        foreach (int r in StreamSettings.SupportedFrameRates) fpsBox.Items.Add($"{r} FPS");
+        fpsBox.SelectedIndex = Math.Max(0, Array.IndexOf(StreamSettings.SupportedFrameRates, _settings.TargetFps));
+        fpsBox.SelectionChanged += (_, _) =>
+        {
+            if (fpsBox.SelectedIndex >= 0) _settings.TargetFps = StreamSettings.SupportedFrameRates[fpsBox.SelectedIndex];
+        };
+        panel.Children.Add(fpsBox);
+
+        var bitrateSlider = new Slider
+        {
+            Header = $"目标码率 ({_settings.BitrateMbps} Mbps)",
+            Minimum = StreamSettings.MinBitrateMbps,
+            Maximum = StreamSettings.MaxBitrateMbps,
+            StepFrequency = 4,
+            Value = Math.Clamp(_settings.BitrateMbps, StreamSettings.MinBitrateMbps, StreamSettings.MaxBitrateMbps),
+        };
+        bitrateSlider.ValueChanged += (_, e) =>
+        {
+            _settings.BitrateKbps = (int)Math.Round(e.NewValue) * 1000;
+            bitrateSlider.Header = $"目标码率 ({_settings.BitrateMbps} Mbps)";
+        };
+        panel.Children.Add(bitrateSlider);
+
+        var saveBtn = new Button
+        {
+            Content = "应用并同步至共享 Rust 核心",
+            Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
+            Foreground = new SolidColorBrush(Colors.White),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(16, 7, 16, 7),
+        };
+        saveBtn.Click += async (_, _) =>
+        {
+            string syncFeedback = ApplyStreamSettingsToCore();
+            await ShowInfoDialogAsync(
+                "串流参数更新结果",
+                $"配置：{_settings.CodecDisplayName} · {_settings.TargetFps} FPS · {_settings.BitrateMbps} Mbps\n状态：{syncFeedback}");
+        };
+        panel.Children.Add(saveBtn);
+        stack.Children.Add(card);
+        return stack;
+    }
+
+    private UIElement BuildSettingsNetworkTab()
+    {
+        var stack = new StackPanel { Spacing = 14 };
         var card = CreateSectionCard("kfr-server 信令与中转服务");
         var panel = (StackPanel)card.Child;
 
@@ -1077,30 +1566,329 @@ public sealed partial class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center,
         });
         panel.Children.Add(syncRow);
-        root.Children.Add(card);
+        stack.Children.Add(card);
+        return stack;
+    }
 
-        var gpuCard = CreateSectionCard("本机硬件加速摘要");
-        var gpuPanel = (StackPanel)gpuCard.Child;
-        gpuPanel.Children.Add(CreateKeyValueRow("主显卡", _gpuReport.PrimaryGpu?.Description ?? "未知"));
-        gpuPanel.Children.Add(CreateKeyValueRow("显示模式", _gpuReport.PrimaryDisplay.DisplayLabel));
-        gpuPanel.Children.Add(CreateKeyValueRow("DirectFlip Tearing", _gpuReport.AllowTearingDirectFlipReady ? "支持" : "未支持"));
-        gpuPanel.Children.Add(CreateKeyValueRow("D3D11VA 解码配置", $"{_gpuReport.D3D11VideoDecoderProfileCount} 项"));
-        var openDiagBtn = new Button { Content = "打开完整 Intel 显卡诊断", CornerRadius = new CornerRadius(7) };
-        openDiagBtn.Click += (_, _) => { _stageMode = StageMode.GpuDiagnostics; RebuildSidebar(); RenderStage(); };
-        gpuPanel.Children.Add(openDiagBtn);
-        root.Children.Add(gpuCard);
+    private UIElement BuildSettingsDiagnosticsTab()
+    {
+        var stack = new StackPanel { Spacing = 14 };
+
+        // Opt-in toggles card (OFF by default -> zero disk I/O & zero DirectFlip interference)
+        var toggleCard = CreateSectionCard("诊断日志开关（默认关闭 · 零性能开销）");
+        var tPanel = (StackPanel)toggleCard.Child;
+        tPanel.Children.Add(new TextBlock
+        {
+            Text = "默认不写盘、不采样，保证正常串流零额外延迟；遇到异常或未覆盖显卡时可手动开启并一键导出脱敏诊断包（自动剥离 Token / 口令 / 密码 / Argon2id 哈希）。",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+            TextWrapping = TextWrapping.Wrap,
+        });
+
+        var verboseToggle = new ToggleSwitch
+        {
+            Header = "开启详细诊断日志（滚动 JSONL：4 MiB × 3）",
+            OnContent = "已开启",
+            OffContent = "已关闭（默认）",
+            IsOn = _diagnostics.VerboseLoggingEnabled,
+        };
+        verboseToggle.Toggled += (_, _) => _diagnostics.VerboseLoggingEnabled = verboseToggle.IsOn;
+        tPanel.Children.Add(verboseToggle);
+
+        var perfToggle = new ToggleSwitch
+        {
+            Header = "开启串流性能指标记录（2Hz 低频采样）",
+            OnContent = "已开启",
+            OffContent = "已关闭（默认）",
+            IsOn = _diagnostics.PerfRecordingEnabled,
+        };
+        perfToggle.Toggled += (_, _) => _diagnostics.PerfRecordingEnabled = perfToggle.IsOn;
+        tPanel.Children.Add(perfToggle);
+
+        var actionRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        var exportBtn = new Button
+        {
+            Content = "导出脱敏诊断包 (.json)",
+            Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
+            Foreground = new SolidColorBrush(Colors.White),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(14, 7, 14, 7),
+        };
+        exportBtn.Click += async (_, _) =>
+        {
+            try
+            {
+                _gpuReport = IntelGpuDiagnostics.Run();
+                string path = _diagnostics.ExportDiagnosticBundle(_gpuReport, _rustCore);
+                await ShowInfoDialogAsync("脱敏诊断包已导出", $"已生成符合 schemaVersion: 1 规范的脱敏报告：\n{path}");
+                RenderStage();
+            }
+            catch (Exception ex)
+            {
+                await ShowInfoDialogAsync("导出失败", ex.Message);
+            }
+        };
+        actionRow.Children.Add(exportBtn);
+
+        var openDirBtn = new Button { Content = "打开日志目录", CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 7, 12, 7) };
+        openDirBtn.Click += (_, _) =>
+        {
+            Directory.CreateDirectory(_diagnostics.LogDirectory);
+            Process.Start(new ProcessStartInfo("explorer.exe", _diagnostics.LogDirectory) { UseShellExecute = true });
+        };
+        actionRow.Children.Add(openDirBtn);
+
+        var clearBtn = new Button { Content = "清空内存缓冲", CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 7, 12, 7) };
+        clearBtn.Click += (_, _) => { _diagnostics.ClearInMemoryBuffers(); RenderStage(); };
+        actionRow.Children.Add(clearBtn);
+        tPanel.Children.Add(actionRow);
+
+        if (_diagnostics.LastExportedPath is not null)
+        {
+            tPanel.Children.Add(new TextBlock
+            {
+                Text = $"最近导出：{_diagnostics.LastExportedPath}",
+                FontSize = 11.5,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 134, 239, 172)),
+                TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
+            });
+        }
+        stack.Children.Add(toggleCard);
+
+        // Hardware & Rust Policy Snapshot card
+        var hwCard = CreateSectionCard("实时硬件与策略快照");
+        var hwPanel = (StackPanel)hwCard.Child;
+        var snap = _diagnostics.RefreshHardwareProfile(_gpuReport, _rustCore);
+        hwPanel.Children.Add(CreateKeyValueRow("GPU / LUID", $"{snap.GpuName} ({snap.GpuAdapterLuid})"));
+        hwPanel.Children.Add(CreateKeyValueRow("显存 / 进程内存", $"{snap.GpuDedicatedVramGiB:F2} GiB VRAM · 进程 {snap.ProcessWorkingSetMiB:F1} MiB"));
+        hwPanel.Children.Add(CreateKeyValueRow("DirectFlip / D3D11VA", $"AllowTearing={snap.DirectFlipAllowTearing} · {snap.D3D11VideoDecoderProfileCount} Profiles"));
+        hwPanel.Children.Add(CreateKeyValueRow("Rust Client 策略", $"{snap.RustClientPolicyRule ?? "DefaultProfile"} (max {snap.RustClientMaxFps} FPS)"));
+        hwPanel.Children.Add(CreateKeyValueRow("Rust Host 策略", $"{snap.RustHostPolicyRule ?? "DefaultProfile"} (max {snap.RustHostMaxFps} FPS)"));
+        stack.Children.Add(hwCard);
+
+        // Recent Logs preview card
+        var logs = _diagnostics.GetRecentLogs();
+        var logCard = CreateSectionCard($"最近脱敏日志（内存环 {logs.Count} 条 / 性能采样 {_diagnostics.GetRecentPerfSamples().Count} 条）");
+        var logPanel = (StackPanel)logCard.Child;
+        if (logs.Count == 0)
+        {
+            logPanel.Children.Add(new TextBlock
+            {
+                Text = "暂无日志（默认关闭；开启详细日志或出现 WARN/ERROR 后将显示于此）。",
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+            });
+        }
+        else
+        {
+            string preview = string.Join("\n", logs.TakeLast(15).Select(l => $"[{l.Level}] [{l.Category}] {l.Message}"));
+            logPanel.Children.Add(new TextBlock
+            {
+                Text = preview,
+                FontSize = 11.5,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 212, 212, 216)),
+                TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
+            });
+        }
+        stack.Children.Add(logCard);
+
+        return stack;
+    }
+
+    // MARK: - Intel Arc / GPU Hardware Diagnostics Stage
+
+    private UIElement BuildGpuDiagnosticsStage()
+    {
+        var root = new StackPanel { Spacing = 16 };
+
+        var topRow = new Grid();
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var subtitle = new TextBlock
+        {
+            Text = $"DXGI 1.6 · D3D11 · D3D11VA 解码 · QSV 编码 · DirectFlip 实测（{_gpuReport.TestedAt:HH:mm:ss}）",
+            FontSize = 12.5,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(subtitle, 0);
+        topRow.Children.Add(subtitle);
+
+        var retestBtn = new Button
+        {
+            Content = "重新检测",
+            Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
+            Foreground = new SolidColorBrush(Colors.White),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(14, 7, 14, 7),
+        };
+        retestBtn.Click += (_, _) =>
+        {
+            _gpuReport = IntelGpuDiagnostics.Run();
+            string gpuName = _gpuReport.PrimaryGpu?.Description ?? "";
+            _rustClientPolicyVerdict = _rustCore.EvaluateGpuPolicy("client", "windows", gpuName);
+            _rustHostPolicyVerdict = _rustCore.EvaluateGpuPolicy("host", "windows", gpuName);
+            _diagnostics.RefreshHardwareProfile(_gpuReport, _rustCore);
+            RenderStage();
+        };
+        Grid.SetColumn(retestBtn, 1);
+        topRow.Children.Add(retestBtn);
+        root.Children.Add(topRow);
+
+        var verdictBanner = new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            Background = new SolidColorBrush(Color.FromArgb(30, 34, 197, 94)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(80, 34, 197, 94)),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(16, 12, 16, 12),
+            Child = new TextBlock
+            {
+                Text = _gpuReport.PolicyVerdict,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 134, 239, 172)),
+                TextWrapping = TextWrapping.Wrap,
+            },
+        };
+        root.Children.Add(verdictBanner);
+
+        var d3dCard = CreateSectionCard("D3D11 与 DirectFlip 呈现链路");
+        var d3dPanel = (StackPanel)d3dCard.Child;
+        d3dPanel.Children.Add(CreateKeyValueRow("主显卡适配器", _gpuReport.PrimaryGpu?.Description ?? "未检测到"));
+        d3dPanel.Children.Add(CreateKeyValueRow("Adapter LUID", _gpuReport.PrimaryGpu?.AdapterLuidHex ?? "N/A"));
+        d3dPanel.Children.Add(CreateKeyValueRow("当前显示模式", _gpuReport.PrimaryDisplay.DisplayLabel));
+        d3dPanel.Children.Add(CreateKeyValueRow("厂商 / 设备 ID", _gpuReport.PrimaryGpu is { } g ? $"{g.VendorName} (0x{g.VendorId:X4} / 0x{g.DeviceId:X4})" : "N/A"));
+        d3dPanel.Children.Add(CreateKeyValueRow("独立显存 (VRAM)", _gpuReport.PrimaryGpu is { } g2 ? $"{g2.DedicatedVramGb:F2} GB" : "N/A"));
+        d3dPanel.Children.Add(CreateKeyValueRow("D3D11 硬件设备", _gpuReport.D3D11HardwareDeviceOk ? $"通过 ({_gpuReport.D3D11FeatureLevel})" : $"失败 ({_gpuReport.ErrorMessage})"));
+        d3dPanel.Children.Add(CreateKeyValueRow("DXGI Allow Tearing (DirectFlip)", _gpuReport.AllowTearingDirectFlipReady ? "支持（可启用零拷贝 Independent Flip）" : "未支持"));
+        d3dPanel.Children.Add(CreateKeyValueRow("D3D11VA 解码配置总数", $"{_gpuReport.D3D11VideoDecoderProfileCount} 个硬件解码 Profile"));
+        d3dPanel.Children.Add(CreateKeyValueRow("共享 Rust 核心 (kfr_core.dll)", $"ABI v{_rustCore.CoreAbiVersion} · StreamAPI={(_rustCore.StreamApiReady ? "已就绪" : "未就绪")} · MTU L1={_rustCore.LanPacketSizeBytes}B / L2={_rustCore.RelayPacketSizeBytes}B"));
+        d3dPanel.Children.Add(CreateKeyValueRow("Rust 策略引擎匹配规则", $"{_rustClientPolicyVerdict.MatchedRuleId ?? "DefaultProfile"} (Max {_rustClientPolicyVerdict.MaxFps} FPS) — {_rustClientPolicyVerdict.Note}"));
+        root.Children.Add(d3dCard);
+
+        var codecCard = CreateSectionCard("硬件编解码能力矩阵 (Media Foundation QSV 编码 + D3D11VA 解码)");
+        var codecPanel = (StackPanel)codecCard.Child;
+        foreach (var c in _gpuReport.Codecs)
+        {
+            codecPanel.Children.Add(CreateKeyValueRow(
+                c.CodecName,
+                $"编码: {(c.HardwareEncode ? "✓ " + c.EncoderName : "✗ 不支持")}\n解码: {(c.HardwareDecode ? "✓ " + c.DecoderName : "✗ 不支持")}"));
+        }
+        root.Children.Add(codecCard);
 
         return root;
     }
 
-    // MARK: - Session Lifecycle (Real Zero-Copy D3D11 Window)
+    // MARK: - All Devices Stage
+
+    private UIElement BuildAllDevicesStage()
+    {
+        var root = new StackPanel { Spacing = 14 };
+        foreach (var device in AllDevices)
+        {
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Background = new SolidColorBrush(Color.FromArgb(255, 32, 32, 34)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(24, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(16, 12, 16, 12),
+            };
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var info = new StackPanel { Spacing = 3 };
+            info.Children.Add(new TextBlock
+            {
+                Text = $"{device.DisplayName}  {(device.IsOnline ? "● 在线" : "○ 离线")}",
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+            });
+            info.Children.Add(new TextBlock
+            {
+                Text = $"{device.PlatformDisplayName} · {device.RouteShortLabel} · {device.ResolutionHint}",
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+            });
+            Grid.SetColumn(info, 0);
+            grid.Children.Add(info);
+
+            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+            bool canPlayLocal = IsLocalLoopbackDevice(device);
+            var connectBtn = new Button
+            {
+                Content = canPlayLocal ? "进入远控" : "待接入传输",
+                Background = new SolidColorBrush(canPlayLocal && device.IsOnline
+                    ? Color.FromArgb(255, 10, 132, 255)
+                    : Color.FromArgb(255, 82, 82, 91)),
+                Foreground = new SolidColorBrush(Colors.White),
+                CornerRadius = new CornerRadius(7),
+                IsEnabled = device.IsOnline && canPlayLocal,
+            };
+            connectBtn.Click += (_, _) => LaunchSession(device, viewOnly: false);
+
+            var openBtn = new Button { Content = "详情", CornerRadius = new CornerRadius(7) };
+            openBtn.Click += (_, _) =>
+            {
+                _selectedDeviceId = device.Id;
+                _stageMode = StageMode.DeviceDetail;
+                RebuildSidebar();
+                RenderStage();
+            };
+            btnRow.Children.Add(openBtn);
+            btnRow.Children.Add(connectBtn);
+            Grid.SetColumn(btnRow, 1);
+            grid.Children.Add(btnRow);
+
+            card.Child = grid;
+            root.Children.Add(card);
+        }
+        return root;
+    }
+
+    // MARK: - Session Lifecycle (Real Zero-Copy D3D11 Window + Session-Scoped Rust C ABI)
+
+    private static bool IsLocalLoopbackDevice(DeviceItem device) =>
+        string.Equals(device.Id, "local-this-windows", StringComparison.Ordinal);
+
+    private static bool IsKfrdHostListenerRunning()
+    {
+        try
+        {
+            return Process.GetProcessesByName("kfrd").Length > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     private void LaunchSession(DeviceItem device, bool viewOnly)
     {
         if (!device.IsOnline) return;
+        if (!IsLocalLoopbackDevice(device))
+        {
+            _ = ShowInfoDialogAsync(
+                "跨机远控媒体传输待接入",
+                $"设备「{device.DisplayName}」（{device.ObservedAddress ?? device.Id}）已完成控制面认证，但当前版本仅对本机提供 DXGI 零拷贝自环回验证；跨机解码与传输链路将在 /grilling 对齐后统一接线。");
+            return;
+        }
 
         if (!_activeSessions.TryGetValue(device.Id, out var session))
         {
+            // Enforce single active session invariant matching Rust `CoreController`
+            foreach (var oldId in _activeSessions.Keys.ToList())
+            {
+                DisconnectDevice(oldId);
+            }
+
             string sid = $"sess-{Guid.NewGuid():N}";
             _rustSessionSnapshot = _rustCore.BeginLocalSession(
                 device.Id,
@@ -1119,6 +1907,7 @@ public sealed partial class MainWindow : Window
                 NegotiatedRoute = device.Route,
             };
             _activeSessions[device.Id] = session;
+            _diagnostics.Log("INFO", "session", $"启动会话 {sid} -> {device.DisplayName} ({_settings.CodecDisplayName} {_settings.TargetFps} FPS)", _rustCore);
         }
 
         _selectedDeviceId = device.Id;
@@ -1140,13 +1929,17 @@ public sealed partial class MainWindow : Window
         var streamWindow = new StreamSessionWindow(
             session,
             _gpuReport.AllowTearingDirectFlipReady,
-            _ =>
+            _gpuReport.PrimaryDisplay.RefreshHz,
+            _rustCore,
+            _rustClientPolicyVerdict,
+            _diagnostics,
+            closedSessionId =>
             {
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     _openStreamWindows.Remove(session.Device.Id);
                     _activeSessions.Remove(session.Device.Id);
-                    _rustCore.Disconnect();
+                    _rustCore.Disconnect(closedSessionId);
                     _rustSessionSnapshot = _rustCore.GetSnapshot();
                     RebuildSidebar();
                     RenderStage();
@@ -1159,16 +1952,48 @@ public sealed partial class MainWindow : Window
 
     private void DisconnectDevice(string deviceId)
     {
+        string? sessionId = _activeSessions.TryGetValue(deviceId, out var s) ? s.Id : null;
         if (_openStreamWindows.TryGetValue(deviceId, out var win))
         {
             _openStreamWindows.Remove(deviceId);
             win.Close();
         }
         _activeSessions.Remove(deviceId);
-        _rustCore.Disconnect();
+        _rustCore.Disconnect(sessionId);
         _rustSessionSnapshot = _rustCore.GetSnapshot();
         RebuildSidebar();
         RenderStage();
+    }
+
+    private string ApplyStreamSettingsToCore()
+    {
+        // Propagate target FPS immediately to any live SwapChainPanel / DirectFlip capture loop
+        foreach (var win in _openStreamWindows.Values)
+        {
+            win.UpdateTargetFps(_settings.TargetFps);
+        }
+
+        string? activeSid = SelectedDevice is { } dev && _activeSessions.TryGetValue(dev.Id, out var s)
+            ? s.Id
+            : _activeSessions.Values.FirstOrDefault()?.Id;
+        if (string.IsNullOrEmpty(activeSid))
+        {
+            return "已保存为本地默认偏好（当前无运行中会话，下次建连时自动生效）";
+        }
+
+        int rc = _rustCore.UpdateCaptureSettings(_settings, _gpuReport.PrimaryDisplay.Width, _gpuReport.PrimaryDisplay.Height, activeSid);
+        if (rc == 0)
+        {
+            _rustSessionSnapshot = _rustCore.GetSnapshot();
+            return $"已热更新至运行中共享 Rust 会话与采集循环 ({activeSid})";
+        }
+        if (rc == -4)
+        {
+            return "已保存为本地偏好，但所选会话已非当前活跃 Rust 会话（-4）";
+        }
+
+        _diagnostics.Log("WARN", "stream", $"Rust 核心拒绝参数更新：{_rustCore.LastError}", _rustCore);
+        return $"本地偏好已记录，但共享 Rust 核心拒绝应用：{_rustCore.LastError ?? $"错误码 {rc}"}";
     }
 
     private async Task SyncFromServerAsync()
@@ -1176,7 +2001,7 @@ public sealed partial class MainWindow : Window
         string uid = _serverUserId.Trim();
         if (string.IsNullOrEmpty(uid))
         {
-            await ShowInfoDialogAsync("提示", "请先在「设置」中填写用户 ID 后再同步服务端设备。");
+            await ShowInfoDialogAsync("提示", "请先在「设置 → 网络」中填写用户 ID 后再同步服务端设备。");
             return;
         }
 
@@ -1191,7 +2016,16 @@ public sealed partial class MainWindow : Window
 
             if (owned.Count > 0)
             {
+                // Preserve local host and locally verified LAN Direct devices across signaling syncs
+                var preservedLocal = _ownedDevices
+                    .Where(d => IsLocalLoopbackDevice(d) || d.Id.StartsWith("lan-", StringComparison.Ordinal))
+                    .ToList();
+                var serverIds = owned.Select(d => d.Id).ToHashSet(StringComparer.Ordinal);
                 _ownedDevices.Clear();
+                foreach (var local in preservedLocal)
+                {
+                    if (!serverIds.Contains(local.Id)) _ownedDevices.Add(local);
+                }
                 _ownedDevices.AddRange(owned);
             }
             _sharedDevices.Clear();
@@ -1201,10 +2035,12 @@ public sealed partial class MainWindow : Window
             {
                 _selectedDeviceId = _ownedDevices[0].Id;
             }
+            _diagnostics.Log("INFO", "sync", _syncStatus, _rustCore);
         }
         catch (Exception ex)
         {
             _syncStatus = "同步失败";
+            _diagnostics.Log("ERROR", "sync", ex.Message, _rustCore);
             await ShowInfoDialogAsync("同步失败", ex.Message);
         }
         finally
@@ -1215,7 +2051,117 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    // MARK: - Helpers & Event Handlers
+    // MARK: - Dialogs & Helpers
+
+    private async Task ShowCustomCodeDialogAsync()
+    {
+        var input = new TextBox
+        {
+            PlaceholderText = "请输入 6 位纯数字自定义验证码",
+            Text = _customAssistCode,
+            MaxLength = 6,
+        };
+        var dialog = new ContentDialog
+        {
+            Title = "设置自定义 6 位验证码",
+            Content = input,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "取消",
+            RequestedTheme = ElementTheme.Dark,
+            XamlRoot = Content.XamlRoot,
+        };
+        var res = await dialog.ShowAsync();
+        if (res == ContentDialogResult.Primary)
+        {
+            string digits = new([.. input.Text.Where(char.IsAsciiDigit)]);
+            if (LanDirectClient.IsValidSixDigitCode(digits))
+            {
+                _customAssistCode = digits;
+                _lanDirect.SaveCustomCode(_localAssistId, _customAssistCode);
+                RenderStage();
+            }
+            else
+            {
+                await ShowInfoDialogAsync("格式错误", "自定义验证码必须为 6 位纯数字。");
+            }
+        }
+    }
+
+    private async Task ShowPortForwardCheckDialogAsync()
+    {
+        var portBox = new TextBox
+        {
+            Header = "测试远端目标端口（经 kfr_core.dll 策略校验，禁止转发 :47990）",
+            PlaceholderText = "例如 8080 或 47990",
+            Text = "8080",
+        };
+        var dialog = new ContentDialog
+        {
+            Title = "QUIC 端口映射（kfr-portfwd-v1）",
+            Content = portBox,
+            PrimaryButtonText = "校验端口",
+            CloseButtonText = "关闭",
+            RequestedTheme = ElementTheme.Dark,
+            XamlRoot = Content.XamlRoot,
+        };
+        var res = await dialog.ShowAsync();
+        if (res == ContentDialogResult.Primary)
+        {
+            if (ushort.TryParse(portBox.Text.Trim(), out ushort port))
+            {
+                var (valid, reason) = _rustCore.ValidatePortForward(port);
+                await ShowInfoDialogAsync(
+                    valid ? $"端口 :{port} 允许转发" : $"端口 :{port} 被拦截",
+                    valid
+                        ? $"共享 Rust 核心校验通过（kfr_core_port_forward_validate = 0），可通过 kfr-portfwd-v1 隧道映射。"
+                        : $"共享 Rust 安全策略拦截：{reason}");
+            }
+            else
+            {
+                await ShowInfoDialogAsync("无效端口", "请输入 1 ~ 65535 之间的端口号。");
+            }
+        }
+    }
+
+    private static string FormatAssistId(string rawId)
+    {
+        string digits = new([.. rawId.Where(char.IsAsciiDigit)]);
+        return digits.Length == 9 ? $"{digits[..3]} {digits[3..6]} {digits[6..9]}" : rawId;
+    }
+
+    private string GetDisplayedAssistCode()
+    {
+        string raw = _passcodePolicy switch
+        {
+            AssistPasscodePolicy.CustomOnly => LanDirectClient.IsValidSixDigitCode(_customAssistCode) ? _customAssistCode : "未设置",
+            _ => _temporaryAssistCode,
+        };
+        return _showCodePlaintext ? raw : "••••••";
+    }
+
+    private static void CopyTextToClipboard(string text)
+    {
+        var pkg = new DataPackage();
+        pkg.SetText(text);
+        Clipboard.SetContent(pkg);
+    }
+
+    private static Button CreateSegmentButton(string title, bool isSelected, Action onClick)
+    {
+        var btn = new Button
+        {
+            Content = title,
+            FontSize = 12.5,
+            FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Normal,
+            Foreground = new SolidColorBrush(isSelected ? Colors.White : Color.FromArgb(255, 161, 161, 170)),
+            Background = new SolidColorBrush(isSelected ? Color.FromArgb(255, 10, 132, 255) : Color.FromArgb(255, 39, 39, 42)),
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(14, 6, 14, 6),
+        };
+        btn.Click += (_, _) => onClick();
+        return btn;
+    }
 
     private static Border CreateSectionCard(string title)
     {
@@ -1287,7 +2233,9 @@ public sealed partial class MainWindow : Window
     private void OnGpuDiagnosticsClick(object sender, RoutedEventArgs e)
     {
         _gpuReport = IntelGpuDiagnostics.Run();
-        _rustPolicyVerdict = _rustCore.EvaluateGpuPolicy("client", "windows", _gpuReport.PrimaryGpu?.Description ?? "");
+        string gpuName = _gpuReport.PrimaryGpu?.Description ?? "";
+        _rustClientPolicyVerdict = _rustCore.EvaluateGpuPolicy("client", "windows", gpuName);
+        _rustHostPolicyVerdict = _rustCore.EvaluateGpuPolicy("host", "windows", gpuName);
         _stageMode = StageMode.GpuDiagnostics;
         RebuildSidebar();
         RenderStage();

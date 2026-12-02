@@ -22,7 +22,7 @@
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.1742" />
   </ItemGroup>
 
-  <!-- Bundle branding logo.svg, app.ico, and shared Rust kfr_core.dll alongside WinUI 3 executable -->
+  <!-- Bundle branding logo.svg, app.ico, shared Rust kfr_core.dll, and kfrd.exe alongside WinUI 3 executable -->
   <ItemGroup>
     <Content Include="Assets\app.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -31,12 +31,24 @@
       <Link>Assets\logo.svg</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <None Include="..\..\target\debug\kfr_core.dll" Condition="Exists('..\..\target\debug\kfr_core.dll')">
+
+    <!-- Prefer release kfr_core.dll when built, fall back to debug -->
+    <None Include="..\..\target\release\kfr_core.dll" Condition="Exists('..\..\target\release\kfr_core.dll')">
       <Link>kfr_core.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <None Include="..\..\target\release\kfr_core.dll" Condition="!Exists('..\..\target\debug\kfr_core.dll') and Exists('..\..\target\release\kfr_core.dll')">
+    <None Include="..\..\target\debug\kfr_core.dll" Condition="!Exists('..\..\target\release\kfr_core.dll') and Exists('..\..\target\debug\kfr_core.dll')">
       <Link>kfr_core.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+
+    <!-- Bundle kfrd.exe for decentralized :52888 LAN Direct IP bootstrap -->
+    <None Include="..\..\target\release\kfrd.exe" Condition="Exists('..\..\target\release\kfrd.exe')">
+      <Link>kfrd.exe</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\target\debug\kfrd.exe" Condition="!Exists('..\..\target\release\kfrd.exe') and Exists('..\..\target\debug\kfrd.exe')">
+      <Link>kfrd.exe</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>

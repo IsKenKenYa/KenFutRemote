@@ -26,6 +26,7 @@ public sealed class DeviceItem
     public required DevicePlatform Platform { get; init; }
     public bool IsOnline { get; init; }
     public ConnectionRoute Route { get; init; } = ConnectionRoute.L1DirectUdp;
+    public string? ObservedAddress { get; init; }
     public string ResolutionHint { get; init; } = "2560x1440";
     public string? OwnerUsername { get; init; }
     public SharePermission? SharePermission { get; init; }
@@ -62,10 +63,14 @@ public sealed class DeviceItem
 
 public sealed class StreamSettings
 {
+    public static readonly int[] SupportedFrameRates = [60, 120, 144, 165, 240];
+    public const int MinBitrateMbps = 4;
+    public const int MaxBitrateMbps = 500;
+
     public VideoCodec Codec { get; set; } = VideoCodec.Av1;
     public int TargetFps { get; set; } = 120;
     public int BitrateKbps { get; set; } = 24_000;
-    public string ServerUrl { get; set; } = "https://signal.kenfutremote.local:8443";
+    public string ServerUrl { get; set; } = "http://127.0.0.1:4432";
 
     public string CodecDisplayName => Codec switch
     {

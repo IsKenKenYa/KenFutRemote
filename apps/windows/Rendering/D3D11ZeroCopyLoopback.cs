@@ -12,8 +12,12 @@ namespace KenFutRemote.WinUI.Rendering;
 public readonly record struct LoopbackTelemetry(
     double CaptureFps,
     double RenderFps,
+    double CaptureMs,
+    double RenderMs,
+    uint DroppedFrames,
     int CaptureWidth,
     int CaptureHeight,
+    string PixelFormat,
     string GpuName,
     string PresentPath);
 
@@ -318,7 +322,7 @@ public sealed unsafe class D3D11ZeroCopyLoopback : IDisposable
         int targetFps)
     {
         _isHwndMode = false;
-        _targetFps = Math.Clamp(targetFps, 30, 165);
+        _targetFps = Math.Clamp(targetFps, 30, 240);
         _desiredWidth = Math.Max(64, initialWidth);
         _desiredHeight = Math.Max(64, initialHeight);
         _scaleX = compositionScaleX > 0 ? compositionScaleX : 1.0f;
@@ -369,7 +373,7 @@ public sealed unsafe class D3D11ZeroCopyLoopback : IDisposable
     {
         _isHwndMode = true;
         _allowTearing = allowTearing;
-        _targetFps = Math.Clamp(targetFps, 30, 165);
+        _targetFps = Math.Clamp(targetFps, 30, 240);
         _desiredWidth = Math.Max(64, initialWidth);
         _desiredHeight = Math.Max(64, initialHeight);
 
@@ -393,7 +397,7 @@ public sealed unsafe class D3D11ZeroCopyLoopback : IDisposable
 
     public void UpdateTargetFps(int fps)
     {
-        _targetFps = Math.Clamp(fps, 30, 165);
+        _targetFps = Math.Clamp(fps, 30, 240);
     }
 
     public void Stop()
@@ -763,6 +767,9 @@ public sealed unsafe class D3D11ZeroCopyLoopback : IDisposable
         double lastReportSec = 0;
         int capturedInWindow = 0;
         int presentedInWindow = 0;
+        uint droppedInWindow = 0;
+        double captureMsAccum = 0;
+        double renderMsAccum = 0;
 
         while (_running)
         {
@@ -777,12 +784,12 @@ public sealed unsafe class D3D11ZeroCopyLoopback : IDisposable
                     continue;
                 }
 
-                // 1. Acquire next desktop frame on Intel Arc B580 (zero CPU copy!)
+                // 1. Acquire next desktop frame on hardware GPU (zero CPU copy)
                 var duplVtbl = *(IntPtr**)_duplication;
                 var acquire = (delegate* unmanaged[Stdcall]<IntPtr, uint, DXGI_OUTDUPL_FRAME_INFO*, IntPtr*, int>)duplVtbl[8];
                 var releaseFrame = (delegate* unmanaged[Stdcall]<IntPtr, int>)duplVtbl[14];
 
-                uint timeoutMs = (uint)Math.Clamp(1000 / Math.Max(30, _targetFps), 4, 16);
+                uint timeoutMs = (uint)Math.Clamp(1000 / Math.Max(30, _targetFps), 2, 16);
                 DXGI_OUTDUPL_FRAME_INFO frameInfo = default;
                 IntPtr desktopResource = IntPtr.Zero;
                 int hr = acquire(_duplication, timeoutMs, &frameInfo, &desktopResource);
@@ -791,6 +798,8 @@ public sealed unsafe class D3D11ZeroCopyLoopback : IDisposable
 
                 if (hr >= 0 && desktopResource != IntPtr.Zero)
                 {
+                    // Measure only GPU texture acquisition/copy processing work (exclude idle desktop wait in AcquireNextFrame).
+                    long capT0 = Stopwatch.GetTimestamp();
                     try
                     {
                         if (Marshal.QueryInterface(desktopResource, in IID_ID3D11Texture2D, out IntPtr srcTex) == 0 && srcTex != IntPtr.Zero)
@@ -800,6 +809,10 @@ public sealed unsafe class D3D11ZeroCopyLoopback : IDisposable
                                 UpdateCachedGpuTexture(srcTex);
                                 gotNewDesktopFrame = true;
                                 capturedInWindow++;
+                                if (frameInfo.AccumulatedFrames > 1)
+                                {
+                                    droppedInWindow += frameInfo.AccumulatedFrames - 1;
+                                }
                             }
                             finally
                             {
@@ -812,6 +825,8 @@ public sealed unsafe class D3D11ZeroCopyLoopback : IDisposable
                         Marshal.Release(desktopResource);
                         releaseFrame(_duplication);
                     }
+                    long capT1 = Stopwatch.GetTimestamp();
+                    captureMsAccum += (capT1 - capT0) * 1000.0 / Stopwatch.Frequency;
                 }
                 else if (hr == DXGI_ERROR_ACCESS_LOST)
                 {
@@ -836,26 +851,40 @@ public sealed unsafe class D3D11ZeroCopyLoopback : IDisposable
                         WaitForSingleObject(_waitableHandle, 32);
                     }
 
+                    long renT0 = Stopwatch.GetTimestamp();
                     RenderAndPresent();
+                    long renT1 = Stopwatch.GetTimestamp();
+                    renderMsAccum += (renT1 - renT0) * 1000.0 / Stopwatch.Frequency;
                     presentedInWindow++;
                 }
 
-                // 3. Emit live telemetry every 0.5 seconds
+                // 3. Emit live telemetry every 0.5 seconds (2Hz)
                 double nowSec = sw.Elapsed.TotalSeconds;
                 double elapsed = nowSec - lastReportSec;
                 if (elapsed >= 0.5)
                 {
                     double capFps = capturedInWindow / elapsed;
                     double renFps = presentedInWindow / elapsed;
+                    double avgCapMs = capturedInWindow > 0 ? captureMsAccum / capturedInWindow : 0;
+                    double avgRenMs = presentedInWindow > 0 ? renderMsAccum / presentedInWindow : 0;
+                    uint drops = droppedInWindow;
+
                     capturedInWindow = 0;
                     presentedInWindow = 0;
+                    droppedInWindow = 0;
+                    captureMsAccum = 0;
+                    renderMsAccum = 0;
                     lastReportSec = nowSec;
 
                     TelemetryUpdated?.Invoke(new LoopbackTelemetry(
                         capFps,
                         renFps,
+                        avgCapMs,
+                        avgRenMs,
+                        drops,
                         (int)_cachedTexW > 0 ? (int)_cachedTexW : CaptureWidth,
                         (int)_cachedTexH > 0 ? (int)_cachedTexH : CaptureHeight,
+                        "BGRA8",
                         GpuName,
                         PresentPath));
                 }

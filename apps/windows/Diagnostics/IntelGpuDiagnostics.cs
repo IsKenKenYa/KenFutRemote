@@ -12,11 +12,13 @@ public sealed record GpuAdapterInfo(
     uint DeviceId,
     ulong DedicatedVideoMemoryBytes,
     ulong SharedSystemMemoryBytes,
-    bool IsSoftware)
+    bool IsSoftware,
+    long AdapterLuid = 0)
 {
     public bool IsIntel => VendorId == 0x8086;
     public bool IsIntelDiscrete => IsIntel && DedicatedVideoMemoryBytes >= 1024UL * 1024 * 1024;
     public double DedicatedVramGb => DedicatedVideoMemoryBytes / (1024.0 * 1024.0 * 1024.0);
+    public string AdapterLuidHex => $"0x{AdapterLuid:X16}";
     public string VendorName => VendorId switch
     {
         0x8086 => "Intel",
@@ -244,7 +246,7 @@ public static unsafe class IntelGpuDiagnostics
                     bool isSw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
                     var info = new GpuAdapterInfo(
                         name, desc.VendorId, desc.DeviceId,
-                        desc.DedicatedVideoMemory, desc.SharedSystemMemory, isSw);
+                        desc.DedicatedVideoMemory, desc.SharedSystemMemory, isSw, desc.AdapterLuid);
                     adapters.Add(info);
 
                     if (!isSw && (selectedAdapterPtr == IntPtr.Zero || (info.IsIntelDiscrete && primaryGpu?.IsIntelDiscrete != true)))

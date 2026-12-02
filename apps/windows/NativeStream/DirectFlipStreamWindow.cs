@@ -3,7 +3,10 @@
 // native D3D11 FLIP_DISCARD renderer preserves DirectFlip / Independent Flip.
 
 using System.Runtime.InteropServices;
+using KenFutRemote.WinUI.Bridge;
+using KenFutRemote.WinUI.Diagnostics;
 using KenFutRemote.WinUI.Rendering;
+using KenFutRemote.WinUI.Views;
 
 namespace KenFutRemote.WinUI.NativeStream;
 
@@ -19,6 +22,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const uint WM_KEYDOWN = 0x0100;
     private const int VK_ESCAPE = 0x1B;
     private const int VK_F11 = 0x7A;
+    private const int VK_O = 0x4F;
     private const int GWL_STYLE = -16;
     private const uint SWP_FRAMECHANGED = 0x0020;
     private const uint SWP_NOOWNERZORDER = 0x0200;
@@ -156,6 +160,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private D3D11ZeroCopyLoopback? _loopback;
     private WndProcDelegate? _wndProcKeepAlive;
     private bool _isFullscreen;
+    private bool _showDetailedTelemetryInTitle;
     private RECT _windowedRect;
 
     public IntPtr NativeHwnd { get; private set; } = IntPtr.Zero;
@@ -163,17 +168,28 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
     public event Action? Closed;
 
-    public void Launch(string deviceName, int targetFps, bool allowTearing, bool excludeFromCapture = true)
+    public void Launch(
+        string deviceName,
+        int targetFps,
+        bool allowTearing,
+        bool excludeFromCapture = true,
+        RustCoreControllerClient? rustCore = null,
+        WindowsDiagnosticsManager? diagnostics = null)
     {
         if (IsOpen) return;
 
-        _windowThread = new Thread(() => WindowThreadMain(deviceName, targetFps, allowTearing, excludeFromCapture))
+        _windowThread = new Thread(() => WindowThreadMain(deviceName, targetFps, allowTearing, excludeFromCapture, rustCore, diagnostics))
         {
             IsBackground = true,
             Name = "KenFutRemote.DirectFlipHwnd",
         };
         _windowThread.SetApartmentState(ApartmentState.STA);
         _windowThread.Start();
+    }
+
+    public void UpdateTargetFps(int targetFps)
+    {
+        _loopback?.UpdateTargetFps(targetFps);
     }
 
     public void Close()
@@ -190,7 +206,13 @@ public sealed class DirectFlipStreamWindow : IDisposable
         Close();
     }
 
-    private void WindowThreadMain(string deviceName, int targetFps, bool allowTearing, bool excludeFromCapture)
+    private void WindowThreadMain(
+        string deviceName,
+        int targetFps,
+        bool allowTearing,
+        bool excludeFromCapture,
+        RustCoreControllerClient? rustCore,
+        WindowsDiagnosticsManager? diagnostics)
     {
         IntPtr hInstance = GetModuleHandleW(null);
         _wndProcKeepAlive = WndProc;
@@ -218,7 +240,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
             }
         }
 
-        string baseTitle = $"KenFutRemote DirectFlip — {deviceName}  [F11 全屏 · Esc 退出]";
+        string baseTitle = $"KenFutRemote DirectFlip — {deviceName}  [O 窗口标题归因 · F11 全屏 · Esc 退出]";
         IntPtr hwnd = CreateWindowExW(
             0,
             ClassName,
@@ -249,11 +271,14 @@ public sealed class DirectFlipStreamWindow : IDisposable
         _loopback = new D3D11ZeroCopyLoopback();
         _loopback.TelemetryUpdated += t =>
         {
+            string jank = StreamSessionWindow.ClassifyLoopbackJank(rustCore, t);
+            diagnostics?.RecordPerfSample(t.RenderFps, t.CaptureFps, t.RenderMs, t.CaptureMs, t.CaptureWidth, t.CaptureHeight, t.PixelFormat, jank);
             if (NativeHwnd != IntPtr.Zero)
             {
-                SetWindowTextW(
-                    NativeHwnd,
-                    $"{deviceName} · {t.RenderFps:F0} FPS · {t.CaptureWidth}×{t.CaptureHeight} · {t.PresentPath} · {t.GpuName}  [F11 全屏 · Esc 退出]");
+                string title = _showDetailedTelemetryInTitle
+                    ? $"{deviceName} · {t.RenderFps:F0} FPS (采集 {t.CaptureFps:F0}) · Ren {t.RenderMs:F2}ms / Cap {t.CaptureMs:F2}ms · Drop {t.DroppedFrames} · Cause={jank} · {t.PresentPath}"
+                    : $"{deviceName} · {t.RenderFps:F0} FPS · {t.CaptureWidth}×{t.CaptureHeight} · {t.PresentPath} · {t.GpuName}  [O 窗口标题归因 · F11 全屏 · Esc 退出]";
+                SetWindowTextW(NativeHwnd, title);
             }
         };
 
@@ -309,6 +334,11 @@ public sealed class DirectFlipStreamWindow : IDisposable
                 if (vk == VK_F11)
                 {
                     ToggleBorderlessFullscreen(hWnd);
+                    return IntPtr.Zero;
+                }
+                if (vk == VK_O)
+                {
+                    _showDetailedTelemetryInTitle = !_showDetailedTelemetryInTitle;
                     return IntPtr.Zero;
                 }
                 break;

@@ -5,71 +5,26 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="远控画面">
 
+    <!-- Keep the top control bar cleanly separated from SwapChainPanel (zero overlapping blur) -->
     <Grid RequestedTheme="Dark" Background="#0A0D12">
-        <!-- Zero-Copy D3D11 SwapChainPanel (DXGI Desktop Duplication -> FLIP_DISCARD) -->
-        <SwapChainPanel
-            x:Name="StreamSwapChainPanel"
-            HorizontalAlignment="Stretch"
-            VerticalAlignment="Stretch"
-            SizeChanged="OnSwapChainPanelSizeChanged"
-            CompositionScaleChanged="OnSwapChainPanelScaleChanged" />
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
 
-        <!-- Actionable Error Overlay (hidden unless capture fails) -->
+        <!-- Row 0: Dedicated Top Control Bar (mirrors macOS StreamSessionView.swift) -->
         <Border
-            x:Name="ErrorOverlay"
-            Visibility="Collapsed"
-            HorizontalAlignment="Center"
-            VerticalAlignment="Center"
-            MaxWidth="480"
-            CornerRadius="16"
-            Background="#E61C1C1E"
-            BorderBrush="#40FFFFFF"
-            BorderThickness="1"
-            Padding="28">
-            <StackPanel Spacing="14" HorizontalAlignment="Center">
-                <FontIcon
-                    Glyph="&#xE7BA;"
-                    FontSize="36"
-                    Foreground="#FB923C"
-                    HorizontalAlignment="Center" />
-                <TextBlock
-                    Text="无法启动本机零拷贝画面采集"
-                    FontSize="17"
-                    FontWeight="SemiBold"
-                    Foreground="#F4F4F5"
-                    HorizontalAlignment="Center" />
-                <TextBlock
-                    x:Name="ErrorDetailText"
-                    FontSize="13"
-                    Foreground="#A1A1AA"
-                    TextWrapping="Wrap"
-                    TextAlignment="Center" />
-                <Button
-                    Content="重试采集"
-                    Click="OnRetryCaptureClick"
-                    HorizontalAlignment="Center"
-                    Background="#0A84FF"
-                    Foreground="White"
-                    CornerRadius="8"
-                    Padding="18,8" />
-            </StackPanel>
-        </Border>
-
-        <!-- Floating Translucent Capsule HUD Bar (1:1 macOS StreamSessionView.swift) -->
-        <Border
-            HorizontalAlignment="Stretch"
-            VerticalAlignment="Top"
-            Margin="16,14,16,0"
-            CornerRadius="20"
-            Background="#CC18181B"
-            BorderBrush="#33FFFFFF"
-            BorderThickness="1"
-            Padding="16,8">
-            <Grid ColumnSpacing="12">
+            Grid.Row="0"
+            Background="#1B1B1D"
+            BorderBrush="#2E2E32"
+            BorderThickness="0,0,0,1"
+            Padding="14,8">
+            <Grid ColumnSpacing="10">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
@@ -106,34 +61,48 @@
                     TextTrimming="CharacterEllipsis" />
 
                 <Button
-                    x:Name="ExcludeSelfButton"
+                    x:Name="OsdToggleButton"
                     Grid.Column="3"
+                    Click="OnToggleOsdClick"
+                    Content="性能 OSD"
+                    ToolTipService.ToolTip="展开/收起 6 段性能归因面板（默认收起以保持无遮挡硬件直出）"
+                    FontSize="12"
+                    Background="#26FFFFFF"
+                    Foreground="#E4E4E7"
+                    BorderThickness="0"
+                    CornerRadius="8"
+                    Padding="10,4"
+                    VerticalAlignment="Center" />
+
+                <Button
+                    x:Name="ExcludeSelfButton"
+                    Grid.Column="4"
                     Click="OnToggleExcludeSelfClick"
                     Content="防套娃: 开"
                     FontSize="12"
                     Background="#26FFFFFF"
                     Foreground="#E4E4E7"
                     BorderThickness="0"
-                    CornerRadius="12"
-                    Padding="10,4"
-                    VerticalAlignment="Center" />
-
-                <Button
-                    Grid.Column="4"
-                    Click="OnOpenDirectFlipHwndClick"
-                    Content="独立 DirectFlip 窗"
-                    ToolTipService.ToolTip="启动纯 Win32 HWND + FLIP_DISCARD + Allow Tearing 独立串流窗口（绕过 XAML 合成）"
-                    FontSize="12"
-                    Background="#260A84FF"
-                    Foreground="#93C5FD"
-                    BorderBrush="#550A84FF"
-                    BorderThickness="1"
-                    CornerRadius="12"
+                    CornerRadius="8"
                     Padding="10,4"
                     VerticalAlignment="Center" />
 
                 <Button
                     Grid.Column="5"
+                    Click="OnOpenDirectFlipHwndClick"
+                    Content="独立 DirectFlip 窗"
+                    ToolTipService.ToolTip="启动纯 Win32 HWND + FLIP_DISCARD + Allow Tearing 独立串流窗口（绕过 XAML 合成；按 O 切换标题栏归因，F11 全屏）"
+                    FontSize="12"
+                    Background="#260A84FF"
+                    Foreground="#93C5FD"
+                    BorderBrush="#550A84FF"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="10,4"
+                    VerticalAlignment="Center" />
+
+                <Button
+                    Grid.Column="6"
                     Click="OnDisconnectClick"
                     Content="断开"
                     FontSize="12"
@@ -141,10 +110,103 @@
                     Background="#DC2626"
                     Foreground="White"
                     BorderThickness="0"
-                    CornerRadius="12"
+                    CornerRadius="8"
                     Padding="14,4"
                     VerticalAlignment="Center" />
             </Grid>
         </Border>
+
+        <!-- Row 1: Unobstructed Zero-Copy D3D11 Video Surface -->
+        <Grid Grid.Row="1">
+            <SwapChainPanel
+                x:Name="StreamSwapChainPanel"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Stretch"
+                SizeChanged="OnSwapChainPanelSizeChanged"
+                CompositionScaleChanged="OnSwapChainPanelScaleChanged" />
+
+            <!-- Collapsible 6-Stage Telemetry OSD (OFF by default, non-hit-testable) -->
+            <Border
+                x:Name="TelemetryOsdPanel"
+                Visibility="Collapsed"
+                IsHitTestVisible="False"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Top"
+                Margin="14"
+                CornerRadius="10"
+                Background="#C4000000"
+                BorderBrush="#33FFFFFF"
+                BorderThickness="1"
+                Padding="12,10">
+                <StackPanel Spacing="4">
+                    <TextBlock
+                        Text="KenFutRemote 性能归因 OSD"
+                        FontSize="12"
+                        FontWeight="Bold"
+                        Foreground="White" />
+                    <TextBlock
+                        x:Name="OsdFpsLine"
+                        FontSize="11.5"
+                        FontFamily="Cascadia Mono, Consolas"
+                        Foreground="#4ADE80" />
+                    <TextBlock
+                        x:Name="OsdTimingLine"
+                        FontSize="11.5"
+                        FontFamily="Cascadia Mono, Consolas"
+                        Foreground="#E4E4E7" />
+                    <TextBlock
+                        x:Name="OsdBottleneckLine"
+                        FontSize="11.5"
+                        FontFamily="Cascadia Mono, Consolas"
+                        Foreground="#22D3EE" />
+                    <TextBlock
+                        x:Name="OsdPolicyLine"
+                        FontSize="11"
+                        FontFamily="Cascadia Mono, Consolas"
+                        Foreground="#A1A1AA" />
+                </StackPanel>
+            </Border>
+
+            <!-- Actionable Error Overlay (hidden unless capture fails) -->
+            <Border
+                x:Name="ErrorOverlay"
+                Visibility="Collapsed"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                MaxWidth="480"
+                CornerRadius="16"
+                Background="#E61C1C1E"
+                BorderBrush="#40FFFFFF"
+                BorderThickness="1"
+                Padding="28">
+                <StackPanel Spacing="14" HorizontalAlignment="Center">
+                    <FontIcon
+                        Glyph="&#xE7BA;"
+                        FontSize="36"
+                        Foreground="#FB923C"
+                        HorizontalAlignment="Center" />
+                    <TextBlock
+                        Text="无法启动本机零拷贝画面采集"
+                        FontSize="17"
+                        FontWeight="SemiBold"
+                        Foreground="#F4F4F5"
+                        HorizontalAlignment="Center" />
+                    <TextBlock
+                        x:Name="ErrorDetailText"
+                        FontSize="13"
+                        Foreground="#A1A1AA"
+                        TextWrapping="Wrap"
+                        TextAlignment="Center" />
+                    <Button
+                        Content="重试采集"
+                        Click="OnRetryCaptureClick"
+                        HorizontalAlignment="Center"
+                        Background="#0A84FF"
+                        Foreground="White"
+                        CornerRadius="8"
+                        Padding="18,8" />
+                </StackPanel>
+            </Border>
+        </Grid>
     </Grid>
 </Window>
