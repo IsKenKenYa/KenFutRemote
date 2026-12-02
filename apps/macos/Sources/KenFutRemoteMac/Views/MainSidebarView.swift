@@ -410,6 +410,7 @@ struct MainSidebarView: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .help(help)
     }
 

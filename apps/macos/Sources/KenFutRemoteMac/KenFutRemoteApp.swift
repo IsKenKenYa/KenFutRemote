@@ -44,6 +44,7 @@ struct KenFutRemoteApp: App {
                     }
                 }
         }
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1020, height: 660)
         .commands {
             CommandGroup(replacing: .appSettings) {
@@ -60,6 +61,7 @@ struct KenFutRemoteApp: App {
             SettingsSheetView(store: store)
                 .background(WindowChromeConfigurator())
         }
+        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
 
         // Independent streaming window backed by a dedicated off-main-thread CAMetalLayer.
@@ -124,6 +126,7 @@ private struct WindowChromeConfigurator: NSViewRepresentable {
             }
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
             window.isOpaque = true
             window.backgroundColor = .windowBackgroundColor
             window.isMovableByWindowBackground = false

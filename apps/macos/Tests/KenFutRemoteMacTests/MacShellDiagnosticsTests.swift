@@ -322,6 +322,34 @@ struct MacShellDiagnosticsTests {
         #expect(injector.activeHeldInputCount == 0)
     }
 
+    @Test("StreamSessionView HUD telemetry formatter handles both remote E2EE QUIC and local loopback without varargs crash")
+    func streamTelemetrySummaryFormatterRegression() {
+        // Regression for SIGSEGV at 0x780 (1920) when remote E2EE format string had 5 specifiers vs 7 args.
+        let remote = StreamSessionView.formatTelemetrySummary(
+            isLocalMacLoopback: false,
+            renderFps: 120.4,
+            captureFps: 0,
+            displayRefreshHz: 144,
+            width: 1920,
+            height: 1080,
+            pixelFormatLabel: "NV12",
+            gpuMs: 0.42
+        )
+        #expect(remote == "120 FPS (E2EE QUIC) · 1920×1080 NV12 · GPU 0.42ms")
+
+        let local = StreamSessionView.formatTelemetrySummary(
+            isLocalMacLoopback: true,
+            renderFps: 144.0,
+            captureFps: 143.8,
+            displayRefreshHz: 144.0,
+            width: 2560,
+            height: 1440,
+            pixelFormatLabel: "NV12",
+            gpuMs: 0.25
+        )
+        #expect(local == "144 FPS (采集 144 / 屏 144Hz) · 2560×1440 NV12 · GPU 0.25ms")
+    }
+
     @Test("VideoToolbox hardware Annex-B HEVC encoder -> decoder round-trip produces zero-copy IOSurface")
     func videoToolboxAnnexBCodecRoundTrip() throws {
         let width = 640

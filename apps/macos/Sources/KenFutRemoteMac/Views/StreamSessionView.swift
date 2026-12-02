@@ -186,17 +186,15 @@ struct StreamSessionView: View {
 
             if measuredRenderFps > 0 || measuredCaptureFps > 0 {
                 Text(
-                    String(
-                        format: isLocalMacLoopback
-                            ? "%.0f FPS (采集 %.0f / 屏 %.0fHz) · %d×%d %@ · GPU %.2fms"
-                            : "%.0f FPS (E2EE QUIC) · %d×%d %@ · GPU %.2fms",
-                        measuredRenderFps,
-                        isLocalMacLoopback ? measuredCaptureFps : 0,
-                        isLocalMacLoopback ? (displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps)) : 0,
-                        captureWidth,
-                        captureHeight,
-                        pixelFormatLabel,
-                        measuredGpuMs > 0 ? measuredGpuMs : measuredEncodeMs
+                    Self.formatTelemetrySummary(
+                        isLocalMacLoopback: isLocalMacLoopback,
+                        renderFps: measuredRenderFps,
+                        captureFps: measuredCaptureFps,
+                        displayRefreshHz: displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps),
+                        width: captureWidth,
+                        height: captureHeight,
+                        pixelFormatLabel: pixelFormatLabel,
+                        gpuMs: measuredGpuMs > 0 ? measuredGpuMs : measuredEncodeMs
                     )
                 )
                 .font(.caption.monospacedDigit())
@@ -424,6 +422,28 @@ struct StreamSessionView: View {
     }
 
     // MARK: - Remote Cross-Machine QUIC Media Client (:52889)
+
+    /// Safe, type-checked HUD telemetry formatter (avoids C-varargs `String(format:)` arity mismatches
+    /// between local loopback and remote E2EE QUIC modes).
+    nonisolated static func formatTelemetrySummary(
+        isLocalMacLoopback: Bool,
+        renderFps: Double,
+        captureFps: Double,
+        displayRefreshHz: Double,
+        width: Int,
+        height: Int,
+        pixelFormatLabel: String,
+        gpuMs: Double
+    ) -> String {
+        let renderStr = String(format: "%.0f", renderFps)
+        let gpuStr = String(format: "%.2f", gpuMs)
+        if isLocalMacLoopback {
+            let capStr = String(format: "%.0f", captureFps)
+            let hzStr = String(format: "%.0f", displayRefreshHz)
+            return "\(renderStr) FPS (采集 \(capStr) / 屏 \(hzStr)Hz) · \(width)×\(height) \(pixelFormatLabel) · GPU \(gpuStr)ms"
+        }
+        return "\(renderStr) FPS (E2EE QUIC) · \(width)×\(height) \(pixelFormatLabel) · GPU \(gpuStr)ms"
+    }
 
     private func startRemoteMediaSession() {
         guard remoteClient == nil else { return }
