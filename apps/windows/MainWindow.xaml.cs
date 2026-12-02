@@ -5,6 +5,7 @@
 using System.Diagnostics;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Diagnostics;
+using KenFutRemote.WinUI.Media;
 using KenFutRemote.WinUI.Models;
 using KenFutRemote.WinUI.Views;
 using Microsoft.UI;
@@ -58,6 +59,7 @@ public sealed partial class MainWindow : Window
     private readonly RustCoreControllerClient _rustCore = new();
     private readonly LanDirectClient _lanDirect = new();
     private readonly DaemonIpcClient _daemonIpc = new();
+    private readonly WindowsRemoteMediaHost _mediaHost;
     private readonly AccountAuthClient _accountAuth = new();
     private readonly WindowsDiagnosticsManager _diagnostics = new();
 
@@ -147,6 +149,8 @@ public sealed partial class MainWindow : Window
         }
 
         (_localAssistId, _customAssistCode) = _lanDirect.LoadOrCreateAssistPrefs();
+        _mediaHost = new WindowsRemoteMediaHost(_daemonIpc, msg =>
+            _diagnostics.Log("INFO", "media_host", msg, _rustCore));
 
         // Run live DXGI / D3D11 / D3D11VA / Media Foundation diagnostics + evaluate shared Rust policy engine
         _gpuReport = IntelGpuDiagnostics.Run();
@@ -180,6 +184,7 @@ public sealed partial class MainWindow : Window
                 win.Close();
             }
             _openStreamWindows.Clear();
+            _mediaHost.Dispose();
             _daemonIpc.Dispose();
             _rustCore.Dispose();
         };
@@ -730,11 +735,11 @@ public sealed partial class MainWindow : Window
             bGrid.Children.Add(metaStack);
 
             var btnContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7 };
-            bool canPlayLocal = IsLocalLoopbackDevice(device);
-            btnContent.Children.Add(new FontIcon { Glyph = canPlayLocal ? "\uE768" : "\uE838", FontSize = 11, Foreground = new SolidColorBrush(Colors.White) });
+            bool canPlay = CanLaunchDevice(device);
+            btnContent.Children.Add(new FontIcon { Glyph = canPlay ? "\uE768" : "\uE838", FontSize = 11, Foreground = new SolidColorBrush(Colors.White) });
             btnContent.Children.Add(new TextBlock
             {
-                Text = canPlayLocal ? "进入远控" : "已认证（跨机串流待接入）",
+                Text = canPlay ? "进入远控" : "待认证连接",
                 FontSize = 13.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = new SolidColorBrush(Colors.White),
@@ -743,10 +748,10 @@ public sealed partial class MainWindow : Window
             var connectBtn = new Button
             {
                 Content = btnContent,
-                Background = new SolidColorBrush(device.IsOnline && canPlayLocal
+                Background = new SolidColorBrush(device.IsOnline && canPlay
                     ? Color.FromArgb(255, 10, 132, 255)
                     : Color.FromArgb(255, 82, 82, 91)),
-                IsEnabled = device.IsOnline && canPlayLocal,
+                IsEnabled = device.IsOnline && canPlay,
                 CornerRadius = new CornerRadius(9),
                 Padding = new Thickness(18, 9, 18, 9),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -989,7 +994,20 @@ public sealed partial class MainWindow : Window
                 if (res.Ok && res.Status is not null)
                 {
                     _daemonStatus = res.Status;
-                    _diagnostics.Log("INFO", "daemon_ipc", $"已通过 Named Pipe IPC 切换允许被控={allowToggle.IsOn}", _rustCore);
+                    if (allowToggle.IsOn)
+                    {
+                        _mediaHost.Start(
+                            _daemonStatus.CertPath,
+                            _daemonStatus.KeyPath,
+                            (uint)_gpuReport.PrimaryDisplay.Width,
+                            (uint)_gpuReport.PrimaryDisplay.Height,
+                            (ushort)Math.Clamp(_gpuReport.PrimaryDisplay.RefreshHz, 60, 165));
+                    }
+                    else
+                    {
+                        _mediaHost.Stop();
+                    }
+                    _diagnostics.Log("INFO", "daemon_ipc", $"已通过 Named Pipe IPC 切换允许被控={allowToggle.IsOn} (mediaHost={_mediaHost.IsRunning})", _rustCore);
                 }
                 RenderStage();
             };
@@ -1484,7 +1502,7 @@ public sealed partial class MainWindow : Window
             "android" => DevicePlatform.Android,
             _ => DevicePlatform.Windows,
         };
-        string deviceId = $"lan-{hostIp}-{response.GameStreamPort}";
+        string deviceId = $"lan-{hostIp}-52889";
         _ownedDevices.RemoveAll(d => d.Id == deviceId);
         _ownedDevices.Add(new DeviceItem
         {
@@ -1493,8 +1511,10 @@ public sealed partial class MainWindow : Window
             Platform = platform,
             IsOnline = true,
             Route = ConnectionRoute.L1DirectUdp,
-            ObservedAddress = $"{hostIp}:{response.GameStreamPort}",
-            ResolutionHint = "局域网直连 · 指纹已认证",
+            ObservedAddress = $"{hostIp}:52889",
+            LanDirectSpkiPin = response.SpkiSha256Hex,
+            LanDirectSessionId = response.SessionId,
+            ResolutionHint = "局域网直连 (:52889) · 指纹已认证",
         });
         if (navigateToDetail)
         {
@@ -2028,16 +2048,16 @@ public sealed partial class MainWindow : Window
             grid.Children.Add(info);
 
             var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-            bool canPlayLocal = IsLocalLoopbackDevice(device);
+            bool canPlay = CanLaunchDevice(device);
             var connectBtn = new Button
             {
-                Content = canPlayLocal ? "进入远控" : "待接入传输",
-                Background = new SolidColorBrush(canPlayLocal && device.IsOnline
+                Content = canPlay ? "进入远控" : "待认证",
+                Background = new SolidColorBrush(canPlay && device.IsOnline
                     ? Color.FromArgb(255, 10, 132, 255)
                     : Color.FromArgb(255, 82, 82, 91)),
                 Foreground = new SolidColorBrush(Colors.White),
                 CornerRadius = new CornerRadius(7),
-                IsEnabled = device.IsOnline && canPlayLocal,
+                IsEnabled = device.IsOnline && canPlay,
             };
             connectBtn.Click += (_, _) => LaunchSession(device, viewOnly: false);
 
@@ -2065,14 +2085,20 @@ public sealed partial class MainWindow : Window
     private static bool IsLocalLoopbackDevice(DeviceItem device) =>
         string.Equals(device.Id, "local-this-windows", StringComparison.Ordinal);
 
+    private static bool CanLaunchDevice(DeviceItem device) =>
+        IsLocalLoopbackDevice(device)
+        || (!string.IsNullOrWhiteSpace(device.ObservedAddress)
+            && !string.IsNullOrWhiteSpace(device.LanDirectSpkiPin)
+            && !string.IsNullOrWhiteSpace(device.LanDirectSessionId));
+
     private void LaunchSession(DeviceItem device, bool viewOnly)
     {
         if (!device.IsOnline) return;
-        if (!IsLocalLoopbackDevice(device))
+        if (!CanLaunchDevice(device))
         {
             _ = ShowInfoDialogAsync(
-                "跨机远控媒体传输待接入",
-                $"设备「{device.DisplayName}」（{device.ObservedAddress ?? device.Id}）已完成控制面认证，但当前版本仅对本机提供 DXGI 零拷贝自环回验证；跨机解码与传输链路将在 /grilling 对齐后统一接线。");
+                "尚未完成设备认证",
+                $"请先在「开始协助 / 局域网直连」中通过 6 位验证码连接「{device.DisplayName}」，完成指纹认证与会话授权后再进入远控。");
             return;
         }
 

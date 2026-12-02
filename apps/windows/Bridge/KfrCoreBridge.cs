@@ -197,6 +197,112 @@ public static partial class KfrStreamNative
 
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_string_free")]
     public static partial void StringFree(IntPtr ptr);
+
+    // M2.5 Live Single-QUIC Media C ABI (`ALPN "kfr-media-v1"`, UDP :52889)
+    [LibraryImport("kfr_core", EntryPoint = "kfr_media_host_start", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial IntPtr MediaHostStart(
+        string bindAddr,
+        string certPemPath,
+        string keyPemPath,
+        uint nativeWidth,
+        uint nativeHeight,
+        ushort maxFps,
+        byte codecsMask,
+        IntPtr onInputCb,
+        IntPtr onSessionCb,
+        IntPtr userCtx);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_media_host_authorize_session", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int MediaHostAuthorizeSession(IntPtr handle, string sessionId);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_media_host_send_frame")]
+    public static unsafe partial int MediaHostSendFrame(
+        IntPtr handle,
+        ulong frameId,
+        ulong ptsUs,
+        byte codec,
+        byte flags,
+        ushort width,
+        ushort height,
+        byte* payloadPtr,
+        uint payloadLen);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_media_host_stop")]
+    public static partial void MediaHostStop(IntPtr handle);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_connect", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial IntPtr MediaClientConnect(
+        string endpointAddr,
+        string spkiPinHex,
+        string sessionId,
+        uint prefW,
+        uint prefH,
+        ushort prefFps,
+        uint bitrateKbps,
+        byte codecsMask,
+        byte enableE2ee,
+        IntPtr onFrameCb,
+        IntPtr onStateCb,
+        IntPtr userCtx);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_send_input")]
+    public static partial int MediaClientSendInput(
+        IntPtr handle,
+        byte packetType,
+        int a,
+        int b,
+        int c,
+        int d);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_disconnect")]
+    public static partial void MediaClientDisconnect(IntPtr handle);
+
+    // Native Windows Media Foundation + D3D11VA Hardware Codec C ABI (compiled into kfr_core.dll)
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_win_codec_probe_decoder")]
+    public static partial int WinCodecProbeDecoder(byte codec);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_win_enc_create")]
+    public static partial IntPtr WinEncCreate(
+        IntPtr d3d11Device,
+        byte codec,
+        uint width,
+        uint height,
+        ushort fps,
+        uint bitrateKbps);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_win_enc_encode_texture")]
+    public static unsafe partial int WinEncEncodeTexture(
+        IntPtr enc,
+        IntPtr bgraTex2D,
+        ulong ptsUs,
+        byte forceIdr,
+        byte* outBuf,
+        uint outCap,
+        out uint outLen,
+        out byte outIsIdr);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_win_enc_destroy")]
+    public static partial void WinEncDestroy(IntPtr enc);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_win_dec_create")]
+    public static partial IntPtr WinDecCreate(
+        IntPtr d3d11Device,
+        byte codec,
+        uint width,
+        uint height);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_win_dec_decode")]
+    public static unsafe partial int WinDecDecode(
+        IntPtr dec,
+        byte* annexB,
+        uint len,
+        ulong ptsUs,
+        IntPtr dstBgraTex2D,
+        out uint outWidth,
+        out uint outHeight);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_win_dec_destroy")]
+    public static partial void WinDecDestroy(IntPtr dec);
 }
 
 /// <summary>

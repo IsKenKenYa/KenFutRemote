@@ -88,6 +88,7 @@
                     VerticalAlignment="Center" />
 
                 <Button
+                    x:Name="DirectFlipButton"
                     Grid.Column="5"
                     Click="OnOpenDirectFlipHwndClick"
                     Content="独立 DirectFlip 窗"
@@ -117,7 +118,17 @@
         </Border>
 
         <!-- Row 1: Unobstructed Zero-Copy D3D11 Video Surface -->
-        <Grid Grid.Row="1">
+        <Grid
+            x:Name="VideoInputSurface"
+            Grid.Row="1"
+            Background="Transparent"
+            IsTabStop="True"
+            PointerMoved="OnVideoPointerMoved"
+            PointerPressed="OnVideoPointerPressed"
+            PointerReleased="OnVideoPointerReleased"
+            PointerWheelChanged="OnVideoPointerWheelChanged"
+            KeyDown="OnVideoKeyDown"
+            KeyUp="OnVideoKeyUp">
             <SwapChainPanel
                 x:Name="StreamSwapChainPanel"
                 HorizontalAlignment="Stretch"

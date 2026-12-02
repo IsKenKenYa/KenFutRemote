@@ -23,6 +23,8 @@ public sealed class DaemonIpcStatusDto
     [JsonPropertyName("spki_sha256_hex")] public string SpkiSha256Hex { get; set; } = "";
     [JsonPropertyName("incoming_enabled")] public bool IncomingEnabled { get; set; }
     [JsonPropertyName("passcode_configured")] public bool PasscodeConfigured { get; set; }
+    [JsonPropertyName("cert_path")] public string CertPath { get; set; } = "";
+    [JsonPropertyName("key_path")] public string KeyPath { get; set; } = "";
 }
 
 public sealed class DaemonIpcResponseDto
@@ -30,6 +32,7 @@ public sealed class DaemonIpcResponseDto
     [JsonPropertyName("ok")] public bool Ok { get; set; }
     [JsonPropertyName("status")] public DaemonIpcStatusDto? Status { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
+    [JsonPropertyName("authorized_sessions")] public List<string>? AuthorizedSessions { get; set; }
 }
 
 public sealed class DaemonIpcClient : IDisposable
@@ -107,6 +110,12 @@ public sealed class DaemonIpcClient : IDisposable
     {
         var resp = await SendAsync(new { op = "set_incoming_enabled", enabled }, 1500, ct);
         return resp ?? new DaemonIpcResponseDto { Ok = false, Error = "无法连接到本地 kfrd IPC 管道" };
+    }
+
+    public async Task<IReadOnlyList<string>> PollAuthorizedSessionsAsync(CancellationToken ct = default)
+    {
+        var resp = await SendAsync(new { op = "poll_authorized_sessions" }, 1000, ct);
+        return resp is { Ok: true, AuthorizedSessions: { Count: > 0 } list } ? list : [];
     }
 
     public async Task<bool> ShutdownAsync(CancellationToken ct = default)

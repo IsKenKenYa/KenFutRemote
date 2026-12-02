@@ -27,6 +27,8 @@ public sealed class DeviceItem
     public bool IsOnline { get; init; }
     public ConnectionRoute Route { get; init; } = ConnectionRoute.L1DirectUdp;
     public string? ObservedAddress { get; init; }
+    public string? LanDirectSpkiPin { get; init; }
+    public string? LanDirectSessionId { get; init; }
     public string ResolutionHint { get; init; } = "2560x1440";
     public string? OwnerUsername { get; init; }
     public SharePermission? SharePermission { get; init; }

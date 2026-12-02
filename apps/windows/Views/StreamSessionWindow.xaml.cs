@@ -6,11 +6,13 @@
 using System.Runtime.InteropServices;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Diagnostics;
+using KenFutRemote.WinUI.Media;
 using KenFutRemote.WinUI.Models;
 using KenFutRemote.WinUI.NativeStream;
 using KenFutRemote.WinUI.Rendering;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Windows.Graphics;
 using WinRT.Interop;
 
@@ -37,11 +39,15 @@ public sealed partial class StreamSessionWindow : Window
     private readonly Action<string> _onDisconnected;
 
     private D3D11ZeroCopyLoopback? _loopback;
+    private WindowsRemoteMediaClient? _remoteClient;
     private DirectFlipStreamWindow? _directFlipWindow;
     private bool _excludeSelfFromCapture = true;
     private bool _showTelemetryOsd;
     private bool _disconnectNotified;
     private bool _started;
+
+    private bool IsLocalLoopback => string.Equals(_session.Device.Id, "local-this-windows", StringComparison.Ordinal);
+    private bool AllowRemoteInput => !IsLocalLoopback && _session.EffectivePermission != SharePermission.ViewOnly;
 
     public StreamSessionWindow(
         ActiveStreamSession session,
@@ -73,8 +79,6 @@ public sealed partial class StreamSessionWindow : Window
         IntPtr hwnd = WindowNative.GetWindowHandle(this);
         int dark = 1;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-
         HudDeviceName.Text = session.Device.DisplayName;
         HudRouteLabel.Text = session.NegotiatedRoute switch
         {
@@ -82,7 +86,17 @@ public sealed partial class StreamSessionWindow : Window
             ConnectionRoute.L2QuicRelay => "L2 QUIC Relay",
             _ => "L3 TLS 443",
         };
-        HudTelemetryText.Text = $"{session.Settings.CodecDisplayName} · 目标 {session.Settings.TargetFps} FPS · 正在启动 DXGI 零拷贝采集…";
+        if (IsLocalLoopback)
+        {
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            HudTelemetryText.Text = $"{session.Settings.CodecDisplayName} · 目标 {session.Settings.TargetFps} FPS · 正在启动 DXGI 零拷贝采集…";
+        }
+        else
+        {
+            ExcludeSelfButton.Visibility = Visibility.Collapsed;
+            DirectFlipButton.Visibility = Visibility.Collapsed;
+            HudTelemetryText.Text = $"正在连接远端媒体端口 ({session.Device.ObservedAddress ?? ":52889"}) · E2EE…";
+        }
         OsdPolicyLine.Text = clientPolicyVerdict is not null
             ? $"Rust Policy: {clientPolicyVerdict.MatchedRuleId ?? "DefaultProfile"} (max {clientPolicyVerdict.MaxFps} FPS)"
             : "Rust Policy: unavailable";
@@ -96,7 +110,106 @@ public sealed partial class StreamSessionWindow : Window
         if (!_started)
         {
             _started = true;
-            StartLoopback();
+            if (IsLocalLoopback) StartLoopback();
+            else StartRemoteClient();
+        }
+    }
+
+    private void StartRemoteClient()
+    {
+        StopRemoteClient();
+        ErrorOverlay.Visibility = Visibility.Collapsed;
+
+        string endpoint = _session.Device.ObservedAddress ?? "";
+        string spkiPin = _session.Device.LanDirectSpkiPin ?? "";
+        string sid = _session.Device.LanDirectSessionId ?? _session.Id;
+        if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(spkiPin))
+        {
+            ErrorDetailText.Text = "缺少远端媒体端口或 SPKI 指纹，请先在「远程协助」重新通过 6 位验证码连接。";
+            ErrorOverlay.Visibility = Visibility.Visible;
+            return;
+        }
+
+        uint pxW = (uint)Math.Max(64, Math.Round(StreamSwapChainPanel.ActualWidth * StreamSwapChainPanel.CompositionScaleX));
+        uint pxH = (uint)Math.Max(64, Math.Round(StreamSwapChainPanel.ActualHeight * StreamSwapChainPanel.CompositionScaleY));
+
+        var client = new WindowsRemoteMediaClient(
+            onStateChange: (state, detail) =>
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (state == 2)
+                    {
+                        ErrorOverlay.Visibility = Visibility.Collapsed;
+                        HudTelemetryText.Text = $"已连接 ({detail}) · 等待首帧…";
+                        _diagnostics?.Log("INFO", "media_client", $"远端媒体已连接：{detail}", _rustCore);
+                    }
+                    else if (state == 3 || state == 4)
+                    {
+                        ErrorDetailText.Text = string.IsNullOrWhiteSpace(detail)
+                            ? $"连接远端媒体端口 ({endpoint}) 失败或超时，请确认对方已开启「允许协助」并放行 UDP 52889。"
+                            : detail;
+                        ErrorOverlay.Visibility = Visibility.Visible;
+                        HudTelemetryText.Text = "远端媒体已断开";
+                        _diagnostics?.Log("WARN", "media_client", $"远端媒体状态 state={state}: {detail}", _rustCore);
+                    }
+                });
+            },
+            onTelemetry: telemetry =>
+            {
+                string jankCause = ClassifyLoopbackJank(_rustCore, telemetry);
+                _diagnostics?.RecordPerfSample(
+                    telemetry.RenderFps, telemetry.CaptureFps, telemetry.RenderMs, telemetry.CaptureMs,
+                    telemetry.CaptureWidth, telemetry.CaptureHeight, telemetry.PixelFormat, jankCause);
+
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    HudTelemetryText.Text =
+                        $"{telemetry.RenderFps:F0} FPS · {telemetry.CaptureWidth}×{telemetry.CaptureHeight} {telemetry.PixelFormat} · {telemetry.RenderMs:F2}ms · {telemetry.GpuName}";
+                    if (_showTelemetryOsd)
+                    {
+                        OsdFpsLine.Text = $"Decode/Render {telemetry.RenderFps:F1} FPS | Display {_displayRefreshHz} Hz";
+                        OsdTimingLine.Text = $"Decode+Present {telemetry.RenderMs:F2} ms | Dropped {telemetry.DroppedFrames}";
+                        OsdBottleneckLine.Text = $"Surface: {telemetry.CaptureWidth}×{telemetry.CaptureHeight} {telemetry.PixelFormat} | Bottleneck: {jankCause}";
+                    }
+                });
+            });
+
+        try
+        {
+            if (client.StartAndConnect(
+                StreamSwapChainPanel,
+                pxW, pxH,
+                StreamSwapChainPanel.CompositionScaleX,
+                StreamSwapChainPanel.CompositionScaleY,
+                endpoint,
+                spkiPin,
+                sid,
+                2560, 1440,
+                (ushort)Math.Clamp(_session.Settings.TargetFps, 30, 240),
+                (uint)Math.Clamp(_session.Settings.BitrateKbps, 2000, 500_000)))
+            {
+                _remoteClient = client;
+            }
+            else
+            {
+                client.Dispose();
+            }
+        }
+        catch (Exception ex)
+        {
+            client.Dispose();
+            ErrorDetailText.Text = ex.Message;
+            ErrorOverlay.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void StopRemoteClient()
+    {
+        if (_remoteClient is not null)
+        {
+            _remoteClient.Dispose();
+            _remoteClient = null;
         }
     }
 
@@ -214,18 +327,71 @@ public sealed partial class StreamSessionWindow : Window
 
     private void OnSwapChainPanelSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (_loopback is null) return;
         uint pxW = (uint)Math.Max(64, Math.Round(e.NewSize.Width * StreamSwapChainPanel.CompositionScaleX));
         uint pxH = (uint)Math.Max(64, Math.Round(e.NewSize.Height * StreamSwapChainPanel.CompositionScaleY));
-        _loopback.RequestResize(pxW, pxH, StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY);
+        _loopback?.RequestResize(pxW, pxH, StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY);
+        _remoteClient?.RequestResize(pxW, pxH, StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY);
     }
 
     private void OnSwapChainPanelScaleChanged(SwapChainPanel sender, object args)
     {
-        if (_loopback is null) return;
         uint pxW = (uint)Math.Max(64, Math.Round(sender.ActualWidth * sender.CompositionScaleX));
         uint pxH = (uint)Math.Max(64, Math.Round(sender.ActualHeight * sender.CompositionScaleY));
-        _loopback.RequestResize(pxW, pxH, sender.CompositionScaleX, sender.CompositionScaleY);
+        _loopback?.RequestResize(pxW, pxH, sender.CompositionScaleX, sender.CompositionScaleY);
+        _remoteClient?.RequestResize(pxW, pxH, sender.CompositionScaleX, sender.CompositionScaleY);
+    }
+
+    private void OnVideoPointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!AllowRemoteInput || _remoteClient is null) return;
+        double w = VideoInputSurface.ActualWidth;
+        double h = VideoInputSurface.ActualHeight;
+        if (w <= 1 || h <= 1) return;
+        var pt = e.GetCurrentPoint(VideoInputSurface).Position;
+        _remoteClient.SendMouseAbs(pt.X / w, pt.Y / h);
+    }
+
+    private void OnVideoPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!AllowRemoteInput || _remoteClient is null) return;
+        VideoInputSurface.Focus(FocusState.Pointer);
+        var props = e.GetCurrentPoint(VideoInputSurface).Properties;
+        if (props.IsLeftButtonPressed) _remoteClient.SendMouseButton(0, true);
+        if (props.IsRightButtonPressed) _remoteClient.SendMouseButton(1, true);
+        if (props.IsMiddleButtonPressed) _remoteClient.SendMouseButton(2, true);
+    }
+
+    private void OnVideoPointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!AllowRemoteInput || _remoteClient is null) return;
+        var props = e.GetCurrentPoint(VideoInputSurface).Properties;
+        var kind = props.PointerUpdateKind;
+        if (kind == Microsoft.UI.Input.PointerUpdateKind.LeftButtonReleased) _remoteClient.SendMouseButton(0, false);
+        else if (kind == Microsoft.UI.Input.PointerUpdateKind.RightButtonReleased) _remoteClient.SendMouseButton(1, false);
+        else if (kind == Microsoft.UI.Input.PointerUpdateKind.MiddleButtonReleased) _remoteClient.SendMouseButton(2, false);
+    }
+
+    private void OnVideoPointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        if (!AllowRemoteInput || _remoteClient is null) return;
+        var props = e.GetCurrentPoint(VideoInputSurface).Properties;
+        int delta = props.MouseWheelDelta;
+        if (props.IsHorizontalMouseWheel) _remoteClient.SendMouseWheel(delta, 0);
+        else _remoteClient.SendMouseWheel(0, delta);
+    }
+
+    private void OnVideoKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (!AllowRemoteInput || _remoteClient is null) return;
+        ushort sc = (ushort)((uint)e.KeyStatus.ScanCode | (e.KeyStatus.IsExtendedKey ? 0xE000u : 0u));
+        _remoteClient.SendKey(sc, true, 0);
+    }
+
+    private void OnVideoKeyUp(object sender, KeyRoutedEventArgs e)
+    {
+        if (!AllowRemoteInput || _remoteClient is null) return;
+        ushort sc = (ushort)((uint)e.KeyStatus.ScanCode | (e.KeyStatus.IsExtendedKey ? 0xE000u : 0u));
+        _remoteClient.SendKey(sc, false, 0);
     }
 
     private void OnToggleOsdClick(object sender, RoutedEventArgs e)
@@ -276,7 +442,8 @@ public sealed partial class StreamSessionWindow : Window
 
     private void OnRetryCaptureClick(object sender, RoutedEventArgs e)
     {
-        StartLoopback();
+        if (IsLocalLoopback) StartLoopback();
+        else StartRemoteClient();
     }
 
     private void OnDisconnectClick(object sender, RoutedEventArgs e)
@@ -289,6 +456,7 @@ public sealed partial class StreamSessionWindow : Window
         _directFlipWindow?.Close();
         _directFlipWindow = null;
         StopLoopback();
+        StopRemoteClient();
 
         if (!_disconnectNotified)
         {

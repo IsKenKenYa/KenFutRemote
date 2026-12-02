@@ -22,6 +22,7 @@ param(
 $ErrorActionPreference = "Stop"
 $ServiceName = "KenFutRemoteDaemon"
 $FirewallRuleName = "KenFutRemote LAN Direct UDP 52888"
+$MediaFirewallRuleName = "KenFutRemote Media Stream UDP 52889"
 $InstallDir = Join-Path $env:ProgramFiles "KenFutRemote"
 $DataDir = Join-Path $env:ProgramData "KenFutRemote"
 $IdentityDir = Join-Path $DataDir "identity"
@@ -34,6 +35,7 @@ if ($Uninstall) {
     Unregister-ScheduledTask -TaskName $ServiceName -Confirm:$false -ErrorAction SilentlyContinue
     Stop-Process -Name "kfrd" -Force -ErrorAction SilentlyContinue
     Remove-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue
+    Remove-NetFirewallRule -DisplayName $MediaFirewallRuleName -ErrorAction SilentlyContinue
     if (Test-Path $PasscodeFile) { Remove-Item $PasscodeFile -Force -ErrorAction SilentlyContinue }
     Write-Host "Uninstalled $ServiceName cleanly."
     exit 0
@@ -87,7 +89,7 @@ if (-not (Test-Path (Join-Path $IdentityDir "lan-direct-cert.pem")) -and -not [s
 [System.IO.File]::WriteAllText($PasscodeFile, $Passcode, (New-Object System.Text.UTF8Encoding($false)))
 & icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
 
-# 5. Open UDP :52888 on Private/Domain profiles only (never Public Wi-Fi by default)
+# 5. Open UDP :52888 (bootstrap) and UDP :52889 (kfr-media-v1) on Private/Domain profiles only
 if (-not (Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue)) {
     New-NetFirewallRule `
         -DisplayName $FirewallRuleName `
@@ -97,6 +99,16 @@ if (-not (Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction Silent
         -Profile Private,Domain `
         -Action Allow | Out-Null
     Write-Host "Added Windows Firewall inbound rule for UDP :52888 (Private/Domain)."
+}
+if (-not (Get-NetFirewallRule -DisplayName $MediaFirewallRuleName -ErrorAction SilentlyContinue)) {
+    New-NetFirewallRule `
+        -DisplayName $MediaFirewallRuleName `
+        -Direction Inbound `
+        -Protocol UDP `
+        -LocalPort 52889 `
+        -Profile Private,Domain `
+        -Action Allow | Out-Null
+    Write-Host "Added Windows Firewall inbound rule for UDP :52889 (Private/Domain)."
 }
 
 # 6. Register startup SYSTEM task with unlimited execution time (no 72h limit!)
