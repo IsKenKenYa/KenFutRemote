@@ -146,6 +146,9 @@ public static partial class KfrStreamNative
         IntPtr storeHandle, string endpointAddr, string? passcodeOrNull, byte pairPermanently,
         string clientDisplayName, byte clientPlatformCode, uint timeoutMs);
 
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_probe_host_json", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial IntPtr CoreProbeHostJson(IntPtr storeHandle, string endpointAddr, uint timeoutMs);
+
     // Media client (`kfr-media-v1` on single port :52888)
     [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_connect", StringMarshalling = StringMarshalling.Utf8)]
     public static partial IntPtr MediaClientConnect(

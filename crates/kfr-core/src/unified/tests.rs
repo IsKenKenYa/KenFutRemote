@@ -174,7 +174,14 @@ fn single_port_pair_once_then_unattended_zero_code_stream_and_revoke() {
     let revoked = direct_connect(&client_store, &single_ep, None, false, "Mac-mini", DevicePlatform::Macos, 4000);
     assert!(revoked.ok && !revoked.accepted && revoked.reason.as_deref() == Some("unpaired_client"));
 
+    // 6. Lightweight probe_host reports online while host runs, and offline after host stops
+    let probe_up = super::client::probe_host(&client_store, &single_ep, 1000);
+    assert!(probe_up.online && probe_up.spki_match && probe_up.rtt_ms.is_some());
+
     host.stop();
+
+    let probe_down = super::client::probe_host(&client_store, &single_ep, 350);
+    assert!(!probe_down.online && probe_down.rtt_ms.is_none());
     let _ = fs::remove_dir_all(&host_dir);
     let _ = fs::remove_dir_all(&client_dir);
 }

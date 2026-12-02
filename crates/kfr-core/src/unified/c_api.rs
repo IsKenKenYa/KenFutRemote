@@ -12,7 +12,7 @@ use crate::media_control::KfrMediaControlCb;
 use crate::store::{KfrPreferences, KfrStateStore, SavedDirectHost};
 
 use super::auth::{AssistCodePolicy, decode_platform};
-use super::client::{direct_connect, err_result};
+use super::client::{HostProbeResultDto, direct_connect, err_result, probe_host};
 use super::host::KfrCoreHostHandle;
 
 pub struct KfrCoreStoreHandle {
@@ -437,6 +437,36 @@ pub unsafe extern "C" fn kfr_core_direct_connect_json(
             decode_platform(client_platform_code),
             timeout_ms,
         );
+        serde_json::to_string(&res)
+            .map(to_owned_c_string)
+            .unwrap_or(null_mut())
+    }))
+    .unwrap_or(null_mut())
+}
+
+/// # Safety
+/// `store` must be live; `endpoint_addr` must be valid UTF-8. Free result with `kfr_core_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_probe_host_json(
+    store: *mut KfrCoreStoreHandle,
+    endpoint_addr: *const c_char,
+    timeout_ms: u32,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let ep = unsafe { cstr_to_str(endpoint_addr) }.unwrap_or("");
+        let Some(store_ref) = (unsafe { store.as_ref() }) else {
+            let err_dto = HostProbeResultDto {
+                endpoint: ep.to_owned(),
+                online: false,
+                rtt_ms: None,
+                spki_match: false,
+                error: Some("null store handle".into()),
+            };
+            return serde_json::to_string(&err_dto)
+                .map(to_owned_c_string)
+                .unwrap_or(null_mut());
+        };
+        let res = probe_host(&store_ref.inner, ep, timeout_ms);
         serde_json::to_string(&res)
             .map(to_owned_c_string)
             .unwrap_or(null_mut())

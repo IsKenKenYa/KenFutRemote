@@ -100,6 +100,14 @@ public struct DirectConnectResultDTO: Codable, Sendable, Equatable {
     public let error: String?
 }
 
+public struct HostProbeResultDTO: Codable, Sendable, Equatable {
+    public let endpoint: String
+    public let online: Bool
+    public let rtt_ms: UInt32?
+    public let spki_match: Bool
+    public let error: String?
+}
+
 /// Owns a live `KfrCoreStoreHandle*` from `libkfr_core.dylib` and exposes all unified single-port
 /// `:52888` store, host, and direct-connect C ABI operations.
 public final class KfrUnifiedCoreBridge: @unchecked Sendable {
@@ -137,6 +145,9 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
         UInt8, UnsafePointer<CChar>?, UInt8, UInt32
     ) -> UnsafeMutablePointer<CChar>?
+    private typealias FnProbeHostJson = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UInt32
+    ) -> UnsafeMutablePointer<CChar>?
 
     private let lock = NSLock()
     private let rustCore: RustCoreDynamicClient
@@ -158,6 +169,7 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
     private let fnHostStatusJson: FnHostStatusJson?
     private let fnHostStop: FnHostStop?
     private let fnDirectConnectJson: FnDirectConnectJson?
+    private let fnProbeHostJson: FnProbeHostJson?
     private let fnStringFree: FnStringFree?
 
     public let isOpen: Bool
@@ -184,6 +196,7 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
             self.fnHostStatusJson = nil
             self.fnHostStop = nil
             self.fnDirectConnectJson = nil
+            self.fnProbeHostJson = nil
             self.fnStringFree = nil
             self.isOpen = false
             self.openError = "未加载 libkfr_core.dylib，无法打开统一状态仓库"
@@ -213,6 +226,7 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         self.fnHostStatusJson = sym("kfr_core_host_status_json", as: FnHostStatusJson.self)
         self.fnHostStop = sym("kfr_core_host_stop", as: FnHostStop.self)
         self.fnDirectConnectJson = sym("kfr_core_direct_connect_json", as: FnDirectConnectJson.self)
+        self.fnProbeHostJson = sym("kfr_core_probe_host_json", as: FnProbeHostJson.self)
         self.fnStringFree = sym("kfr_core_string_free", as: FnStringFree.self)
 
         guard let fnOpen, fnStoreClose != nil, fnStringFree != nil else {
@@ -420,6 +434,28 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
 
     public func stopHost(hostHandle: UnsafeMutableRawPointer) {
         fnHostStop?(hostHandle)
+    }
+
+    /// Lightweight non-auth QUIC TLS 1.3 reachability & RTT probe executed off the main thread.
+    public func probeHost(endpointAddr: String, timeoutMs: UInt32 = 900) async -> HostProbeResultDTO {
+        await Task.detached(priority: .utility) { [self] in
+            let store = lock.withLock { storeHandle }
+            guard let store, let fnProbeHostJson else {
+                return HostProbeResultDTO(
+                    endpoint: endpointAddr, online: false, rtt_ms: nil, spki_match: false,
+                    error: openError ?? "统一状态库未就绪"
+                )
+            }
+            let rawPtr = endpointAddr.withCString { epPtr in
+                fnProbeHostJson(store, epPtr, timeoutMs)
+            }
+            if let dto: HostProbeResultDTO = Self.decodeAndFree(rawPtr, free: fnStringFree) {
+                return dto
+            }
+            return HostProbeResultDTO(
+                endpoint: endpointAddr, online: false, rtt_ms: nil, spki_match: false, error: "探测响应解析失败"
+            )
+        }.value
     }
 
     /// Runs `kfr_core_direct_connect_json` off the caller thread (pass `nil` passcode for zero-code Ed25519 PublicKeyAuth).

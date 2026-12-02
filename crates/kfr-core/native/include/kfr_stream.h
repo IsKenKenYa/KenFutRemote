@@ -190,6 +190,8 @@ char *kfr_core_direct_connect_json(
     KfrCoreStoreHandle *store, const char *endpoint_addr, const char *passcode_or_null,
     uint8_t pair_permanently, const char *client_display_name, uint8_t client_platform_code,
     uint32_t timeout_ms);
+char *kfr_core_probe_host_json(
+    KfrCoreStoreHandle *store, const char *endpoint_addr, uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

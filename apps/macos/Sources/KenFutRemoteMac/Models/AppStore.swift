@@ -1,6 +1,7 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
 // Shared Observable store backed by unified Rust `kfr-core` (`kfr-state.json` + single-port `:52888` host).
 
+import AppKit
 import Foundation
 import Observation
 
@@ -65,7 +66,14 @@ final class AppStore {
     var isSyncing: Bool = false
     var alertMessage: String?
 
+    /// Live reachability & RTT cache for saved direct hosts (populated by non-auth QUIC probe).
+    var hostReachabilityByEndpoint: [String: HostProbeResultDTO] = [:]
+    var isProbingPresence: Bool = false
+    var lastPresenceCheckAt: Date?
+
     private var remoteMediaHost: MacRemoteMediaHost?
+    private var presenceLoopTask: Task<Void, Never>?
+    private var appActivePresenceObserver: NSObjectProtocol?
     private var localMacDisplayName: String = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
 
     init(client: any KfrCoreClientProtocol) {
@@ -116,7 +124,7 @@ final class AppStore {
                 permissions.allowHostControl = allowRemoteAssist || allowUnattendedPaired
 
                 for saved in st.saved_hosts {
-                    devices.append(Self.deviceItem(from: saved))
+                    devices.append(deviceItem(from: saved))
                     if lastLanTargetAddress == "192.168.5.10:52888" {
                         lastLanTargetAddress = saved.endpoint
                     }
@@ -141,6 +149,7 @@ final class AppStore {
         }
 
         startUnifiedSinglePortHost()
+        startPresenceMonitoring()
     }
 
     func reloadUnifiedStateFromRust() {
@@ -150,11 +159,11 @@ final class AppStore {
         pairedClients = st.paired_clients
 
         let localHost = ownedDevices.first { $0.id == "local-this-mac" } ?? detectLocalMacDevice()
-        var nextOwned = [localHost]
+        var remoteOwned: [DeviceItem] = []
         for saved in st.saved_hosts {
             // Preserve live ephemeral session_id if already held in memory
             let prev = ownedDevices.first { $0.id == saved.id || $0.observedAddress == saved.endpoint }
-            var item = Self.deviceItem(from: saved)
+            var item = deviceItem(from: saved)
             if let prevSession = prev?.lanSessionId {
                 item = DeviceItem(
                     id: item.id,
@@ -169,12 +178,98 @@ final class AppStore {
                     mediaPort: item.mediaPort
                 )
             }
-            nextOwned.append(item)
+            remoteOwned.append(item)
         }
-        ownedDevices = nextOwned
+        remoteOwned.sort { lhs, rhs in
+            if lhs.isOnline != rhs.isOnline { return lhs.isOnline && !rhs.isOnline }
+            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+        }
+        ownedDevices = [localHost] + remoteOwned
         if let host = remoteMediaHost, let hs = host.currentStatus() {
             hostStatus = hs
         }
+    }
+
+    // MARK: - Live Host Presence & RTT Probing
+
+    func rttMs(for device: DeviceItem) -> UInt32? {
+        guard let addr = device.observedAddress else { return nil }
+        return hostReachabilityByEndpoint[addr]?.rtt_ms
+    }
+
+    func probeError(for device: DeviceItem) -> String? {
+        guard let addr = device.observedAddress else { return nil }
+        return hostReachabilityByEndpoint[addr]?.error
+    }
+
+    func startPresenceMonitoring() {
+        presenceLoopTask?.cancel()
+        if let obs = appActivePresenceObserver {
+            NotificationCenter.default.removeObserver(obs)
+            appActivePresenceObserver = nil
+        }
+        appActivePresenceObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.probeAllSavedHosts()
+            }
+        }
+        presenceLoopTask = Task { @MainActor [weak self] in
+            await self?.probeAllSavedHosts()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                guard !Task.isCancelled, let self else { break }
+                if NSApp.isActive && !self.savedHosts.isEmpty {
+                    await self.probeAllSavedHosts()
+                }
+            }
+        }
+    }
+
+    func probeAllSavedHosts() async {
+        guard let unified = unifiedCore, unified.isOpen else { return }
+        let endpoints = savedHosts.map(\.endpoint)
+        guard !endpoints.isEmpty else {
+            lastPresenceCheckAt = Date()
+            return
+        }
+        isProbingPresence = true
+        defer {
+            isProbingPresence = false
+            lastPresenceCheckAt = Date()
+        }
+
+        let results: [HostProbeResultDTO] = await withTaskGroup(of: HostProbeResultDTO.self) { group in
+            for ep in endpoints {
+                group.addTask {
+                    await unified.probeHost(endpointAddr: ep, timeoutMs: 900)
+                }
+            }
+            var collected: [HostProbeResultDTO] = []
+            for await res in group {
+                collected.append(res)
+            }
+            return collected
+        }
+        for res in results {
+            hostReachabilityByEndpoint[res.endpoint] = res
+        }
+        reloadUnifiedStateFromRust()
+    }
+
+    func probeSingleHost(endpoint: String) async {
+        guard let unified = unifiedCore, unified.isOpen else { return }
+        isProbingPresence = true
+        defer {
+            isProbingPresence = false
+            lastPresenceCheckAt = Date()
+        }
+        let res = await unified.probeHost(endpointAddr: endpoint, timeoutMs: 1_200)
+        hostReachabilityByEndpoint[res.endpoint] = res
+        reloadUnifiedStateFromRust()
     }
 
     // MARK: - Unified Single-Port (:52888) Host Lifecycle
@@ -430,6 +525,10 @@ final class AppStore {
             timeoutMs: 4500
         )
         if result.accepted {
+            hostReachabilityByEndpoint[result.endpoint] = HostProbeResultDTO(
+                endpoint: result.endpoint, online: true, rtt_ms: hostReachabilityByEndpoint[result.endpoint]?.rtt_ms ?? 1,
+                spki_match: true, error: nil
+            )
             reloadUnifiedStateFromRust()
             // Only attach into ownedDevices when pairing permanently or reconnecting an already-paired host;
             // one-time Remote Assist sessions stay ephemeral and never pollute "我的设备".
@@ -449,6 +548,11 @@ final class AppStore {
                 )
                 upsertInMemoryDevice(item)
             }
+        } else if !result.ok {
+            hostReachabilityByEndpoint[result.endpoint] = HostProbeResultDTO(
+                endpoint: result.endpoint, online: false, rtt_ms: nil, spki_match: false, error: result.error
+            )
+            reloadUnifiedStateFromRust()
         }
         return result
     }
@@ -594,6 +698,12 @@ final class AppStore {
     }
 
     func shutdownForExit() {
+        presenceLoopTask?.cancel()
+        presenceLoopTask = nil
+        if let obs = appActivePresenceObserver {
+            NotificationCenter.default.removeObserver(obs)
+            appActivePresenceObserver = nil
+        }
         remoteMediaHost?.stop()
         remoteMediaHost = nil
         privacyScreen.deactivate()
@@ -609,16 +719,24 @@ final class AppStore {
         }
     }
 
-    private static func deviceItem(from saved: SavedDirectHostDTO) -> DeviceItem {
+    private func deviceItem(from saved: SavedDirectHostDTO) -> DeviceItem {
         let port = UInt16(saved.endpoint.split(separator: ":").last.flatMap { UInt16($0) } ?? 52_888)
+        let probe = hostReachabilityByEndpoint[saved.endpoint]
+        let isOnline = probe?.online ?? false
+        let hint: String
+        if let rtt = probe?.rtt_ms, isOnline {
+            hint = saved.paired ? "已配对 · 免码直连 · \(rtt) ms" : "局域网设备 · \(rtt) ms"
+        } else {
+            hint = saved.paired ? "已配对 · 当前离线 (:\(port))" : "当前离线 (:\(port))"
+        }
         return DeviceItem(
             id: saved.id.isEmpty ? "direct-\(saved.endpoint)" : saved.id,
             displayName: saved.displayNameOrFallback,
             platform: DevicePlatform(rawValue: saved.platform) ?? .windows,
-            isOnline: true,
+            isOnline: isOnline,
             route: .l1DirectUdp,
             observedAddress: saved.endpoint,
-            resolutionHint: saved.paired ? "已配对 · 免码直连 (:\(port))" : "局域网设备 (:\(port))",
+            resolutionHint: hint,
             lanSessionId: nil,
             lanSpkiPin: saved.spki_sha256_hex.isEmpty ? nil : saved.spki_sha256_hex,
             mediaPort: port

@@ -212,6 +212,13 @@ struct MainSidebarView: View {
                     .padding(.vertical, 2)
                     .background(Color.accentColor.opacity(0.12), in: Capsule())
                     .overlay(Capsule().stroke(Color.accentColor.opacity(0.35), lineWidth: 0.7))
+                } else if !device.isOnline {
+                    Text("离线")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.quaternary, in: Capsule())
                 } else if let perm = device.sharePermission {
                     Text(perm == .viewOnly ? "仅看" : "可控")
                         .font(.system(size: 10, weight: .medium))
@@ -285,7 +292,12 @@ struct MainSidebarView: View {
             case .allDevices:
                 DeviceGridView(
                     devices: store.allKnownDevices,
-                    onRefresh: { Task { await store.syncFromServer() } },
+                    onRefresh: {
+                        Task {
+                            await store.probeAllSavedHosts()
+                            if !store.serverUserId.isEmpty { await store.syncFromServer() }
+                        }
+                    },
                     onConnect: { device in
                         Task { await launchSession(device: device, viewOnly: false) }
                     }
@@ -302,17 +314,27 @@ struct MainSidebarView: View {
         HStack(spacing: 12) {
             if let device = store.selectedDevice {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(device.isOnline ? Color.green : Color.secondary)
-                        .frame(width: 7, height: 7)
-                    Text(device.isOnline ? "在线" : "离线")
-                        .font(.system(size: 12, weight: .semibold))
+                    if device.isOnline {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 7, height: 7)
+                    } else {
+                        Image(systemName: "wifi.slash")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    if device.isOnline, let rtt = store.rttMs(for: device) {
+                        Text("在线 · \(rtt) ms")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    } else {
+                        Text(device.isOnline ? "在线" : "离线")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
                 }
-                .foregroundStyle(device.isOnline ? Color.white : Color.secondary)
+                .foregroundStyle(device.isOnline ? Color.green : Color.secondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(
-                    Capsule().fill(device.isOnline ? Color.primary.opacity(0.86) : Color.secondary.opacity(0.15))
+                    Capsule().fill(device.isOnline ? Color.green.opacity(0.14) : Color.secondary.opacity(0.14))
                 )
 
                 Text(device.displayName)
@@ -323,8 +345,15 @@ struct MainSidebarView: View {
                     Button("进入控制") {
                         Task { await launchSession(device: device, viewOnly: false) }
                     }
+                    .disabled(!device.isOnline)
                     Button("仅观看模式") {
                         Task { await launchSession(device: device, viewOnly: true) }
+                    }
+                    .disabled(!device.isOnline)
+                    if device.id != "local-this-mac", let addr = device.observedAddress {
+                        Button("立即重新检测在线状态") {
+                            Task { await store.probeSingleHost(endpoint: addr) }
+                        }
                     }
                     Divider()
                     Button("复制设备 ID") {
@@ -363,10 +392,15 @@ struct MainSidebarView: View {
                     store.selectedDestination = .allDevices
                 }
                 headerPillButton(
-                    icon: store.isSyncing ? "arrow.triangle.2.circlepath" : "arrow.clockwise",
-                    help: "同步 kfr-server 设备"
+                    icon: (store.isSyncing || store.isProbingPresence) ? "arrow.triangle.2.circlepath" : "arrow.clockwise",
+                    help: "检测设备在线状态并同步"
                 ) {
-                    Task { await store.syncFromServer() }
+                    Task {
+                        await store.probeAllSavedHosts()
+                        if !store.serverUserId.isEmpty {
+                            await store.syncFromServer()
+                        }
+                    }
                 }
                 headerPillButton(icon: "lock.shield", help: "系统权限检查") {
                     store.openSettings(tab: .permissions)
@@ -414,70 +448,273 @@ struct MainSidebarView: View {
         .help(help)
     }
 
-    // MARK: - Single Device Hero Stage
+    // MARK: - Single Device Workstation Stage (Original KenFutRemote Layout)
 
     private func deviceDetailStage(_ device: DeviceItem) -> some View {
         let activeForThisDevice = store.activeSession?.device.id == device.id ? store.activeSession : nil
 
         return ScrollView {
-            VStack(spacing: 18) {
-                // Permission readiness banner when macOS host permissions are missing
+            VStack(spacing: 16) {
                 if store.permissions.missingHostPermissionsCount > 0 {
                     permissionMissingBanner
                 }
 
-                // Active Connection Banner (matches the crisp ice-blue status bar)
                 if let session = activeForThisDevice {
                     activeSessionBanner(session)
                 }
 
-                // Hero 16:9 Desktop Preview Card + Integrated Bottom Action Bar
-                VStack(spacing: 0) {
-                    heroPreviewCanvas(device: device, activeSession: activeForThisDevice)
-                        .aspectRatio(16.0 / 9.2, contentMode: .fit)
-                        .clipped()
-
-                    Divider().opacity(0.35)
-
-                    integratedActionBar(device: device, activeSession: activeForThisDevice)
-                }
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
-                )
-                .shadow(color: .black.opacity(0.06), radius: 16, y: 6)
-
-                // Lightweight Secondary Card: Quick LAN Direct / Assist
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("连接信息")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("\(device.route.shortLabel) · \(device.resolutionHint) · \(store.settings.codec.displayName) \(store.settings.targetFps) FPS")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(store.serverSyncStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 14)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.7))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.primary.opacity(0.06), lineWidth: 0.8)
-                )
+                deviceOverviewCard(device: device, activeSession: activeForThisDevice)
+                streamTelemetryProfileCard(device: device)
             }
             .padding(.horizontal, 28)
             .padding(.vertical, 22)
             .frame(maxWidth: 820)
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func deviceOverviewCard(
+        device: DeviceItem,
+        activeSession: ActiveStreamSession?
+    ) -> some View {
+        let isLocalSelf = device.id == "local-this-mac"
+        let rtt = store.rttMs(for: device)
+
+        return VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .center, spacing: 16) {
+                // Large crisp platform emblem
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(
+                            device.isOnline
+                                ? LinearGradient(
+                                    colors: [Color(red: 0.10, green: 0.45, blue: 0.92), Color(red: 0.08, green: 0.62, blue: 0.68)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                : LinearGradient(
+                                    colors: [Color.secondary.opacity(0.28), Color.secondary.opacity(0.18)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                        )
+                        .frame(width: 56, height: 56)
+
+                    Image(systemName: platformLargeSymbol(device.platform))
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(device.isOnline ? .white : .secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text(device.displayName)
+                            .font(.system(size: 19, weight: .bold))
+                            .foregroundStyle(device.isOnline ? .primary : .secondary)
+
+                        if store.isDevicePaired(device) {
+                            Text("已配对 · 免码")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(Color.green.opacity(0.13), in: Capsule())
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Label(device.platform.displayName, systemImage: "desktopcomputer")
+                        if let addr = device.observedAddress, !isLocalSelf {
+                            Label(addr, systemImage: "network")
+                        } else {
+                            Text(device.resolutionHint)
+                        }
+                        if device.isOnline, let rtt {
+                            Label("\(rtt) ms", systemImage: "bolt.fill")
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                // Action cluster adapts cleanly to Active / Online / Offline state
+                HStack(spacing: 8) {
+                    if let session = activeSession {
+                        Button("显示远控窗口") {
+                            openWindow(id: "stream-session", value: session.id)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                    } else if device.isOnline {
+                        Button {
+                            Task { await launchSession(device: device, viewOnly: false) }
+                        } label: {
+                            Label(isLocalSelf ? "本机画面自测" : "进入远控", systemImage: "play.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+
+                        Button("仅观看") {
+                            Task { await launchSession(device: device, viewOnly: true) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                    } else {
+                        Button {
+                            if let addr = device.observedAddress {
+                                Task { await store.probeSingleHost(endpoint: addr) }
+                            }
+                        } label: {
+                            if store.isProbingPresence {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("重新检测", systemImage: "arrow.clockwise")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(store.isProbingPresence || device.observedAddress == nil)
+
+                        Button("进入远控") {}
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
+                            .disabled(true)
+                    }
+                }
+            }
+
+            if !device.isOnline {
+                Divider().opacity(0.45)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wifi.slash")
+                            .foregroundStyle(.secondary)
+                        Text("目标设备当前离线，暂时无法建立远控会话")
+                            .font(.system(size: 13, weight: .semibold))
+                        Spacer()
+                        if let checked = store.lastPresenceCheckAt {
+                            Text("上次检测 \(checked.formatted(date: .omitted, time: .shortened))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        offlineChecklistBadge("1. 确认对端设备已开机唤醒")
+                        offlineChecklistBadge("2. 确认对端 KenFutRemote 运行中")
+                        offlineChecklistBadge("3. 确认放行 UDP 52888")
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+        }
+        .padding(22)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
+        )
+    }
+
+    private func offlineChecklistBadge(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(nsColor: .windowBackgroundColor).opacity(0.8), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+
+    private func streamTelemetryProfileCard(device: DeviceItem) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("串流配置与通道能力")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Spacer()
+                Button {
+                    showQuickParamsPopover.toggle()
+                } label: {
+                    Label("调整参数", systemImage: "slider.horizontal.3")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .popover(isPresented: $showQuickParamsPopover, arrowEdge: .bottom) {
+                    quickParamsPopover
+                }
+            }
+
+            HStack(spacing: 12) {
+                specMetricTile(title: "传输通道", value: "\(device.route.shortLabel) :52888")
+                specMetricTile(title: "视频编码", value: "\(store.settings.codec.displayName) · \(store.settings.targetFps) FPS")
+                specMetricTile(title: "码率上限", value: "\(Int(store.settings.bitrateMbps)) Mbps")
+                specMetricTile(title: "加密与认证", value: "TLS 1.3 · E2EE")
+            }
+
+            Divider().opacity(0.35)
+
+            HStack(spacing: 10) {
+                capabilityButton(icon: "doc.on.clipboard", title: "双向剪贴板", enabled: device.isOnline) {
+                    store.alertMessage = "双向剪贴板同步已集成在单端口 :52888 远控会话中，进入远控后自动双向同步。"
+                }
+                capabilityButton(icon: "folder", title: "文件传输", enabled: device.isOnline) {
+                    store.alertMessage = "QUIC Sidecar（kfr-sidecar-v1）CRC32 断点续传核心已在 kfr-core / kfr-daemon 就绪，桌面面板将在 P1 接入。"
+                }
+                capabilityButton(icon: "terminal", title: "远程终端", enabled: device.isOnline) {
+                    store.alertMessage = "远程终端核心已在 kfr-cli 就绪，可在命令行运行 `kfr-cli term --json` 联调。"
+                }
+                capabilityButton(icon: "point.3.connected.trianglepath.dotted", title: "端口映射", enabled: device.isOnline) {
+                    let blocked = store.rustCore?.validatePortForward(remotePort: 47_990) == -2
+                    store.alertMessage = "QUIC 可靠流 TCP 端口映射（kfr-portfwd-v1）已在 kfr-daemon 就绪\(blocked ? "（已启用 :47990 禁转护栏）" : "")。"
+                }
+                Spacer()
+            }
+        }
+        .padding(20)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
+        )
+    }
+
+    private func specMetricTile(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.75), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    private func capabilityButton(icon: String, title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.medium))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(!enabled)
+    }
+
+    private func platformLargeSymbol(_ platform: DevicePlatform) -> String {
+        switch platform {
+        case .macos: "apple.logo"
+        case .windows: "pc"
+        case .linux: "terminal"
+        case .ios: "iphone"
+        case .android: "smartphone"
         }
     }
 
@@ -557,149 +794,6 @@ struct MainSidebarView: View {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .stroke(Color.blue.opacity(0.22), lineWidth: 0.8)
         )
-    }
-
-    private func heroPreviewCanvas(
-        device: DeviceItem,
-        activeSession: ActiveStreamSession?
-    ) -> some View {
-        ZStack {
-            // Soft luminous desktop wallpaper backdrop (pure vector gradient, zero bundled images)
-            LuminousWallpaperBackdrop(isConnected: activeSession != nil, isOnline: device.isOnline)
-
-            if let session = activeSession {
-                Color.black.opacity(0.28)
-                VStack(spacing: 12) {
-                    Image(systemName: "display.and.arrow.down")
-                        .font(.system(size: 40, weight: .light))
-                        .foregroundStyle(.white.opacity(0.92))
-                    Text("已建立远程连接")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.92))
-                    Button {
-                        openWindow(id: "stream-session", value: session.id)
-                    } label: {
-                        Text("显示远控窗口")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 9)
-                            .background(Color.blue, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .shadow(color: .blue.opacity(0.35), radius: 10, y: 4)
-                }
-            } else {
-                VStack(spacing: 14) {
-                    Spacer()
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 8) {
-                                Text(device.displayName)
-                                    .font(.system(size: 18, weight: .bold))
-                                    .foregroundStyle(.white)
-                                if store.isDevicePaired(device) {
-                                    Text("已配对 · 免码直连")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(Color(red: 0.53, green: 0.94, blue: 0.67))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(Color(red: 0.08, green: 0.33, blue: 0.18).opacity(0.85), in: Capsule())
-                                }
-                            }
-                            Text("\(device.platform.displayName) · \(device.resolutionHint)")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.84))
-                        }
-                        Spacer()
-                        Button {
-                            Task { await launchSession(device: device, viewOnly: false) }
-                        } label: {
-                            Label("进入远控", systemImage: "play.fill")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 9)
-                                .background(
-                                    device.isOnline ? Color.blue : Color.gray,
-                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!device.isOnline)
-                        .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
-                    }
-                    .padding(20)
-                    .background(
-                        LinearGradient(
-                            colors: [.clear, .black.opacity(0.45)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    private func integratedActionBar(
-        device: DeviceItem,
-        activeSession: ActiveStreamSession?
-    ) -> some View {
-        HStack(spacing: 0) {
-            actionBarItem(icon: "folder.badge.gearshape", title: "文件传输") {
-                store.alertMessage = "QUIC Sidecar（kfr-sidecar-v1）延迟物化剪贴板与 CRC32 断点续传核心已在 kfr-daemon 就绪，当前可通过局域网直连或 kfrd 通道启用。"
-            }
-            barSeparator
-            actionBarItem(icon: "play.rectangle", title: "观看模式") {
-                Task { await launchSession(device: device, viewOnly: true) }
-            }
-            barSeparator
-            actionBarItem(icon: "terminal", title: "终端") {
-                store.alertMessage = "远程终端会话与 KFR_IN_MUX=1 防嵌套护栏已在 kfr-core / kfr-cli 就绪，可在终端运行 `kfr-cli term --json` 联调。"
-            }
-            barSeparator
-            actionBarItem(icon: "point.3.connected.trianglepath.dotted", title: "端口映射") {
-                let blocked = store.rustCore?.validatePortForward(remotePort: 47_990) == -2
-                store.alertMessage = "QUIC 可靠流 TCP 端口映射（kfr-portfwd-v1）已在 kfr-daemon 就绪\(blocked ? "（共享 Rust 核心已启用 :47990 管理口禁转护栏）" : "")。"
-            }
-            barSeparator
-            Button {
-                showQuickParamsPopover.toggle()
-            } label: {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.75))
-                    .frame(width: 52, height: 48)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .popover(isPresented: $showQuickParamsPopover, arrowEdge: .bottom) {
-                quickParamsPopover
-            }
-        }
-        .frame(height: 48)
-    }
-
-    private func actionBarItem(icon: String, title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 7) {
-                Image(systemName: icon)
-                    .font(.system(size: 13.5, weight: .medium))
-                Text(title)
-                    .font(.system(size: 13, weight: .medium))
-            }
-            .foregroundStyle(.primary.opacity(0.84))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var barSeparator: some View {
-        Divider()
-            .frame(height: 16)
-            .opacity(0.45)
     }
 
     private var quickParamsPopover: some View {
@@ -800,60 +894,6 @@ private struct PlatformBadgeIcon: View {
         case .linux: "terminal.fill"
         case .ios: "iphone"
         case .android: "smartphone"
-        }
-    }
-}
-
-private struct LuminousWallpaperBackdrop: View {
-    let isConnected: Bool
-    let isOnline: Bool
-
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: isOnline
-                    ? [
-                        Color(red: 0.78, green: 0.87, blue: 0.99),
-                        Color(red: 0.44, green: 0.67, blue: 0.97),
-                        Color(red: 0.58, green: 0.90, blue: 0.87),
-                    ]
-                    : [
-                        Color(white: 0.88),
-                        Color(white: 0.80),
-                    ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-
-            // Soft layered silk-ribbon glow inspired by Fluent / macOS Sonoma wallpapers
-            Ellipse()
-                .fill(
-                    RadialGradient(
-                        colors: [Color.white.opacity(0.65), Color.clear],
-                        center: .center,
-                        startRadius: 10,
-                        endRadius: 240
-                    )
-                )
-                .frame(width: 460, height: 220)
-                .rotationEffect(.degrees(-18))
-                .offset(x: -90, y: -40)
-
-            Ellipse()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            (isConnected ? Color.orange : Color.cyan).opacity(0.42),
-                            Color.clear,
-                        ],
-                        center: .center,
-                        startRadius: 10,
-                        endRadius: 260
-                    )
-                )
-                .frame(width: 520, height: 260)
-                .rotationEffect(.degrees(14))
-                .offset(x: 110, y: 50)
         }
     }
 }

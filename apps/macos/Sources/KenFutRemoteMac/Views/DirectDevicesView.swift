@@ -92,8 +92,22 @@ struct DirectDevicesView: View {
 
     private var savedDirectHostsCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("已保存的直连设备（\(store.savedHosts.count) 台）")
-                .font(.system(size: 14.5, weight: .semibold))
+            HStack {
+                Text("已保存的直连设备（\(store.savedHosts.count) 台）")
+                    .font(.system(size: 14.5, weight: .semibold))
+                Spacer()
+                if !store.savedHosts.isEmpty {
+                    Button {
+                        Task { await store.probeAllSavedHosts() }
+                    } label: {
+                        Label(store.isProbingPresence ? "检测中…" : "检测在线状态", systemImage: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.isProbingPresence)
+                }
+            }
 
             if store.savedHosts.isEmpty {
                 Text("暂无已保存的直连设备。在上方输入对方主机 IP 与 6 位验证码完成一次配对后，该设备会出现在这里与左侧「我的设备」中。")
@@ -102,18 +116,40 @@ struct DirectDevicesView: View {
             } else {
                 VStack(spacing: 8) {
                     ForEach(store.savedHosts) { host in
+                        let probe = store.hostReachabilityByEndpoint[host.endpoint]
+                        let isOnline = probe?.online ?? false
                         HStack(spacing: 12) {
+                            Circle()
+                                .fill(isOnline ? Color.green : Color.secondary.opacity(0.4))
+                                .frame(width: 8, height: 8)
+
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 8) {
                                     Text(host.display_name.isEmpty ? host.endpoint : host.display_name)
                                         .font(.system(size: 14, weight: .semibold))
-                                    if host.paired {
-                                        Text("已配对 · 免码")
-                                            .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(isOnline ? .primary : .secondary)
+                                    if isOnline, let rtt = probe?.rtt_ms {
+                                        Text("在线 · \(rtt) ms")
+                                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                                             .foregroundStyle(.green)
                                             .padding(.horizontal, 7)
                                             .padding(.vertical, 2)
                                             .background(Color.green.opacity(0.14), in: Capsule())
+                                    } else {
+                                        Text("离线")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                                    }
+                                    if host.paired {
+                                        Text("已配对 · 免码")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(.blue)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(Color.blue.opacity(0.12), in: Capsule())
                                     }
                                 }
                                 Text("\(host.platform) · \(host.endpoint)")
@@ -128,6 +164,7 @@ struct DirectDevicesView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .disabled(!isOnline)
 
                             Button("移除", role: .destructive) {
                                 store.removeSavedHost(host.endpoint)

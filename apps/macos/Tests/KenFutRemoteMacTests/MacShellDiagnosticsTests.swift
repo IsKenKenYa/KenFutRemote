@@ -226,7 +226,12 @@ struct MacShellDiagnosticsTests {
             userCtx: nil
         )
         let hostHandle = try #require(started.handle)
-        defer { hostStore.stopHost(hostHandle: hostHandle) }
+        var hostStopped = false
+        defer {
+            if !hostStopped {
+                hostStore.stopHost(hostHandle: hostHandle)
+            }
+        }
 
         #expect(hostStore.setHostAssistConfig(
             hostHandle: hostHandle,
@@ -299,6 +304,18 @@ struct MacShellDiagnosticsTests {
         )
         #expect(!third.accepted)
         #expect(third.needs_passcode)
+
+        // 4. Non-auth QUIC presence probe reports online while host runs, and offline after stop!
+        let probeUp = await clientStore.probeHost(endpointAddr: bindAddr, timeoutMs: 1000)
+        #expect(probeUp.online)
+        #expect(probeUp.spki_match)
+        #expect(probeUp.rtt_ms != nil)
+
+        hostStore.stopHost(hostHandle: hostHandle)
+        hostStopped = true
+        let probeDown = await clientStore.probeHost(endpointAddr: bindAddr, timeoutMs: 350)
+        #expect(!probeDown.online)
+        #expect(probeDown.rtt_ms == nil)
     }
 
     @Test("MacInputInjector tracks held buttons/keys and clears all held state on releaseAllInputs()")

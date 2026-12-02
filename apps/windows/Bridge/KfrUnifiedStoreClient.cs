@@ -142,6 +142,16 @@ public sealed class KfrUnifiedStoreClient : IDisposable
                 ?? new DirectConnectResultDto { Ok = false, Error = "核心返回空响应" };
         });
 
+    public Task<HostProbeResultDto> ProbeHostAsync(string endpointAddr, uint timeoutMs = 900) =>
+        Task.Run(() =>
+        {
+            if (_handle == IntPtr.Zero)
+                return new HostProbeResultDto { Endpoint = endpointAddr, Online = false, Error = OpenError ?? "统一状态库未打开" };
+            IntPtr ptr = KfrStreamNative.CoreProbeHostJson(_handle, endpointAddr, timeoutMs);
+            return ReadJson<HostProbeResultDto>(ptr)
+                ?? new HostProbeResultDto { Endpoint = endpointAddr, Online = false, Error = "探测返回空响应" };
+        });
+
     private static T? ReadJson<T>(IntPtr ptr)
     {
         if (ptr == IntPtr.Zero) return default;
@@ -158,4 +168,13 @@ public sealed class KfrUnifiedStoreClient : IDisposable
         IntPtr h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
         if (h != IntPtr.Zero) KfrStreamNative.StoreClose(h);
     }
+}
+
+public sealed class HostProbeResultDto
+{
+    [JsonPropertyName("endpoint")] public string Endpoint { get; set; } = "";
+    [JsonPropertyName("online")] public bool Online { get; set; }
+    [JsonPropertyName("rtt_ms")] public uint? RttMs { get; set; }
+    [JsonPropertyName("spki_match")] public bool SpkiMatch { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
 }
