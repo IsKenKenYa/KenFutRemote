@@ -293,7 +293,7 @@ public sealed class LanDirectClient
         }
         if (!IsValidSixDigitCode(trimmedCode))
         {
-            return new LanBootstrapResult(false, null, "口令必须为 6 位纯数字。", false);
+            return new LanBootstrapResult(false, null, "验证码必须为 6 位纯数字。", false);
         }
 
         string? kfrdPath = LocateKfrdBinary();
@@ -312,7 +312,7 @@ public sealed class LanDirectClient
             return new LanBootstrapResult(
                 false,
                 null,
-                $"安全中止：{pinReadError}。在修复或清理损坏的指纹文件前，已阻止发送口令以避免绕过既有 TOFU 校验。",
+                $"安全中止：{pinReadError}。在修复或清理损坏的指纹文件前，已阻止发送验证码以避免绕过既有 TOFU 校验。",
                 false);
         }
 
