@@ -48,30 +48,12 @@ fn partial_identity_fails_closed() {
 }
 
 #[test]
-fn migrates_legacy_files_and_rejects_malformed_pin() {
-    let dir = temp_dir("migrate");
-    fs::create_dir_all(&dir).unwrap();
-    let pin = "ef".repeat(32);
-    fs::write(
-        dir.join("lan-direct-pins.json"),
-        format!(r#"{{"192.168.5.9:52888":"{pin}"}}"#),
-    )
-    .unwrap();
-    fs::write(
-        dir.join("app-preferences.json"),
-        format!(
-            r#"{{"language":"en-US","targetFps":240,"bitrateKbps":300000,"savedDirectDevices":[{{"endpoint":"192.168.5.9:52888","displayName":"MacMini","platform":"macos","spkiPin":"{pin}"}}]}}"#
-        ),
-    )
-    .unwrap();
-
+fn rejects_malformed_pin_fail_closed() {
+    let dir = temp_dir("malformed-pin");
     let store = KfrStateStore::open(Some(&dir)).unwrap();
-    let snap = store.snapshot().unwrap();
-    assert_eq!(snap.preferences.language, "en-US");
-    assert_eq!(snap.preferences.target_fps, 240);
-    assert_eq!(snap.preferences.bitrate_mbps, 300);
-    assert_eq!(snap.saved_hosts.len(), 1);
-    assert!(!dir.join("app-preferences.json").exists());
+    let pin = "ef".repeat(32);
+    store.record_tofu_pin("192.168.5.9:52888", &pin).unwrap();
+    assert!(store.resolve_stored_pin("192.168.5.9:52888").unwrap().is_some());
 
     let raw = fs::read_to_string(dir.join(STATE_FILENAME)).unwrap();
     fs::write(dir.join(STATE_FILENAME), raw.replace(&pin, "corrupted-pin")).unwrap();

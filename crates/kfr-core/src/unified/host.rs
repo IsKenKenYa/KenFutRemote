@@ -105,78 +105,85 @@ impl KfrCoreHostHandle {
         let bound_port = local_addr.port();
 
         let worker = rt.spawn(async move {
-            let mut auth_tasks = JoinSet::new();
-            let mut media_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut conn_tasks = JoinSet::new();
+            let (media_tx, mut media_rx) = mpsc::channel::<quinn::Connection>(4);
+            let mut active_media: Option<(Arc<Notify>, tokio::task::JoinHandle<()>)> = None;
 
             loop {
                 tokio::select! {
                     _ = shut_c.notified() => break,
                     incoming = endpoint.accept() => {
                         let Some(incoming) = incoming else { break };
-                        let Ok(conn) = incoming.await else { continue };
-                        let alpn = negotiated_alpn(&conn);
-
-                        if alpn.as_deref() == Some(MEDIA_ALPN) {
-                            // Single active media session on the exact same :52888 endpoint & cert
-                            if let Some(prev) = media_task.take() {
-                                prev.abort();
-                            }
-                            let m_sess = Arc::clone(&sess_c);
-                            let m_sender = Arc::clone(&sender_c);
-                            let m_shut = Arc::clone(&shut_c);
-                            let m_codecs = host_codecs.clone();
-                            media_task = Some(tokio::spawn(async move {
-                                run_host_connection(
-                                    conn,
-                                    &m_sess,
-                                    &m_sender,
-                                    &m_shut,
-                                    &m_codecs,
-                                    native_w,
-                                    native_h,
-                                    max_fps,
-                                    on_input,
-                                    on_session,
-                                    user_ctx,
-                                )
-                                .await;
-                            }));
-                        } else {
-                            // Auth / Pairing (`kfr-lan-direct-v1`) on the exact same :52888 endpoint
-                            if auth_tasks.len() >= MAX_CONCURRENT_AUTH_CONNS {
-                                conn.close(3u8.into(), b"auth busy");
-                                continue;
-                            }
-                            let st = Arc::clone(&store_c);
-                            let id = Arc::clone(&id_c);
-                            let cfg = Arc::clone(&auth_c);
-                            let sess = Arc::clone(&sess_c);
-                            let name = host_name.clone();
-                            auth_tasks.spawn(async move {
-                                let _ = timeout(
-                                    AUTH_CONN_TIMEOUT,
-                                    handle_auth_stream(conn, st, id, cfg, sess, name, platform, bound_port),
-                                )
-                                .await;
-                            });
+                        if conn_tasks.len() >= MAX_CONCURRENT_AUTH_CONNS {
+                            incoming.refuse();
+                            continue;
                         }
+                        let st = Arc::clone(&store_c);
+                        let id = Arc::clone(&id_c);
+                        let cfg = Arc::clone(&auth_c);
+                        let sess = Arc::clone(&sess_c);
+                        let name = host_name.clone();
+                        let mtx = media_tx.clone();
+                        // Perform TLS 1.3 handshake + auth off the accept loop (bounded concurrency + timeout).
+                        conn_tasks.spawn(async move {
+                            let _ = timeout(AUTH_CONN_TIMEOUT, async move {
+                                let Ok(conn) = incoming.await else { return };
+                                if negotiated_alpn(&conn).as_deref() == Some(MEDIA_ALPN) {
+                                    if mtx.try_send(conn).is_err() {
+                                        // Queue full; drop cleanly
+                                    }
+                                } else {
+                                    let _ = handle_auth_stream(conn, st, id, cfg, sess, name, platform, bound_port).await;
+                                }
+                            }).await;
+                        });
                     }
-                    _ = auth_tasks.join_next(), if !auth_tasks.is_empty() => {}
+                    Some(media_conn) = media_rx.recv() => {
+                        // Orderly shutdown of previous media session so on_session(disconnected) ALWAYS fires!
+                        if let Some((prev_cancel, prev_handle)) = active_media.take() {
+                            prev_cancel.notify_waiters();
+                            let _ = timeout(Duration::from_millis(800), prev_handle).await;
+                        }
+                        let session_cancel = Arc::new(Notify::new());
+                        let m_sess = Arc::clone(&sess_c);
+                        let m_sender = Arc::clone(&sender_c);
+                        let m_cancel = Arc::clone(&session_cancel);
+                        let m_codecs = host_codecs.clone();
+                        let handle = tokio::spawn(async move {
+                            run_host_connection(
+                                media_conn,
+                                &m_sess,
+                                &m_sender,
+                                &m_cancel,
+                                &m_codecs,
+                                native_w,
+                                native_h,
+                                max_fps,
+                                on_input,
+                                on_session,
+                                user_ctx,
+                            )
+                            .await;
+                        });
+                        active_media = Some((session_cancel, handle));
+                    }
+                    _ = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
                 }
             }
 
+            if let Some((prev_cancel, prev_handle)) = active_media.take() {
+                prev_cancel.notify_waiters();
+                let _ = timeout(Duration::from_millis(800), prev_handle).await;
+            }
             if let Ok(mut g) = sender_c.lock() {
                 *g = None;
             }
-            if let Some(m) = media_task {
-                let _ = timeout(Duration::from_millis(500), m).await;
-            }
             let _ = timeout(Duration::from_millis(400), async {
-                while auth_tasks.join_next().await.is_some() {}
+                while conn_tasks.join_next().await.is_some() {}
             })
             .await;
             endpoint.close(0u8.into(), b"host stopping");
-            auth_tasks.shutdown().await;
+            conn_tasks.shutdown().await;
             endpoint.wait_idle().await;
         });
 

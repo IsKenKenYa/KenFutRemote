@@ -1,7 +1,6 @@
 //! Unified single-directory state store (`kfr-state.json` + `identity/`) for Windows & macOS.
 
 pub mod identity;
-mod legacy_migrate;
 
 use std::collections::HashMap;
 use std::fs;
@@ -229,10 +228,8 @@ impl KfrStateStore {
         let state = if state_path.exists() {
             Self::read_state_file(&state_path)?
         } else {
-            let mut fresh = KfrAppState::default();
-            legacy_migrate::import_legacy_files_once(&root, &mut fresh);
+            let fresh = KfrAppState::default();
             write_atomic(&state_path, &serde_json::to_vec_pretty(&fresh)?, false)?;
-            legacy_migrate::cleanup_migrated_legacy_files(&root);
             fresh
         };
 
