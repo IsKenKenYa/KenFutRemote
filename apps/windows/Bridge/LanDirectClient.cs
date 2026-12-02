@@ -146,6 +146,21 @@ public sealed class LanDirectClient
         }
     }
 
+    public IReadOnlyDictionary<string, string> ListAllStoredPins()
+    {
+        lock (_storeLock)
+        {
+            try
+            {
+                return ReadPinMapStrictLocked();
+            }
+            catch
+            {
+                return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            }
+        }
+    }
+
     public bool TryLoadStoredPin(string endpoint, out string? pin, out string? readError)
     {
         pin = null;

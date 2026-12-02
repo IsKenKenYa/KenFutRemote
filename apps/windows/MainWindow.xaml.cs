@@ -3,6 +3,8 @@
 // 5-tab Settings (with opt-in Diagnostics & Redacted Bundle Export), and Zero-Copy DXGI/D3D11 loopback.
 
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Diagnostics;
 using KenFutRemote.WinUI.Localization;
@@ -28,6 +30,7 @@ public sealed partial class MainWindow : Window
     private enum StageMode
     {
         DeviceDetail,
+        AddDirectDevice,
         AllDevices,
         GpuDiagnostics,
         RemoteAssist,
@@ -100,7 +103,11 @@ public sealed partial class MainWindow : Window
     private DaemonIpcStatusDto? _daemonStatus;
     private string? _daemonSyncedPasscode;
     private string? _daemonStartupError;
+    private string? _mediaHostCertMismatchError;
     private bool _isDaemonStarting;
+
+    // Direct Device add form (LAN / Mesh / Public IPv4·IPv6 — separated from Remote Assist)
+    private string _directDeviceAlias = "";
 
     // Remote Assist state (matching apps/macos RemoteAssistView.swift)
     private AssistPasscodePolicy _passcodePolicy = AssistPasscodePolicy.Both;
@@ -201,6 +208,30 @@ public sealed partial class MainWindow : Window
         ];
         _ownedDevices.AddRange(_prefs.RestoreLanDevices());
 
+        // Auto-migrate any previously trusted hosts from lan-direct-pins.json that aren't in app-preferences.json yet
+        foreach (var (endpointKey, pinHex) in _lanDirect.ListAllStoredPins())
+        {
+            string hostIp = LanDirectClient.ExtractHostPart(endpointKey);
+            if (string.IsNullOrWhiteSpace(hostIp)) continue;
+            string devId = $"lan-{hostIp}-52889";
+            if (_ownedDevices.Any(d => string.Equals(d.Id, devId, StringComparison.Ordinal))) continue;
+
+            var migrated = new DeviceItem
+            {
+                Id = devId,
+                DisplayName = hostIp,
+                Platform = DevicePlatform.Macos,
+                IsOnline = true,
+                Route = ConnectionRoute.L1DirectUdp,
+                ObservedAddress = $"{hostIp}:52889",
+                LanDirectSpkiPin = pinHex,
+                LanDirectSessionId = null,
+                ResolutionHint = AppStrings.T("stage.lan_ready_hint"),
+            };
+            _ownedDevices.Add(migrated);
+            _prefs.UpsertLanDevice(migrated, hostIp, pinHex);
+        }
+
         _selectedDeviceId = _ownedDevices[0].Id;
 
         Closed += (_, _) =>
@@ -262,6 +293,12 @@ public sealed partial class MainWindow : Window
         {
             OwnedDevicesPanel.Children.Add(CreateDeviceSidebarRow(device));
         }
+        OwnedDevicesPanel.Children.Add(CreateSidebarActionRow(
+            AppStrings.T("nav.add_direct"),
+            "\uE710",
+            Color.FromArgb(255, 34, 197, 94),
+            _stageMode == StageMode.AddDirectDevice,
+            () => { _stageMode = StageMode.AddDirectDevice; RebuildSidebar(); RenderStage(); }));
         OwnedDevicesPanel.Children.Add(CreateSidebarActionRow(
             AppStrings.T("nav.all_devices"),
             "\uF0E2",
@@ -543,6 +580,7 @@ public sealed partial class MainWindow : Window
         {
             string title = _stageMode switch
             {
+                StageMode.AddDirectDevice => AppStrings.T("direct.title"),
                 StageMode.AllDevices => AppStrings.T("nav.all_devices"),
                 StageMode.RemoteAssist => AppStrings.T("nav.start_assist"),
                 StageMode.GpuDiagnostics => AppStrings.T("nav.gpu_diag"),
@@ -567,6 +605,7 @@ public sealed partial class MainWindow : Window
         UIElement content = _stageMode switch
         {
             StageMode.DeviceDetail when SelectedDevice is DeviceItem dev => BuildDeviceDetailStage(dev),
+            StageMode.AddDirectDevice => BuildAddDirectDeviceStage(),
             StageMode.AllDevices => BuildAllDevicesStage(),
             StageMode.GpuDiagnostics => BuildGpuDiagnosticsStage(),
             StageMode.RemoteAssist => BuildRemoteAssistStage(),
@@ -587,6 +626,10 @@ public sealed partial class MainWindow : Window
         if (_permissions.Snapshot.MissingRequiredCount > 0)
         {
             root.Children.Add(BuildPermissionMissingBanner());
+        }
+        if (!string.IsNullOrEmpty(_mediaHostCertMismatchError))
+        {
+            root.Children.Add(BuildCertMismatchBanner());
         }
 
         if (session is not null)
@@ -1002,7 +1045,200 @@ public sealed partial class MainWindow : Window
         return new Flyout { Content = panel };
     }
 
-    // MARK: - Dual-Mode Remote Assist + Live :52888 LAN Direct IP (mirrors apps/macos RemoteAssistView.swift)
+    // MARK: - Add Direct Device Stage (LAN / Mesh / Public IPv4·IPv6 — separated from Remote Assist)
+
+    private UIElement BuildAddDirectDeviceStage()
+    {
+        var root = new StackPanel { Spacing = 18 };
+        if (_permissions.Snapshot.MissingRequiredCount > 0)
+        {
+            root.Children.Add(BuildPermissionMissingBanner());
+        }
+        if (!string.IsNullOrEmpty(_mediaHostCertMismatchError))
+        {
+            root.Children.Add(BuildCertMismatchBanner());
+        }
+
+        var addCard = CreateSectionCard(AppStrings.T("direct.card_title"));
+        var panel = (StackPanel)addCard.Child;
+        panel.Children.Add(new TextBlock
+        {
+            Text = AppStrings.T("direct.desc"),
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+            TextWrapping = TextWrapping.Wrap,
+        });
+
+        var aliasBox = new TextBox
+        {
+            PlaceholderText = AppStrings.T("direct.alias_placeholder"),
+            Text = _directDeviceAlias,
+        };
+        aliasBox.TextChanged += (_, _) => _directDeviceAlias = aliasBox.Text;
+        panel.Children.Add(aliasBox);
+
+        var row = new Grid { ColumnSpacing = 10 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var addrBox = new TextBox { PlaceholderText = AppStrings.T("direct.addr_placeholder"), Text = _lanTargetAddress };
+        var codeBox = new TextBox { PlaceholderText = AppStrings.T("assist.code_placeholder"), Text = _lanPasscode, MaxLength = 6 };
+        var addBtn = new Button
+        {
+            Content = _isLanConnecting ? AppStrings.T("assist.connecting") : AppStrings.T("direct.add_btn"),
+            IsEnabled = !_isLanConnecting && LanDirectClient.IsValidSixDigitCode(_lanPasscode.Trim()),
+            Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
+            Foreground = new SolidColorBrush(Colors.White),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(18, 7, 18, 7),
+        };
+
+        var pinRowHost = new StackPanel();
+        void RefreshDirectPinRow(string currentAddr)
+        {
+            pinRowHost.Children.Clear();
+            string endpointKey = LanDirectClient.NormalizeEndpointKey(currentAddr);
+            if (string.IsNullOrEmpty(endpointKey)) return;
+            if (!_lanDirect.TryLoadStoredPin(endpointKey, out string? pinned, out string? readError))
+            {
+                pinRowHost.Children.Add(new TextBlock { Text = $"⚠ {readError}", FontSize = 12, Foreground = new SolidColorBrush(Color.FromArgb(255, 253, 186, 116)), TextWrapping = TextWrapping.Wrap });
+                return;
+            }
+            if (!string.IsNullOrEmpty(pinned))
+            {
+                var pinBar = new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    Background = new SolidColorBrush(Color.FromArgb(24, 34, 197, 94)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(70, 34, 197, 94)),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(10, 7, 10, 7),
+                };
+                var pg = new Grid();
+                pg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                pg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                pg.Children.Add(new TextBlock
+                {
+                    Text = AppStrings.F("assist.trusted_device", endpointKey),
+                    FontSize = 12,
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 134, 239, 172)),
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                string boundKey = endpointKey;
+                var clearBtn = new Button { Content = AppStrings.T("assist.clear_trust"), FontSize = 11.5, Padding = new Thickness(10, 3, 10, 3), CornerRadius = new CornerRadius(6) };
+                clearBtn.Click += (_, _) => { try { _lanDirect.ClearStoredPin(boundKey); } catch { } RefreshDirectPinRow(_lanTargetAddress); };
+                Grid.SetColumn(clearBtn, 1);
+                pg.Children.Add(clearBtn);
+                pinBar.Child = pg;
+                pinRowHost.Children.Add(pinBar);
+            }
+        }
+
+        addrBox.TextChanged += (_, _) => { _lanTargetAddress = addrBox.Text; RefreshDirectPinRow(_lanTargetAddress); };
+        codeBox.TextChanged += (_, _) => { _lanPasscode = codeBox.Text; addBtn.IsEnabled = !_isLanConnecting && LanDirectClient.IsValidSixDigitCode(_lanPasscode.Trim()); };
+        addBtn.Click += async (_, _) => await PerformLanDirectBootstrapAsync();
+
+        Grid.SetColumn(addrBox, 0);
+        Grid.SetColumn(codeBox, 1);
+        Grid.SetColumn(addBtn, 2);
+        row.Children.Add(addrBox);
+        row.Children.Add(codeBox);
+        row.Children.Add(addBtn);
+        panel.Children.Add(row);
+        RefreshDirectPinRow(_lanTargetAddress);
+        panel.Children.Add(pinRowHost);
+        root.Children.Add(addCard);
+
+        if (_assistStatusBanner is { } banner)
+        {
+            root.Children.Add(BuildAssistStatusCard(banner));
+        }
+
+        // Saved direct devices quick management list
+        var savedDevices = _ownedDevices.Where(d => d.Id.StartsWith("lan-", StringComparison.Ordinal)).ToList();
+        var listCard = CreateSectionCard($"{AppStrings.T("direct.saved_list")} ({savedDevices.Count})");
+        var listPanel = (StackPanel)listCard.Child;
+        if (savedDevices.Count == 0)
+        {
+            listPanel.Children.Add(new TextBlock
+            {
+                Text = AppStrings.T("direct.none_saved"),
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)),
+            });
+        }
+        else
+        {
+            foreach (var dev in savedDevices)
+            {
+                var g = new Grid { ColumnSpacing = 10 };
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var meta = new StackPanel { Spacing = 2 };
+                meta.Children.Add(new TextBlock { Text = dev.DisplayName, FontSize = 13.5, FontWeight = FontWeights.SemiBold });
+                meta.Children.Add(new TextBlock { Text = $"{dev.PlatformDisplayName} · {dev.ObservedAddress}", FontSize = 12, Foreground = new SolidColorBrush(Color.FromArgb(255, 161, 161, 170)) });
+                g.Children.Add(meta);
+
+                var connBtn = new Button { Content = AppStrings.T("action.enter_control"), Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)), Foreground = new SolidColorBrush(Colors.White), CornerRadius = new CornerRadius(7), VerticalAlignment = VerticalAlignment.Center };
+                connBtn.Click += async (_, _) => await LaunchSessionAsync(dev, viewOnly: false);
+                Grid.SetColumn(connBtn, 1);
+                g.Children.Add(connBtn);
+
+                var delBtn = new Button { Content = AppStrings.IsEnglish ? "Remove" : "移除", CornerRadius = new CornerRadius(7), VerticalAlignment = VerticalAlignment.Center };
+                delBtn.Click += (_, _) =>
+                {
+                    _ownedDevices.RemoveAll(d => d.Id == dev.Id);
+                    _prefs.RemoveLanDevice(dev.Id);
+                    RebuildSidebar();
+                    RenderStage();
+                };
+                Grid.SetColumn(delBtn, 2);
+                g.Children.Add(delBtn);
+
+                listPanel.Children.Add(g);
+            }
+        }
+        root.Children.Add(listCard);
+        return root;
+    }
+
+    private UIElement BuildAssistStatusCard((bool IsError, string Title, string Detail) banner)
+    {
+        Color accent = banner.IsError ? Color.FromArgb(255, 251, 146, 60) : Color.FromArgb(255, 34, 197, 94);
+        var statusCard = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            Background = new SolidColorBrush(Color.FromArgb(26, accent.R, accent.G, accent.B)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(85, accent.R, accent.G, accent.B)),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(16, 14, 16, 14),
+        };
+        var sPanel = new StackPanel { Spacing = 8 };
+        sPanel.Children.Add(new TextBlock { Text = banner.Title, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(accent) });
+        sPanel.Children.Add(new TextBlock { Text = banner.Detail, FontSize = 12, Foreground = new SolidColorBrush(Color.FromArgb(255, 212, 212, 216)), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+
+        if (_lastVerifiedLan is { Response.Accepted: true } verified)
+        {
+            var openDevBtn = new Button
+            {
+                Content = AppStrings.T("assist.open_device"),
+                Background = new SolidColorBrush(Color.FromArgb(255, 10, 132, 255)),
+                Foreground = new SolidColorBrush(Colors.White),
+                CornerRadius = new CornerRadius(7),
+                Padding = new Thickness(14, 6, 14, 6),
+            };
+            openDevBtn.Click += (_, _) => RegisterVerifiedLanDevice(verified.Endpoint, verified.Response, navigateToDetail: true);
+            sPanel.Children.Add(openDevBtn);
+        }
+
+        statusCard.Child = sPanel;
+        return statusCard;
+    }
+
+    // MARK: - Pure Remote Assist Stage (Temporary Assist — separated from Saved Direct Devices)
 
     private UIElement BuildRemoteAssistStage()
     {
@@ -1011,6 +1247,10 @@ public sealed partial class MainWindow : Window
         if (_permissions.Snapshot.MissingRequiredCount > 0)
         {
             root.Children.Add(BuildPermissionMissingBanner());
+        }
+        if (!string.IsNullOrEmpty(_mediaHostCertMismatchError))
+        {
+            root.Children.Add(BuildCertMismatchBanner());
         }
 
         // Card 1: 本机协助信息
@@ -1581,10 +1821,13 @@ public sealed partial class MainWindow : Window
             _ => DevicePlatform.Windows,
         };
         string deviceId = $"lan-{hostIp}-52889";
+        string preferredName = !string.IsNullOrWhiteSpace(_directDeviceAlias)
+            ? _directDeviceAlias.Trim()
+            : (string.IsNullOrWhiteSpace(response.HostDisplayName) ? hostIp : response.HostDisplayName);
         var item = new DeviceItem
         {
             Id = deviceId,
-            DisplayName = string.IsNullOrWhiteSpace(response.HostDisplayName) ? hostIp : response.HostDisplayName,
+            DisplayName = preferredName,
             Platform = platform,
             IsOnline = true,
             Route = ConnectionRoute.L1DirectUdp,
@@ -1593,6 +1836,7 @@ public sealed partial class MainWindow : Window
             LanDirectSessionId = response.SessionId,
             ResolutionHint = AppStrings.T("stage.lan_ready_hint"),
         };
+        _directDeviceAlias = "";
         _ownedDevices.RemoveAll(d => d.Id == deviceId);
         _ownedDevices.Add(item);
         _prefs.Data.LastLanTargetAddress = verifiedEndpoint;
@@ -2570,41 +2814,64 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private (string CertPath, string KeyPath) ResolveHostIdentityPaths()
+    private static string? ComputeCertSpkiHex(string certPemPath)
     {
-        if (!string.IsNullOrWhiteSpace(_daemonStatus?.CertPath) &&
-            !string.IsNullOrWhiteSpace(_daemonStatus?.KeyPath) &&
-            File.Exists(_daemonStatus.CertPath) &&
-            File.Exists(_daemonStatus.KeyPath))
+        try
         {
-            return (_daemonStatus.CertPath, _daemonStatus.KeyPath);
+            using var cert = X509Certificate2.CreateFromPemFile(certPemPath);
+            byte[] spki = cert.PublicKey.ExportSubjectPublicKeyInfo();
+            return Convert.ToHexStringLower(SHA256.HashData(spki));
         }
+        catch
+        {
+            return null;
+        }
+    }
 
+    private (string CertPath, string KeyPath, string? MismatchError) ResolveHostIdentityPaths()
+    {
+        string expectedSpki = _daemonStatus?.SpkiSha256Hex?.Trim().ToLowerInvariant() ?? "";
+
+        var candidates = new List<(string Cert, string Key)>();
+        if (!string.IsNullOrWhiteSpace(_daemonStatus?.CertPath) && !string.IsNullOrWhiteSpace(_daemonStatus?.KeyPath))
+        {
+            candidates.Add((_daemonStatus.CertPath, _daemonStatus.KeyPath));
+        }
         string userIdDir = System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "KenFutRemote",
             "identity");
-        string uCert = System.IO.Path.Combine(userIdDir, "lan-direct-cert.pem");
-        string uKey = System.IO.Path.Combine(userIdDir, "lan-direct-key.pem");
-        if (File.Exists(uCert) && File.Exists(uKey)) return (uCert, uKey);
+        candidates.Add((System.IO.Path.Combine(userIdDir, "lan-direct-cert.pem"), System.IO.Path.Combine(userIdDir, "lan-direct-key.pem")));
 
         string sysIdDir = System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "KenFutRemote",
             "identity");
-        string sCert = System.IO.Path.Combine(sysIdDir, "lan-direct-cert.pem");
-        string sKey = System.IO.Path.Combine(sysIdDir, "lan-direct-key.pem");
-        if (File.Exists(sCert) && File.Exists(sKey)) return (sCert, sKey);
+        candidates.Add((System.IO.Path.Combine(sysIdDir, "lan-direct-cert.pem"), System.IO.Path.Combine(sysIdDir, "lan-direct-key.pem")));
 
-        return ("", "");
+        foreach (var (cert, key) in candidates)
+        {
+            if (!File.Exists(cert) || !File.Exists(key)) continue;
+            string? actualSpki = ComputeCertSpkiHex(cert);
+            if (string.IsNullOrEmpty(expectedSpki) ||
+                string.Equals(actualSpki, expectedSpki, StringComparison.OrdinalIgnoreCase))
+            {
+                return (cert, key, null);
+            }
+        }
+
+        return ("", "",
+            "本机系统服务（:52888）与桌面客户端使用了不同的安全证书（或系统服务证书目录拒绝普通用户读取），已阻止启动不匹配的画面端口 :52889，避免对端连接报错。请点击「一键同步证书与服务」完成统一。");
     }
 
     private void StartMediaHostIfReady()
     {
-        var (certPath, keyPath) = ResolveHostIdentityPaths();
-        if (string.IsNullOrWhiteSpace(certPath) || string.IsNullOrWhiteSpace(keyPath))
+        var (certPath, keyPath, mismatchErr) = ResolveHostIdentityPaths();
+        _mediaHostCertMismatchError = mismatchErr;
+        if (!string.IsNullOrEmpty(mismatchErr))
         {
-            _diagnostics.Log("ERROR", "media_host", "无法启动 UDP :52889 媒体推流：未找到本机 TLS 证书文件", _rustCore);
+            _mediaHost.Stop();
+            _diagnostics.Log("ERROR", "media_host", mismatchErr, _rustCore);
             return;
         }
         bool ok = _mediaHost.Start(
@@ -2615,8 +2882,59 @@ public sealed partial class MainWindow : Window
             (ushort)Math.Clamp(_gpuReport.PrimaryDisplay.RefreshHz, 60, 165));
         if (!ok)
         {
+            _mediaHostCertMismatchError = "无法绑定 UDP :52889 画面推流端口，请检查是否被其他进程占用。";
             _diagnostics.Log("ERROR", "media_host", $"启动 UDP :52889 媒体推流失败 (cert={certPath})", _rustCore);
         }
+    }
+
+    private UIElement BuildCertMismatchBanner()
+    {
+        var banner = new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            Background = new SolidColorBrush(Color.FromArgb(30, 239, 68, 68)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(90, 239, 68, 68)),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(16, 11, 16, 11),
+        };
+        var grid = new Grid { ColumnSpacing = 12 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var col = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        col.Children.Add(new TextBlock
+        {
+            Text = AppStrings.IsEnglish ? "Host Certificate Out of Sync with Background Service" : "检测到后台系统服务与桌面端证书不一致（会导致对端无法连接画面）",
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 252, 165, 165)),
+        });
+        col.Children.Add(new TextBlock
+        {
+            Text = _mediaHostCertMismatchError ?? "",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 228, 228, 231)),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        grid.Children.Add(col);
+
+        var fixBtn = new Button
+        {
+            Content = AppStrings.IsEnglish ? "Sync Service & Fix" : "一键同步证书与服务",
+            Background = new SolidColorBrush(Color.FromArgb(255, 220, 38, 38)),
+            Foreground = new SolidColorBrush(Colors.White),
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            CornerRadius = new CornerRadius(7),
+            Padding = new Thickness(14, 6, 14, 6),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        fixBtn.Click += async (_, _) => await LaunchElevatedServiceInstallerAsync(uninstall: false);
+        Grid.SetColumn(fixBtn, 1);
+        grid.Children.Add(fixBtn);
+
+        banner.Child = grid;
+        return banner;
     }
 
     private async Task<bool> SyncActivePasscodeToDaemonAsync()
@@ -2748,11 +3066,18 @@ public sealed partial class MainWindow : Window
             string args = uninstall
                 ? $"-ExecutionPolicy Bypass -File \"{scriptPath}\" -Uninstall"
                 : $"-ExecutionPolicy Bypass -File \"{scriptPath}\" -SourceIdentityDir \"{userIdentityDir}\"";
-            Process.Start(new ProcessStartInfo("powershell.exe", args)
+            using var proc = Process.Start(new ProcessStartInfo("powershell.exe", args)
             {
                 UseShellExecute = true,
                 Verb = "runas",
             });
+            if (proc is not null)
+            {
+                await proc.WaitForExitAsync();
+            }
+            _mediaHostCertMismatchError = null;
+            _permissions.RefreshNoPrompt();
+            await EnsureHostDaemonListeningAsync();
             RenderStage();
         }
         catch (Exception ex)

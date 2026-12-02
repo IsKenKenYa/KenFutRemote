@@ -73,21 +73,22 @@ Start-Sleep -Milliseconds 400
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item -Path $KfrdExePath -Destination $InstalledExe -Force
 
-# 3. Preserve existing user TOFU TLS identity if ProgramData identity does not exist yet
+# 3. Sync existing user TOFU TLS identity into ProgramData so :52888 (kfrd) and :52889 (WinUI) ALWAYS share the exact same SPKI!
 New-Item -ItemType Directory -Force -Path $IdentityDir | Out-Null
-if (-not (Test-Path (Join-Path $IdentityDir "lan-direct-cert.pem")) -and -not [string]::IsNullOrWhiteSpace($SourceIdentityDir)) {
+if (-not [string]::IsNullOrWhiteSpace($SourceIdentityDir)) {
     $srcCert = Join-Path $SourceIdentityDir "lan-direct-cert.pem"
     $srcKey = Join-Path $SourceIdentityDir "lan-direct-key.pem"
     if ((Test-Path $srcCert) -and (Test-Path $srcKey)) {
         Copy-Item $srcCert (Join-Path $IdentityDir "lan-direct-cert.pem") -Force
         Copy-Item $srcKey (Join-Path $IdentityDir "lan-direct-key.pem") -Force
-        Write-Host "Preserved existing TLS TOFU identity from $SourceIdentityDir."
+        Write-Host "Synchronized TLS identity from $SourceIdentityDir to $IdentityDir."
     }
 }
 
-# 4. Write passcode to SYSTEM/Administrators-only file (zero argv / Task XML credential exposure)
+# 4. Write passcode to SYSTEM/Administrators-only file; keep identity readable by interactive desktop user for :52889 media host
 [System.IO.File]::WriteAllText($PasscodeFile, $Passcode, (New-Object System.Text.UTF8Encoding($false)))
 & icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+& icacls $IdentityDir /grant "INTERACTIVE:(OI)(CI)R" | Out-Null
 
 # 5. Open UDP :52888 (bootstrap) and UDP :52889 (kfr-media-v1) on Private/Domain profiles only
 if (-not (Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue)) {

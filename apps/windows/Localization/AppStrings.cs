@@ -23,11 +23,12 @@ public static class AppStrings
     {
         // Sidebar & Navigation
         ["nav.my_devices"] = "我的设备",
+        ["nav.add_direct"] = "添加直连设备",
         ["nav.all_devices"] = "全部设备",
         ["nav.shared_devices"] = "好友共享",
         ["nav.no_shared"] = "暂无好友共享设备",
         ["nav.remote_assist"] = "远程协助",
-        ["nav.start_assist"] = "远程协助与局域网直连",
+        ["nav.start_assist"] = "发起或接受协助",
         ["nav.settings"] = "权限与系统设置",
         ["nav.gpu_diag"] = "显卡与硬件诊断",
         ["nav.preferences"] = "偏好设置",
@@ -61,8 +62,18 @@ public static class AppStrings
         ["stage.tls_fallback"] = "加密通道",
         ["stage.lan_ready_hint"] = "局域网设备 · 已信任",
 
-        // Remote Assist
-        ["assist.local_card"] = "本机协助信息",
+        // Direct Device Page (LAN / Mesh / Public IPv4 / IPv6 — separated from Remote Assist)
+        ["direct.title"] = "添加直连设备（局域网 / 组网 / 公网 IP）",
+        ["direct.card_title"] = "添加自有或组网主机到「我的设备」",
+        ["direct.desc"] = "支持局域网 IP、Tailscale / WireGuard / EasyTier 组网 IP 或公网 IPv4 / IPv6 地址。验证成功后将永久保存到左侧「我的设备」，重启不丢失。",
+        ["direct.alias_placeholder"] = "自定义设备备注名（可选，默认使用对方主机名）",
+        ["direct.addr_placeholder"] = "主机地址（如 192.168.5.9、100.64.0.9 或 [240e::1]:52888）",
+        ["direct.add_btn"] = "验证并保存设备",
+        ["direct.saved_list"] = "已保存的直连设备",
+        ["direct.none_saved"] = "尚未添加直连设备；验证任意局域网或公网主机后会自动显示于此。",
+
+        // Remote Assist (Pure Temporary Assist)
+        ["assist.local_card"] = "本机临时协助",
         ["assist.status_ready_on"] = "已允许远控 · 局域网地址：{0} · 加密服务已就绪",
         ["assist.status_ready_off"] = "等待开启 · 打开右侧开关后，局域网设备即可通过地址 {0} 连接本机",
         ["assist.status_starting"] = "正在准备本机远程协助服务…",
@@ -119,11 +130,12 @@ public static class AppStrings
     {
         // Sidebar & Navigation
         ["nav.my_devices"] = "My Devices",
+        ["nav.add_direct"] = "Add Direct Device",
         ["nav.all_devices"] = "All Devices",
         ["nav.shared_devices"] = "Shared With Me",
         ["nav.no_shared"] = "No shared devices yet",
         ["nav.remote_assist"] = "Remote Assist",
-        ["nav.start_assist"] = "Assist & LAN Direct",
+        ["nav.start_assist"] = "Quick Remote Assist",
         ["nav.settings"] = "Permissions & Settings",
         ["nav.gpu_diag"] = "GPU & Hardware Diagnostics",
         ["nav.preferences"] = "Preferences",
@@ -157,8 +169,18 @@ public static class AppStrings
         ["stage.tls_fallback"] = "Encrypted Tunnel",
         ["stage.lan_ready_hint"] = "LAN Device · Trusted",
 
+        // Direct Device Page
+        ["direct.title"] = "Add Direct Device (LAN / Mesh / Public IP)",
+        ["direct.card_title"] = "Add Owned or Mesh Host to My Devices",
+        ["direct.desc"] = "Supports LAN IP, Tailscale / WireGuard / EasyTier Mesh IP, or public IPv4 / IPv6. Verified hosts are saved permanently in My Devices.",
+        ["direct.alias_placeholder"] = "Custom label (optional, defaults to remote hostname)",
+        ["direct.addr_placeholder"] = "Host IP (e.g. 192.168.5.9, 100.64.0.9, or [240e::1]:52888)",
+        ["direct.add_btn"] = "Verify & Save Device",
+        ["direct.saved_list"] = "Saved Direct Devices",
+        ["direct.none_saved"] = "No direct devices saved yet.",
+
         // Remote Assist
-        ["assist.local_card"] = "This Device",
+        ["assist.local_card"] = "This Device (Temporary Assist)",
         ["assist.status_ready_on"] = "Ready for incoming assist · LAN: {0} · Encrypted stream ready",
         ["assist.status_ready_off"] = "Paused · Turn on the switch to allow LAN devices to connect via {0}",
         ["assist.status_starting"] = "Starting local remote assist service…",
