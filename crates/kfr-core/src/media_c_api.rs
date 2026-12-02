@@ -42,10 +42,14 @@ use crate::e2ee::{E2eeKeyExchange, E2eeRole, E2eeSessionCipher, parse_x25519_hex
 
 const MAX_CONTROL_JSON_BYTES: usize = 16 * 1024;
 const DATAGRAM_RECV_BUFFER_BYTES: usize = 256 * 1024;
+const DATAGRAM_SEND_BUFFER_BYTES: usize = 256 * 1024;
 const E2EE_DATAGRAM_AAD: &[u8] = b"kfr-media-dgram-v1";
 const SESSION_TOKEN_TTL: Duration = Duration::from_secs(60);
 const MAX_AUTHORIZED_SESSIONS: usize = 32;
-const HOST_FRAME_QUEUE_CAPACITY: usize = 4;
+const HOST_FRAME_QUEUE_CAPACITY: usize = 8;
+const STREAM_RECV_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+const CONN_RECV_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+const CONN_SEND_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
 
 pub type KfrMediaInputCb =
     extern "C" fn(ctx: *mut c_void, packet_type: u8, a: i32, b: i32, c: i32, d: i32);
@@ -140,8 +144,12 @@ pub(crate) fn media_transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
     cfg.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER_BYTES));
+    cfg.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES);
+    cfg.stream_receive_window(STREAM_RECV_WINDOW_BYTES.into());
+    cfg.receive_window(CONN_RECV_WINDOW_BYTES.into());
+    cfg.send_window(CONN_SEND_WINDOW_BYTES);
     cfg.max_concurrent_bidi_streams(4u8.into());
-    cfg.max_concurrent_uni_streams(64u8.into());
+    cfg.max_concurrent_uni_streams(256u32.into());
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     cfg.max_idle_timeout(Some(Duration::from_secs(20).try_into().expect("valid idle timeout")));
     Arc::new(cfg)
@@ -477,6 +485,34 @@ pub(crate) async fn run_host_connection(
         );
     }
 
+    // Run incoming mouse/keyboard DATAGRAM dispatch concurrently so writing large IDR video
+    // keyframes never stalls interactive input delivery.
+    let dgram_conn = conn.clone();
+    let dgram_cipher = e2ee_cipher.clone();
+    let dgram_shutdown = Arc::clone(&shutdown);
+    let input_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = dgram_shutdown.notified() => break,
+                _ = dgram_conn.closed() => break,
+                dgram = dgram_conn.read_datagram() => {
+                    let Ok(raw_dgram) = dgram else { break };
+                    let plain = if let Some(cipher) = dgram_cipher.as_deref() {
+                        match cipher.open(E2EE_DATAGRAM_AAD, &raw_dgram) {
+                            Ok(pt) => pt,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        raw_dgram.to_vec()
+                    };
+                    if let Some(pkt) = DatagramPacket::decode(&plain) {
+                        dispatch_input_cb(on_input, user_ctx, pkt);
+                    }
+                }
+            }
+        }
+    });
+
     loop {
         tokio::select! {
             _ = shutdown.notified() => {
@@ -508,22 +544,11 @@ pub(crate) async fn run_host_connection(
                     }
                 }
             }
-            dgram = conn.read_datagram() => {
-                let Ok(raw_dgram) = dgram else { break };
-                let plain = if let Some(cipher) = e2ee_cipher.as_deref() {
-                    match cipher.open(E2EE_DATAGRAM_AAD, &raw_dgram) {
-                        Ok(pt) => pt,
-                        Err(_) => continue,
-                    }
-                } else {
-                    raw_dgram.to_vec()
-                };
-                if let Some(pkt) = DatagramPacket::decode(&plain) {
-                    dispatch_input_cb(on_input, user_ctx, pkt);
-                }
-            }
         }
     }
+
+    input_task.abort();
+    let _ = input_task.await;
 
     if let Ok(mut guard) = active_sender.lock() {
         *guard = None;
@@ -644,7 +669,7 @@ impl KfrMediaClientHandle {
                         on_state,
                         user_ctx,
                         4,
-                        &format!("远端媒体端口 (:52889) TLS/SPKI 握手失败：{err}"),
+                        &format!("远端媒体端口 (:52888) TLS/SPKI 握手失败：{err}"),
                     );
                     return;
                 }
@@ -653,7 +678,7 @@ impl KfrMediaClientHandle {
                         on_state,
                         user_ctx,
                         4,
-                        "连接远端媒体端口 (:52889) 超时，请确认对端已启动 KFR 媒体推流并放行 UDP 52889。",
+                        "连接远端媒体端口 (:52888) 超时，请确认对端已启动 KFR 主机并放行 UDP 52888。",
                     );
                     return;
                 }

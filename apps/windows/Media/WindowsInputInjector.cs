@@ -30,7 +30,9 @@ public static class WindowsInputInjector
     private const uint KEYEVENTF_SCANCODE = 0x0008;
 
     private const ushort SCANCODE_LCTRL = 0x001D;
+    private const ushort SCANCODE_RCTRL = 0xE01D;
     private const ushort SCANCODE_LWIN = 0xE05B;
+    private const ushort SCANCODE_RWIN = 0xE05C;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct INPUT
@@ -180,7 +182,9 @@ public static class WindowsInputInjector
         return scancode switch
         {
             SCANCODE_LWIN => SCANCODE_LCTRL,
+            SCANCODE_RWIN => SCANCODE_RCTRL,
             SCANCODE_LCTRL => SCANCODE_LWIN,
+            SCANCODE_RCTRL => SCANCODE_RWIN,
             _ => scancode,
         };
     }

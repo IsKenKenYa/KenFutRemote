@@ -129,7 +129,8 @@ struct D3D11ColorConverter {
     }
 
     HRESULT Blit(ID3D11Device* dev, ID3D11Texture2D* src, UINT src_subresource, ID3D11Texture2D* dst,
-                 UINT src_w, UINT src_h, UINT dst_w, UINT dst_h) {
+                 UINT src_w, UINT src_h, UINT dst_w, UINT dst_h,
+                 ID3D11VideoProcessorOutputView* cached_out_view = nullptr) {
         HRESULT hr = Init(dev, src_w, src_h, dst_w, dst_h);
         if (FAILED(hr)) return hr;
 
@@ -141,12 +142,16 @@ struct D3D11ColorConverter {
         hr = video_device->CreateVideoProcessorInputView(src, vp_enum.Get(), &in_desc, &in_view);
         if (FAILED(hr)) return hr;
 
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out_desc{};
-        out_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        out_desc.Texture2D.MipSlice = 0;
-        ComPtr<ID3D11VideoProcessorOutputView> out_view;
-        hr = video_device->CreateVideoProcessorOutputView(dst, vp_enum.Get(), &out_desc, &out_view);
-        if (FAILED(hr)) return hr;
+        ComPtr<ID3D11VideoProcessorOutputView> owned_out_view;
+        ID3D11VideoProcessorOutputView* out_view_ptr = cached_out_view;
+        if (!out_view_ptr) {
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out_desc{};
+            out_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            out_desc.Texture2D.MipSlice = 0;
+            hr = video_device->CreateVideoProcessorOutputView(dst, vp_enum.Get(), &out_desc, &owned_out_view);
+            if (FAILED(hr)) return hr;
+            out_view_ptr = owned_out_view.Get();
+        }
 
         RECT src_rc{0, 0, static_cast<LONG>(src_w), static_cast<LONG>(src_h)};
         RECT dst_rc{0, 0, static_cast<LONG>(dst_w), static_cast<LONG>(dst_h)};
@@ -157,7 +162,7 @@ struct D3D11ColorConverter {
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = in_view.Get();
-        return video_context->VideoProcessorBlt(vp.Get(), out_view.Get(), 0, 1, &stream);
+        return video_context->VideoProcessorBlt(vp.Get(), out_view_ptr, 0, 1, &stream);
     }
 };
 
@@ -184,6 +189,8 @@ static bool IsAnnexBKeyframe(const uint8_t* data, size_t len, uint8_t codec) {
 }  // namespace
 
 struct KfrWinEncoder {
+    static constexpr size_t kNv12RingSize = 4;
+
     uint8_t codec = 1;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -194,6 +201,8 @@ struct KfrWinEncoder {
     DWORD in_id = 0;
     DWORD out_id = 0;
     uint64_t frame_index = 0;
+    int pending_need_input = 0;
+    size_t ring_index = 0;
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -201,7 +210,8 @@ struct KfrWinEncoder {
     ComPtr<IMFTransform> mft;
     ComPtr<IMFMediaEventGenerator> events;
     ComPtr<ICodecAPI> codec_api;
-    ComPtr<ID3D11Texture2D> nv12_tex;
+    ComPtr<ID3D11Texture2D> nv12_ring[kNv12RingSize];
+    ComPtr<ID3D11VideoProcessorOutputView> nv12_out_views[kNv12RingSize];
     D3D11ColorConverter converter;
     std::mutex mu;
 };
@@ -409,6 +419,7 @@ __declspec(dllexport) KfrWinEncoder* kfr_win_enc_create(
             SetCodecUint(api.Get(), CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
             SetCodecUint(api.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate_kbps * 1000u);
             SetCodecBool(api.Get(), CODECAPI_AVLowLatencyMode, true);
+            SetCodecUint(api.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 15);
             SetCodecUint(api.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
             SetCodecUint(api.Get(), CODECAPI_AVEncMPVGOPSize, static_cast<ULONG>(fps) * 2);
         }
@@ -464,7 +475,13 @@ __declspec(dllexport) KfrWinEncoder* kfr_win_enc_create(
         return nullptr;
     }
 
-    // Create persistent GPU NV12 texture for zero-copy BGRA -> NV12 color conversion.
+    // Create a 4-slot GPU NV12 texture ring + cached VideoProcessorOutputViews so async hardware
+    // encoders (Intel Arc QSV / NVENC / AMF) can pipeline multiple frames without GPU Blit stalls.
+    if (FAILED(enc->converter.Init(enc->device.Get(), width, height, width, height))) {
+        delete enc;
+        ReleaseMfRef();
+        return nullptr;
+    }
     D3D11_TEXTURE2D_DESC nv12_desc{};
     nv12_desc.Width = width;
     nv12_desc.Height = height;
@@ -474,18 +491,24 @@ __declspec(dllexport) KfrWinEncoder* kfr_win_enc_create(
     nv12_desc.SampleDesc.Count = 1;
     nv12_desc.Usage = D3D11_USAGE_DEFAULT;
     nv12_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(enc->device->CreateTexture2D(&nv12_desc, nullptr, &enc->nv12_tex)) ||
-        FAILED(enc->converter.Init(enc->device.Get(), width, height, width, height))) {
-        delete enc;
-        ReleaseMfRef();
-        return nullptr;
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out_view_desc{};
+    out_view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    out_view_desc.Texture2D.MipSlice = 0;
+    for (size_t slot = 0; slot < KfrWinEncoder::kNv12RingSize; ++slot) {
+        if (FAILED(enc->device->CreateTexture2D(&nv12_desc, nullptr, &enc->nv12_ring[slot])) ||
+            FAILED(enc->converter.video_device->CreateVideoProcessorOutputView(
+                enc->nv12_ring[slot].Get(), enc->converter.vp_enum.Get(), &out_view_desc, &enc->nv12_out_views[slot]))) {
+            delete enc;
+            ReleaseMfRef();
+            return nullptr;
+        }
     }
 
     return enc;
 }
 
 // Encodes one GPU BGRA8 ID3D11Texture2D to Annex-B H.264/HEVC.
-// Returns 1 if an encoded frame was written to out_buf, 0 if buffered, <0 on error.
+// Returns 1 if an encoded frame was written to out_buf, 0 if buffered in HW pipeline, <0 on error.
 __declspec(dllexport) int32_t kfr_win_enc_encode_texture(
     KfrWinEncoder* enc,
     void* bgra_tex2d_ptr,
@@ -504,8 +527,15 @@ __declspec(dllexport) int32_t kfr_win_enc_encode_texture(
     D3D11_TEXTURE2D_DESC src_desc{};
     src_tex->GetDesc(&src_desc);
 
-    HRESULT hr = enc->converter.Blit(enc->device.Get(), src_tex, 0, enc->nv12_tex.Get(),
-                                     src_desc.Width, src_desc.Height, enc->width, enc->height);
+    const size_t slot = enc->ring_index;
+    enc->ring_index = (enc->ring_index + 1) % KfrWinEncoder::kNv12RingSize;
+    ID3D11Texture2D* target_nv12 = enc->nv12_ring[slot].Get();
+    ID3D11VideoProcessorOutputView* cached_out_view =
+        (src_desc.Width == enc->width && src_desc.Height == enc->height) ? enc->nv12_out_views[slot].Get() : nullptr;
+
+    HRESULT hr = enc->converter.Blit(enc->device.Get(), src_tex, 0, target_nv12,
+                                     src_desc.Width, src_desc.Height, enc->width, enc->height,
+                                     cached_out_view);
     if (FAILED(hr)) return -2;
 
     if ((force_idr != 0 || enc->frame_index == 0) && enc->codec_api) {
@@ -513,7 +543,7 @@ __declspec(dllexport) int32_t kfr_win_enc_encode_texture(
     }
 
     ComPtr<IMFMediaBuffer> dxgi_buf;
-    hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), enc->nv12_tex.Get(), 0, FALSE, &dxgi_buf);
+    hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), target_nv12, 0, FALSE, &dxgi_buf);
     if (FAILED(hr)) return -3;
     ComPtr<IMF2DBuffer> buf2d;
     if (SUCCEEDED(dxgi_buf.As(&buf2d)) && buf2d) {
@@ -538,20 +568,41 @@ __declspec(dllexport) int32_t kfr_win_enc_encode_texture(
     }
 
     // Async Hardware MFT (Intel Arc QSV / NVIDIA NVENC / AMD AMF):
-    // Pump METransformNeedInput -> ProcessInput, then METransformHaveOutput -> ProcessOutput.
+    // Track METransformNeedInput credits across calls so pipelined async MFTs NEVER lose input
+    // credits or stall in 1-frame-in-flight lockstep (~40 FPS -> full 120-165 FPS).
     bool fed = false;
     bool got_output = false;
-    for (int step = 0; step < 8 && !(fed && got_output); ++step) {
+
+    if (enc->pending_need_input > 0) {
+        hr = enc->mft->ProcessInput(enc->in_id, sample.Get(), 0);
+        if (FAILED(hr)) return -6;
+        enc->pending_need_input--;
+        fed = true;
+    }
+
+    for (int step = 0; step < 12; ++step) {
+        if (fed && got_output) break;
+        // Once input is fed and the encoder still has spare pipeline capacity (pending_need_input > 0),
+        // only check non-blocking events so capture advances immediately without lockstep blocking.
+        DWORD flags = (fed && enc->pending_need_input > 0) ? MF_EVENT_FLAG_NO_WAIT : 0;
         ComPtr<IMFMediaEvent> ev;
-        hr = enc->events->GetEvent(0, &ev);
+        hr = enc->events->GetEvent(flags, &ev);
+        if (hr == MF_E_NO_EVENTS_AVAILABLE) break;
         if (FAILED(hr) || !ev) break;
+
         MediaEventType met = MEUnknown;
         ev->GetType(&met);
-        if (met == METransformNeedInput && !fed) {
-            hr = enc->mft->ProcessInput(enc->in_id, sample.Get(), 0);
-            if (FAILED(hr)) return -6;
-            fed = true;
+        if (met == METransformNeedInput) {
+            if (!fed) {
+                hr = enc->mft->ProcessInput(enc->in_id, sample.Get(), 0);
+                if (FAILED(hr)) return -6;
+                fed = true;
+            } else {
+                enc->pending_need_input++;
+            }
         } else if (met == METransformHaveOutput) {
+            // Never discard a ready inter-coded frame; emit the first ready output and leave any
+            // subsequent output queued for the next capture tick to preserve reference-frame order.
             if (DrainEncoderOutput(enc, out_buf, out_cap, out_len, out_is_idr)) {
                 got_output = true;
             }

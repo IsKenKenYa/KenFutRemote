@@ -135,10 +135,14 @@ public final class MacInputInjector: @unchecked Sendable {
                 }
             }
 
-        case 0x05: // KeyEvent (scancode=a, pressed=b, modifiers=c)
+        case 0x05: // KeyEvent (scancode=a in PC/AT Set 1, pressed=b, modifiers=c)
             let pressed = (b != 0)
             let mods = UInt8(truncatingIfNeeded: c)
-            let keyCode = Self.mapToMacKeyCode(scancode: UInt16(truncatingIfNeeded: a), swapCtrlCmd: (mods & 0x10) != 0)
+            let swapCtrlCmd = (mods & 0x10) != 0
+            let rawSet1 = UInt16(truncatingIfNeeded: a)
+            guard let keyCode = MacKeycodeMapper.set1ScancodeToMacKeyCode(rawSet1, swapCtrlCmd: swapCtrlCmd) else {
+                return
+            }
             lock.lock()
             if pressed {
                 pressedKeyCodes.insert(keyCode)
@@ -151,10 +155,9 @@ public final class MacInputInjector: @unchecked Sendable {
                 if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: pressed) {
                     var flags: CGEventFlags = []
                     if (mods & 0x01) != 0 { flags.insert(.maskShift) }
-                    let swap = (mods & 0x10) != 0
-                    if (mods & 0x02) != 0 { flags.insert(swap ? .maskCommand : .maskControl) }
+                    if (mods & 0x02) != 0 { flags.insert(swapCtrlCmd ? .maskCommand : .maskControl) }
                     if (mods & 0x04) != 0 { flags.insert(.maskAlternate) }
-                    if (mods & 0x08) != 0 { flags.insert(swap ? .maskControl : .maskCommand) }
+                    if (mods & 0x08) != 0 { flags.insert(swapCtrlCmd ? .maskControl : .maskCommand) }
                     ev.flags = flags
                     ev.post(tap: .cghidEventTap)
                 }
@@ -227,14 +230,5 @@ public final class MacInputInjector: @unchecked Sendable {
         releaseWatchdogWorkItem?.cancel()
         releaseWatchdogWorkItem = nil
         lock.unlock()
-    }
-
-    private static func mapToMacKeyCode(scancode: UInt16, swapCtrlCmd: Bool) -> CGKeyCode {
-        // Direct macOS keycode passthrough for 0..127 with Ctrl<->Cmd swap when requested.
-        if swapCtrlCmd {
-            if scancode == UInt16(kVK_Control) { return CGKeyCode(kVK_Command) }
-            if scancode == UInt16(kVK_Command) { return CGKeyCode(kVK_Control) }
-        }
-        return CGKeyCode(scancode & 0x7F)
     }
 }

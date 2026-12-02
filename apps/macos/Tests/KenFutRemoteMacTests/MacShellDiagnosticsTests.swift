@@ -306,11 +306,11 @@ struct MacShellDiagnosticsTests {
         let injector = MacInputInjector(postEventsToOS: false)
         #expect(injector.activeHeldInputCount == 0)
 
-        // Simulate left mouse press, right mouse press, and two key presses without matching releases
+        // Simulate left mouse press, right mouse press, and two Set 1 key presses (A=0x1E, Q=0x10) without matching releases
         injector.handlePacket(type: 0x03, a: 0, b: 1, c: 0, d: 0)
         injector.handlePacket(type: 0x03, a: 1, b: 1, c: 0, d: 0)
-        injector.handlePacket(type: 0x05, a: 0, b: 1, c: 0x08, d: 0)
-        injector.handlePacket(type: 0x05, a: 12, b: 1, c: 0, d: 0)
+        injector.handlePacket(type: 0x05, a: 0x001E, b: 1, c: 0x08, d: 0)
+        injector.handlePacket(type: 0x05, a: 0x0010, b: 1, c: 0, d: 0)
         #expect(injector.activeHeldInputCount == 4)
 
         // Release one button normally
@@ -320,6 +320,35 @@ struct MacShellDiagnosticsTests {
         // Disconnect / watchdog triggers releaseAllInputs() -> zero stuck inputs remain
         injector.releaseAllInputs()
         #expect(injector.activeHeldInputCount == 0)
+    }
+
+    @Test("MacKeycodeMapper losslessly maps macOS kVK <-> PC/AT Set 1 scancodes including extended keys and Ctrl<->Cmd swap")
+    func macKeycodeMapperRoundTripAndSwap() throws {
+        // Spot-check critical keys that were previously scrambled when raw kVK was sent to Windows SendInput
+        #expect(MacKeycodeMapper.macKeyCodeToSet1Scancode(0x00) == 0x001E) // kVK_ANSI_A -> Set1 A
+        #expect(MacKeycodeMapper.macKeyCodeToSet1Scancode(0x01) == 0x001F) // kVK_ANSI_S -> Set1 S (NOT Esc!)
+        #expect(MacKeycodeMapper.macKeyCodeToSet1Scancode(0x24) == 0x001C) // kVK_Return -> Set1 Enter
+        #expect(MacKeycodeMapper.macKeyCodeToSet1Scancode(0x35) == 0x0001) // kVK_Escape -> Set1 Esc
+        #expect(MacKeycodeMapper.macKeyCodeToSet1Scancode(0x31) == 0x0039) // kVK_Space -> Set1 Space
+        #expect(MacKeycodeMapper.macKeyCodeToSet1Scancode(0x7B) == 0xE04B) // kVK_LeftArrow -> Set1 Extended Left
+        #expect(MacKeycodeMapper.macKeyCodeToSet1Scancode(0x75) == 0xE053) // kVK_ForwardDelete -> Set1 Extended Delete
+
+        // Reverse check with Ctrl <-> Cmd swap (Windows Ctrl+C -> macOS Cmd+C)
+        #expect(MacKeycodeMapper.set1ScancodeToMacKeyCode(0x001E, swapCtrlCmd: true) == 0x00) // Set1 A -> kVK_ANSI_A
+        #expect(MacKeycodeMapper.set1ScancodeToMacKeyCode(0x001D, swapCtrlCmd: false) == 0x3B) // LCtrl -> kVK_Control
+        #expect(MacKeycodeMapper.set1ScancodeToMacKeyCode(0x001D, swapCtrlCmd: true) == 0x37)  // LCtrl -> kVK_Command
+        #expect(MacKeycodeMapper.set1ScancodeToMacKeyCode(0xE05B, swapCtrlCmd: true) == 0x3B)  // LWin -> kVK_Control
+        #expect(MacKeycodeMapper.set1ScancodeToMacKeyCode(0xE01D, swapCtrlCmd: true) == 0x36)  // RCtrl -> kVK_RightCommand
+        #expect(MacKeycodeMapper.set1ScancodeToMacKeyCode(0xE05C, swapCtrlCmd: true) == 0x3E)  // RWin -> kVK_RightControl
+
+        // Exhaustive 1:1 round-trip over every canonical ANSI / F-key / Numpad / Navigation / Modifier entry
+        #expect(MacKeycodeMapper.allCanonicalPairs.count >= 90)
+        for pair in MacKeycodeMapper.allCanonicalPairs {
+            let toSet1 = try #require(MacKeycodeMapper.macKeyCodeToSet1Scancode(pair.mac))
+            #expect(toSet1 == pair.set1)
+            let backToMac = try #require(MacKeycodeMapper.set1ScancodeToMacKeyCode(pair.set1, swapCtrlCmd: false))
+            #expect(UInt16(backToMac) == pair.mac)
+        }
     }
 
     @Test("StreamSessionView HUD telemetry formatter handles both remote E2EE QUIC and local loopback without varargs crash")

@@ -128,7 +128,22 @@ struct StreamSessionView: View {
                         videoHeight: captureHeight,
                         onMove: { nx, ny in remote.sendMouseAbs(normX: nx, normY: ny) },
                         onButton: { btn, down in remote.sendMouseButton(button: btn, pressed: down) },
-                        onWheel: { dx, dy in remote.sendMouseWheel(dx: dx, dy: dy) }
+                        onWheel: { dx, dy in remote.sendMouseWheel(dx: dx, dy: dy) },
+                        onFocusLost: {
+                            let swapFlag: UInt8 = swapCtrlCmd ? 0x10 : 0
+                            for modKey in [
+                                MacKeycodeMapper.set1LeftShift,
+                                MacKeycodeMapper.set1RightShift,
+                                MacKeycodeMapper.set1LeftCtrl,
+                                MacKeycodeMapper.set1RightCtrl,
+                                MacKeycodeMapper.set1LeftAlt,
+                                MacKeycodeMapper.set1RightAlt,
+                                MacKeycodeMapper.set1LeftWin,
+                                MacKeycodeMapper.set1RightWin,
+                            ] {
+                                remote.sendKey(keyCode: modKey, pressed: false, modifiers: swapFlag)
+                            }
+                        }
                     )
                 }
 
@@ -532,7 +547,8 @@ struct StreamSessionView: View {
         guard session.effectivePermission != .viewOnly else { return }
         removeRemoteKeyboardMonitor()
         let windowRef = streamWindowRef
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
+        var previousMods: NSEvent.ModifierFlags = []
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { event in
             // Only forward keyboard input when THIS stream window is the active key window.
             // Never intercept keys destined for MainSidebarView, Settings, dialogs, or other windows.
             guard let targetWindow = windowRef.window,
@@ -542,10 +558,41 @@ struct StreamSessionView: View {
                 return event
             }
 
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            var mods: UInt8 = 0
+            if flags.contains(.shift) { mods |= 0x01 }
+            if flags.contains(.control) { mods |= 0x02 }
+            if flags.contains(.option) { mods |= 0x04 }
+            if flags.contains(.command) { mods |= 0x08 }
+            if swapCtrlCmd { mods |= 0x10 }
+
+            if event.type == .flagsChanged {
+                guard let set1 = MacKeycodeMapper.macKeyCodeToSet1Scancode(event.keyCode) else {
+                    previousMods = flags
+                    return event
+                }
+                let isPressed: Bool = switch set1 {
+                case MacKeycodeMapper.set1LeftShift, MacKeycodeMapper.set1RightShift:
+                    flags.contains(.shift)
+                case MacKeycodeMapper.set1LeftCtrl, MacKeycodeMapper.set1RightCtrl:
+                    flags.contains(.control)
+                case MacKeycodeMapper.set1LeftAlt, MacKeycodeMapper.set1RightAlt:
+                    flags.contains(.option)
+                case MacKeycodeMapper.set1LeftWin, MacKeycodeMapper.set1RightWin:
+                    flags.contains(.command)
+                case MacKeycodeMapper.set1CapsLock:
+                    flags.contains(.capsLock)
+                default:
+                    flags.rawValue > previousMods.rawValue
+                }
+                previousMods = flags
+                client.sendKey(keyCode: set1, pressed: isPressed, modifiers: mods)
+                return event
+            }
+
             // Always let macOS system / window-switching shortcuts pass through cleanly:
             // Cmd+` (switch windows), Cmd+H (hide), Cmd+M (minimize), Cmd+W (close),
             // Cmd+Q (quit), Cmd+, (settings), Cmd+Tab (app switcher).
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if flags.contains(.command) && !flags.contains(.control) {
                 let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
                 if chars == "`" || chars == "h" || chars == "m" || chars == "w" || chars == "q" || chars == "," || event.keyCode == 48 {
@@ -553,14 +600,11 @@ struct StreamSessionView: View {
                 }
             }
 
+            guard let set1 = MacKeycodeMapper.macKeyCodeToSet1Scancode(event.keyCode) else {
+                return nil
+            }
             let pressed = (event.type == .keyDown)
-            var mods: UInt8 = 0
-            if flags.contains(.shift) { mods |= 0x01 }
-            if flags.contains(.control) { mods |= 0x02 }
-            if flags.contains(.option) { mods |= 0x04 }
-            if flags.contains(.command) { mods |= 0x08 }
-            if swapCtrlCmd { mods |= 0x10 }
-            client.sendKey(keyCode: event.keyCode, pressed: pressed, modifiers: mods)
+            client.sendKey(keyCode: set1, pressed: pressed, modifiers: mods)
             return nil
         }
     }
@@ -662,6 +706,7 @@ private struct RemotePointerInputCaptureView: NSViewRepresentable {
     let onMove: (Double, Double) -> Void
     let onButton: (Int32, Bool) -> Void
     let onWheel: (Int32, Int32) -> Void
+    let onFocusLost: () -> Void
 
     func makeNSView(context: Context) -> PointerCaptureNSView {
         let v = PointerCaptureNSView()
@@ -671,6 +716,7 @@ private struct RemotePointerInputCaptureView: NSViewRepresentable {
         v.onMove = onMove
         v.onButton = onButton
         v.onWheel = onWheel
+        v.onFocusLost = onFocusLost
         return v
     }
 
@@ -681,6 +727,7 @@ private struct RemotePointerInputCaptureView: NSViewRepresentable {
         nsView.onMove = onMove
         nsView.onButton = onButton
         nsView.onWheel = onWheel
+        nsView.onFocusLost = onFocusLost
     }
 }
 
@@ -691,6 +738,7 @@ private final class PointerCaptureNSView: NSView {
     var onMove: ((Double, Double) -> Void)?
     var onButton: ((Int32, Bool) -> Void)?
     var onWheel: ((Int32, Int32) -> Void)?
+    var onFocusLost: (() -> Void)?
 
     private var leftHeld = false
     private var rightHeld = false
@@ -739,6 +787,7 @@ private final class PointerCaptureNSView: NSView {
         if leftHeld { leftHeld = false; onButton?(0, false) }
         if rightHeld { rightHeld = false; onButton?(1, false) }
         if middleHeld { middleHeld = false; onButton?(2, false) }
+        onFocusLost?()
     }
 
     override func updateTrackingAreas() {
