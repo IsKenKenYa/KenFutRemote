@@ -194,6 +194,55 @@ struct MacShellDiagnosticsTests {
         #expect((try? MacAccountAuthClient.validateServerUrl("http://192.168.5.10:4432")) == nil)
     }
 
+    @Test("AppPreferencesStore atomically persists settings and strips ephemeral LAN session IDs")
+    func appPreferencesPersistenceRoundTrip() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kfr-prefs-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = AppPreferencesStore(directoryURL: tmpDir)
+        let lanDev = DeviceItem(
+            id: "lan-192.168.5.10-47989",
+            displayName: "DESKTOP-ASUS-TX",
+            platform: .windows,
+            isOnline: true,
+            route: .l1DirectUdp,
+            observedAddress: "192.168.5.10:47989",
+            lanSessionId: "ephemeral-secret-session-1",
+            lanSpkiPin: String(repeating: "a", count: 64),
+            mediaPort: 52_889
+        )
+        let input = PersistedAppPreferences(
+            schemaVersion: 1,
+            allowIncomingAssist: true,
+            keepMacAwake: false,
+            closeWindowBehavior: "直接退出应用",
+            passcodePolicyRaw: "仅使用自定义验证码",
+            lastLanTargetAddress: "192.168.5.10:52888",
+            streamSettings: StreamSettings(
+                codec: .av1,
+                targetFps: 240,
+                bitrateKbps: 300_000,
+                serverUrl: "https://kfr.example.com:4432",
+                captureResolution: .nativeHiDPI
+            ),
+            savedLanDevices: [lanDev]
+        )
+        store.save(input)
+        let loaded = store.load()
+        #expect(loaded.allowIncomingAssist == true)
+        #expect(loaded.keepMacAwake == false)
+        #expect(loaded.closeWindowBehavior == "直接退出应用")
+        #expect(loaded.passcodePolicyRaw == "仅使用自定义验证码")
+        #expect(loaded.streamSettings.targetFps == 240)
+        #expect(loaded.streamSettings.bitrateKbps == 300_000)
+        #expect(loaded.savedLanDevices.count == 1)
+        #expect(loaded.savedLanDevices[0].displayName == "DESKTOP-ASUS-TX")
+        #expect(loaded.savedLanDevices[0].lanSpkiPin == String(repeating: "a", count: 64))
+        // Ephemeral session token must NOT be persisted to disk.
+        #expect(loaded.savedLanDevices[0].lanSessionId == nil)
+    }
+
     @Test("VideoToolbox hardware Annex-B HEVC encoder -> decoder round-trip produces zero-copy IOSurface")
     func videoToolboxAnnexBCodecRoundTrip() throws {
         let width = 640

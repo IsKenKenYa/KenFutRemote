@@ -34,10 +34,9 @@ private enum RemoteAssistConnectMode: String, CaseIterable, Identifiable {
 struct RemoteAssistView: View {
     @Bindable var store: AppStore
 
-    // Consumer-friendly local assist host controls (synced live to kfrd :52888 via UDS IPC)
-    @State private var passcodePolicy: AssistPasscodePolicy = .both
+    // Consumer-friendly local assist host controls (persisted in AppStore / Keychain, synced to kfrd :52888)
     @State private var localAssistId = RemoteAssistView.loadOrCreateAssistId()
-    @State private var customCode = ""
+    @State private var customCodeDraft = ""
     @State private var showCodePlaintext = true
     @State private var showCustomCodeSheet = false
     @State private var copiedToast = false
@@ -46,7 +45,6 @@ struct RemoteAssistView: View {
     @State private var connectMode: RemoteAssistConnectMode = .lanDirect
     @State private var partnerDeviceId = ""
     @State private var partnerPasscode = ""
-    @State private var targetAddress = "192.168.5.10:52888"
     @State private var lanPasscode = ""
     @State private var isConnecting = false
     @State private var statusBanner: (isError: Bool, title: String, detail: String)?
@@ -133,12 +131,9 @@ struct RemoteAssistView: View {
                         Menu {
                             ForEach(AssistPasscodePolicy.allCases) { policy in
                                 Button {
-                                    passcodePolicy = policy
-                                    if policy == .customOnly, customCode.count == 6 {
-                                        Task { await store.rotateLocalPasscode(customCode) }
-                                    }
+                                    Task { await store.updatePasscodePolicy(policy.rawValue) }
                                 } label: {
-                                    if passcodePolicy == policy {
+                                    if currentPolicy == policy {
                                         Label(policy.rawValue, systemImage: "checkmark")
                                     } else {
                                         Text(policy.rawValue)
@@ -147,11 +142,12 @@ struct RemoteAssistView: View {
                             }
                             Divider()
                             Button("修改自定义验证码…") {
+                                customCodeDraft = store.customAssistPasscode
                                 showCustomCodeSheet = true
                             }
                         } label: {
                             HStack(spacing: 3) {
-                                Text(passcodePolicy.rawValue)
+                                Text(currentPolicy.rawValue)
                                     .font(.caption.weight(.medium))
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 9, weight: .semibold))
@@ -263,11 +259,18 @@ struct RemoteAssistView: View {
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 10) {
-                    TextField("主机 IP（如 192.168.1.20:52888 或 Tailscale IP）", text: $targetAddress)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: targetAddress) { _, _ in
-                            refreshStoredPin()
-                        }
+                    TextField(
+                        "主机 IP（如 192.168.5.10:52888 或 Tailscale IP）",
+                        text: Binding(
+                            get: { store.lastLanTargetAddress },
+                            set: { val in
+                                store.lastLanTargetAddress = val
+                                store.persistPreferences()
+                                refreshStoredPin()
+                            }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
                     TextField("6 位口令", text: $lanPasscode)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 110)
@@ -348,30 +351,33 @@ struct RemoteAssistView: View {
 
     private var customCodeEditorSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("设置自定义 6 位验证码")
+            Text("设置自定义 6 位验证码（安全存盘于 macOS Keychain）")
                 .font(.headline)
-            TextField("请输入 6 位数字验证码", text: $customCode)
+            TextField("请输入 6 位数字验证码", text: $customCodeDraft)
                 .textFieldStyle(.roundedBorder)
             HStack {
                 Spacer()
                 Button("取消") { showCustomCodeSheet = false }
                 Button("保存") {
-                    let digits = customCode.filter(\.isNumber)
+                    let digits = customCodeDraft.filter(\.isNumber)
                     if digits.count == 6 {
-                        customCode = digits
                         showCustomCodeSheet = false
-                        Task { await store.rotateLocalPasscode(digits) }
+                        Task { await store.updateCustomPasscode(digits) }
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(customCode.filter(\.isNumber).count != 6)
+                .disabled(customCodeDraft.filter(\.isNumber).count != 6)
             }
         }
         .padding(20)
-        .frame(width: 320)
+        .frame(width: 340)
     }
 
     // MARK: - Helpers
+
+    private var currentPolicy: AssistPasscodePolicy {
+        AssistPasscodePolicy(rawValue: store.passcodePolicyRaw) ?? .both
+    }
 
     private var formattedAssistId: String {
         let raw = localAssistId.filter(\.isNumber)
@@ -383,17 +389,17 @@ struct RemoteAssistView: View {
     }
 
     private var displayedPasscode: String {
-        let raw: String = switch passcodePolicy {
+        let raw: String = switch currentPolicy {
         case .temporaryOnly: store.localTemporaryPasscode
-        case .customOnly: customCode.count == 6 ? customCode : "未设置"
+        case .customOnly: store.customAssistPasscode.count == 6 ? store.customAssistPasscode : "未设置"
         case .both: store.localTemporaryPasscode
         }
         return showCodePlaintext ? raw : "••••••"
     }
 
     private func copyAssistInvite() {
-        let codeToShare: String = switch passcodePolicy {
-        case .customOnly: customCode.count == 6 ? customCode : "未设置自定义验证码"
+        let codeToShare: String = switch currentPolicy {
+        case .customOnly: store.customAssistPasscode.count == 6 ? store.customAssistPasscode : "未设置自定义验证码"
         case .temporaryOnly, .both: store.localTemporaryPasscode
         }
         let text = "KenFutRemote 远程协助\n局域网地址：\(store.localLanEndpoint)\n设备 ID：\(formattedAssistId)\n6 位验证码：\(codeToShare)"
@@ -407,7 +413,7 @@ struct RemoteAssistView: View {
     }
 
     private var trimmedAddress: String {
-        targetAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        store.lastLanTargetAddress.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var trimmedLanPasscode: String {

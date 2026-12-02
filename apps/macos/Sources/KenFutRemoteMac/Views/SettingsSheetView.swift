@@ -29,8 +29,6 @@ struct SettingsSheetView: View {
     @State private var selectedTab: SettingsTab = .general
 
     @State private var launchAtLogin = false
-    @State private var keepMacAwake = true
-    @State private var closeWindowBehavior = "隐藏到菜单栏"
     @State private var authUsername = ""
     @State private var authPassword = ""
     @State private var authInviteCode = ""
@@ -132,16 +130,22 @@ struct SettingsSheetView: View {
     // MARK: - Tab 1: General
 
     private var generalTab: some View {
-        @Bindable var permissions = store.permissions
         return VStack(spacing: 14) {
             settingsCard {
-                // Hard-interlocked host control switch
+                // Unified host-control toggle synced with kfrd :52888 IPC, Screen Recording interlock, and preferences.json
                 VStack(alignment: .leading, spacing: 8) {
-                    Toggle(isOn: $permissions.allowHostControl) {
+                    Toggle(
+                        isOn: Binding(
+                            get: { store.allowIncomingAssist },
+                            set: { nextVal in
+                                Task { await store.setIncomingAssistEnabled(nextVal) }
+                            }
+                        )
+                    ) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("允许本设备被控")
                                 .font(.system(size: 13.5, weight: .medium))
-                            Text("开启后，本机可通过 kfr-daemon 接受同账号或授权好友的远程控制。")
+                            Text("开启后，本机将持久化记忆此选择，并通过 kfrd (:52888 / :52889) 接受局域网或同账号远程控制。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -177,7 +181,15 @@ struct SettingsSheetView: View {
 
                     Divider().opacity(0.4)
 
-                    Toggle(isOn: $keepMacAwake) {
+                    Toggle(
+                        isOn: Binding(
+                            get: { store.keepMacAwake },
+                            set: { val in
+                                store.keepMacAwake = val
+                                store.persistPreferences()
+                            }
+                        )
+                    ) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("让这台 Mac 保持唤醒状态")
                                 .font(.system(size: 13.5))
@@ -218,7 +230,16 @@ struct SettingsSheetView: View {
                         Text("关闭窗口时")
                             .font(.system(size: 13.5))
                         Spacer()
-                        Picker("", selection: $closeWindowBehavior) {
+                        Picker(
+                            "",
+                            selection: Binding(
+                                get: { store.closeWindowBehavior },
+                                set: { val in
+                                    store.closeWindowBehavior = val
+                                    store.persistPreferences()
+                                }
+                            )
+                        ) {
                             Text("隐藏到菜单栏").tag("隐藏到菜单栏")
                             Text("直接退出应用").tag("直接退出应用")
                         }

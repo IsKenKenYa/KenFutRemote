@@ -20,6 +20,7 @@ final class AppStore {
     let privacyScreen = MacPrivacyScreenController()
     let daemonIpc = MacDaemonIpcClient()
     let accountAuth = MacAccountAuthClient()
+    let prefsStore = AppPreferencesStore()
 
     var rustCore: RustCoreDynamicClient? {
         (client as? LocalKfrCoreBridge)?.rustCore
@@ -34,6 +35,11 @@ final class AppStore {
     }()
     var allowIncomingAssist: Bool = false
     var localTemporaryPasscode: String = String(format: "%06d", Int.random(in: 0...999_999))
+    var customAssistPasscode: String = ""
+    var passcodePolicyRaw: String = "同时使用两种验证码"
+    var lastLanTargetAddress: String = "192.168.5.10:52888"
+    var keepMacAwake: Bool = true
+    var closeWindowBehavior: String = "隐藏到菜单栏"
     var mediaHostRunning: Bool = false
 
     /// Milestone C Keychain-persisted account session.
@@ -73,9 +79,24 @@ final class AppStore {
     }
 
     func bootstrap() async {
-        settings = await client.loadSettings()
-        ownedDevices = await client.listOwnedDevices()
+        // Restore persisted user preferences from ~/Library/Application Support/KenFutRemote/preferences.json
+        let persisted = prefsStore.load()
+        settings = persisted.streamSettings
+        try? await client.saveSettings(persisted.streamSettings)
+        keepMacAwake = persisted.keepMacAwake
+        closeWindowBehavior = persisted.closeWindowBehavior
+        passcodePolicyRaw = persisted.passcodePolicyRaw
+        lastLanTargetAddress = persisted.lastLanTargetAddress
+        customAssistPasscode = prefsStore.loadCustomPasscode()
+
+        // Restore saved local-host + previously paired LAN devices
+        var initialOwned = await client.listOwnedDevices()
+        for savedDev in persisted.savedLanDevices where !initialOwned.contains(where: { $0.id == savedDev.id }) {
+            initialOwned.append(savedDev)
+        }
+        ownedDevices = initialOwned
         sharedDevices = await client.listSharedDevices()
+
         diagnostics.refreshHardwareProfile(rustCore: rustCore)
         if let saved = accountAuth.loadStoredSession() {
             signedInUser = saved.user
@@ -85,29 +106,63 @@ final class AppStore {
         if selectedDestination == nil, let first = ownedDevices.first {
             selectedDestination = .device(first.id)
         }
-        await ensureLocalDaemonSupervised()
+
+        // Restore opt-in incoming assist ONLY if the user previously enabled it AND Screen Recording is still granted.
+        let shouldRestoreIncoming = persisted.allowIncomingAssist && permissions.isScreenCaptureGranted
+        permissions.allowHostControl = shouldRestoreIncoming
+        await ensureLocalDaemonSupervised(restoreIncomingEnabled: shouldRestoreIncoming)
     }
 
-    /// Starts or attaches to local `kfrd :52888` via UDS IPC (default incoming OFF until opted in).
-    func ensureLocalDaemonSupervised() async {
+    func persistPreferences() {
+        let lanDevices = ownedDevices.filter { $0.id != "local-this-mac" }
+        prefsStore.save(
+            PersistedAppPreferences(
+                schemaVersion: 1,
+                allowIncomingAssist: allowIncomingAssist,
+                keepMacAwake: keepMacAwake,
+                closeWindowBehavior: closeWindowBehavior,
+                passcodePolicyRaw: passcodePolicyRaw,
+                lastLanTargetAddress: lastLanTargetAddress,
+                streamSettings: settings,
+                savedLanDevices: lanDevices
+            )
+        )
+    }
+
+    var effectiveActivePasscode: String {
+        if passcodePolicyRaw == "仅使用自定义验证码", customAssistPasscode.count == 6 {
+            return customAssistPasscode
+        }
+        return localTemporaryPasscode
+    }
+
+    /// Starts or attaches to local `kfrd :52888` via UDS IPC.
+    func ensureLocalDaemonSupervised(restoreIncomingEnabled: Bool = false) async {
+        let initialCode = effectiveActivePasscode
         let result = await daemonIpc.ensureListening(
-            initialPasscode: localTemporaryPasscode,
+            initialPasscode: initialCode,
             bindAddress: "0.0.0.0:52888",
-            startIncomingDisabled: true
+            startIncomingDisabled: !restoreIncomingEnabled
         )
         if let st = result.status {
             daemonStatus = st
-            allowIncomingAssist = st.incoming_enabled
             let ip = MacDaemonIpcClient.primaryLanIPv4Address() ?? "127.0.0.1"
             let port = st.bind_addr.split(separator: ":").last.map(String.init) ?? "52888"
             localLanEndpoint = "\(ip):\(port)"
-            daemonStatusMessage = st.incoming_enabled
-                ? "本机已开放直连：\(localLanEndpoint) (PID \(st.pid))"
-                : "守护进程就绪 (PID \(st.pid)) · 入站已关闭（开启开关后可被 Windows/Mac 直连）"
-            diagnostics.log(level: "INFO", category: "daemon", "kfrd UDS IPC 就绪：\(localLanEndpoint) SPKI=\(st.spki_sha256_hex.prefix(12))")
-            if st.incoming_enabled {
-                startRemoteMediaHostIfPossible(status: st)
+
+            if restoreIncomingEnabled && !st.incoming_enabled {
+                await setIncomingAssistEnabled(true)
+            } else {
+                allowIncomingAssist = st.incoming_enabled
+                permissions.allowHostControl = st.incoming_enabled
+                daemonStatusMessage = st.incoming_enabled
+                    ? "已恢复开放局域网直连：\(localLanEndpoint) + 媒体端口 :52889 (PID \(st.pid))"
+                    : "守护进程就绪 (PID \(st.pid)) · 入站已关闭（开启开关后可被 Windows/Mac 直连）"
+                if st.incoming_enabled {
+                    startRemoteMediaHostIfPossible(status: st)
+                }
             }
+            diagnostics.log(level: "INFO", category: "daemon", "kfrd UDS IPC 就绪：\(localLanEndpoint) SPKI=\(st.spki_sha256_hex.prefix(12))")
         } else {
             daemonStatusMessage = result.error ?? "本地 kfrd 未启动"
             diagnostics.log(level: "WARN", category: "daemon", daemonStatusMessage)
@@ -117,17 +172,20 @@ final class AppStore {
     func setIncomingAssistEnabled(_ enabled: Bool) async {
         if enabled && !permissions.isScreenCaptureGranted {
             allowIncomingAssist = false
+            permissions.allowHostControl = false
+            persistPreferences()
             alertMessage = "请先在「设置 → 权限与安全」授予「录屏与系统录音」权限，再开启允许他人远程协助。"
             return
         }
         if daemonStatus == nil {
-            await ensureLocalDaemonSupervised()
+            await ensureLocalDaemonSupervised(restoreIncomingEnabled: false)
         }
         // Sync current 6-digit passcode BEFORE enabling incoming acceptance.
         if enabled {
-            let syncResp = await daemonIpc.setPasscode(localTemporaryPasscode)
+            let syncResp = await daemonIpc.setPasscode(effectiveActivePasscode)
             if !syncResp.ok {
                 allowIncomingAssist = false
+                permissions.allowHostControl = false
                 daemonStatusMessage = syncResp.error ?? "同步 6 位验证码失败"
                 return
             }
@@ -136,6 +194,8 @@ final class AppStore {
         if resp.ok, let st = resp.status {
             daemonStatus = st
             allowIncomingAssist = st.incoming_enabled
+            permissions.allowHostControl = st.incoming_enabled
+            persistPreferences()
             if st.incoming_enabled {
                 startRemoteMediaHostIfPossible(status: st)
                 daemonStatusMessage = "已开放局域网直连：\(localLanEndpoint) + 媒体端口 :52889"
@@ -145,6 +205,7 @@ final class AppStore {
             }
         } else {
             allowIncomingAssist = false
+            permissions.allowHostControl = false
             daemonStatusMessage = resp.error ?? "切换入站状态失败"
         }
     }
@@ -153,12 +214,29 @@ final class AppStore {
         let code = newCode ?? String(format: "%06d", Int.random(in: 0...999_999))
         localTemporaryPasscode = code
         guard daemonStatus != nil else { return }
-        let resp = await daemonIpc.setPasscode(code)
+        let resp = await daemonIpc.setPasscode(effectiveActivePasscode)
         if let st = resp.status {
             daemonStatus = st
         }
         if !resp.ok {
             daemonStatusMessage = resp.error ?? "轮换口令失败"
+        }
+    }
+
+    func updateCustomPasscode(_ code: String) async {
+        customAssistPasscode = code
+        prefsStore.saveCustomPasscode(code)
+        persistPreferences()
+        if daemonStatus != nil {
+            _ = await daemonIpc.setPasscode(effectiveActivePasscode)
+        }
+    }
+
+    func updatePasscodePolicy(_ policyRaw: String) async {
+        passcodePolicyRaw = policyRaw
+        persistPreferences()
+        if daemonStatus != nil {
+            _ = await daemonIpc.setPasscode(effectiveActivePasscode)
         }
     }
 
@@ -238,6 +316,7 @@ final class AppStore {
         do {
             try await client.saveSettings(updated)
             settings = updated
+            persistPreferences()
         } catch {
             alertMessage = error.localizedDescription
         }
@@ -282,5 +361,6 @@ final class AppStore {
             ownedDevices.append(device)
         }
         selectedDestination = .device(device.id)
+        persistPreferences()
     }
 }
