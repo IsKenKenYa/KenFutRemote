@@ -1,6 +1,7 @@
 //! Offline LAN Direct IP bootstrap over QUIC and TLS 1.3.
 
 mod bootstrap;
+pub mod identity;
 mod pin_store;
 
 use std::net::{IpAddr, SocketAddr};
@@ -25,6 +26,7 @@ pub use bootstrap::{
     LAN_DIRECT_ALPN, LanDirectHostProfile, LanDirectServerConfig, bootstrap_lan_direct,
     serve_lan_direct,
 };
+pub use identity::{PersistentTlsIdentity, default_identity_dir, load_identity_files, load_or_generate_identity};
 pub use pin_store::{SpkiMismatch, TofuPinStore, parse_spki_fingerprint};
 
 pub const LAN_DIRECT_PORT: u16 = kfr_protocol::DEFAULT_LAN_DIRECT_PORT;
@@ -179,12 +181,15 @@ pub enum BootstrapError {
     IncorrectPasscode,
     #[error("too many failed attempts; retry in {0:?}")]
     RateLimited(Duration),
+    #[error("incoming remote assist is currently disabled by the host")]
+    IncomingDisabled,
 }
 
 /// Use a single verifier for the listener so reconnecting cannot reset the
 /// attempt counter. Verify passcodes received over the authenticated TLS stream.
 pub struct BootstrapVerifier {
     expected: String,
+    incoming_enabled: bool,
     failures: u8,
     window_started: Option<Instant>,
     locked_at: Option<Instant>,
@@ -198,10 +203,28 @@ impl BootstrapVerifier {
         let expected = hash_password(passcode).map_err(|_| BootstrapError::RandomUnavailable)?;
         Ok(Self {
             expected,
+            incoming_enabled: true,
             failures: 0,
             window_started: None,
             locked_at: None,
         })
+    }
+
+    pub fn is_incoming_enabled(&self) -> bool {
+        self.incoming_enabled
+    }
+
+    pub fn set_incoming_enabled(&mut self, enabled: bool) {
+        self.incoming_enabled = enabled;
+    }
+
+    /// Live-rotates the 6-digit passcode while preserving any active rate-limit lockout.
+    pub fn rotate_passcode(&mut self, passcode: &str) -> Result<(), BootstrapError> {
+        if passcode.len() != 6 || !passcode.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(BootstrapError::InvalidPasscode);
+        }
+        self.expected = hash_password(passcode).map_err(|_| BootstrapError::RandomUnavailable)?;
+        Ok(())
     }
 
     /// Verifies the Argon2id PHC hash with a constant-time output comparison.
@@ -211,6 +234,9 @@ impl BootstrapVerifier {
     }
 
     fn verify_at(&mut self, passcode: &str, now: Instant) -> Result<(), BootstrapError> {
+        if !self.incoming_enabled {
+            return Err(BootstrapError::IncomingDisabled);
+        }
         if let Some(locked_at) = self.locked_at {
             let elapsed = now.saturating_duration_since(locked_at);
             if elapsed < PASSCODE_WINDOW {

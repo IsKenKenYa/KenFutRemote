@@ -11,11 +11,13 @@ use kfr_daemon::backend::sunshine_macos::SunshineMacosBackend;
 use kfr_daemon::backend::{HostPortFamily, HostStreamBackend};
 use kfr_daemon::modules::lan_direct::{
     BootstrapVerifier, LAN_DIRECT_PORT, LanDirectHostProfile, LanDirectServerConfig, TofuPinStore,
-    bootstrap_lan_direct, parse_spki_fingerprint, serve_lan_direct,
+    bootstrap_lan_direct, default_identity_dir, load_identity_files, load_or_generate_identity,
+    parse_spki_fingerprint, serve_lan_direct,
 };
+use kfr_daemon::modules::local_ipc::{DaemonIpcState, default_ipc_endpoint, serve_local_ipc};
 use kfr_protocol::auth::DevicePlatform;
 use kfr_protocol::extensions::lan_direct::LanBootstrapRequest;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Platform {
@@ -58,10 +60,11 @@ struct Args {
     #[arg(long)]
     dry_run: bool,
     /// Listen for LAN Direct bootstrap over QUIC. A bare IP uses UDP port 52888.
-    #[arg(long, group = "lan_direct_mode", value_parser = lan_direct_addr,
-        requires_all = ["lan_direct_passcode", "lan_direct_cert", "lan_direct_key"])]
+    /// If --lan-direct-cert/--lan-direct-key are omitted, a persistent Ed25519 self-signed
+    /// TLS 1.3 identity is auto-generated in --lan-direct-identity-dir.
+    #[arg(long, group = "lan_direct_mode", value_parser = lan_direct_addr)]
     lan_direct_bind: Option<SocketAddr>,
-    /// Six-digit bootstrap passcode for the LAN Direct host or client (prefer KFR_LAN_DIRECT_PASSCODE env).
+    /// Six-digit bootstrap passcode for the LAN Direct host or client (prefer KFR_LAN_DIRECT_PASSCODE env or --lan-direct-passcode-file).
     #[arg(
         long,
         env = "KFR_LAN_DIRECT_PASSCODE",
@@ -71,12 +74,27 @@ struct Args {
         requires = "lan_direct_mode"
     )]
     lan_direct_passcode: Option<String>,
-    /// Path to the host's PEM certificate chain.
-    #[arg(long, value_name = "PEM", requires = "lan_direct_bind")]
+    /// Protected file containing the 6-digit passcode (recommended for unattended services so passcode never appears in argv/task XML).
+    #[arg(long, value_name = "FILE", requires = "lan_direct_bind")]
+    lan_direct_passcode_file: Option<PathBuf>,
+    /// Start LAN Direct listener with incoming assistance disabled until explicitly opted in via local IPC.
+    #[arg(long, requires = "lan_direct_bind")]
+    lan_direct_start_disabled: bool,
+    /// Optional path to the host's PEM certificate chain (auto-generated if omitted).
+    #[arg(long, value_name = "PEM", requires = "lan_direct_bind", requires = "lan_direct_key")]
     lan_direct_cert: Option<PathBuf>,
-    /// Path to the host's PEM private key.
-    #[arg(long, value_name = "PEM", requires = "lan_direct_bind")]
+    /// Optional path to the host's PEM private key (auto-generated if omitted).
+    #[arg(long, value_name = "PEM", requires = "lan_direct_bind", requires = "lan_direct_cert")]
     lan_direct_key: Option<PathBuf>,
+    /// Directory for auto-generated persistent LAN Direct TLS identity when cert/key are omitted.
+    #[arg(long, value_name = "DIR", requires = "lan_direct_bind")]
+    lan_direct_identity_dir: Option<PathBuf>,
+    /// OS-native local IPC endpoint (Named Pipe on Windows, Unix Domain Socket on macOS/Linux).
+    #[arg(long, value_name = "ENDPOINT", requires = "lan_direct_bind")]
+    ipc_endpoint: Option<String>,
+    /// Disable the local IPC server (useful for isolated tests or custom supervision).
+    #[arg(long, requires = "lan_direct_bind")]
+    no_ipc: bool,
     /// Serve standalone bootstrap without checking for a local streaming host.
     #[arg(long, requires = "lan_direct_bind")]
     skip_host_check: bool,
@@ -131,36 +149,84 @@ async fn serve_bootstrap(
     platform: DevicePlatform,
     gamestream_port: u16,
 ) -> Result<()> {
-    let cert = args
-        .lan_direct_cert
-        .as_ref()
-        .context("missing LAN Direct certificate path")?;
-    let key = args
-        .lan_direct_key
-        .as_ref()
-        .context("missing LAN Direct private key path")?;
-    let chain = CertificateDer::pem_file_iter(cert)
-        .context("opening LAN Direct certificate chain")?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("reading LAN Direct certificate chain")?;
-    let key = PrivateKeyDer::from_pem_file(key).context("reading LAN Direct private key")?;
-    let config = LanDirectServerConfig::new(chain, key)?;
+    let identity = match (&args.lan_direct_cert, &args.lan_direct_key) {
+        (Some(cert), Some(key)) => load_identity_files(cert, key)?,
+        _ => {
+            let dir = args
+                .lan_direct_identity_dir
+                .clone()
+                .unwrap_or_else(default_identity_dir);
+            load_or_generate_identity(&dir)?
+        }
+    };
+    let spki_hex = identity.fingerprint_hex();
+    let config = LanDirectServerConfig::new(identity.cert_chain, identity.private_key)?;
     let host = LanDirectHostProfile {
         display_name: device_name(platform),
         platform,
         gamestream_port,
     };
-    let passcode = args
-        .lan_direct_passcode
-        .as_deref()
-        .context("missing LAN Direct passcode")?;
-    let verifier = Arc::new(Mutex::new(BootstrapVerifier::new(passcode)?));
-    let mut signal = Ok(());
-    serve_lan_direct(bind, config, host, verifier, async {
-        signal = tokio::signal::ctrl_c().await;
+    let passcode = if let Some(path) = args.lan_direct_passcode_file.as_ref() {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading LAN Direct passcode file {}", path.display()))?;
+        let trimmed = raw.trim().to_owned();
+        six_digit_passcode(&trimmed).map_err(anyhow::Error::msg)?
+    } else {
+        args.lan_direct_passcode
+            .clone()
+            .context("missing LAN Direct passcode (--lan-direct-passcode / KFR_LAN_DIRECT_PASSCODE / --lan-direct-passcode-file)")?
+    };
+    let mut verifier_inner = BootstrapVerifier::new(&passcode)?;
+    if args.lan_direct_start_disabled {
+        verifier_inner.set_incoming_enabled(false);
+    }
+    let verifier = Arc::new(Mutex::new(verifier_inner));
+    let shutdown = Arc::new(Notify::new());
+
+    let ipc_task = if !args.no_ipc {
+        let ipc_ep = args
+            .ipc_endpoint
+            .clone()
+            .unwrap_or_else(default_ipc_endpoint);
+        let ipc_state = Arc::new(DaemonIpcState {
+            bind_addr: bind,
+            spki_sha256_hex: spki_hex.clone(),
+            platform: platform.as_str().to_owned(),
+            verifier: Arc::clone(&verifier),
+            shutdown: Arc::clone(&shutdown),
+        });
+        Some(tokio::spawn(async move {
+            if let Err(err) = serve_local_ipc(ipc_ep, ipc_state).await {
+                tracing::warn!(%err, "local IPC server exited with error");
+            }
+        }))
+    } else {
+        None
+    };
+
+    tracing::info!(
+        %bind,
+        spki_sha256 = %spki_hex,
+        cert = %identity.cert_path.display(),
+        "LAN Direct host identity ready"
+    );
+
+    let shutdown_wait = Arc::clone(&shutdown);
+    serve_lan_direct(bind, config, host, verifier, async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                shutdown_wait.notify_waiters();
+            }
+            _ = shutdown_wait.notified() => {}
+        }
     })
     .await?;
-    signal.context("waiting for shutdown signal")
+
+    shutdown.notify_waiters();
+    if let Some(handle) = ipc_task {
+        let _ = handle.await;
+    }
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]

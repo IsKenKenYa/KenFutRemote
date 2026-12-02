@@ -71,6 +71,10 @@ impl LanDirectServerConfig {
         quic.transport_config(Arc::new(transport));
         Ok(Self { quic, fingerprint })
     }
+
+    pub fn fingerprint_hex(&self) -> String {
+        encode_hex(&self.fingerprint)
+    }
 }
 
 /// Serve one bootstrap stream per TLS 1.3 connection until `shutdown` completes.
@@ -166,6 +170,7 @@ async fn respond(
         }
         Err(BootstrapError::IncorrectPasscode) => (None, Some("incorrect_passcode".into())),
         Err(BootstrapError::RateLimited(_)) => (None, Some("rate_limited".into())),
+        Err(BootstrapError::IncomingDisabled) => (None, Some("incoming_disabled".into())),
         Err(error) => return Err(error.into()),
     };
     let response = LanBootstrapResponse {

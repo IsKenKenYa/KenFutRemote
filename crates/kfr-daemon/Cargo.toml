@@ -14,11 +14,13 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+bytes.workspace = true
 clap.workspace = true
 kfr-auth.workspace = true
 kfr-core.workspace = true
 kfr-protocol.workspace = true
 quinn.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 ring = "0.17"
 rustls.workspace = true
 serde.workspace = true
