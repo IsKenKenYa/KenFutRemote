@@ -13,7 +13,8 @@ use tokio::{sync::OwnedSemaphorePermit, time::timeout};
 use crate::e2ee::{E2eeKeyExchange, E2eeRole, parse_x25519_hex};
 
 use super::{
-    MAX_CONTROL_JSON_BYTES, MediaHostContext, arbitration::MediaArbitrator, session::stream_session,
+    MAX_CONTROL_JSON_BYTES, MediaHostContext, arbitration::MediaArbitrator,
+    identity::{sign_media_identity, verify_hello_identity}, session::stream_session,
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -121,24 +122,6 @@ pub(crate) async fn serve_relay_connection(
         .await;
         return;
     };
-    let claim = match arbitrator
-        .claim(&authorized.client_device_id, &hello.session_id)
-        .await
-    {
-        Ok(claim) => claim,
-        Err(reason) => {
-            reject(
-                &conn,
-                send,
-                &host.caps,
-                host.native_w,
-                host.native_h,
-                reason,
-            )
-            .await;
-            return;
-        }
-    };
     let Some(negotiated) = negotiate_media_stream(
         &hello.supported_codecs,
         hello.allow_chroma_444,
@@ -169,6 +152,13 @@ pub(crate) async fn serve_relay_connection(
         .await;
         return;
     }
+    let relay = relay_tag.is_some();
+    if !verify_hello_identity(&hello, authorized.client_ed25519_pub_hex.as_deref(), relay)
+        || (relay && host.identity.is_none())
+    {
+        reject(&conn, send, &host.caps, host.native_w, host.native_h, MediaRejectReason::IdentityMismatch).await;
+        return;
+    }
     let e2ee = hello
         .e2ee_x25519_pub_hex
         .as_deref()
@@ -195,6 +185,11 @@ pub(crate) async fn serve_relay_connection(
             .await;
             return;
         }
+    };
+    let (identity_pub_hex, identity_sig_hex) = match (&host.identity, &e2ee_pub_hex) {
+        (Some(identity), Some(exchange)) if hello.identity_pub_hex.is_some() =>
+            sign_media_identity(identity, &hello.session_id, exchange),
+        _ => (None, None),
     };
     let neg_w = if hello.preferred_width == 0 {
         host.native_w
@@ -223,7 +218,16 @@ pub(crate) async fn serve_relay_connection(
         audio_codec: negotiated.audio_codec,
         permissions: effective,
         e2ee_x25519_pub_hex: e2ee_pub_hex,
+        identity_pub_hex,
+        identity_sig_hex,
         reason: None,
+    };
+    let claim = match arbitrator.claim(&authorized.client_device_id, &hello.session_id).await {
+        Ok(claim) => claim,
+        Err(reason) => {
+            reject(&conn, send, &host.caps, host.native_w, host.native_h, reason).await;
+            return;
+        }
     };
     let sent = tokio::select! {
         biased;

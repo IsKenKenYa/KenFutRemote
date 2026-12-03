@@ -79,6 +79,8 @@ pub async fn accept_media_session(
             audio_codec: AUDIO_CODEC_OPUS,
             permissions: SessionPermissions::NONE,
             e2ee_x25519_pub_hex: None,
+            identity_pub_hex: None,
+            identity_sig_hex: None,
             reason: Some(status_code::NO_COMMON_CODEC.into()),
         };
         send.write_all(&serde_json::to_vec(&reject)?).await?;
@@ -129,6 +131,8 @@ pub async fn accept_media_session(
         audio_codec: AUDIO_CODEC_OPUS,
         permissions: SessionPermissions::ALL,
         e2ee_x25519_pub_hex: e2ee_pub_hex,
+        identity_pub_hex: None,
+        identity_sig_hex: None,
         reason: None,
     };
 
@@ -420,6 +424,8 @@ mod tests {
             bitrate_kbps: 24_000,
             audio_opus_48k_stereo: true,
             e2ee_x25519_pub_hex: None,
+            identity_pub_hex: None,
+            identity_sig_hex: None,
         };
         let session = initiate_media_session(conn, hello, true).await.unwrap();
         assert!(session.e2ee.is_some());

@@ -39,12 +39,15 @@ mod accept;
 pub mod arbitration;
 mod audio;
 mod handshake;
+mod identity;
+pub(crate) use identity::{MediaIdentity, record_media_identity};
 mod session;
 mod client;
 mod ffi;
 mod ffi_timing;
 mod frame_window;
 mod host;
+mod video_receive;
 pub mod relay;
 pub(crate) mod telemetry;
 

@@ -232,6 +232,7 @@ fn hash_if_valid(code: &str) -> Result<Option<String>> {
 
 pub struct AuthorizedSession {
     pub client_device_id: String,
+    pub client_ed25519_pub_hex: Option<String>,
     pub paired: bool,
     pub expires: Instant,
 }
@@ -286,7 +287,7 @@ pub async fn evaluate_auth_request(
         if let Err(reason) = nonce_ok {
             return (false, false, None, Some(reason));
         }
-        return match issue_media_session(&authorized, &req.client_device_id, true) {
+        return match issue_media_session(&authorized, &req.client_device_id, Some(pub_norm), true) {
             Ok(sid) => (true, true, Some(sid), None),
             Err(_) => (false, false, None, Some("internal_error")),
         };
@@ -332,7 +333,7 @@ pub async fn evaluate_auth_request(
 
     let mut paired = false;
     if req.pair_permanently
-        && let Some(pub_hex) = pub_norm
+        && let Some(pub_hex) = pub_norm.as_ref()
     {
         let rec = PairedClientRecord {
             client_device_id: req.client_device_id.clone(),
@@ -342,7 +343,7 @@ pub async fn evaluate_auth_request(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| req.client_device_id.clone()),
             platform: platform_to_str(req.client_platform).to_owned(),
-            ed25519_pub_hex: pub_hex,
+            ed25519_pub_hex: pub_hex.clone(),
             paired_at_unix: 0,
             last_seen_unix: 0,
         };
@@ -352,7 +353,7 @@ pub async fn evaluate_auth_request(
         paired = true;
     }
 
-    match issue_media_session(&authorized, &req.client_device_id, paired) {
+    match issue_media_session(&authorized, &req.client_device_id, pub_norm, paired) {
         Ok(sid) => (true, paired, Some(sid), None),
         Err(_) => (false, false, None, Some("internal_error")),
     }
@@ -361,6 +362,7 @@ pub async fn evaluate_auth_request(
 pub fn issue_media_session(
     authorized: &Arc<Mutex<HashMap<String, AuthorizedSession>>>,
     client_device_id: &str,
+    client_ed25519_pub_hex: Option<String>,
     paired: bool,
 ) -> Result<String> {
     let sid = generate_random_hex::<16>()?;
@@ -385,6 +387,7 @@ pub fn issue_media_session(
             } else {
                 client_device_id.into()
             },
+            client_ed25519_pub_hex,
             paired,
             expires: now + SESSION_TOKEN_TTL,
         },
@@ -419,6 +422,7 @@ pub(crate) async fn handle_auth_stream(
         host_platform: bootstrap.platform,
         media_port: bootstrap.bound_port,
         spki_sha256_hex: bootstrap.identity.spki_sha256_hex.clone(),
+        host_ed25519_pub_hex: Some(bootstrap.identity.ed25519_pub_hex.clone()),
         session_id,
         reason: reason.map(str::to_owned),
         paired,

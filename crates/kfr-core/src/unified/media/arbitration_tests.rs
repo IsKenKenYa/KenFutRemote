@@ -42,8 +42,11 @@ fn connect_endpoint(addr: std::net::SocketAddr, pin: &str, alpn: &[u8]) -> Endpo
 }
 
 async fn hello(conn: &Connection, sid: &str) -> MediaAccept {
-    let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    let hello = MediaHello {
+    exchange_hello(conn, &media_hello(sid)).await
+}
+
+fn media_hello(sid: &str) -> MediaHello {
+    MediaHello {
         session_id: sid.into(),
         supported_codecs: vec![VideoCodec::H264],
         allow_chroma_444: false,
@@ -55,8 +58,14 @@ async fn hello(conn: &Connection, sid: &str) -> MediaAccept {
         bitrate_kbps: 8_000,
         audio_opus_48k_stereo: false,
         e2ee_x25519_pub_hex: None,
-    };
-    send.write_all(&serde_json::to_vec(&hello).unwrap())
+        identity_pub_hex: None,
+        identity_sig_hex: None,
+    }
+}
+
+async fn exchange_hello(conn: &Connection, hello: &MediaHello) -> MediaAccept {
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&serde_json::to_vec(hello).unwrap())
         .await
         .unwrap();
     send.finish().unwrap();
@@ -108,6 +117,9 @@ fn media_different_owner_is_busy_and_same_owner_takes_over() {
     };
     let first = bootstrap(&a, Some("123456"));
     let other = bootstrap(&b, Some("123456"));
+    let invalid_codec = bootstrap(&a, None);
+    let denied_view = bootstrap(&a, None);
+    let invalid_signature = bootstrap(&a, None);
     let next = bootstrap(&a, None);
     media_runtime().unwrap().block_on(async {
         let ep = connect_endpoint(addr, &host_store.info().spki_sha256_hex, MEDIA_ALPN);
@@ -133,6 +145,30 @@ fn media_different_owner_is_busy_and_same_owner_takes_over() {
             .unwrap()
             .unwrap();
         assert!(!uni.read_to_end(1024).await.unwrap().is_empty());
+        let rejected_codec = ep.connect(addr, "127.0.0.1").unwrap().await.unwrap();
+        let unsupported = MediaHello { supported_codecs: vec![VideoCodec::Av1], ..media_hello(&invalid_codec) };
+        assert_eq!(exchange_hello(&rejected_codec, &unsupported).await.reason.as_deref(), Some("no_common_codec"));
+        assert!(ca.close_reason().is_none());
+        assert_eq!(host.send_frame(3, 3000, 1, 1, 1280, 720, &[1, 2, 3]), 0);
+        assert!(!timeout(Duration::from_secs(2), ca.accept_uni()).await.unwrap().unwrap().read_to_end(1024).await.unwrap().is_empty());
+        host.set_permissions(SessionPermissions::NONE);
+        let rejected_view = ep.connect(addr, "127.0.0.1").unwrap().await.unwrap();
+        assert_eq!(hello(&rejected_view, &denied_view).await.reason.as_deref(), Some("view_permission_denied"));
+        host.set_permissions(SessionPermissions::ALL);
+        assert!(ca.close_reason().is_none());
+        assert_eq!(host.send_frame(4, 4000, 1, 1, 1280, 720, &[1, 2, 3]), 0);
+        assert!(!timeout(Duration::from_secs(2), ca.accept_uni()).await.unwrap().unwrap().read_to_end(1024).await.unwrap().is_empty());
+        let rejected_identity = ep.connect(addr, "127.0.0.1").unwrap().await.unwrap();
+        let invalid = MediaHello {
+            identity_pub_hex: Some(a.info().ed25519_pub_hex),
+            identity_sig_hex: Some("invalid".into()),
+            e2ee_x25519_pub_hex: Some(crate::e2ee::E2eeKeyExchange::generate().unwrap().public_key_hex()),
+            ..media_hello(&invalid_signature)
+        };
+        assert_eq!(exchange_hello(&rejected_identity, &invalid).await.reason.as_deref(), Some("identity_mismatch"));
+        assert!(ca.close_reason().is_none());
+        assert_eq!(host.send_frame(5, 5000, 1, 1, 1280, 720, &[1, 2, 3]), 0);
+        assert!(!timeout(Duration::from_secs(2), ca.accept_uni()).await.unwrap().unwrap().read_to_end(1024).await.unwrap().is_empty());
         let cc = ep.connect(addr, "127.0.0.1").unwrap().await.unwrap();
         assert!(hello(&cc, &next).await.accepted);
         let closed = timeout(Duration::from_secs(2), ca.closed()).await.unwrap();
@@ -295,6 +331,7 @@ fn media_reject_reason_preserves_wire_reason_string() {
             "unauthorized_session",
         ),
         (MediaRejectReason::InvalidAuth, "invalid_auth"),
+        (MediaRejectReason::IdentityMismatch, "identity_mismatch"),
         (MediaRejectReason::NoCommonCodec, "no_common_codec"),
         (
             MediaRejectReason::ViewPermissionDenied,

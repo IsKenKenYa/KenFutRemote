@@ -156,6 +156,8 @@ pub struct SavedDirectHost {
     pub display_name: String,
     pub platform: String,
     pub spki_sha256_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ed25519_pub_hex: Option<String>,
     #[serde(default)]
     pub paired: bool,
     #[serde(default)]

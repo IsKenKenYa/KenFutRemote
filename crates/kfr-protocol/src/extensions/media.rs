@@ -387,6 +387,10 @@ pub struct MediaHello {
     pub audio_opus_48k_stereo: bool,
     /// Optional 32-byte X25519 ephemeral public key (hex) for inner E2EE over untrusted relays.
     pub e2ee_x25519_pub_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_pub_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_sig_hex: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -394,6 +398,7 @@ pub struct MediaHello {
 pub enum MediaRejectReason {
     UnauthorizedSession,
     InvalidAuth,
+    IdentityMismatch,
     NoCommonCodec,
     ViewPermissionDenied,
     HostBusy,
@@ -406,6 +411,7 @@ impl MediaRejectReason {
         match self {
             Self::UnauthorizedSession => "unauthorized_session",
             Self::InvalidAuth => "invalid_auth",
+            Self::IdentityMismatch => "identity_mismatch",
             Self::NoCommonCodec => "no_common_codec",
             Self::ViewPermissionDenied => "view_permission_denied",
             Self::HostBusy => "host_busy",
@@ -434,6 +440,9 @@ pub mod status_code {
     pub const MEDIA_SESSION_REJECTED: &str = "media_session_rejected";
     pub const UNAUTHORIZED_SESSION: &str = MediaRejectReason::UnauthorizedSession.as_str();
     pub const INVALID_AUTH: &str = MediaRejectReason::InvalidAuth.as_str();
+    pub const IDENTITY_MISMATCH: &str = MediaRejectReason::IdentityMismatch.as_str();
+    pub const RELAY_IDENTITY_UNTRUSTED: &str = "relay_identity_untrusted";
+    pub const PERMISSION_DENIED_CLIPBOARD: &str = "permission_denied_clipboard";
     pub const NO_COMMON_CODEC: &str = MediaRejectReason::NoCommonCodec.as_str();
     pub const HOST_BUSY: &str = MediaRejectReason::HostBusy.as_str();
     pub const QUEUE_FULL: &str = MediaRejectReason::QueueFull.as_str();
@@ -460,6 +469,10 @@ pub struct MediaAccept {
     #[serde(default = "SessionPermissions::default")]
     pub permissions: SessionPermissions,
     pub e2ee_x25519_pub_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_pub_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_sig_hex: Option<String>,
     pub reason: Option<String>,
 }
 
@@ -484,6 +497,8 @@ impl MediaAccept {
             audio_codec: AUDIO_CODEC_OPUS,
             permissions: SessionPermissions::NONE,
             e2ee_x25519_pub_hex: None,
+            identity_pub_hex: None,
+            identity_sig_hex: None,
             reason: Some(reason.as_str().into()),
         }
     }

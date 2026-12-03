@@ -210,6 +210,7 @@ async fn respond(
         host_platform: host.platform,
         media_port: host.media_port,
         spki_sha256_hex: encode_hex(&fingerprint),
+        host_ed25519_pub_hex: None,
         session_id,
         reason,
         paired: false,

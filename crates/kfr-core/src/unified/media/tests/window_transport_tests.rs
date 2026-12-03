@@ -27,7 +27,7 @@ use crate::{
 use super::{
     super::{
         FRAME_EXPIRED_RESET_CODE, KfrMediaClientHandle, KfrMediaHostHandle, OutgoingFrame, SendCtx,
-        client::receive_video, frame_header_aad, kfr_core_media_client_connect,
+        video_receive::receive_video, frame_header_aad, kfr_core_media_client_connect,
         kfr_core_media_client_disconnect, kfr_core_media_host_authorize_session,
         kfr_core_media_host_send_frame, kfr_core_media_host_start, kfr_core_media_host_stop,
         session::send_video_frames,
@@ -230,6 +230,8 @@ async fn frame_window_resets_unacked_p_streams_and_keeps_sending() {
             audio_codec: 0,
             permissions: SessionPermissions::VIEW,
             e2ee_x25519_pub_hex: None,
+            identity_pub_hex: None,
+            identity_sig_hex: None,
             reason: None,
         };
         let drive = async {

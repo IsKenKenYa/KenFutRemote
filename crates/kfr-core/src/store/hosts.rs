@@ -19,6 +19,9 @@ impl KfrStateStore {
             ensure!(host.device_id.is_empty() || host.device_id == derived, "device_id_pin_mismatch");
             host.device_id = derived;
         }
+        if let Some(pub_hex) = &mut host.host_ed25519_pub_hex {
+            *pub_hex = encode_hex(&decode_hex_fixed::<32>(pub_hex)?);
+        }
         validate_device_id(&host.device_id)?;
         host.id = host.device_id.clone();
         if host.display_name.trim().is_empty() {
@@ -48,6 +51,10 @@ impl KfrStateStore {
             }
             if let Some(existing) = st.saved_hosts.iter_mut().find(|h| h.device_id == host.device_id) {
                 host.added_at_unix = existing.added_at_unix;
+                if let Some(known) = &existing.host_ed25519_pub_hex {
+                    ensure!(host.host_ed25519_pub_hex.as_ref().is_none_or(|key| key == known), "identity_mismatch");
+                    host.host_ed25519_pub_hex = Some(known.clone());
+                }
                 *existing = host;
             } else {
                 ensure!(st.saved_hosts.len() < MAX_SAVED_HOSTS, "saved host limit reached");

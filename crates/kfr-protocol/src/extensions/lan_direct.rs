@@ -33,18 +33,72 @@ pub struct LanBootstrapRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "BootstrapResponseWire", try_from = "BootstrapResponseWire")]
 pub struct LanBootstrapResponse {
     pub accepted: bool,
     pub host_display_name: String,
     pub host_platform: DevicePlatform,
-    #[serde(alias = "gamestream_port")]
     pub media_port: u16,
     pub spki_sha256_hex: String,
+    pub host_ed25519_pub_hex: Option<String>,
     pub session_id: Option<String>,
     pub reason: Option<String>,
     /// True when the host persisted or accepted this client via permanent Ed25519 pairing.
-    #[serde(default)]
     pub paired: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BootstrapResponseWire {
+    accepted: bool,
+    host_display_name: String,
+    host_platform: DevicePlatform,
+    media_port: Option<u16>,
+    gamestream_port: Option<u16>,
+    spki_sha256_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_ed25519_pub_hex: Option<String>,
+    session_id: Option<String>,
+    reason: Option<String>,
+    #[serde(default)]
+    paired: bool,
+}
+
+impl From<LanBootstrapResponse> for BootstrapResponseWire {
+    fn from(r: LanBootstrapResponse) -> Self {
+        Self {
+            accepted: r.accepted,
+            host_display_name: r.host_display_name,
+            host_platform: r.host_platform,
+            media_port: Some(r.media_port),
+            gamestream_port: Some(r.media_port),
+            spki_sha256_hex: r.spki_sha256_hex,
+            host_ed25519_pub_hex: r.host_ed25519_pub_hex,
+            session_id: r.session_id,
+            reason: r.reason,
+            paired: r.paired,
+        }
+    }
+}
+
+impl TryFrom<BootstrapResponseWire> for LanBootstrapResponse {
+    type Error = &'static str;
+
+    fn try_from(r: BootstrapResponseWire) -> Result<Self, Self::Error> {
+        if let (Some(a), Some(b)) = (r.media_port, r.gamestream_port) && a != b {
+            return Err("media_port and gamestream_port disagree");
+        }
+        Ok(Self {
+            accepted: r.accepted,
+            host_display_name: r.host_display_name,
+            host_platform: r.host_platform,
+            media_port: r.media_port.or(r.gamestream_port).ok_or("missing media port")?,
+            spki_sha256_hex: r.spki_sha256_hex,
+            host_ed25519_pub_hex: r.host_ed25519_pub_hex,
+            session_id: r.session_id,
+            reason: r.reason,
+            paired: r.paired,
+        })
+    }
 }
 
 /// Builds the domain-separated transcript signed by a paired client's Ed25519 private key
@@ -76,7 +130,13 @@ mod tests {
         assert_eq!(response.media_port, 52888);
         let encoded = serde_json::to_value(&response).unwrap();
         assert_eq!(encoded["media_port"], 52888);
-        assert!(encoded.get("gamestream_port").is_none());
-        assert_eq!(serde_json::from_value::<LanBootstrapResponse>(encoded).unwrap(), response);
+        assert_eq!(encoded["gamestream_port"], 52888);
+        assert_eq!(serde_json::from_value::<LanBootstrapResponse>(encoded.clone()).unwrap(), response);
+        let mut conflicting = encoded.clone();
+        conflicting["gamestream_port"] = 52889.into();
+        assert!(serde_json::from_value::<LanBootstrapResponse>(conflicting).is_err());
+        let mut modern = encoded;
+        modern.as_object_mut().unwrap().remove("gamestream_port");
+        assert_eq!(serde_json::from_value::<LanBootstrapResponse>(modern).unwrap(), response);
     }
 }

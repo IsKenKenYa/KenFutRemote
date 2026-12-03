@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, mpsc as sync_mpsc};
 use anyhow::{Context, Result, anyhow};
 use kfr_protocol::auth::DevicePlatform;
 use kfr_protocol::extensions::media::{
-    HostMediaCapabilities, MAX_VIDEO_FRAME_BYTES, MEDIA_ALPN, SessionControlMsg,
+    HostMediaCapabilities, MAX_CONTROL_MSG_BYTES, MAX_VIDEO_FRAME_BYTES, MEDIA_ALPN, SessionControlMsg,
     SessionPermissions, VideoFrameHeader,
 };
 use quinn::{Connection, Endpoint, crypto::rustls::QuicServerConfig};
@@ -132,6 +132,7 @@ impl KfrCoreHostHandle {
             shutdown.clone(),
             MediaHostContext {
                 authorized,
+                identity: Some(identity.clone()),
                 sender: active_sender.clone(),
                 timing: timing.clone(),
                 link: Some(active_link.clone()),
@@ -324,6 +325,16 @@ impl KfrCoreHostHandle {
     }
 
     pub fn send_control_json(&self, json_utf8: &str) -> i32 {
+        if json_utf8.is_empty() || json_utf8.len() > MAX_CONTROL_MSG_BYTES {
+            return -6;
+        }
+        if matches!(serde_json::from_str::<SessionControlMsg>(json_utf8),
+            Ok(SessionControlMsg::ClipboardText { .. } | SessionControlMsg::ClipboardImage { .. }))
+            && !self.permissions.allows(SessionPermissions::CLIPBOARD)
+        {
+            self.permissions.record_denial(DenialKind::Control);
+            return -11;
+        }
         let Ok(rt) = media_runtime() else {
             return -3;
         };
@@ -362,7 +373,7 @@ impl KfrCoreHostHandle {
     pub fn set_permissions(&self, permissions: SessionPermissions) -> SessionPermissions {
         let (previous, revoked) = self.permissions.set(permissions);
         self.persist_permissions();
-        if revoked.0 != 0
+        if previous != self.permissions.snapshot()
             && let Ok(rt) = media_runtime()
         {
             if let Ok(json) = serde_json::to_string(&SessionControlMsg::SessionPermissions {

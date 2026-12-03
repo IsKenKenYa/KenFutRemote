@@ -20,13 +20,13 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::store::{
-    KfrStateStore, SavedDirectHost, device_id_from_spki_hex, encode_hex, normalize_endpoint,
+    KfrStateStore, SavedDirectHost, decode_hex_fixed, device_id_from_spki_hex, encode_hex, normalize_endpoint,
     now_unix_secs, spki_sha256,
 };
 
 use super::auth::{generate_random_hex, platform_to_str};
 use super::host::LAN_DIRECT_ALPN;
-use super::media::media_runtime;
+use super::media::{MediaIdentity, media_runtime, record_media_identity};
 
 const MAX_BOOTSTRAP_BYTES: usize = 8 * 1024;
 
@@ -269,6 +269,15 @@ pub fn direct_connect(
             let existing = store.find_host_by_device_id(&device_id).or_else(|| {
                 store.find_host(&endpoint_str).filter(|h| h.device_id.is_empty())
             });
+            let host_pub = match resp.host_ed25519_pub_hex.as_deref().map(decode_hex_fixed::<32>).transpose() {
+                Ok(key) => key.map(|key| encode_hex(&key)),
+                Err(_) => return err_result(&endpoint_str, "identity_mismatch".into()),
+            };
+            let known = existing.as_ref().and_then(|host| host.host_ed25519_pub_hex.as_ref());
+            if let (Some(known), Some(presented)) = (known, host_pub.as_ref()) && known != presented {
+                return err_result(&endpoint_str, "identity_mismatch".into());
+            }
+            let host_pub = host_pub.or_else(|| known.cloned());
             let media_port = if resp.media_port == 0 { endpoint.port() } else { resp.media_port };
             let media_ep = SocketAddr::new(endpoint.ip(), media_port).to_string();
             let plat_str = platform_to_str(resp.host_platform).to_owned();
@@ -298,6 +307,7 @@ pub fn direct_connect(
                     display_name: display,
                     platform: plat_str.clone(),
                     spki_sha256_hex: spki_hex.clone(),
+                    host_ed25519_pub_hex: host_pub.clone(),
                     paired: final_paired,
                     added_at_unix: existing.as_ref().map(|e| e.added_at_unix).unwrap_or(0),
                     last_connected_unix: now_unix_secs(),
@@ -308,6 +318,16 @@ pub fn direct_connect(
             } else { Ok(()) };
             if let Err(err) = persist {
                 return err_result(&endpoint_str, format!("persist_host: {err}"));
+            }
+            if resp.accepted && let Some(sid) = resp.session_id.as_ref() {
+                let result = decode_hex_fixed::<32>(&spki_hex).and_then(|host_spki| {
+                    record_media_identity(sid.clone(), MediaIdentity {
+                        local: store.identity(), host_pub_hex: host_pub, host_spki,
+                    })
+                });
+                if let Err(err) = result {
+                    return err_result(&endpoint_str, err.to_string());
+                }
             }
             let needs_passcode = !resp.accepted
                 && matches!(

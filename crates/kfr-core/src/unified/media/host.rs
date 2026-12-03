@@ -78,6 +78,7 @@ impl KfrMediaHostHandle {
             shutdown.clone(),
             MediaHostContext {
                 authorized: authorized.clone(),
+                identity: None,
                 sender: active_sender.clone(),
                 timing: timing.clone(),
                 link: None,

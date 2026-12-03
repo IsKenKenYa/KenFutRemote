@@ -73,6 +73,7 @@ fn single_port_pair_once_then_unattended_zero_code_stream_and_revoke() {
     assert_eq!(paired.media_endpoint, single_ep); // EXACT same port!
     assert_eq!(paired.device_id, device_id);
     let saved = client_store.find_host_by_device_id(&device_id).unwrap();
+    assert_eq!(saved.host_ed25519_pub_hex.as_deref(), Some(host_store.info().ed25519_pub_hex.as_str()));
     assert_eq!(saved.id, device_id);
     assert_eq!(saved.endpoint, single_ep);
 
@@ -421,8 +422,36 @@ fn view_only_session_cannot_inject_input_until_permission_is_granted_live() {
         "audio must be denied without the AUDIO capability"
     );
 
+    let clipboard = r#"{"type":"clipboard_text","seq":1,"text":"example"}"#;
+    let image = r#"{"type":"clipboard_image","seq":2,"mime":"image/png","width":1,"height":1,"data_base64":""}"#;
+    assert_eq!(host.send_control_json(clipboard), -11);
+    assert_eq!(host.send_control_json(image), -11);
+    struct PermissionCtx { client: *mut super::media::KfrMediaClientHandle, observed: AtomicUsize }
+    extern "C" fn on_permission(ctx: *mut c_void, json: *const c_char) {
+        let ctx = unsafe { &*ctx.cast::<PermissionCtx>() };
+        let json = unsafe { std::ffi::CStr::from_ptr(json) }.to_bytes();
+        if let Ok(kfr_protocol::extensions::media::SessionControlMsg::SessionPermissions { permissions }) = serde_json::from_slice(json) {
+            let current = unsafe { super::media::kfr_core_media_client_granted_permissions(ctx.client) };
+            ctx.observed.store(if current == permissions.0 { usize::from(current) } else { usize::MAX }, Ordering::SeqCst);
+        }
+    }
+    let permission_ctx = Box::new(PermissionCtx { client, observed: AtomicUsize::new(0) });
+    assert_eq!(unsafe { crate::media_control::kfr_core_media_client_set_control_callback(client, Some(on_permission), (&*permission_ctx as *const PermissionCtx).cast_mut().cast()) }, 0);
+    let wait_permissions = |expected: SessionPermissions| {
+        for _ in 0..100 {
+            if permission_ctx.observed.load(Ordering::SeqCst) == usize::from(expected.0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(permission_ctx.observed.load(Ordering::SeqCst), usize::from(expected.0));
+        assert_eq!(unsafe { super::media::kfr_core_media_client_granted_permissions(client) }, expected.0);
+    };
     // 3. Granting control live must take effect on the next packet, no reconnect.
     let revoked = host.set_permissions(SessionPermissions::ALL);
+    wait_permissions(SessionPermissions::ALL);
+    assert_eq!(host.send_control_json(clipboard), 0);
+    assert_eq!(host.send_control_json(image), 0);
     assert_eq!(revoked, SessionPermissions::NONE, "a grant revokes nothing");
     for _ in 0..5 {
         unsafe { super::media::kfr_core_media_client_send_input(client, 0x05, 0x1E, 1, 0, 0) };
@@ -441,6 +470,9 @@ fn view_only_session_cannot_inject_input_until_permission_is_granted_live() {
 
     // 4. Revoking again stops the next packet and reports what was lost.
     let revoked = host.set_permissions(SessionPermissions::VIEW);
+    wait_permissions(SessionPermissions::VIEW);
+    assert_eq!(host.send_control_json(clipboard), -11);
+    assert_eq!(host.send_control_json(image), -11);
     assert!(revoked.grants(SessionPermissions::INPUT));
     let before = host_ctx.inputs.load(Ordering::SeqCst);
     for _ in 0..5 {

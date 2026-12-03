@@ -16,6 +16,7 @@ fn saved_host(endpoint: &str, pin: &str, added: u64, connected: u64) -> SavedDir
         display_name: "Test Host".to_owned(),
         platform: "macos".to_owned(),
         spki_sha256_hex: pin.to_owned(),
+        host_ed25519_pub_hex: None,
         paired: true,
         added_at_unix: added,
         last_connected_unix: connected,
@@ -60,6 +61,26 @@ fn host_address_drift_preserves_device_id_and_old_pin_lookup() {
     assert!(state.tofu_pins.is_empty());
     assert_eq!(store.resolve_stored_pin(old).unwrap(), None);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saved_host_identity_survives_legacy_refresh_and_rejects_key_change() {
+    let dir = temp_dir("host-identity");
+    let store = KfrStateStore::open(Some(&dir)).unwrap();
+    let pin = store.identity().spki_sha256_hex.clone();
+    let public_key = store.identity().ed25519_pub_hex.clone();
+    let endpoint = "127.0.0.1:52888";
+    let mut host = saved_host(endpoint, &pin, 100, 110);
+    host.host_ed25519_pub_hex = Some(public_key.clone());
+    store.upsert_host(host).unwrap();
+    store.upsert_host(saved_host(endpoint, &pin, 200, 210)).unwrap();
+    let mut mismatched = saved_host(endpoint, &pin, 200, 220);
+    mismatched.host_ed25519_pub_hex = Some("00".repeat(32));
+    assert!(store.upsert_host(mismatched).is_err());
+    drop(store);
+    let reopened = KfrStateStore::open(Some(&dir)).unwrap();
+    assert_eq!(reopened.find_host(endpoint).unwrap().host_ed25519_pub_hex, Some(public_key));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

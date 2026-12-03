@@ -356,8 +356,15 @@ fn relay_host_attach_rejects_invalid_ticket_and_times_out_without_peer() {
     };
     assert!(invalid_client.is_null());
     let unknown = CString::new("ff".repeat(32)).unwrap();
+    let (client, events) = Client::connect(&addr, &unknown, &relay.pin, c"session");
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), ClientEvent::State(1, "media_session_connecting".into()));
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), ClientEvent::State(4, "relay_identity_untrusted".into()));
+    drop(client);
+    let client_store = Store::open("tls-client");
+    let auth = host.authorize(&client_store);
+    let sid = CString::new(auth.session_id.unwrap()).unwrap();
     let wrong_pin = CString::new("00".repeat(32)).unwrap();
-    let (client, events) = Client::connect(&addr, &unknown, &wrong_pin, c"session");
+    let (client, events) = Client::connect(&addr, &unknown, &wrong_pin, &sid);
     assert_eq!(events.recv_timeout(WAIT).unwrap(), ClientEvent::State(1, "media_session_connecting".into()));
     assert_eq!(events.recv_timeout(WAIT).unwrap(), ClientEvent::State(4, "relay_tls_failed".into()));
     drop(client);

@@ -44,6 +44,7 @@ extern "C" {
 #define KFR_MEDIA_ERR_INVALID_ARGUMENT (-6)
 #define KFR_MEDIA_ERR_SEND_FAILED (-8)
 #define KFR_MEDIA_ERR_RELAY_TIMEOUT (-10)
+#define KFR_MEDIA_ERR_CLIPBOARD_PERMISSION_DENIED (-11) /* permission_denied_clipboard */
 
 /* Audio is Opus 48 kHz stereo, 10 ms frames, one packet per QUIC DATAGRAM. */
 #define KFR_AUDIO_SAMPLE_RATE 48000u
@@ -190,7 +191,8 @@ KfrMediaClientHandle *kfr_core_media_client_connect(
     uint8_t codecs_mask, uint8_t allow_chroma_444, uint8_t allow_hdr10, uint16_t static_fps,
     uint8_t enable_e2ee,
     KfrMediaFrameCb on_frame, KfrMediaClientStateCb on_state, void *user_ctx);
-/* Relay 始终启用内层 E2EE；忽略 enable_e2ee 的值，保留参数以兼容现有 ABI。 */
+/* Relay 始终启用内层 E2EE；忽略 enable_e2ee 的值，保留参数以兼容现有 ABI。
+ * session_id 必须来自近期成功的直连认证；宿主身份未知时返回 relay_identity_untrusted 状态。 */
 KfrMediaClientHandle *kfr_core_media_client_connect_relay(
     const char *relay_addr, const char *ticket_id_hex, const char *relay_spki_pin_hex,
     const char *session_id, uint32_t pref_w, uint32_t pref_h, uint16_t pref_fps,
@@ -264,6 +266,7 @@ int32_t kfr_core_host_send_frame_timed(
 char *kfr_core_host_timing_json(KfrCoreHostHandle *host);
 int32_t kfr_core_host_set_control_callback(
     KfrCoreHostHandle *host, KfrMediaControlCb on_control, void *user_ctx);
+/* Returns KFR_MEDIA_ERR_CLIPBOARD_PERMISSION_DENIED when clipboard permission is revoked. */
 int32_t kfr_core_host_send_control_json(
     KfrCoreHostHandle *host, const char *json_utf8);
 /* Encodes interleaved 48 kHz stereo PCM16 into Opus 10 ms packets and sends them as QUIC
