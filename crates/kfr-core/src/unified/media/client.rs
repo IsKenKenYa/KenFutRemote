@@ -8,9 +8,9 @@ use std::{
 use anyhow::Result;
 use kfr_protocol::extensions::media::{
     DatagramPacket, FRAME_FLAG_ENCRYPTED, FRAME_FLAG_IDR, MEDIA_ALPN, MediaAccept, MediaHello,
-    SessionControlMsg, SessionPermissions, VIDEO_FRAME_HEADER_LEN, VideoFrameHeader,
+    SessionControlMsg, SessionPermissions, VIDEO_FRAME_HEADER_LEN, VideoFrameHeader, status_code,
 };
-use quinn::{Connection, Endpoint, RecvStream, crypto::rustls::QuicClientConfig};
+use quinn::{Connection, ConnectionError, Endpoint, RecvStream, crypto::rustls::QuicClientConfig};
 use rustls::client::Resumption;
 use tokio::{sync::Notify, time::timeout};
 
@@ -149,7 +149,7 @@ impl KfrMediaClientHandle {
         let timing = Arc::new(Mutex::new(ClientTiming::default()));
         let timing_clone = Arc::clone(&timing);
         let worker = rt.spawn(async move {
-            notify_client_state(on_state, user_ctx, 1, "正在建立 QUIC/TLS 1.3 媒体加密连接…");
+            notify_client_state(on_state, user_ctx, 1, status_code::MEDIA_SESSION_CONNECTING);
 
             let (connection, relay_tag) = if let Some(relay) = relay {
                 let attached = tokio::select! {
@@ -159,7 +159,14 @@ impl KfrMediaClientHandle {
                 match attached {
                     Ok((connection, tag)) => (connection, Some(tag)),
                     Err(err) => {
-                        notify_client_state(on_state, user_ctx, 4, &format!("Relay 连接失败：{err}"));
+                        let code = match err.downcast_ref::<ConnectionError>() {
+                            Some(ConnectionError::TimedOut) => status_code::RELAY_TIMEOUT,
+                            Some(ConnectionError::TransportError(_)) => status_code::RELAY_TLS_FAILED,
+                            _ if err.is::<tokio::time::error::Elapsed>() => status_code::RELAY_TIMEOUT,
+                            _ if err.is::<quinn::ConnectError>() || err.is::<rustls::Error>() => status_code::RELAY_TLS_FAILED,
+                            _ => status_code::RELAY_ATTACH_FAILED,
+                        };
+                        notify_client_state(on_state, user_ctx, 4, code);
                         return;
                     }
                 }
@@ -168,8 +175,8 @@ impl KfrMediaClientHandle {
                 let server_name = endpoint_addr.ip().to_string();
                 let connecting = match endpoint.connect(endpoint_addr, &server_name) {
                     Ok(c) => c,
-                    Err(err) => {
-                        notify_client_state(on_state, user_ctx, 4, &format!("QUIC 拨号失败：{err}"));
+                    Err(_) => {
+                        notify_client_state(on_state, user_ctx, 4, status_code::TLS_HANDSHAKE_FAILED);
                         return;
                     }
                 };
@@ -180,21 +187,18 @@ impl KfrMediaClientHandle {
                 match connected {
                     Ok(Ok(c)) => (c, None),
                     Ok(Err(err)) => {
-                        notify_client_state(
-                            on_state,
-                            user_ctx,
-                            4,
-                            &format!("远端媒体端口 (:52888) TLS/SPKI 握手失败：{err}"),
-                        );
+                        let code = match err {
+                            // PinnedSpkiVerifier 的 ApplicationVerificationFailure 对应 TLS AccessDenied。
+                            ConnectionError::TransportError(err)
+                                if err.code == quinn::TransportErrorCode::crypto(rustls::AlertDescription::AccessDenied.into()) => status_code::TLS_SPKI_MISMATCH,
+                            ConnectionError::TimedOut => status_code::MEDIA_CONNECT_TIMEOUT,
+                            _ => status_code::TLS_HANDSHAKE_FAILED,
+                        };
+                        notify_client_state(on_state, user_ctx, 4, code);
                         return;
                     }
                     Err(_) => {
-                        notify_client_state(
-                            on_state,
-                            user_ctx,
-                            4,
-                            "连接远端媒体端口 (:52888) 超时，请确认对端已启动 KFR 主机并放行 UDP 52888。",
-                        );
+                        notify_client_state(on_state, user_ctx, 4, status_code::MEDIA_CONNECT_TIMEOUT);
                         return;
                     }
                 }
@@ -206,8 +210,8 @@ impl KfrMediaClientHandle {
                         let h = kx.public_key_hex();
                         (Some(kx), Some(h))
                     }
-                    Err(err) => {
-                        notify_client_state(on_state, user_ctx, 4, &format!("E2EE 初始化失败：{err}"));
+                    Err(_) => {
+                        notify_client_state(on_state, user_ctx, 4, status_code::E2EE_NEGOTIATION_FAILED);
                         return;
                     }
                 }
@@ -242,16 +246,24 @@ impl KfrMediaClientHandle {
             };
             let accept: MediaAccept = match outcome {
                 Ok(a) => a,
-                Err(err) => {
-                    notify_client_state(on_state, user_ctx, 4, &format!("媒体协商失败：{err}"));
+                Err(_) => {
+                    notify_client_state(on_state, user_ctx, 4, status_code::MEDIA_NEGOTIATION_FAILED);
                     connection.close(1u8.into(), b"handshake failed");
                     return;
                 }
             };
 
             if !accept.accepted {
-                let reason = accept.reason.as_deref().unwrap_or("host rejected");
-                notify_client_state(on_state, user_ctx, 4, &format!("被控端拒绝媒体连接：{reason}"));
+                let code = match accept.reason.as_deref() {
+                    Some(code @ (
+                        status_code::UNAUTHORIZED_SESSION | status_code::INVALID_AUTH
+                        | status_code::NO_COMMON_CODEC | status_code::HOST_BUSY | status_code::QUEUE_FULL
+                        | status_code::VIEW_PERMISSION_DENIED | status_code::PREEMPTED_BY_OWNER
+                        | status_code::E2EE_NEGOTIATION_FAILED
+                    )) => code,
+                    _ => status_code::MEDIA_SESSION_REJECTED,
+                };
+                notify_client_state(on_state, user_ctx, 4, code);
                 connection.close(2u8.into(), b"rejected");
                 return;
             }
@@ -262,14 +274,14 @@ impl KfrMediaClientHandle {
                         .and_then(|pub_key| kx.complete(E2eeRole::Client, &pub_key, &session_id))
                     {
                         Ok(c) => Some(Arc::new(c)),
-                        Err(err) => {
-                            notify_client_state(on_state, user_ctx, 4, &format!("E2EE 协商失败：{err}"));
+                        Err(_) => {
+                            notify_client_state(on_state, user_ctx, 4, status_code::E2EE_NEGOTIATION_FAILED);
                             return;
                         }
                     }
                 }
                 (Some(_), None) => {
-                    notify_client_state(on_state, user_ctx, 4, "被控端未返回 E2EE 公钥，已中止连接");
+                    notify_client_state(on_state, user_ctx, 4, status_code::E2EE_NEGOTIATION_FAILED);
                     return;
                 }
                 _ => None,
@@ -285,34 +297,16 @@ impl KfrMediaClientHandle {
                 match OpusAudioDecoder::new() {
                     Ok(decoder) => {
                         if audio_clone.install_decoder(decoder).is_err() {
-                            notify_client_state(
-                                on_state,
-                                user_ctx,
-                                4,
-                                "音频解码器初始化失败，本次会话将无声音",
-                            );
+                            notify_client_state(on_state, user_ctx, 4, status_code::AUDIO_DECODER_INIT_FAILED);
                         }
                     }
-                    Err(err) => {
-                        notify_client_state(
-                            on_state,
-                            user_ctx,
-                            4,
-                            &format!("音频解码器初始化失败：{err}"),
-                        );
+                    Err(_) => {
+                        notify_client_state(on_state, user_ctx, 4, status_code::AUDIO_DECODER_INIT_FAILED);
                     }
                 }
             }
             permissions_clone.store(accept.permissions.0, std::sync::atomic::Ordering::Release);
-            notify_client_state(
-                on_state,
-                user_ctx,
-                2,
-                &format!(
-                    "已建立 kfr-media-v1 加密串流 ({:?} {}x{} @ {} FPS)",
-                    accept.codec, accept.width, accept.height, accept.target_fps
-                ),
-            );
+            notify_client_state(on_state, user_ctx, 2, status_code::MEDIA_SESSION_READY);
 
             // Concurrent client control bi-stream & audio DATAGRAM receivers (zero video HOL blocking).
             let c_bi_conn = connection.clone();
@@ -378,7 +372,7 @@ impl KfrMediaClientHandle {
             if let Some(endpoint) = endpoint {
                 endpoint.wait_idle().await;
             }
-            notify_client_state(on_state, user_ctx, 3, "远控媒体会话已断开");
+            notify_client_state(on_state, user_ctx, 3, status_code::MEDIA_SESSION_CLOSED);
         });
 
         Ok(Self {

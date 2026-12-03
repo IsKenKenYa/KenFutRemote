@@ -61,7 +61,7 @@ fn single_port_pair_once_then_unattended_zero_code_stream_and_revoke() {
     // 1. Before pairing, zero-code attempt is rejected
     let pre = direct_connect(&client_store, &single_ep, None, false, "Mac-mini", DevicePlatform::Macos, 4000);
     assert!(pre.ok && !pre.accepted && pre.needs_passcode);
-    assert_eq!(pre.reason.as_deref(), Some("unpaired_client"));
+    assert_eq!(pre.reason.as_deref(), Some("device_id_pubkey_mismatch"));
     let device_id = device_id_from_spki_hex(&host_store.info().spki_sha256_hex).unwrap();
     assert_eq!(pre.device_id, device_id);
     let invalid = direct_connect(&client_store, "invalid", None, false, "Mac-mini", DevicePlatform::Macos, 4000);
@@ -183,7 +183,7 @@ fn single_port_pair_once_then_unattended_zero_code_stream_and_revoke() {
     // 5. Revoke -> immediately rejected
     assert!(host_store.revoke_paired_client(&client_store.info().ed25519_pub_hex).unwrap());
     let revoked = direct_connect(&client_store, &single_ep, None, false, "Mac-mini", DevicePlatform::Macos, 4000);
-    assert!(revoked.ok && !revoked.accepted && revoked.reason.as_deref() == Some("unpaired_client"));
+    assert!(revoked.ok && !revoked.accepted && revoked.reason.as_deref() == Some("device_id_pubkey_mismatch"));
 
     // 6. Lightweight probe_host reports online while host runs, and offline after host stops
     let probe_up = super::client::probe_host(&client_store, &single_ep, 1000);
@@ -238,7 +238,7 @@ fn temporary_assist_keeps_tofu_pin_without_granting_unattended() {
     assert_eq!(client_store.resolve_stored_pin(&ep).unwrap(), client_store.resolve_stored_pin(&device_id).unwrap());
 
     let retry = direct_connect(&client_store, &ep, None, false, "Helper", DevicePlatform::Macos, 4000);
-    assert!(retry.ok && !retry.accepted && retry.reason.as_deref() == Some("unpaired_client"));
+    assert!(retry.ok && !retry.accepted && retry.reason.as_deref() == Some("device_id_pubkey_mismatch"));
 
     host.stop();
     let _ = fs::remove_dir_all(&host_dir);

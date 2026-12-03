@@ -340,6 +340,14 @@ impl KfrStateStore {
         }
         client.last_seen_unix = now;
         self.mutate_transactional(|st| {
+            ensure!(
+                !st.paired_clients.iter().any(|c| c.ed25519_pub_hex == client.ed25519_pub_hex && c.client_device_id != client.client_device_id),
+                "pubkey_bound_to_other_device"
+            );
+            ensure!(
+                !st.paired_clients.iter().any(|c| c.client_device_id == client.client_device_id && c.ed25519_pub_hex != client.ed25519_pub_hex),
+                "device_id_bound_to_other_pubkey"
+            );
             if let Some(existing) = st
                 .paired_clients
                 .iter_mut()
@@ -347,7 +355,6 @@ impl KfrStateStore {
             {
                 existing.display_name = client.display_name;
                 existing.platform = client.platform;
-                existing.client_device_id = client.client_device_id;
                 existing.last_seen_unix = now;
             } else {
                 ensure!(st.paired_clients.len() < MAX_PAIRED_CLIENTS, "paired client limit reached");
@@ -357,13 +364,13 @@ impl KfrStateStore {
         })
     }
 
-    pub fn verify_paired_client_and_touch(&self, ed25519_pub_hex: &str) -> bool {
+    pub fn verify_paired_client_and_touch(&self, device_id: &str, ed25519_pub_hex: &str) -> bool {
         let pub_norm = ed25519_pub_hex.trim().to_ascii_lowercase();
         self.mutate_transactional(|st| {
             if let Some(existing) = st
                 .paired_clients
                 .iter_mut()
-                .find(|c| c.ed25519_pub_hex == pub_norm)
+                .find(|c| c.ed25519_pub_hex == pub_norm && c.client_device_id == device_id)
             {
                 existing.last_seen_unix = now_unix_secs();
                 return Ok(true);

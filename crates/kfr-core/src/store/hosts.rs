@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    KfrAppState, KfrStateStore, MAX_SAVED_HOSTS, SavedDirectHost, decode_hex_fixed, encode_hex,
+    KfrAppState, KfrStateStore, MAX_SAVED_HOSTS, PairedClientRecord, SavedDirectHost, decode_hex_fixed, encode_hex,
     normalize_endpoint, now_unix_secs,
 };
 
@@ -108,6 +108,10 @@ impl KfrStateStore {
 
     pub fn find_host_by_device_id(&self, device_id: &str) -> Option<SavedDirectHost> {
         self.snapshot().ok()?.saved_hosts.into_iter().find(|h| !h.device_id.is_empty() && h.device_id == device_id)
+    }
+
+    pub fn find_paired_client_by_device_id(&self, device_id: &str) -> Option<PairedClientRecord> {
+        self.snapshot().ok()?.paired_clients.into_iter().find(|c| c.client_device_id == device_id)
     }
 
     pub fn remove_host(&self, device_id_or_endpoint: &str) -> Result<bool> {

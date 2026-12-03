@@ -312,7 +312,7 @@ pub fn direct_connect(
             let needs_passcode = !resp.accepted
                 && matches!(
                     resp.reason.as_deref(),
-                    Some("unpaired_client" | "incorrect_passcode" | "unattended_disabled")
+                    Some("unpaired_client" | "incorrect_passcode" | "unattended_disabled" | "device_id_pubkey_mismatch" | "device_id_requires_pubkey")
                 );
 
             DirectConnectResultDto {

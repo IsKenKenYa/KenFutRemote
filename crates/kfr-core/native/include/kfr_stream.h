@@ -155,6 +155,7 @@ typedef struct KfrMediaClientHandle KfrMediaClientHandle;
 typedef void (*KfrMediaInputCb)(void *ctx, uint8_t packet_type, int32_t a, int32_t b, int32_t c, int32_t d);
 typedef void (*KfrMediaHostSessionCb)(void *ctx, uint8_t state, uint8_t codec, uint32_t width, uint32_t height, uint16_t fps, uint32_t bitrate_kbps);
 typedef void (*KfrMediaFrameCb)(void *ctx, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags, uint16_t width, uint16_t height, const uint8_t *payload, uint32_t payload_len);
+/* detail_utf8 为稳定的状态码，由应用映射为界面文案。 */
 typedef void (*KfrMediaClientStateCb)(void *ctx, uint8_t state, const char *detail_utf8);
 typedef void (*KfrMediaControlCb)(void *ctx, const char *json_utf8);
 typedef void (*KfrMediaAudioCb)(void *ctx, uint32_t seq, uint64_t timestamp_us, const int16_t *pcm16, uint32_t sample_count);
@@ -181,12 +182,15 @@ int32_t kfr_core_media_host_send_frame_timed(
 char *kfr_core_media_host_timing_json(KfrMediaHostHandle *handle);
 void kfr_core_media_host_stop(KfrMediaHostHandle *handle);
 
+/* 直连默认传入 enable_e2ee=0；TLS 1.3 和 TOFU 指纹验证已提供加密保护，无需内层双重加密。
+ * 显式传入非零值仍可启用内层 E2EE。 */
 KfrMediaClientHandle *kfr_core_media_client_connect(
     const char *endpoint_addr, const char *spki_pin_hex, const char *session_id,
     uint32_t pref_w, uint32_t pref_h, uint16_t pref_fps, uint32_t bitrate_kbps,
     uint8_t codecs_mask, uint8_t allow_chroma_444, uint8_t allow_hdr10, uint16_t static_fps,
     uint8_t enable_e2ee,
     KfrMediaFrameCb on_frame, KfrMediaClientStateCb on_state, void *user_ctx);
+/* Relay 始终启用内层 E2EE；忽略 enable_e2ee 的值，保留参数以兼容现有 ABI。 */
 KfrMediaClientHandle *kfr_core_media_client_connect_relay(
     const char *relay_addr, const char *ticket_id_hex, const char *relay_spki_pin_hex,
     const char *session_id, uint32_t pref_w, uint32_t pref_h, uint16_t pref_fps,

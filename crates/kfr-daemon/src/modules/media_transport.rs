@@ -12,6 +12,7 @@ use kfr_core::e2ee::{E2eeKeyExchange, E2eeRole, E2eeSessionCipher, parse_x25519_
 use kfr_protocol::extensions::media::{
     AUDIO_CODEC_OPUS, DatagramPacket, FRAME_FLAG_ENCRYPTED, MAX_VIDEO_FRAME_BYTES, MediaAccept,
     MediaHello, SessionPermissions, VIDEO_FRAME_HEADER_LEN, VideoFrameHeader, negotiate_codec,
+    status_code,
 };
 use kfr_protocol::stream::{ChromaFormat, VideoCodec};
 use quinn::{Connection, TransportConfig, congestion::BbrConfig};
@@ -78,7 +79,7 @@ pub async fn accept_media_session(
             audio_codec: AUDIO_CODEC_OPUS,
             permissions: SessionPermissions::NONE,
             e2ee_x25519_pub_hex: None,
-            reason: Some("no common hardware codec supported".into()),
+            reason: Some(status_code::NO_COMMON_CODEC.into()),
         };
         send.write_all(&serde_json::to_vec(&reject)?).await?;
         send.finish()?;
@@ -92,7 +93,7 @@ pub async fn accept_media_session(
         ChromaFormat::Yuv420
     };
     let hdr10 = hello.allow_hdr10 && caps.allow_hdr10 && codec != VideoCodec::H264;
-    let target_fps = hello.preferred_fps.clamp(30, caps.max_fps.max(30));
+    let target_fps = hello.preferred_fps.min(caps.max_fps.max(1)).clamp(1, 240);
     let static_fps = hello.static_fps.clamp(1, 15);
 
     let (e2ee_pub_hex, e2ee_cipher) = match &hello.e2ee_x25519_pub_hex {
@@ -111,8 +112,16 @@ pub async fn accept_media_session(
         codec,
         chroma,
         hdr10,
-        width: hello.preferred_width.min(caps.native_width).max(640),
-        height: hello.preferred_height.min(caps.native_height).max(360),
+        width: if hello.preferred_width == 0 {
+            caps.native_width
+        } else {
+            hello.preferred_width.min(caps.native_width).max(1)
+        },
+        height: if hello.preferred_height == 0 {
+            caps.native_height
+        } else {
+            hello.preferred_height.min(caps.native_height).max(1)
+        },
         target_fps,
         static_fps,
         bitrate_kbps: hello.bitrate_kbps.clamp(1_000, 500_000),
@@ -335,9 +344,9 @@ mod tests {
                 supported_codecs: vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
                 allow_chroma_444: true,
                 allow_hdr10: true,
-                native_width: 2560,
-                native_height: 1440,
-                max_fps: 240,
+                native_width: 320,
+                native_height: 200,
+                max_fps: 24,
                 audio_supported: true,
             };
             let session = accept_media_session(conn, &caps).await.unwrap();
@@ -350,8 +359,8 @@ mod tests {
                 pts_us: 1000,
                 codec: VideoCodec::Hevc,
                 flags: FRAME_FLAG_IDR,
-                width: 2560,
-                height: 1440,
+                width: 320,
+                height: 200,
                 payload_len: 0,
             };
             let sample_annex_b = b"\x00\x00\x00\x01\x40\x01\x0c\x01\xff\xffHEVC-IDR-FRAME";
@@ -414,6 +423,8 @@ mod tests {
         };
         let session = initiate_media_session(conn, hello, true).await.unwrap();
         assert!(session.e2ee.is_some());
+        assert_eq!(session.accept.target_fps, 24);
+        assert_eq!((session.accept.width, session.accept.height), (320, 200));
 
         let (hdr, payload) = recv_video_frame(&session.connection, session.e2ee.as_deref())
             .await

@@ -196,17 +196,15 @@ pub(crate) async fn serve_relay_connection(
             return;
         }
     };
-    let max_w = host.native_w.max(640);
-    let max_h = host.native_h.max(360);
     let neg_w = if hello.preferred_width == 0 {
-        max_w
+        host.native_w
     } else {
-        hello.preferred_width.min(max_w).max(640)
+        hello.preferred_width.min(host.native_w).max(1)
     };
     let neg_h = if hello.preferred_height == 0 {
-        max_h
+        host.native_h
     } else {
-        hello.preferred_height.min(max_h).max(360)
+        hello.preferred_height.min(host.native_h).max(1)
     };
     let accept = MediaAccept {
         accepted: true,
@@ -215,7 +213,7 @@ pub(crate) async fn serve_relay_connection(
         hdr10: negotiated.hdr10,
         width: neg_w,
         height: neg_h,
-        target_fps: hello.preferred_fps.clamp(30, host.max_fps.max(30)),
+        target_fps: hello.preferred_fps.min(host.max_fps.max(1)).clamp(1, 240),
         static_fps: hello
             .static_fps
             .clamp(1, 15)

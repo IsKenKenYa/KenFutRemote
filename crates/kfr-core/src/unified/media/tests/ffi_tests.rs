@@ -91,6 +91,7 @@ fn media_ffi_enforces_spki_and_session_auth_and_transfers_e2ee_frames_and_input(
         errored: AtomicBool,
         frames: AtomicUsize,
         last_payload: Mutex<Vec<u8>>,
+        states: Mutex<Vec<(u8, String)>>,
     }
     extern "C" fn on_client_frame(
         ctx: *mut c_void,
@@ -108,8 +109,10 @@ fn media_ffi_enforces_spki_and_session_auth_and_transfers_e2ee_frames_and_input(
         *cc.last_payload.lock().unwrap() = slice.to_vec();
         cc.frames.fetch_add(1, Ordering::SeqCst);
     }
-    extern "C" fn on_client_state(ctx: *mut c_void, state: u8, _detail: *const c_char) {
+    extern "C" fn on_client_state(ctx: *mut c_void, state: u8, detail: *const c_char) {
         let cc = unsafe { &*(ctx as *const ClientCtx) };
+        let code = unsafe { CStr::from_ptr(detail) }.to_string_lossy().into_owned();
+        cc.states.lock().unwrap().push((state, code));
         if state == 2 {
             cc.streaming.store(true, Ordering::SeqCst);
         } else if state == 4 {
@@ -123,6 +126,7 @@ fn media_ffi_enforces_spki_and_session_auth_and_transfers_e2ee_frames_and_input(
         errored: AtomicBool::new(false),
         frames: AtomicUsize::new(0),
         last_payload: Mutex::new(Vec::new()),
+        states: Mutex::new(Vec::new()),
     });
     let unauth_sid = CString::new("unauth-sess").unwrap();
     let c_unauth = unsafe {
@@ -152,6 +156,7 @@ fn media_ffi_enforces_spki_and_session_auth_and_transfers_e2ee_frames_and_input(
     }
     assert!(unauth_ctx.errored.load(Ordering::SeqCst));
     assert!(!unauth_ctx.streaming.load(Ordering::SeqCst));
+    assert_eq!(*unauth_ctx.states.lock().unwrap(), vec![(1, "media_session_connecting".into()), (4, "unauthorized_session".into())]);
     unsafe { kfr_core_media_client_disconnect(c_unauth) };
 
     // 2. Wrong SPKI pin must fail TLS handshake before sending MediaHello.
@@ -160,6 +165,7 @@ fn media_ffi_enforces_spki_and_session_auth_and_transfers_e2ee_frames_and_input(
         errored: AtomicBool::new(false),
         frames: AtomicUsize::new(0),
         last_payload: Mutex::new(Vec::new()),
+        states: Mutex::new(Vec::new()),
     });
     let c_badpin = unsafe {
         kfr_core_media_client_connect(
@@ -187,6 +193,7 @@ fn media_ffi_enforces_spki_and_session_auth_and_transfers_e2ee_frames_and_input(
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(badpin_ctx.errored.load(Ordering::SeqCst));
+    assert_eq!(*badpin_ctx.states.lock().unwrap(), vec![(1, "media_session_connecting".into()), (4, "tls_spki_mismatch".into())]);
     unsafe { kfr_core_media_client_disconnect(c_badpin) };
 
     // 3. Authorized session + matching SPKI pin + E2EE transfers real frame + input.
@@ -200,6 +207,7 @@ fn media_ffi_enforces_spki_and_session_auth_and_transfers_e2ee_frames_and_input(
         errored: AtomicBool::new(false),
         frames: AtomicUsize::new(0),
         last_payload: Mutex::new(Vec::new()),
+        states: Mutex::new(Vec::new()),
     });
     let c_ok = unsafe {
         kfr_core_media_client_connect(
@@ -228,6 +236,7 @@ fn media_ffi_enforces_spki_and_session_auth_and_transfers_e2ee_frames_and_input(
     }
     assert!(ok_ctx.streaming.load(Ordering::SeqCst));
     assert!(host_ctx.connected.load(Ordering::SeqCst));
+    assert_eq!(*ok_ctx.states.lock().unwrap(), vec![(1, "media_session_connecting".into()), (2, "media_session_ready".into())]);
 
     let sample_annexb = vec![0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xDE, 0xAD, 0xBE, 0xEF];
     assert_eq!(
@@ -268,6 +277,7 @@ fn media_ffi_enforces_spki_and_session_auth_and_transfers_e2ee_frames_and_input(
         kfr_core_media_client_disconnect(c_ok);
         kfr_core_media_host_stop(host);
     }
+    assert_eq!(ok_ctx.states.lock().unwrap().last(), Some(&(3, "media_session_closed".into())));
 }
 
 #[test]
@@ -403,4 +413,75 @@ fn media_ffi_timed_loopback_reports_local_percentiles_and_resets_on_new_session(
     assert_eq!(read_json(unsafe { kfr_core_media_host_timing_json(host.0) })["samples"], 0);
     assert_eq!(read_json(unsafe { kfr_core_media_client_timing_json(client.0) })["samples"], 0);
     assert_eq!(unsafe { kfr_core_media_client_report_present(client.0, 120, 0, 0, 0) }, -1);
+}
+
+#[test]
+fn media_ffi_direct_without_e2ee_clamps_low_host_capabilities() {
+    use kfr_protocol::extensions::media::{FRAME_FLAG_ENCRYPTED, FRAME_FLAG_IDR};
+
+    const WAIT: Duration = Duration::from_secs(2);
+    struct Host(*mut KfrMediaHostHandle);
+    impl Drop for Host {
+        fn drop(&mut self) {
+            unsafe { kfr_core_media_host_stop(self.0) };
+        }
+    }
+    struct Client(*mut KfrMediaClientHandle);
+    impl Drop for Client {
+        fn drop(&mut self) {
+            unsafe { kfr_core_media_client_disconnect(self.0) };
+        }
+    }
+    struct ClientCtx {
+        ready: Sender<u8>,
+        frames: Sender<(u8, Vec<u8>)>,
+    }
+    extern "C" fn host_session(ctx: *mut c_void, state: u8, _: u8, w: u32, h: u32, fps: u16, _: u32) {
+        let tx = unsafe { &*ctx.cast::<Sender<(u8, u32, u32, u16)>>() };
+        let _ = tx.send((state, w, h, fps));
+    }
+    extern "C" fn client_state(ctx: *mut c_void, state: u8, _: *const c_char) {
+        let ctx = unsafe { &*ctx.cast::<ClientCtx>() };
+        let _ = ctx.ready.send(state);
+    }
+    extern "C" fn client_frame(ctx: *mut c_void, _: u64, _: u64, _: u8, flags: u8, _: u16, _: u16, ptr: *const u8, len: u32) {
+        let ctx = unsafe { &*ctx.cast::<ClientCtx>() };
+        let payload = unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec();
+        let _ = ctx.frames.send((flags, payload));
+    }
+    let (cert, key, pin_hex) = test_cert_paths();
+    let cert = CString::new(cert.to_string_lossy().as_ref()).unwrap();
+    let key = CString::new(key.to_string_lossy().as_ref()).unwrap();
+    let pin = CString::new(pin_hex).unwrap();
+    let (host_ready, host_connected) = mpsc::channel::<(u8, u32, u32, u16)>();
+    let (ready, connected) = mpsc::channel();
+    let (frames, arrived) = mpsc::channel();
+    let ctx = ClientCtx { ready, frames };
+    let host = Host(unsafe {
+        kfr_core_media_host_start(
+            c"127.0.0.1:0".as_ptr(), cert.as_ptr(), key.as_ptr(), 320, 200, 24, 0x03,
+            None, Some(host_session), (&host_ready as *const Sender<(u8, u32, u32, u16)>).cast_mut().cast(),
+        )
+    });
+    assert!(!host.0.is_null());
+    let endpoint = CString::new(unsafe { (*host.0).local_addr }.to_string()).unwrap();
+    assert_eq!(unsafe { kfr_core_media_host_authorize_session(host.0, c"direct-clamp".as_ptr()) }, 0);
+    let client = Client(unsafe {
+        kfr_core_media_client_connect(
+            endpoint.as_ptr(), pin.as_ptr(), c"direct-clamp".as_ptr(), 1920, 1080, 60, 24_000,
+            0x03, 0, 0, 5, 0, Some(client_frame), Some(client_state),
+            (&ctx as *const ClientCtx).cast_mut().cast(),
+        )
+    });
+    assert!(!client.0.is_null());
+    assert_eq!(connected.recv_timeout(WAIT).unwrap(), 1);
+    assert_eq!(connected.recv_timeout(WAIT).unwrap(), 2);
+    assert_eq!(host_connected.recv_timeout(WAIT).unwrap(), (1, 320, 200, 24));
+    let payload = [0, 0, 0, 1, 0x65];
+    assert_eq!(unsafe {
+        kfr_core_media_host_send_frame(host.0, 1, 1000, 2, FRAME_FLAG_IDR, 320, 200, payload.as_ptr(), payload.len() as u32)
+    }, 0);
+    let (flags, received) = arrived.recv_timeout(WAIT).unwrap();
+    assert_eq!(flags & FRAME_FLAG_ENCRYPTED, 0);
+    assert_eq!(received, payload);
 }

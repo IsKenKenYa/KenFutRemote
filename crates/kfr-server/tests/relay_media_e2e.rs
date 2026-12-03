@@ -240,7 +240,7 @@ impl Drop for Host {
 
 #[derive(Debug, PartialEq, Eq)]
 enum ClientEvent {
-    State(u8),
+    State(u8, String),
     Frame(u64, u8, Vec<u8>),
 }
 
@@ -253,9 +253,10 @@ extern "C" fn on_frame(
     let _ = tx.send(ClientEvent::Frame(id, flags, bytes.to_vec()));
 }
 
-extern "C" fn on_state(ctx: *mut c_void, state: u8, _: *const c_char) {
+extern "C" fn on_state(ctx: *mut c_void, state: u8, detail: *const c_char) {
     let tx = unsafe { &*ctx.cast::<mpsc::Sender<ClientEvent>>() };
-    let _ = tx.send(ClientEvent::State(state));
+    let code = unsafe { CStr::from_ptr(detail) }.to_string_lossy().into_owned();
+    let _ = tx.send(ClientEvent::State(state, code));
 }
 
 struct Client {
@@ -275,7 +276,7 @@ impl Client {
         let handle = unsafe {
             kfr_core_media_client_connect_relay(
                 addr.as_ptr(), ticket.as_ptr(), pin.as_ptr(), sid.as_ptr(),
-                1280, 720, 60, 8_000, 1, 1, Some(on_frame), Some(on_state),
+                1280, 720, 60, 8_000, 1, 0, Some(on_frame), Some(on_state),
                 (&*ctx as *const mpsc::Sender<ClientEvent>).cast_mut().cast(),
             )
         };
@@ -307,8 +308,8 @@ fn relay_media_e2ee_frames_and_input_through_server() {
         assert_eq!(host_attach.join().unwrap(), 0);
         client
     });
-    assert_eq!(client_events.recv_timeout(WAIT).unwrap(), ClientEvent::State(1));
-    assert_eq!(client_events.recv_timeout(WAIT).unwrap(), ClientEvent::State(2));
+    assert_eq!(client_events.recv_timeout(WAIT).unwrap(), ClientEvent::State(1, "media_session_connecting".into()));
+    assert_eq!(client_events.recv_timeout(WAIT).unwrap(), ClientEvent::State(2, "media_session_ready".into()));
     assert_eq!(host_events.recv_timeout(WAIT).unwrap(), HostEvent::Session(1));
 
     let payload = [0, 0, 0, 1, 0x65, 0x12, 0x34, 0x56];
@@ -332,7 +333,7 @@ fn relay_media_e2ee_frames_and_input_through_server() {
     assert_eq!(host_events.recv_timeout(WAIT).unwrap(), HostEvent::Input(1, 32768, 16384));
     drop(host);
     assert_eq!(host_events.recv_timeout(WAIT).unwrap(), HostEvent::Session(2));
-    assert_eq!(client_events.recv_timeout(WAIT).unwrap(), ClientEvent::State(3));
+    assert_eq!(client_events.recv_timeout(WAIT).unwrap(), ClientEvent::State(3, "media_session_closed".into()));
     drop(client);
 }
 
@@ -355,6 +356,11 @@ fn relay_host_attach_rejects_invalid_ticket_and_times_out_without_peer() {
     };
     assert!(invalid_client.is_null());
     let unknown = CString::new("ff".repeat(32)).unwrap();
+    let wrong_pin = CString::new("00".repeat(32)).unwrap();
+    let (client, events) = Client::connect(&addr, &unknown, &wrong_pin, c"session");
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), ClientEvent::State(1, "media_session_connecting".into()));
+    assert_eq!(events.recv_timeout(WAIT).unwrap(), ClientEvent::State(4, "relay_tls_failed".into()));
+    drop(client);
     let started = Instant::now();
     assert_eq!(host.attach(&addr, &unknown, &relay.pin), -8);
     assert!(started.elapsed() < WAIT);

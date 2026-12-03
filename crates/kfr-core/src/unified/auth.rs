@@ -269,8 +269,15 @@ pub async fn evaluate_auth_request(
         if !verify_ed25519_signature(pub_hex, &transcript, sig_hex) {
             return (false, false, None, Some("invalid_signature"));
         }
-        if !store.verify_paired_client_and_touch(pub_hex) {
-            return (false, false, None, Some("unpaired_client"));
+        let pub_norm = pub_hex.trim().to_ascii_lowercase();
+        if !store
+            .find_paired_client_by_device_id(&req.client_device_id)
+            .is_some_and(|rec| rec.ed25519_pub_hex == pub_norm)
+        {
+            return (false, false, None, Some("device_id_pubkey_mismatch"));
+        }
+        if !store.verify_paired_client_and_touch(&req.client_device_id, &pub_norm) {
+            return (false, false, None, Some("device_id_pubkey_mismatch"));
         }
         let nonce_ok = auth_state
             .lock()
@@ -300,10 +307,32 @@ pub async fn evaluate_auth_request(
         return (false, false, None, Some(reason));
     }
 
+    // 口令路径只核对申报公钥的绑定，不证明持有对应私钥。
+    let snapshot = match store.snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(_) => return (false, false, None, Some("internal_error")),
+    };
+    let bound = snapshot.paired_clients.iter().filter(|c| c.client_device_id == req.client_device_id);
+    let pub_norm = req.client_ed25519_pub_hex.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    if let Some(pub_hex) = pub_norm.as_deref() {
+        if bound.clone().any(|c| c.ed25519_pub_hex != pub_hex) {
+            return (false, false, None, Some("device_id_pubkey_mismatch"));
+        }
+        if snapshot.paired_clients.iter().any(|c| {
+            c.ed25519_pub_hex == pub_hex && c.client_device_id != req.client_device_id
+        }) {
+            return (false, false, None, Some("pubkey_bound_to_other_device"));
+        }
+        if decode_hex_fixed::<32>(pub_hex).is_err() {
+            return (false, false, None, Some("invalid_pubkey"));
+        }
+    } else if bound.count() != 0 {
+        return (false, false, None, Some("device_id_requires_pubkey"));
+    }
+
     let mut paired = false;
     if req.pair_permanently
-        && let Some(pub_hex) = req.client_ed25519_pub_hex.as_deref()
-        && decode_hex_fixed::<32>(pub_hex).is_ok()
+        && let Some(pub_hex) = pub_norm
     {
         let rec = PairedClientRecord {
             client_device_id: req.client_device_id.clone(),
@@ -313,13 +342,14 @@ pub async fn evaluate_auth_request(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| req.client_device_id.clone()),
             platform: platform_to_str(req.client_platform).to_owned(),
-            ed25519_pub_hex: pub_hex.to_ascii_lowercase(),
+            ed25519_pub_hex: pub_hex,
             paired_at_unix: 0,
             last_seen_unix: 0,
         };
-        if store.record_paired_client(rec).is_ok() {
-            paired = true;
+        if store.record_paired_client(rec).is_err() {
+            return (false, false, None, Some("internal_error"));
         }
+        paired = true;
     }
 
     match issue_media_session(&authorized, &req.client_device_id, paired) {

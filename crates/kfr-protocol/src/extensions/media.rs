@@ -415,6 +415,32 @@ impl MediaRejectReason {
     }
 }
 
+/// Stable detail codes for the native media client state callback.
+pub mod status_code {
+    use super::MediaRejectReason;
+
+    pub const MEDIA_SESSION_CONNECTING: &str = "media_session_connecting";
+    pub const MEDIA_SESSION_READY: &str = "media_session_ready";
+    pub const MEDIA_SESSION_CLOSED: &str = "media_session_closed";
+    pub const MEDIA_CONNECT_TIMEOUT: &str = "media_connect_timeout";
+    pub const RELAY_TIMEOUT: &str = "relay_timeout";
+    pub const RELAY_TLS_FAILED: &str = "relay_tls_failed";
+    pub const RELAY_ATTACH_FAILED: &str = "relay_attach_failed";
+    pub const TLS_SPKI_MISMATCH: &str = "tls_spki_mismatch";
+    pub const TLS_HANDSHAKE_FAILED: &str = "tls_handshake_failed";
+    pub const E2EE_NEGOTIATION_FAILED: &str = "e2ee_negotiation_failed";
+    pub const MEDIA_NEGOTIATION_FAILED: &str = "media_negotiation_failed";
+    pub const AUDIO_DECODER_INIT_FAILED: &str = "audio_decoder_init_failed";
+    pub const MEDIA_SESSION_REJECTED: &str = "media_session_rejected";
+    pub const UNAUTHORIZED_SESSION: &str = MediaRejectReason::UnauthorizedSession.as_str();
+    pub const INVALID_AUTH: &str = MediaRejectReason::InvalidAuth.as_str();
+    pub const NO_COMMON_CODEC: &str = MediaRejectReason::NoCommonCodec.as_str();
+    pub const HOST_BUSY: &str = MediaRejectReason::HostBusy.as_str();
+    pub const QUEUE_FULL: &str = MediaRejectReason::QueueFull.as_str();
+    pub const VIEW_PERMISSION_DENIED: &str = MediaRejectReason::ViewPermissionDenied.as_str();
+    pub const PREEMPTED_BY_OWNER: &str = MediaRejectReason::PreemptedByOwner.as_str();
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaAccept {
     pub accepted: bool,
