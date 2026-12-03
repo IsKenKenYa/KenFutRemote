@@ -1,21 +1,36 @@
-use std::sync::Arc;
-
-use kfr_protocol::extensions::media::{
-    DatagramPacket, FRAME_FLAG_CHROMA_444, FRAME_FLAG_ENCRYPTED, FRAME_FLAG_HDR10,
-    MAX_VIDEO_FRAME_BYTES, MediaAccept, MediaRejectReason, SessionControlMsg, SessionPermissions,
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
 };
-use kfr_protocol::stream::ChromaFormat;
-use quinn::Connection;
-use tokio::sync::{Notify, mpsc};
+
+use kfr_protocol::{
+    extensions::media::{
+        DatagramPacket, FRAME_FLAG_CHROMA_444, FRAME_FLAG_ENCRYPTED, FRAME_FLAG_HDR10,
+        FRAME_FLAG_IDR, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, MAX_VIDEO_FRAME_BYTES,
+        MediaAccept, MediaRejectReason, SessionControlMsg, SessionPermissions,
+    },
+    stream::ChromaFormat,
+};
+use quinn::{Connection, SendStream};
+use tokio::{
+    sync::{Notify, futures::OwnedNotified, mpsc},
+    task::JoinHandle,
+    time::{MissedTickBehavior, interval, timeout},
+};
 
 use crate::e2ee::E2eeSessionCipher;
 use crate::media_control::{read_control_stream_json, send_control_json_async};
 
 use super::{
-    DenialKind, E2EE_DATAGRAM_AAD, HOST_FRAME_QUEUE_CAPACITY, KfrMediaInputCb, MediaHostContext,
-    OutgoingFrame, SendCtx, codec_to_code, frame_header_aad, media_runtime,
+    DenialKind, E2EE_DATAGRAM_AAD, FRAME_EXPIRED_RESET_CODE, HOST_FRAME_QUEUE_CAPACITY,
+    KfrMediaInputCb, MAX_INFLIGHT_P_FRAMES, MediaHostContext, OutgoingFrame, SendCtx,
+    codec_to_code, frame_header_aad,
+    frame_window::{InflightFrame, WindowDecision, decide_new_frame, expired_frames, frame_budget},
+    media_runtime,
     relay::{INPUT_CHANNEL, media_datagram_payload},
 };
+
+const VIDEO_WINDOW_TICK: Duration = Duration::from_millis(2);
 
 pub(super) async fn stream_session(
     conn: Connection,
@@ -115,45 +130,7 @@ pub(super) async fn stream_session(
             }
         }
     });
-    // 取消等待覆盖整个视频写入过程，即使 QUIC 流量控制阻塞也可以接管。
-    tokio::select! {
-        biased;
-        _ = cancel.notified() => {
-            conn.close(4u8.into(), MediaRejectReason::PreemptedByOwner.as_str().as_bytes());
-        }
-        _ = conn.closed() => {}
-        _ = async {
-            while let Some(mut frame) = rx.recv().await {
-                if accept.chroma == ChromaFormat::Yuv444 {
-                    frame.header.flags |= FRAME_FLAG_CHROMA_444;
-                }
-                if accept.hdr10 {
-                    frame.header.flags |= FRAME_FLAG_HDR10;
-                }
-                let wire = if let Some(cipher) = e2ee_cipher.as_deref() {
-                    frame.header.flags |= FRAME_FLAG_ENCRYPTED;
-                    let aad = frame_header_aad(&frame.header);
-                    match cipher.seal(&aad, &frame.payload) {
-                        Ok(ct) => ct,
-                        Err(_) => continue,
-                    }
-                } else {
-                    frame.header.flags &= !FRAME_FLAG_ENCRYPTED;
-                    frame.payload
-                };
-                if wire.len() > MAX_VIDEO_FRAME_BYTES {
-                    continue;
-                }
-                frame.header.payload_len = wire.len() as u32;
-                if let Ok(mut uni) = conn.open_uni().await {
-                    let hdr = frame.header.encode();
-                    if uni.write_all(&hdr).await.is_ok() && uni.write_all(&wire).await.is_ok() {
-                        let _ = uni.finish();
-                    }
-                }
-            }
-        } => {}
-    }
+    send_video_frames(&conn, cancel, &accept, e2ee_cipher.as_deref(), &mut rx).await;
     input_task.abort();
     ctrl_task.abort();
     let _ = input_task.await;
@@ -171,8 +148,178 @@ pub(super) async fn stream_session(
     }
 }
 
+struct FrameWrite {
+    task: JoinHandle<()>,
+    cancelled: bool,
+}
+
+impl FrameWrite {
+    fn cancel(&mut self, frame: &InflightFrame) -> bool {
+        if self.cancelled {
+            return false;
+        }
+        self.cancelled = true;
+        frame.cancel.notify_waiters();
+        true
+    }
+}
+
+pub(super) async fn send_video_frames(
+    conn: &Connection,
+    cancel: &Notify,
+    accept: &MediaAccept,
+    cipher: Option<&E2eeSessionCipher>,
+    rx: &mut mpsc::Receiver<OutgoingFrame>,
+) {
+    let budget = frame_budget(accept.target_fps);
+    let mut tick = interval(VIDEO_WINDOW_TICK);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // 相同下标保存窗口决策所需的数据和对应的写任务。
+    let mut inflight = Vec::<InflightFrame>::new();
+    let mut writes = Vec::<FrameWrite>::new();
+    let mut pending_frame: Option<OutgoingFrame> = None;
+    let mut expired_frames_count = 0u64;
+    let mut dropped_new_frames = 0u64;
+    let preempted = loop {
+        for index in (0..writes.len()).rev() {
+            if writes[index].task.is_finished() {
+                inflight.swap_remove(index);
+                let _ = writes.swap_remove(index).task.await;
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.notified() => break true,
+            _ = conn.closed() => break false,
+            _ = tick.tick() => {
+                let now = Instant::now();
+                for id in expired_frames(&inflight, now, budget) {
+                    if let Some(index) = inflight.iter().zip(&writes).position(|(frame, write)| {
+                        frame.frame_id == id && !write.cancelled && frame.is_expired(now, budget)
+                    }) {
+                        expired_frames_count += u64::from(writes[index].cancel(&inflight[index]));
+                    }
+                }
+            }
+            // 由会话按入队顺序分配流 ID，打开流受限时仍可处理计时与关闭。
+            opened = conn.open_uni(), if pending_frame.is_some() => {
+                let (Ok(uni), Some(frame)) = (opened, pending_frame.take()) else {
+                    dropped_new_frames += 1;
+                    continue;
+                };
+                let cancel = Arc::new(Notify::new());
+                // 在启动任务前创建通知，防止任务首次运行前错过取消信号。
+                let cancelled = Arc::clone(&cancel).notified_owned();
+                inflight.push(InflightFrame {
+                    frame_id: frame.header.frame_id,
+                    is_idr: frame.header.flags & FRAME_FLAG_IDR != 0,
+                    started: Instant::now(),
+                    cancel,
+                });
+                let task = tokio::spawn(write_video_frame(uni, frame, cancelled));
+                writes.push(FrameWrite { task, cancelled: false });
+            }
+            frame = rx.recv(), if pending_frame.is_none() => {
+                let Some(frame) = frame else { break false };
+                let Some(frame) = prepare_video_frame(frame, accept, cipher) else { continue };
+                let is_idr = frame.header.flags & FRAME_FLAG_IDR != 0;
+                if is_idr {
+                    for (frame, write) in inflight.iter().zip(&mut writes).filter(|(frame, _)| !frame.is_idr) {
+                        write.cancel(frame);
+                    }
+                }
+                let now = Instant::now();
+                match decide_new_frame(&inflight, now, is_idr, budget, MAX_INFLIGHT_P_FRAMES) {
+                    WindowDecision::Send => {}
+                    WindowDecision::DropNew => {
+                        dropped_new_frames += 1;
+                        continue;
+                    }
+                    WindowDecision::ExpireOld(id) => {
+                        let Some((index, oldest)) = inflight.iter().enumerate()
+                            .filter(|(_, frame)| frame.frame_id == id && frame.is_expired(now, budget))
+                            .min_by_key(|(_, frame)| frame.started) else { continue };
+                        let write = &mut writes[index];
+                        expired_frames_count += u64::from(write.cancel(oldest));
+                        // 写任务明确发送 RESET 后才能腾出槽位。调度超时时丢弃新帧。
+                        if timeout(VIDEO_WINDOW_TICK, &mut write.task).await.is_err() {
+                            dropped_new_frames += 1;
+                            continue;
+                        }
+                        inflight.swap_remove(index);
+                        writes.swap_remove(index);
+                    }
+                }
+                pending_frame = Some(frame);
+            }
+        }
+    };
+    for (frame, write) in inflight.iter().zip(&mut writes) {
+        write.cancel(frame);
+    }
+    for write in writes {
+        let _ = write.task.await;
+    }
+    if preempted {
+        conn.close(
+            4u8.into(),
+            MediaRejectReason::PreemptedByOwner.as_str().as_bytes(),
+        );
+    }
+    dropped_new_frames += u64::from(pending_frame.is_some());
+    // 发送窗口计数在 S5 将由 host_status_json 统一提供。
+    if expired_frames_count > 0 || dropped_new_frames > 0 {
+        eprintln!("frame_expired={expired_frames_count} dropped_new={dropped_new_frames}");
+    }
+}
+
+fn prepare_video_frame(
+    mut frame: OutgoingFrame,
+    accept: &MediaAccept,
+    cipher: Option<&E2eeSessionCipher>,
+) -> Option<OutgoingFrame> {
+    if accept.chroma == ChromaFormat::Yuv444 {
+        frame.header.flags |= FRAME_FLAG_CHROMA_444;
+    }
+    if accept.hdr10 {
+        frame.header.flags |= FRAME_FLAG_HDR10;
+    }
+    if let Some(cipher) = cipher {
+        frame.header.flags |= FRAME_FLAG_ENCRYPTED;
+        let aad = frame_header_aad(&frame.header);
+        frame.payload = cipher.seal(&aad, &frame.payload).ok()?;
+    } else {
+        frame.header.flags &= !FRAME_FLAG_ENCRYPTED;
+    }
+    if frame.payload.len() > MAX_VIDEO_FRAME_BYTES {
+        return None;
+    }
+    frame.header.payload_len = frame.payload.len() as u32;
+    Some(frame)
+}
+
+async fn write_video_frame(mut uni: SendStream, frame: OutgoingFrame, cancelled: OwnedNotified) {
+    let OutgoingFrame { header, payload } = frame;
+    let header = header.encode();
+    let send = async {
+        uni.write_all(&header).await.ok()?;
+        uni.write_all(&payload).await.ok()?;
+        drop(payload);
+        uni.finish().ok()?;
+        // finish 只提交 FIN；确认收到数据前仍须保留发送句柄，以便停止重传。
+        uni.stopped().await.ok()
+    };
+    tokio::select! {
+        biased;
+        _ = cancelled => {
+            // 对端可能已经读完或关闭流，此时 Quinn 不再需要 RESET。
+            let _ = uni.reset(FRAME_EXPIRED_RESET_CODE.into());
+        }
+        _ = send => {}
+    }
+}
+
 fn control_message_within_bounds(msg: &SessionControlMsg) -> bool {
-    use kfr_protocol::extensions::media::{MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES};
     match msg {
         SessionControlMsg::ClipboardText { text, .. } => text.len() <= MAX_CLIPBOARD_TEXT_BYTES,
         SessionControlMsg::ClipboardImage {

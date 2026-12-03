@@ -2,29 +2,37 @@ use std::{
     ffi::CString,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use kfr_protocol::extensions::media::{
-    DatagramPacket, FRAME_FLAG_ENCRYPTED, MEDIA_ALPN, MediaAccept, MediaHello, SessionPermissions,
-    VIDEO_FRAME_HEADER_LEN, VideoFrameHeader,
+    DatagramPacket, FRAME_FLAG_ENCRYPTED, FRAME_FLAG_IDR, MEDIA_ALPN, MediaAccept, MediaHello,
+    SessionControlMsg, SessionPermissions, VIDEO_FRAME_HEADER_LEN, VideoFrameHeader,
 };
-use quinn::{Endpoint, crypto::rustls::QuicClientConfig};
+use quinn::{Connection, Endpoint, RecvStream, crypto::rustls::QuicClientConfig};
 use rustls::client::Resumption;
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::timeout};
 
-use crate::e2ee::{E2eeKeyExchange, E2eeRole, parse_x25519_hex};
+use crate::e2ee::{E2eeKeyExchange, E2eeRole, E2eeSessionCipher, parse_x25519_hex};
 use crate::media_control::{
-    ActiveMediaLink, AudioCallbackSlot, ControlCallbackSlot, read_control_stream_json,
+    ActiveMediaLink, AudioCallbackSlot, ControlCallbackSlot, E2EE_CONTROL_AAD,
+    read_control_stream_json,
 };
 
 use super::{
     E2EE_DATAGRAM_AAD, KfrMediaClientStateCb, KfrMediaFrameCb, MAX_CONTROL_JSON_BYTES,
-    OpusAudioDecoder, PinnedSpkiVerifier, RELAY_ATTACH_TIMEOUT, SendCtx, codec_to_code, codecs_from_mask,
-    frame_header_aad, media_runtime, media_transport_config,
+    OpusAudioDecoder, PinnedSpkiVerifier, RELAY_ATTACH_TIMEOUT, SendCtx, codec_to_code,
+    codecs_from_mask, frame_header_aad,
+    frame_window::frame_budget,
+    media_runtime, media_transport_config,
     relay::{AUDIO_CHANNEL, RelayParams, attach_relay, media_datagram_payload},
 };
+
+const VIDEO_READ_TIMEOUT_MARGIN: Duration = Duration::from_millis(10);
+const KEYFRAME_REQUEST_LOSS_THRESHOLD: u64 = 3;
+const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(100);
+const KEYFRAME_REQUEST_TIMEOUT: Duration = Duration::from_millis(5);
 
 /// What the controlling user asked for; the host converts this into the authoritative
 /// `MediaAccept` after clamping it against its own capabilities and permission bitmap.
@@ -348,61 +356,9 @@ impl KfrMediaClientHandle {
                 }
             });
 
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shut_clone.notified() => {
-                        connection.close(0u8.into(), b"client disconnect");
-                        break;
-                    }
-                    _ = connection.closed() => break,
-                    incoming_uni = connection.accept_uni() => {
-                        let Ok(mut uni) = incoming_uni else { break };
-                        let mut hdr_buf = [0u8; VIDEO_FRAME_HEADER_LEN];
-                        if uni.read_exact(&mut hdr_buf).await.is_err() {
-                            continue;
-                        }
-                        let Some(header) = VideoFrameHeader::decode(&hdr_buf) else {
-                            continue;
-                        };
-                        let mut wire = vec![0u8; header.payload_len as usize];
-                        if uni.read_exact(&mut wire).await.is_err() {
-                            continue;
-                        }
-                        let payload = match e2ee.as_deref() {
-                            Some(cipher) => {
-                                if (header.flags & FRAME_FLAG_ENCRYPTED) == 0 {
-                                    continue;
-                                }
-                                let aad = frame_header_aad(&header);
-                                match cipher.open(&aad, &wire) {
-                                    Ok(pt) => pt,
-                                    Err(_) => continue,
-                                }
-                            }
-                            None => {
-                                if (header.flags & FRAME_FLAG_ENCRYPTED) != 0 {
-                                    continue;
-                                }
-                                wire
-                            }
-                        };
-                        if let Some(cb) = on_frame {
-                            cb(
-                                user_ctx.0,
-                                header.frame_id,
-                                header.pts_us,
-                                codec_to_code(header.codec),
-                                header.flags,
-                                header.width,
-                                header.height,
-                                payload.as_ptr(),
-                                payload.len() as u32,
-                            );
-                        }
-                    }
-                }
-            }
+            receive_video(
+                &connection, &shut_clone, e2ee.as_deref(), accept.target_fps, on_frame, user_ctx,
+            ).await;
 
             client_ctrl_task.abort();
             client_audio_task.abort();
@@ -430,4 +386,104 @@ impl KfrMediaClientHandle {
             worker: Mutex::new(Some(worker)),
         })
     }
+}
+
+pub(super) async fn receive_video(
+    connection: &Connection,
+    shutdown: &Notify,
+    cipher: Option<&E2eeSessionCipher>,
+    target_fps: u16,
+    on_frame: Option<KfrMediaFrameCb>,
+    user_ctx: SendCtx,
+) {
+    let read_timeout = frame_budget(target_fps) * 2 + VIDEO_READ_TIMEOUT_MARGIN;
+    let mut consecutive_loss = 0u64;
+    let mut lost_frames = 0u64;
+    let mut last_pli_at: Option<Instant> = None;
+    let mut pli_failures = 0u64;
+    tokio::select! {
+        biased;
+        _ = shutdown.notified() => connection.close(0u8.into(), b"client disconnect"),
+        _ = connection.closed() => {}
+        _ = async {
+            while let Ok(uni) = connection.accept_uni().await {
+                let Some((header, payload)) = read_video_frame(uni, cipher, read_timeout).await else {
+                    consecutive_loss += 1;
+                    lost_frames += 1;
+                    let now = Instant::now();
+                    if consecutive_loss >= KEYFRAME_REQUEST_LOSS_THRESHOLD
+                        && last_pli_at.is_none_or(|last| now - last >= KEYFRAME_REQUEST_MIN_INTERVAL)
+                    {
+                        last_pli_at = Some(now);
+                        let request = send_frame_loss_pli(connection, cipher);
+                        if !matches!(timeout(KEYFRAME_REQUEST_TIMEOUT, request).await, Ok(Ok(()))) {
+                            pli_failures += 1;
+                        }
+                    }
+                    continue;
+                };
+                if header.flags & FRAME_FLAG_IDR != 0 {
+                    consecutive_loss = 0;
+                }
+                if let Some(cb) = on_frame {
+                    let raw_ctx = user_ctx;
+                    cb(
+                        raw_ctx.0,
+                        header.frame_id,
+                        header.pts_us,
+                        codec_to_code(header.codec),
+                        header.flags,
+                        header.width,
+                        header.height,
+                        payload.as_ptr(),
+                        payload.len() as u32,
+                    );
+                }
+            }
+        } => {}
+    }
+    if lost_frames > 0 {
+        eprintln!("video_frames_lost={lost_frames} pli_failures={pli_failures}");
+    }
+}
+
+async fn read_video_frame(
+    mut uni: RecvStream,
+    cipher: Option<&E2eeSessionCipher>,
+    read_timeout: Duration,
+) -> Option<(VideoFrameHeader, Vec<u8>)> {
+    let mut hdr_buf = [0u8; VIDEO_FRAME_HEADER_LEN];
+    timeout(read_timeout, uni.read_exact(&mut hdr_buf))
+        .await
+        .ok()?
+        .ok()?;
+    let header = VideoFrameHeader::decode(&hdr_buf)?;
+    let mut wire = vec![0u8; header.payload_len as usize];
+    timeout(read_timeout, uni.read_exact(&mut wire))
+        .await
+        .ok()?
+        .ok()?;
+    let payload = match (cipher, header.flags & FRAME_FLAG_ENCRYPTED != 0) {
+        (Some(cipher), true) => cipher.open(&frame_header_aad(&header), &wire).ok()?,
+        (None, false) => wire,
+        _ => return None,
+    };
+    Some((header, payload))
+}
+
+async fn send_frame_loss_pli(
+    connection: &Connection,
+    cipher: Option<&E2eeSessionCipher>,
+) -> Result<()> {
+    let json = serde_json::to_vec(&SessionControlMsg::RequestKeyframe {
+        reason: "frame_loss".into(),
+    })?;
+    let wire = match cipher {
+        Some(cipher) => cipher.seal(E2EE_CONTROL_AAD, &json)?,
+        None => json,
+    };
+    let (mut send, _recv) = connection.open_bi().await?;
+    send.write_all(&wire).await?;
+    send.finish()?;
+    Ok(())
 }

@@ -42,6 +42,7 @@ mod handshake;
 mod session;
 mod client;
 mod ffi;
+mod frame_window;
 mod host;
 pub mod relay;
 
@@ -70,6 +71,8 @@ const E2EE_DATAGRAM_AAD: &[u8] = b"kfr-media-dgram-v1";
 const SESSION_TOKEN_TTL: Duration = Duration::from_secs(60);
 const MAX_AUTHORIZED_SESSIONS: usize = 32;
 const HOST_FRAME_QUEUE_CAPACITY: usize = 8;
+const MAX_INFLIGHT_P_FRAMES: usize = 2;
+const FRAME_EXPIRED_RESET_CODE: u32 = 0x10;
 const STREAM_RECV_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const CONN_RECV_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
 const CONN_SEND_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
