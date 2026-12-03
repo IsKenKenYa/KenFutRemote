@@ -11,6 +11,8 @@ param(
     [Parameter(Mandatory = $false)]
     [string]$KfrdExePath = "",
     [Parameter(Mandatory = $false)]
+    [string]$KfrCliExePath = "",
+    [Parameter(Mandatory = $false)]
     [string]$BindAddress = "0.0.0.0:52888",
     [Parameter(Mandatory = $false)]
     [string]$Passcode = "",
@@ -54,10 +56,63 @@ if ([string]::IsNullOrWhiteSpace($KfrdExePath) -or -not (Test-Path $KfrdExePath)
     throw "kfrd.exe not found. Pass -KfrdExePath or build Release kfrd first."
 }
 
+if ($BindAddress -ne "0.0.0.0:52888") {
+    throw "System service requires the unified UDP bind address 0.0.0.0:52888."
+}
+if ([string]::IsNullOrWhiteSpace($KfrCliExePath)) {
+    $baseDir = Split-Path -Parent $PSScriptRoot
+    $candidates = @(
+        (Join-Path (Split-Path -Parent (Resolve-Path $KfrdExePath).Path) "kfr-cli.exe"),
+        (Join-Path $baseDir "target\release\kfr-cli.exe"),
+        (Join-Path $baseDir "target\debug\kfr-cli.exe")
+    )
+    $KfrCliExePath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if ([string]::IsNullOrWhiteSpace($KfrCliExePath) -or -not (Test-Path $KfrCliExePath)) {
+    throw "kfr-cli.exe not found; build kfr-cli with the unified probe command or pass -KfrCliExePath."
+}
+$KfrCliExePath = (Resolve-Path $KfrCliExePath).Path
+
+# Read one length-prefixed JSON-RPC response from the system service's named pipe.
+function Get-UnifiedHostStatus {
+    $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(".", "kfr-daemon", [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
+    $cancel = [System.Threading.CancellationTokenSource]::new(3000)
+    try {
+        $pipe.Connect(1000)
+        $request = [System.Text.Encoding]::UTF8.GetBytes('{"op":"status"}')
+        $length = [BitConverter]::GetBytes([System.Net.IPAddress]::HostToNetworkOrder([int]$request.Length))
+        [void]$pipe.WriteAsync($length, 0, $length.Length, $cancel.Token).GetAwaiter().GetResult()
+        [void]$pipe.WriteAsync($request, 0, $request.Length, $cancel.Token).GetAwaiter().GetResult()
+        $pipe.Flush()
+        $header = New-Object byte[] 4
+        $offset = 0
+        while ($offset -lt 4) {
+            $n = $pipe.ReadAsync($header, $offset, 4 - $offset, $cancel.Token).GetAwaiter().GetResult()
+            if ($n -eq 0) { throw "Unexpected EOF in service IPC header." }
+            $offset += $n
+        }
+        $size = [System.Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($header, 0))
+        if ($size -le 0 -or $size -gt 65536) { throw "Invalid service IPC response size." }
+        $payload = New-Object byte[] $size
+        $offset = 0
+        while ($offset -lt $size) {
+            $n = $pipe.ReadAsync($payload, $offset, $size - $offset, $cancel.Token).GetAwaiter().GetResult()
+            if ($n -eq 0) { throw "Unexpected EOF in service IPC response." }
+            $offset += $n
+        }
+        $reply = [System.Text.Encoding]::UTF8.GetString($payload) | ConvertFrom-Json
+        if (-not $reply.ok -or -not $reply.status) { throw "Service IPC status request failed." }
+        return $reply.status
+    } finally {
+        $pipe.Dispose()
+        $cancel.Dispose()
+    }
+}
+
 # Generate a unique CSPRNG 6-digit passcode if none supplied (never use a hardcoded default!)
 if ([string]::IsNullOrWhiteSpace($Passcode)) {
     $Passcode = [System.Security.Cryptography.RandomNumberGenerator]::GetInt32(0, 1000000).ToString("D6")
-    Write-Host "Generated unique 6-digit unattended passcode: $Passcode"
+    Write-Host "Generated unique 6-digit unattended passcode."
 } elseif ($Passcode -notmatch '^\d{6}$') {
     throw "Passcode must be exactly 6 ASCII digits."
 }
@@ -100,7 +155,9 @@ if (Test-Path $pubCert) {
 }
 
 # 5. Open SINGLE unified UDP :52888 port on Private/Domain profiles only
+$addedFirewallRule = $false
 if (-not (Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue)) {
+    $addedFirewallRule = $true
     New-NetFirewallRule `
         -DisplayName $FirewallRuleName `
         -Direction Inbound `
@@ -114,7 +171,7 @@ if (-not (Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction Silent
 # 6. Register startup SYSTEM task with unlimited execution time (no 72h limit!)
 $action = New-ScheduledTaskAction `
     -Execute $InstalledExe `
-    -Argument "--lan-direct-bind $BindAddress --lan-direct-passcode-file `"$PasscodeFile`" --lan-direct-identity-dir `"$IdentityDir`" --skip-host-check"
+    -Argument "--service-mode --lan-direct-bind $BindAddress --lan-direct-passcode-file `"$PasscodeFile`" --lan-direct-identity-dir `"$IdentityDir`" --skip-host-check"
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet `
@@ -124,18 +181,56 @@ $settings = New-ScheduledTaskSettingsSet `
     -RestartCount 3 `
     -RestartInterval (New-TimeSpan -Minutes 1)
 
-Register-ScheduledTask `
-    -TaskName $ServiceName `
-    -Action $action `
-    -Trigger $trigger `
-    -Principal $principal `
-    -Settings $settings `
-    -Force | Out-Null
+try {
+    Register-ScheduledTask `
+        -TaskName $ServiceName `
+        -Action $action `
+        -Trigger $trigger `
+        -Principal $principal `
+        -Settings $settings `
+        -Force | Out-Null
 
-Start-ScheduledTask -TaskName $ServiceName
-Start-Sleep -Milliseconds 800
-$running = Get-Process -Name "kfrd" -ErrorAction SilentlyContinue
-if (-not $running) {
-    throw "Unattended kfrd task started but no kfrd process is running; check Task Scheduler history."
+    Start-ScheduledTask -TaskName $ServiceName
+    $status = $null
+    $lastError = "No IPC response"
+    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        try {
+            $status = Get-UnifiedHostStatus
+            break
+        } catch {
+            $lastError = $_.Exception.Message
+            Start-Sleep -Milliseconds 400
+        }
+    }
+    if (-not $status) { throw "Unified host IPC unavailable: $lastError" }
+    $owner = Get-Process -Id $status.pid -ErrorAction Stop
+    if ($owner.Path -ne $InstalledExe -or $status.bind_addr -ne $BindAddress) {
+        throw "IPC status does not belong to the installed system service."
+    }
+    if ($status.port_owned_by_desktop) {
+        throw "port_owned_by_desktop: UDP :52888 is already occupied; close the desktop host before installation."
+    }
+    if (-not $status.unified_host_ready -or $status.spki_sha256_hex -notmatch '^[0-9a-fA-F]{64}$') {
+        throw "Unified authentication/media listener not ready."
+    }
+    $probeOutput = & $KfrCliExePath probe --endpoint "127.0.0.1:52888" --expect-spki $status.spki_sha256_hex --json
+    if ($LASTEXITCODE -ne 0) { throw "Unified probe failed: $probeOutput" }
+    $probe = $probeOutput | ConvertFrom-Json
+    if (-not $probe.success -or -not $probe.data.online -or -not $probe.data.spki_match -or -not $probe.data.auth_tls_verified -or -not $probe.data.media_tls_verified) {
+        throw "media handshake not verified: authentication and media ALPN TLS verification are both required."
+    }
+    if ($status.no_capture_source -ne $false) {
+        throw "认证/媒体 ALPN 就绪但无采集源，无法提供远程桌面 (no_capture_source). 缺少服务采集与编码接线；media session/E2EE handshake not verified."
+    }
+    if (-not $probe.data.media_session_verified) {
+        Write-Warning "media session/E2EE handshake not verified; authentication and media ALPN TLS verified."
+    }
+    Write-Host "KenFutRemote unattended host daemon ($ServiceName) installed at $InstalledExe and verified on $BindAddress."
+} catch {
+    Write-Warning "Service installation failed: $($_.Exception.Message)"
+    Stop-ScheduledTask -TaskName $ServiceName -ErrorAction Continue
+    Unregister-ScheduledTask -TaskName $ServiceName -Confirm:$false -ErrorAction Continue
+    if ($addedFirewallRule) { Remove-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction Continue }
+    if (Test-Path $PasscodeFile) { Remove-Item $PasscodeFile -Force -ErrorAction Continue }
+    exit 1
 }
-Write-Host "KenFutRemote unattended host daemon ($ServiceName) installed at $InstalledExe and running on $BindAddress."

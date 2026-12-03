@@ -8,11 +8,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
+use kfr_core::unified::{auth::AssistCodePolicy, host::KfrCoreHostHandle};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 
-use super::lan_direct::{BootstrapError, BootstrapVerifier};
+use super::lan_direct::BootstrapVerifier;
 
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
 
@@ -58,6 +59,12 @@ pub struct DaemonIpcStatus {
     pub cert_path: String,
     #[serde(default)]
     pub key_path: String,
+    #[serde(default)]
+    pub unified_host_ready: bool,
+    #[serde(default)]
+    pub port_owned_by_desktop: bool,
+    #[serde(default)]
+    pub no_capture_source: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,18 +82,51 @@ pub struct DaemonIpcState {
     pub platform: String,
     pub cert_path: String,
     pub key_path: String,
-    pub verifier: Arc<Mutex<BootstrapVerifier>>,
+    pub host: DaemonHost,
     pub authorized_sessions: Arc<Mutex<VecDeque<String>>>,
     pub shutdown: Arc<Notify>,
 }
 
+pub enum DaemonHost {
+    Bootstrap(Arc<Mutex<BootstrapVerifier>>),
+    Unified(Mutex<Option<KfrCoreHostHandle>>),
+    PortOwnedByDesktop,
+}
+
+impl DaemonHost {
+    fn update(&self, passcode: Option<&str>, enabled: Option<bool>) -> Result<()> {
+        match self {
+            Self::Bootstrap(verifier) => {
+                let mut v = verifier.lock().map_err(|_| anyhow::anyhow!("passcode verifier unavailable"))?;
+                if let Some(code) = passcode {
+                    v.rotate_passcode(code)?;
+                }
+                if let Some(enabled) = enabled {
+                    v.set_incoming_enabled(enabled);
+                }
+                Ok(())
+            }
+            Self::Unified(host) => {
+                if let Some(code) = passcode {
+                    ensure!(kfr_core::unified::auth::is_valid_six_digits(code), "passcode must contain exactly six ASCII digits");
+                }
+                let guard = host.lock().map_err(|_| anyhow::anyhow!("host lock poisoned"))?;
+                let host = guard.as_ref().context("unified host stopped")?;
+                let status = host.status();
+                host.set_assist_config(enabled.unwrap_or(status.allow_remote_assist), status.allow_unattended_paired, AssistCodePolicy::TempOnly, passcode, None)
+            }
+            Self::PortOwnedByDesktop => anyhow::bail!("port_owned_by_desktop"),
+        }
+    }
+}
+
 impl DaemonIpcState {
     pub fn snapshot(&self) -> DaemonIpcStatus {
-        let incoming_enabled = self
-            .verifier
-            .lock()
-            .map(|v| v.is_incoming_enabled())
-            .unwrap_or(false);
+        let (incoming_enabled, unified_host_ready) = match &self.host {
+            DaemonHost::Bootstrap(v) => (v.lock().map(|v| v.is_incoming_enabled()).unwrap_or(false), false),
+            DaemonHost::Unified(host) => host.lock().ok().and_then(|h| h.as_ref().map(|h| (h.status().allow_remote_assist, true))).unwrap_or((false, false)),
+            DaemonHost::PortOwnedByDesktop => (false, false),
+        };
         DaemonIpcStatus {
             running: true,
             pid: std::process::id(),
@@ -94,9 +134,12 @@ impl DaemonIpcState {
             bind_addr: self.bind_addr.to_string(),
             spki_sha256_hex: self.spki_sha256_hex.clone(),
             incoming_enabled,
-            passcode_configured: true,
+            passcode_configured: !matches!(&self.host, DaemonHost::PortOwnedByDesktop),
             cert_path: self.cert_path.clone(),
             key_path: self.key_path.clone(),
+            unified_host_ready,
+            port_owned_by_desktop: matches!(&self.host, DaemonHost::PortOwnedByDesktop),
+            no_capture_source: unified_host_ready,
         }
     }
 
@@ -109,18 +152,7 @@ impl DaemonIpcState {
                 authorized_sessions: Vec::new(),
             },
             DaemonIpcRequest::SetPasscode { passcode } => {
-                let result = self
-                    .verifier
-                    .lock()
-                    .map_err(|_| "passcode verifier unavailable".to_owned())
-                    .and_then(|mut v| {
-                        v.rotate_passcode(&passcode).map_err(|e| match e {
-                            BootstrapError::InvalidPasscode => {
-                                "passcode must contain exactly six ASCII digits".to_owned()
-                            }
-                            other => other.to_string(),
-                        })
-                    });
+                let result = self.host.update(Some(&passcode), None);
                 match result {
                     Ok(()) => DaemonIpcResponse {
                         ok: true,
@@ -131,17 +163,13 @@ impl DaemonIpcState {
                     Err(err) => DaemonIpcResponse {
                         ok: false,
                         status: Some(self.snapshot()),
-                        error: Some(err),
+                        error: Some(err.to_string()),
                         authorized_sessions: Vec::new(),
                     },
                 }
             }
             DaemonIpcRequest::SetIncomingEnabled { enabled } => {
-                let result = self
-                    .verifier
-                    .lock()
-                    .map_err(|_| "passcode verifier unavailable".to_owned())
-                    .map(|mut v| v.set_incoming_enabled(enabled));
+                let result = self.host.update(None, Some(enabled));
                 match result {
                     Ok(()) => DaemonIpcResponse {
                         ok: true,
@@ -152,7 +180,7 @@ impl DaemonIpcState {
                     Err(err) => DaemonIpcResponse {
                         ok: false,
                         status: None,
-                        error: Some(err),
+                        error: Some(err.to_string()),
                         authorized_sessions: Vec::new(),
                     },
                 }
@@ -390,98 +418,4 @@ pub async fn call_local_ipc(endpoint: &str, request: &DaemonIpcRequest) -> Resul
 }
 
 #[cfg(test)]
-mod tests {
-    use std::net::{Ipv4Addr, SocketAddr};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn local_ipc_round_trips_status_passcode_toggle_and_shutdown() {
-        let unique = format!(
-            "{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        #[cfg(windows)]
-        let endpoint = format!(r"\\.\pipe\kfr-daemon-test-{unique}");
-        #[cfg(unix)]
-        let endpoint = std::env::temp_dir()
-            .join(format!("kfr-daemon-test-{unique}.sock"))
-            .to_string_lossy()
-            .into_owned();
-
-        let verifier = Arc::new(Mutex::new(BootstrapVerifier::new("111111").unwrap()));
-        let shutdown = Arc::new(Notify::new());
-        let state = Arc::new(DaemonIpcState {
-            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 52888)),
-            spki_sha256_hex: "aa".repeat(32),
-            platform: "windows".into(),
-            cert_path: String::new(),
-            key_path: String::new(),
-            verifier: Arc::clone(&verifier),
-            authorized_sessions: Arc::new(Mutex::new(VecDeque::new())),
-            shutdown: Arc::clone(&shutdown),
-        });
-
-        let ep_clone = endpoint.clone();
-        let st_clone = Arc::clone(&state);
-        let server_task = tokio::spawn(async move { serve_local_ipc(ep_clone, st_clone).await });
-
-        // Brief yield so listener creates pipe/socket
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-
-        // 1. Status
-        let resp = call_local_ipc(&endpoint, &DaemonIpcRequest::Status)
-            .await
-            .unwrap();
-        assert!(resp.ok);
-        assert!(resp.status.unwrap().incoming_enabled);
-
-        // 2. Rotate passcode via IPC
-        let rot = call_local_ipc(
-            &endpoint,
-            &DaemonIpcRequest::SetPasscode {
-                passcode: "654321".into(),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(rot.ok);
-        assert!(verifier.lock().unwrap().verify("654321").is_ok());
-
-        // 3. Reject invalid passcode
-        let bad = call_local_ipc(
-            &endpoint,
-            &DaemonIpcRequest::SetPasscode {
-                passcode: "abc".into(),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(!bad.ok);
-
-        // 4. Disable incoming via IPC
-        let off = call_local_ipc(
-            &endpoint,
-            &DaemonIpcRequest::SetIncomingEnabled { enabled: false },
-        )
-        .await
-        .unwrap();
-        assert!(off.ok);
-        assert!(!off.status.unwrap().incoming_enabled);
-        assert_eq!(
-            verifier.lock().unwrap().verify("654321"),
-            Err(BootstrapError::IncomingDisabled)
-        );
-
-        // 5. Shutdown via IPC
-        let bye = call_local_ipc(&endpoint, &DaemonIpcRequest::Shutdown)
-            .await
-            .unwrap();
-        assert!(bye.ok);
-        server_task.await.unwrap().unwrap();
-    }
-}
+mod tests;

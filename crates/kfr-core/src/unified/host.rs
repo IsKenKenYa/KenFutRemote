@@ -33,6 +33,8 @@ use super::media::{
 
 pub const LAN_DIRECT_ALPN: &[u8] = b"kfr-lan-direct-v1";
 
+mod start;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnifiedHostStatusDto {
     pub running: bool,
@@ -74,7 +76,7 @@ pub struct KfrCoreHostHandle {
 
 impl KfrCoreHostHandle {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start(
+    fn start_with_assist_override(
         store: Arc<KfrStateStore>,
         bind_addr: SocketAddr,
         display_name: String,
@@ -88,16 +90,21 @@ impl KfrCoreHostHandle {
         on_input: Option<KfrMediaInputCb>,
         on_session: Option<KfrMediaHostSessionCb>,
         user_ctx: SendCtx,
+        assist_override: Option<bool>,
     ) -> Result<Self> {
         let identity = store.identity();
         let snap = store.snapshot()?;
-        let policy = AssistCodePolicy::from_str(&snap.preferences.assist_code_policy);
+        let (policy, custom_code) = if assist_override.is_some() {
+            (AssistCodePolicy::TempOnly, "")
+        } else {
+            (AssistCodePolicy::from_str(&snap.preferences.assist_code_policy), snap.preferences.custom_assist_code.as_str())
+        };
         let auth_state = Arc::new(Mutex::new(HostAuthState::new(
-            snap.preferences.allow_remote_assist,
+            assist_override.unwrap_or(snap.preferences.allow_remote_assist),
             snap.preferences.allow_unattended_paired,
             policy,
             temp_passcode,
-            &snap.preferences.custom_assist_code,
+            custom_code,
         )?));
 
         let quic_cfg = build_unified_server_config(&identity)?;

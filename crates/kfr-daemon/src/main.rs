@@ -12,7 +12,9 @@ use kfr_daemon::modules::lan_direct::{
     bootstrap_lan_direct, default_identity_dir, load_identity_files, load_or_generate_identity,
     parse_spki_fingerprint, serve_lan_direct_with_sessions,
 };
-use kfr_daemon::modules::local_ipc::{DaemonIpcState, default_ipc_endpoint, serve_local_ipc};
+use kfr_daemon::modules::local_ipc::{DaemonHost, DaemonIpcState, default_ipc_endpoint, serve_local_ipc};
+
+mod service;
 use kfr_protocol::auth::DevicePlatform;
 use kfr_protocol::extensions::lan_direct::LanBootstrapRequest;
 use tokio::sync::Notify;
@@ -85,6 +87,9 @@ struct Args {
     /// Disable the local IPC server (useful for isolated tests or custom supervision).
     #[arg(long, requires = "lan_direct_bind")]
     no_ipc: bool,
+    /// Start the unified authentication + media system service (single UDP port).
+    #[arg(long, requires = "lan_direct_bind", conflicts_with_all = ["lan_direct_cert", "lan_direct_key"])]
+    service_mode: bool,
     /// Retained for compatibility; LAN Direct no longer requires a separate host check.
     #[arg(long, requires = "lan_direct_bind")]
     skip_host_check: bool,
@@ -133,6 +138,18 @@ fn device_name(platform: DevicePlatform) -> String {
         .unwrap_or_else(|| platform.as_str().to_owned())
 }
 
+fn read_passcode(args: &Args) -> Result<String> {
+    if let Some(path) = args.lan_direct_passcode_file.as_ref() {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading LAN Direct passcode file {}", path.display()))?;
+        six_digit_passcode(raw.trim()).map_err(anyhow::Error::msg)
+    } else {
+        args.lan_direct_passcode
+            .clone()
+            .context("missing LAN Direct passcode (--lan-direct-passcode / KFR_LAN_DIRECT_PASSCODE / --lan-direct-passcode-file)")
+    }
+}
+
 async fn serve_bootstrap(
     args: &Args,
     bind: SocketAddr,
@@ -156,16 +173,7 @@ async fn serve_bootstrap(
         platform,
         media_port,
     };
-    let passcode = if let Some(path) = args.lan_direct_passcode_file.as_ref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("reading LAN Direct passcode file {}", path.display()))?;
-        let trimmed = raw.trim().to_owned();
-        six_digit_passcode(&trimmed).map_err(anyhow::Error::msg)?
-    } else {
-        args.lan_direct_passcode
-            .clone()
-            .context("missing LAN Direct passcode (--lan-direct-passcode / KFR_LAN_DIRECT_PASSCODE / --lan-direct-passcode-file)")?
-    };
+    let passcode = read_passcode(args)?;
     let mut verifier_inner = BootstrapVerifier::new(&passcode)?;
     if args.lan_direct_start_disabled {
         verifier_inner.set_incoming_enabled(false);
@@ -187,7 +195,7 @@ async fn serve_bootstrap(
             platform: platform.as_str().to_owned(),
             cert_path: cert_path_str,
             key_path: key_path_str,
-            verifier: Arc::clone(&verifier),
+            host: DaemonHost::Bootstrap(Arc::clone(&verifier)),
             authorized_sessions: Arc::clone(&authorized_sessions),
             shutdown: Arc::clone(&shutdown),
         });
@@ -279,6 +287,9 @@ async fn main() -> Result<()> {
     }
     if let Some(bind) = args.lan_direct_bind {
         tracing_subscriber::fmt().init();
+        if args.service_mode {
+            return service::serve(args, bind).await;
+        }
         return serve_bootstrap(&args, bind, args.platform.device_platform()?, bind.port()).await;
     }
     bail!("legacy attach removed")

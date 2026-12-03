@@ -20,7 +20,7 @@ use super::{
     spki_sha256,
 };
 
-pub const LAN_DIRECT_ALPN: &[u8] = b"kfr-lan-direct-v1";
+pub use kfr_core::unified::host::LAN_DIRECT_ALPN;
 const MAX_BOOTSTRAP_BYTES: usize = 4 * 1024;
 const MAX_CONCURRENT_BOOTSTRAP_CONNECTIONS: usize = 32;
 const SERVER_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);

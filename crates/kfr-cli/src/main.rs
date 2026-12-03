@@ -10,6 +10,8 @@ use kfr_core::diagnostics::redact_secrets;
 use kfr_core::extensions::p2p::{PeerCandidate, rank_candidates};
 use kfr_core::extensions::port_forward::{FORBIDDEN_ADMIN_PORT, validate_port};
 use kfr_protocol::PROTOCOL_VERSION;
+
+mod probe;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -39,6 +41,13 @@ enum Command {
     DiagRedact,
     /// Rank a JSON array of {address, kind} peer candidates read on stdin.
     P2pRank,
+    /// 验证指定 SPKI 的单端口认证与媒体 TLS 握手。
+    Probe {
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        expect_spki: String,
+    },
     /// Check whether a port is eligible for TCP forwarding.
     PortCheck {
         port: u16,
@@ -149,6 +158,7 @@ fn execute(cli: &Cli, in_mux: Option<&OsStr>, input: impl Read) -> Result<Value,
             rank_candidates(&mut candidates);
             Ok(json!({"candidates": candidates}))
         }
+        Command::Probe { ref endpoint, ref expect_spki } => probe::execute(endpoint, expect_spki),
         Command::PortCheck { port } => Ok(json!({
             "port": port,
             "allowed": validate_port(port).is_ok(),
@@ -234,7 +244,7 @@ fn main() -> Result<ExitCode> {
 mod tests {
     use super::*;
 
-    fn dispatch(args: &[&str], in_mux: Option<&str>) -> Envelope {
+    pub(super) fn dispatch(args: &[&str], in_mux: Option<&str>) -> Envelope {
         dispatch_with_input(args, in_mux, "")
     }
 

@@ -2,7 +2,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail, ensure};
 use kfr_protocol::auth::DevicePlatform;
@@ -27,6 +27,9 @@ use crate::store::{
 use super::auth::{generate_random_hex, platform_to_str};
 use super::host::LAN_DIRECT_ALPN;
 use super::media::{MediaIdentity, media_runtime, record_media_identity};
+
+mod probe;
+pub use probe::{HostProbeResultDto, UnifiedHostProbeResultDto, probe_host, probe_unified_host};
 
 const MAX_BOOTSTRAP_BYTES: usize = 8 * 1024;
 
@@ -352,102 +355,6 @@ pub fn direct_connect(
             }
         }
         Err(err) => err_result(&endpoint_str, err.to_string()),
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HostProbeResultDto {
-    pub endpoint: String,
-    pub online: bool,
-    pub rtt_ms: Option<u32>,
-    pub spki_match: bool,
-    pub error: Option<String>,
-}
-
-/// Lightweight, non-auth QUIC TLS 1.3 reachability & RTT probe (`ALPN kfr-lan-direct-v1`).
-/// Verifies reachability and SPKI pin without consuming any passcode or triggering host rate limits.
-pub fn probe_host(
-    store: &Arc<KfrStateStore>,
-    endpoint_raw: &str,
-    timeout_ms: u32,
-) -> HostProbeResultDto {
-    let addr: SocketAddr = match normalize_endpoint(endpoint_raw) {
-        Ok(a) => a,
-        Err(err) => {
-            return HostProbeResultDto {
-                endpoint: endpoint_raw.trim().to_owned(),
-                online: false,
-                rtt_ms: None,
-                spki_match: false,
-                error: Some(format!("invalid_endpoint: {err}")),
-            };
-        }
-    };
-    let endpoint_str = addr.to_string();
-
-    let stored_pin = store.resolve_stored_pin(&endpoint_str).ok().flatten();
-    let rt = match media_runtime() {
-        Ok(r) => r,
-        Err(err) => {
-            return HostProbeResultDto {
-                endpoint: endpoint_str,
-                online: false,
-                rtt_ms: None,
-                spki_match: false,
-                error: Some(err.to_string()),
-            };
-        }
-    };
-
-    let budget = Duration::from_millis(u64::from(timeout_ms.clamp(250, 3_000)));
-    let started = Instant::now();
-    let outcome = rt.block_on(async move {
-        let verifier = Arc::new(TofuClientVerifier::new(addr.ip(), stored_pin));
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier.clone())
-        .with_no_client_auth();
-        tls.resumption = Resumption::disabled();
-        tls.alpn_protocols = vec![LAN_DIRECT_ALPN.to_vec()];
-
-        let quic_cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-        let bind_addr = match addr {
-            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-        };
-        let mut ep = Endpoint::client(bind_addr)?;
-        ep.set_default_client_config(quic_cfg);
-
-        let server_name = addr.ip().to_string();
-        let connecting = ep.connect(addr, &server_name)?;
-        let conn = timeout(budget, connecting)
-            .await
-            .map_err(|_| anyhow!("timeout"))?
-            .context("handshake_failed")?;
-        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-        conn.close(0u8.into(), b"probe");
-        let spki_ok = verifier.mismatch.get().is_none();
-        Ok::<(u32, bool), anyhow::Error>((elapsed_ms, spki_ok))
-    });
-
-    match outcome {
-        Ok((rtt_ms, spki_match)) => HostProbeResultDto {
-            endpoint: endpoint_str,
-            online: true,
-            rtt_ms: Some(rtt_ms),
-            spki_match,
-            error: None,
-        },
-        Err(err) => HostProbeResultDto {
-            endpoint: endpoint_str,
-            online: false,
-            rtt_ms: None,
-            spki_match: false,
-            error: Some(err.to_string()),
-        },
     }
 }
 
