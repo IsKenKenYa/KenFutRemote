@@ -1,5 +1,5 @@
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -28,6 +28,7 @@ use super::{
     frame_window::{InflightFrame, WindowDecision, decide_new_frame, expired_frames, frame_budget},
     media_runtime,
     relay::{INPUT_CHANNEL, media_datagram_payload},
+    telemetry::{SessionTiming, timing_now_us},
 };
 
 const VIDEO_WINDOW_TICK: Duration = Duration::from_millis(2);
@@ -42,6 +43,7 @@ pub(super) async fn stream_session(
 ) {
     let (tx, mut rx) = mpsc::channel::<OutgoingFrame>(HOST_FRAME_QUEUE_CAPACITY);
     if let Ok(mut guard) = host.sender.lock() {
+        *host.timing.lock().expect("host timing lock poisoned") = SessionTiming::default();
         *guard = Some(tx);
     }
     if let Some(link) = &host.link
@@ -130,7 +132,7 @@ pub(super) async fn stream_session(
             }
         }
     });
-    send_video_frames(&conn, cancel, &accept, e2ee_cipher.as_deref(), &mut rx).await;
+    send_video_frames(&conn, cancel, &accept, e2ee_cipher.as_deref(), &mut rx, &host.timing).await;
     input_task.abort();
     ctrl_task.abort();
     let _ = input_task.await;
@@ -170,6 +172,7 @@ pub(super) async fn send_video_frames(
     accept: &MediaAccept,
     cipher: Option<&E2eeSessionCipher>,
     rx: &mut mpsc::Receiver<OutgoingFrame>,
+    timing: &Arc<Mutex<SessionTiming>>,
 ) {
     let budget = frame_budget(accept.target_fps);
     let mut tick = interval(VIDEO_WINDOW_TICK);
@@ -205,6 +208,7 @@ pub(super) async fn send_video_frames(
             opened = conn.open_uni(), if pending_frame.is_some() => {
                 let (Ok(uni), Some(frame)) = (opened, pending_frame.take()) else {
                     dropped_new_frames += 1;
+                    record_dropped(timing, 1);
                     continue;
                 };
                 let cancel = Arc::new(Notify::new());
@@ -216,12 +220,15 @@ pub(super) async fn send_video_frames(
                     started: Instant::now(),
                     cancel,
                 });
-                let task = tokio::spawn(write_video_frame(uni, frame, cancelled));
+                let task = tokio::spawn(write_video_frame(uni, frame, cancelled, timing.clone()));
                 writes.push(FrameWrite { task, cancelled: false });
             }
             frame = rx.recv(), if pending_frame.is_none() => {
                 let Some(frame) = frame else { break false };
-                let Some(frame) = prepare_video_frame(frame, accept, cipher) else { continue };
+                let Some(frame) = prepare_video_frame(frame, accept, cipher) else {
+                    record_dropped(timing, 1);
+                    continue;
+                };
                 let is_idr = frame.header.flags & FRAME_FLAG_IDR != 0;
                 if is_idr {
                     for (frame, write) in inflight.iter().zip(&mut writes).filter(|(frame, _)| !frame.is_idr) {
@@ -233,17 +240,22 @@ pub(super) async fn send_video_frames(
                     WindowDecision::Send => {}
                     WindowDecision::DropNew => {
                         dropped_new_frames += 1;
+                        record_dropped(timing, 1);
                         continue;
                     }
                     WindowDecision::ExpireOld(id) => {
                         let Some((index, oldest)) = inflight.iter().enumerate()
                             .filter(|(_, frame)| frame.frame_id == id && frame.is_expired(now, budget))
-                            .min_by_key(|(_, frame)| frame.started) else { continue };
+                            .min_by_key(|(_, frame)| frame.started) else {
+                                record_dropped(timing, 1);
+                                continue;
+                            };
                         let write = &mut writes[index];
                         expired_frames_count += u64::from(write.cancel(oldest));
                         // 写任务明确发送 RESET 后才能腾出槽位。调度超时时丢弃新帧。
                         if timeout(VIDEO_WINDOW_TICK, &mut write.task).await.is_err() {
                             dropped_new_frames += 1;
+                            record_dropped(timing, 1);
                             continue;
                         }
                         inflight.swap_remove(index);
@@ -267,7 +279,8 @@ pub(super) async fn send_video_frames(
         );
     }
     dropped_new_frames += u64::from(pending_frame.is_some());
-    // 发送窗口计数在 S5 将由 host_status_json 统一提供。
+    rx.close();
+    record_dropped(timing, rx.len() as u32 + u32::from(pending_frame.is_some()));
     if expired_frames_count > 0 || dropped_new_frames > 0 {
         eprintln!("frame_expired={expired_frames_count} dropped_new={dropped_new_frames}");
     }
@@ -298,14 +311,23 @@ fn prepare_video_frame(
     Some(frame)
 }
 
-async fn write_video_frame(mut uni: SendStream, frame: OutgoingFrame, cancelled: OwnedNotified) {
-    let OutgoingFrame { header, payload } = frame;
+async fn write_video_frame(
+    mut uni: SendStream,
+    frame: OutgoingFrame,
+    cancelled: OwnedNotified,
+    timing: Arc<Mutex<SessionTiming>>,
+) {
+    let OutgoingFrame { header, payload, timing: mut frame_timing } = frame;
     let header = header.encode();
+    let mut finished = false;
     let send = async {
         uni.write_all(&header).await.ok()?;
         uni.write_all(&payload).await.ok()?;
         drop(payload);
         uni.finish().ok()?;
+        frame_timing.pacer_exit_us = timing_now_us();
+        timing.lock().expect("host timing lock poisoned").record_host_timing(&frame_timing);
+        finished = true;
         // finish 只提交 FIN；确认收到数据前仍须保留发送句柄，以便停止重传。
         uni.stopped().await.ok()
     };
@@ -317,6 +339,13 @@ async fn write_video_frame(mut uni: SendStream, frame: OutgoingFrame, cancelled:
         }
         _ = send => {}
     }
+    if !finished {
+        record_dropped(&timing, 1);
+    }
+}
+
+fn record_dropped(timing: &Mutex<SessionTiming>, count: u32) {
+    timing.lock().expect("host timing lock poisoned").record_dropped(count);
 }
 
 fn control_message_within_bounds(msg: &SessionControlMsg) -> bool {

@@ -35,6 +35,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct MediaHostContext {
     pub authorized: Arc<Mutex<HashMap<String, AuthorizedSession>>>,
     pub sender: Arc<Mutex<Option<mpsc::Sender<OutgoingFrame>>>>,
+    pub timing: Arc<Mutex<super::telemetry::SessionTiming>>,
     pub link: Option<ActiveMediaLink>,
     pub control: Option<ControlCallbackSlot>,
     pub caps: Arc<HostMediaCapabilities>,

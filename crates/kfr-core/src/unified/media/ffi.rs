@@ -8,19 +8,15 @@ use std::{
 };
 
 use bytes::Bytes;
-use kfr_protocol::extensions::media::{
-    DatagramPacket, HostMediaCapabilities, MAX_VIDEO_FRAME_BYTES, SessionPermissions,
-    VideoFrameHeader,
-};
-use tokio::sync::mpsc;
+use kfr_protocol::extensions::media::{DatagramPacket, HostMediaCapabilities, SessionPermissions};
 
 use crate::unified::{auth::AuthorizedSession, host::KfrCoreHostHandle};
 
 use super::{
     ClientMediaPreferences, E2EE_DATAGRAM_AAD, KfrMediaClientHandle, KfrMediaClientStateCb,
     KfrMediaFrameCb, KfrMediaHostHandle, KfrMediaHostSessionCb, KfrMediaInputCb,
-    MAX_AUTHORIZED_SESSIONS, OutgoingFrame, SESSION_TOKEN_TTL, SendCtx, codec_from_code,
-    media_runtime, parse_spki_hex,
+    MAX_AUTHORIZED_SESSIONS, SESSION_TOKEN_TTL, SendCtx,
+    ffi_timing::kfr_core_media_host_send_frame_timed, media_runtime, parse_spki_hex,
     relay::{INPUT_CHANNEL, RelayParams, RelayTrust, wrap_relay_datagram},
 };
 
@@ -132,40 +128,23 @@ pub unsafe extern "C" fn kfr_core_media_host_send_frame(
     payload_ptr: *const u8,
     payload_len: u32,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let Some(host) = (unsafe { handle.as_ref() }) else {
-            return -1;
-        };
-        let Some(codec_enum) = codec_from_code(codec) else {
-            return -5;
-        };
-        if payload_ptr.is_null() || payload_len == 0 || (payload_len as usize) > MAX_VIDEO_FRAME_BYTES {
-            return -6;
-        }
-        let sender = host.active_sender.lock().ok().and_then(|g| g.clone());
-        let Some(tx) = sender else {
-            return -4; // no active remote client
-        };
-        let payload = unsafe { std::slice::from_raw_parts(payload_ptr, payload_len as usize) }.to_vec();
-        let frame = OutgoingFrame {
-            header: VideoFrameHeader {
-                frame_id,
-                pts_us,
-                codec: codec_enum,
-                flags,
-                width,
-                height,
-                payload_len,
-            },
-            payload,
-        };
-        match tx.try_send(frame) {
-            Ok(()) => 0,
-            Err(mpsc::error::TrySendError::Full(_)) => 1, // non-blocking drop on congestion
-            Err(mpsc::error::TrySendError::Closed(_)) => -4,
-        }
-    }))
-    .unwrap_or(-99)
+    unsafe {
+        kfr_core_media_host_send_frame_timed(
+            handle,
+            frame_id,
+            pts_us,
+            codec,
+            flags,
+            width,
+            height,
+            payload_ptr,
+            payload_len,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
 }
 
 /// # Safety

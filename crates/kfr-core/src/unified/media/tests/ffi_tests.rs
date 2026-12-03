@@ -1,17 +1,21 @@
 use std::{
-    ffi::{CString, c_char, c_void},
+    ffi::{CStr, CString, c_char, c_void},
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Sender},
     },
     time::Duration,
 };
 
 use super::{
     super::{
-        kfr_core_media_client_connect, kfr_core_media_client_disconnect,
-        kfr_core_media_client_send_input, kfr_core_media_host_authorize_session,
-        kfr_core_media_host_send_frame, kfr_core_media_host_start, kfr_core_media_host_stop,
+        KfrMediaClientHandle, KfrMediaHostHandle, kfr_core_media_client_connect,
+        kfr_core_media_client_disconnect, kfr_core_media_client_report_present,
+        kfr_core_media_client_send_input, kfr_core_media_client_timing_json,
+        kfr_core_media_host_authorize_session, kfr_core_media_host_send_frame,
+        kfr_core_media_host_send_frame_timed, kfr_core_media_host_start, kfr_core_media_host_stop,
+        kfr_core_media_host_timing_json, kfr_core_media_timing_now_us,
     },
     support::test_cert_paths,
 };
@@ -264,4 +268,139 @@ fn media_ffi_enforces_spki_and_session_auth_and_transfers_e2ee_frames_and_input(
         kfr_core_media_client_disconnect(c_ok);
         kfr_core_media_host_stop(host);
     }
+}
+
+#[test]
+fn media_ffi_timed_loopback_reports_local_percentiles_and_resets_on_new_session() {
+    use kfr_protocol::extensions::media::FRAME_FLAG_IDR;
+    use serde_json::{Value, json};
+
+    const WAIT: Duration = Duration::from_secs(2);
+    struct Host(*mut KfrMediaHostHandle);
+    impl Drop for Host {
+        fn drop(&mut self) {
+            unsafe { kfr_core_media_host_stop(self.0) };
+        }
+    }
+    struct Client(*mut KfrMediaClientHandle);
+    impl Drop for Client {
+        fn drop(&mut self) {
+            unsafe { kfr_core_media_client_disconnect(self.0) };
+        }
+    }
+    struct ClientCtx {
+        ready: Sender<u8>,
+        frames: Sender<u64>,
+    }
+    extern "C" fn host_session(ctx: *mut c_void, state: u8, _: u8, _: u32, _: u32, _: u16, _: u32) {
+        let tx = unsafe { &*ctx.cast::<Sender<u8>>() };
+        let _ = tx.send(state);
+    }
+    extern "C" fn client_state(ctx: *mut c_void, state: u8, _: *const c_char) {
+        if state == 2 || state == 4 {
+            let ctx = unsafe { &*ctx.cast::<ClientCtx>() };
+            let _ = ctx.ready.send(state);
+        }
+    }
+    extern "C" fn client_frame(ctx: *mut c_void, id: u64, _: u64, _: u8, _: u8, _: u16, _: u16, _: *const u8, _: u32) {
+        let ctx = unsafe { &*ctx.cast::<ClientCtx>() };
+        let _ = ctx.frames.send(id);
+    }
+    fn read_json(ptr: *mut c_char) -> Value {
+        assert!(!ptr.is_null());
+        let json = unsafe { CStr::from_ptr(ptr) }.to_bytes().to_vec();
+        unsafe { crate::c_api::kfr_core_string_free(ptr) };
+        serde_json::from_slice(&json).unwrap()
+    }
+    fn wait_until_us(deadline: u64) {
+        while kfr_core_media_timing_now_us() < deadline {
+            std::hint::spin_loop();
+        }
+    }
+
+    let (cert, key, pin_hex) = test_cert_paths();
+    let cert = CString::new(cert.to_string_lossy().as_ref()).unwrap();
+    let key = CString::new(key.to_string_lossy().as_ref()).unwrap();
+    let pin = CString::new(pin_hex).unwrap();
+    let (host_ready, host_connected) = mpsc::channel::<u8>();
+    let (ready, connected) = mpsc::channel();
+    let (frames, arrived) = mpsc::channel();
+    let ctx = ClientCtx { ready, frames };
+    let host = Host(unsafe {
+        kfr_core_media_host_start(
+            c"127.0.0.1:0".as_ptr(), cert.as_ptr(), key.as_ptr(), 1920, 1080, 144, 0x03,
+            None, Some(host_session), (&host_ready as *const Sender<u8>).cast_mut().cast(),
+        )
+    });
+    assert!(!host.0.is_null());
+    let endpoint = CString::new(unsafe { (*host.0).local_addr }.to_string()).unwrap();
+    let connect = |session: &CStr| {
+        assert_eq!(unsafe { kfr_core_media_host_authorize_session(host.0, session.as_ptr()) }, 0);
+        let client = Client(unsafe {
+            kfr_core_media_client_connect(
+                endpoint.as_ptr(), pin.as_ptr(), session.as_ptr(), 1920, 1080, 144, 24_000,
+                0x03, 0, 0, 5, 1, Some(client_frame), Some(client_state),
+                (&ctx as *const ClientCtx).cast_mut().cast(),
+            )
+        });
+        assert!(!client.0.is_null());
+        assert_eq!(connected.recv_timeout(WAIT).unwrap(), 2);
+        assert_eq!(host_connected.recv_timeout(WAIT).unwrap(), 1);
+        client
+    };
+    let client = connect(c"timing-loopback-1");
+    let payload = [0xA5; 4096];
+    // 保证时钟已有足够的时间范围来构造 native 采集时间戳。
+    wait_until_us(1_601);
+    for frame_id in 1..=120 {
+        // 模拟 native 提供的采集和编解码时间戳；媒体仍通过真实 QUIC 收发。
+        let capture_start = kfr_core_media_timing_now_us() - 1_600;
+        let capture_done = capture_start + 500;
+        let encode_done = capture_done + 1_000;
+        assert_eq!(unsafe {
+            kfr_core_media_host_send_frame_timed(
+                host.0, frame_id, capture_start, 2, FRAME_FLAG_IDR, 1920, 1080,
+                payload.as_ptr(), payload.len() as u32,
+                capture_start, capture_done, capture_done, encode_done,
+            )
+        }, 0);
+        assert_eq!(arrived.recv_timeout(WAIT).unwrap(), frame_id);
+        let decode_start = kfr_core_media_timing_now_us();
+        let decode_done = decode_start + 1_000;
+        let present_done = decode_done + 300;
+        std::thread::sleep(Duration::from_micros(1_300));
+        wait_until_us(present_done);
+        assert_eq!(unsafe {
+            kfr_core_media_client_report_present(client.0, frame_id, decode_start, decode_done, present_done)
+        }, 0);
+        assert_eq!(unsafe {
+            kfr_core_media_client_report_present(client.0, frame_id, decode_start, decode_done, present_done)
+        }, -1);
+    }
+    let host_json = read_json(unsafe { kfr_core_media_host_timing_json(host.0) });
+    let client_json = read_json(unsafe { kfr_core_media_client_timing_json(client.0) });
+    println!("host timing: {host_json}\nclient timing: {client_json}");
+    for value in [&host_json, &client_json] {
+        assert!(value["samples"].as_u64().unwrap() >= 110);
+        assert_eq!(value["e2e_available"], false);
+        assert_eq!(value["network"], json!({"p50": 0, "p90": 0, "p99": 0}));
+        assert!(matches!(value["last_jank"].as_str(), Some("Capture" | "Encode" | "Transport" | "Decode" | "Render")));
+    }
+    assert!((100..=500).contains(&host_json["packetize"]["p50"].as_u64().unwrap()));
+    // p99 包含测试并发运行时操作系统的调度延迟。
+    assert!((100..=5_000).contains(&host_json["packetize"]["p99"].as_u64().unwrap()));
+    for percentile in ["p50", "p99"] {
+        assert!((300..=700).contains(&host_json["capture"][percentile].as_u64().unwrap()));
+        assert!((700..=1_300).contains(&host_json["encode"][percentile].as_u64().unwrap()));
+        assert!(host_json["pacer"][percentile].as_u64().unwrap() < 5_000);
+        assert!(client_json["recv_to_assembly"][percentile].as_u64().unwrap() < 5_000);
+        assert!((700..=1_300).contains(&client_json["decode"][percentile].as_u64().unwrap()));
+        assert!((150..=450).contains(&client_json["render"][percentile].as_u64().unwrap()));
+    }
+    drop(client);
+    assert_eq!(host_connected.recv_timeout(WAIT).unwrap(), 2);
+    let client = connect(c"timing-loopback-2");
+    assert_eq!(read_json(unsafe { kfr_core_media_host_timing_json(host.0) })["samples"], 0);
+    assert_eq!(read_json(unsafe { kfr_core_media_client_timing_json(client.0) })["samples"], 0);
+    assert_eq!(unsafe { kfr_core_media_client_report_present(client.0, 120, 0, 0, 0) }, -1);
 }

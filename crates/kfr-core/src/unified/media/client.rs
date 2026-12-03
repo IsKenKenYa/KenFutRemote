@@ -27,6 +27,7 @@ use super::{
     frame_window::frame_budget,
     media_runtime, media_transport_config,
     relay::{AUDIO_CHANNEL, RelayParams, attach_relay, media_datagram_payload},
+    telemetry::{ClientTiming, timing_now_us},
 };
 
 const VIDEO_READ_TIMEOUT_MARGIN: Duration = Duration::from_millis(10);
@@ -69,6 +70,7 @@ pub struct KfrMediaClientHandle {
     pub(crate) audio_cb: AudioCallbackSlot,
     /// Bitmap granted by the host for this session, readable by the native shell.
     pub(crate) permissions: Arc<std::sync::atomic::AtomicU16>,
+    pub(super) timing: Arc<Mutex<ClientTiming>>,
     pub(super) shutdown: Arc<Notify>,
     pub(super) worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -144,6 +146,8 @@ impl KfrMediaClientHandle {
         let shut_clone = Arc::clone(&shutdown);
         let supported_codecs = codecs_from_mask(prefs.codecs_mask);
 
+        let timing = Arc::new(Mutex::new(ClientTiming::default()));
+        let timing_clone = Arc::clone(&timing);
         let worker = rt.spawn(async move {
             notify_client_state(on_state, user_ctx, 1, "正在建立 QUIC/TLS 1.3 媒体加密连接…");
 
@@ -357,7 +361,7 @@ impl KfrMediaClientHandle {
             });
 
             receive_video(
-                &connection, &shut_clone, e2ee.as_deref(), accept.target_fps, on_frame, user_ctx,
+                &connection, &shut_clone, e2ee.as_deref(), accept.target_fps, on_frame, user_ctx, &timing_clone,
             ).await;
 
             client_ctrl_task.abort();
@@ -382,6 +386,7 @@ impl KfrMediaClientHandle {
             control_cb,
             audio_cb,
             permissions,
+            timing,
             shutdown,
             worker: Mutex::new(Some(worker)),
         })
@@ -395,6 +400,7 @@ pub(super) async fn receive_video(
     target_fps: u16,
     on_frame: Option<KfrMediaFrameCb>,
     user_ctx: SendCtx,
+    timing: &Mutex<ClientTiming>,
 ) {
     let read_timeout = frame_budget(target_fps) * 2 + VIDEO_READ_TIMEOUT_MARGIN;
     let mut consecutive_loss = 0u64;
@@ -407,7 +413,9 @@ pub(super) async fn receive_video(
         _ = connection.closed() => {}
         _ = async {
             while let Ok(uni) = connection.accept_uni().await {
-                let Some((header, payload)) = read_video_frame(uni, cipher, read_timeout).await else {
+                let recv_first_pkt_us = timing_now_us();
+                let Some((header, payload, assembly_done_us)) = read_video_frame(uni, cipher, read_timeout).await else {
+                    timing.lock().expect("client timing lock poisoned").session.record_dropped(1);
                     consecutive_loss += 1;
                     lost_frames += 1;
                     let now = Instant::now();
@@ -426,6 +434,8 @@ pub(super) async fn receive_video(
                     consecutive_loss = 0;
                 }
                 if let Some(cb) = on_frame {
+                    timing.lock().expect("client timing lock poisoned")
+                        .record_received(header.frame_id, recv_first_pkt_us, assembly_done_us);
                     let raw_ctx = user_ctx;
                     cb(
                         raw_ctx.0,
@@ -451,7 +461,7 @@ async fn read_video_frame(
     mut uni: RecvStream,
     cipher: Option<&E2eeSessionCipher>,
     read_timeout: Duration,
-) -> Option<(VideoFrameHeader, Vec<u8>)> {
+) -> Option<(VideoFrameHeader, Vec<u8>, u64)> {
     let mut hdr_buf = [0u8; VIDEO_FRAME_HEADER_LEN];
     timeout(read_timeout, uni.read_exact(&mut hdr_buf))
         .await
@@ -463,12 +473,13 @@ async fn read_video_frame(
         .await
         .ok()?
         .ok()?;
+    let assembly_done_us = timing_now_us();
     let payload = match (cipher, header.flags & FRAME_FLAG_ENCRYPTED != 0) {
         (Some(cipher), true) => cipher.open(&frame_header_aad(&header), &wire).ok()?,
         (None, false) => wire,
         _ => return None,
     };
-    Some((header, payload))
+    Some((header, payload, assembly_done_us))
 }
 
 async fn send_frame_loss_pli(

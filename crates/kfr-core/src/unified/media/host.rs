@@ -15,7 +15,7 @@ use crate::unified::auth::AuthorizedSession;
 
 use super::{
     HostPermissionGate, KfrMediaHostSessionCb, KfrMediaInputCb, MediaHostContext, OutgoingFrame,
-    SendCtx, accept_connections, media_runtime, media_transport_config,
+    SendCtx, accept_connections, media_runtime, media_transport_config, telemetry::SessionTiming,
 };
 
 pub struct KfrMediaHostHandle {
@@ -23,6 +23,7 @@ pub struct KfrMediaHostHandle {
     pub(super) local_addr: SocketAddr,
     pub(super) authorized: Arc<Mutex<HashMap<String, AuthorizedSession>>>,
     pub(super) active_sender: Arc<Mutex<Option<mpsc::Sender<OutgoingFrame>>>>,
+    pub(super) timing: Arc<Mutex<SessionTiming>>,
     pub(super) shutdown: Arc<Notify>,
     pub(super) worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -65,6 +66,7 @@ impl KfrMediaHostHandle {
         let local_addr = endpoint.local_addr()?;
         let authorized = Arc::new(Mutex::new(HashMap::new()));
         let active_sender = Arc::new(Mutex::new(None));
+        let timing = Arc::new(Mutex::new(SessionTiming::default()));
         let shutdown = Arc::new(Notify::new());
         let caps = Arc::new(HostMediaCapabilities {
             max_fps: max_fps.max(30),
@@ -77,6 +79,7 @@ impl KfrMediaHostHandle {
             MediaHostContext {
                 authorized: authorized.clone(),
                 sender: active_sender.clone(),
+                timing: timing.clone(),
                 link: None,
                 control: None,
                 caps,
@@ -95,6 +98,7 @@ impl KfrMediaHostHandle {
             local_addr,
             authorized,
             active_sender,
+            timing,
             shutdown,
             worker: Mutex::new(Some(worker)),
         })

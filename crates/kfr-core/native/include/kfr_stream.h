@@ -167,6 +167,18 @@ int32_t kfr_core_media_host_authorize_session(KfrMediaHostHandle *handle, const 
 int32_t kfr_core_media_host_send_frame(
     KfrMediaHostHandle *handle, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags,
     uint16_t width, uint16_t height, const uint8_t *payload_ptr, uint32_t payload_len);
+/* Process-local monotonic microseconds. Returns 0 on failure. Use this clock for
+ * all timed send and present timestamps; endpoint clocks are not synchronized. */
+uint64_t kfr_core_media_timing_now_us(void);
+/* Zero timestamps indicate unavailable stages; nonzero timestamps must be ordered. */
+int32_t kfr_core_media_host_send_frame_timed(
+    KfrMediaHostHandle *handle, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags,
+    uint16_t width, uint16_t height, const uint8_t *payload_ptr, uint32_t payload_len,
+    uint64_t capture_start_us, uint64_t capture_done_us,
+    uint64_t encode_start_us, uint64_t encode_done_us);
+/* Local latency percentiles in microseconds; free with kfr_core_string_free.
+ * Returns NULL on failure; network and E2E latency are unavailable (zero). */
+char *kfr_core_media_host_timing_json(KfrMediaHostHandle *handle);
 void kfr_core_media_host_stop(KfrMediaHostHandle *handle);
 
 KfrMediaClientHandle *kfr_core_media_client_connect(
@@ -190,6 +202,12 @@ int32_t kfr_core_media_client_set_audio_callback(
     KfrMediaClientHandle *handle, KfrMediaAudioCb on_audio, void *user_ctx);
 int32_t kfr_core_media_client_send_control_json(
     KfrMediaClientHandle *handle, const char *json_utf8);
+/* Reports presentation once for a received frame. Returns -1 for an unknown,
+ * already reported or evicted frame ID; -6 for invalid timestamps. */
+int32_t kfr_core_media_client_report_present(KfrMediaClientHandle *handle,
+    uint64_t frame_id, uint64_t decode_start_us, uint64_t decode_done_us, uint64_t present_done_us);
+/* Local latency percentiles in microseconds; free with kfr_core_string_free. */
+char *kfr_core_media_client_timing_json(KfrMediaClientHandle *handle);
 void kfr_core_media_client_disconnect(KfrMediaClientHandle *handle);
 
 /* Unified Single-Directory State Store + Single-Port (:52888) Single-Cert Host

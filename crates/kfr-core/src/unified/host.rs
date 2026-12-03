@@ -129,6 +129,7 @@ impl KfrCoreHostHandle {
             MediaHostContext {
                 authorized,
                 sender: active_sender.clone(),
+                timing: Arc::new(Mutex::new(Default::default())),
                 link: Some(active_link.clone()),
                 control: Some(control_cb.clone()),
                 caps: host_caps.clone(),
@@ -268,6 +269,11 @@ impl KfrCoreHostHandle {
                 payload_len: payload.len() as u32,
             },
             payload: payload.to_vec(),
+            timing: crate::extensions::telemetry::FrameTimingStats {
+                frame_index: frame_id,
+                packetize_done_us: super::media::telemetry::timing_now_us(),
+                ..Default::default()
+            },
         };
         match tx.try_send(frame) {
             Ok(()) => 0,

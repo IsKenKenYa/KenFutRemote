@@ -1,6 +1,9 @@
 use std::{
     ffi::{CString, c_char, c_void},
-    sync::mpsc::{self, Sender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Sender},
+    },
     time::{Duration, Instant},
 };
 
@@ -28,6 +31,7 @@ use super::{
         kfr_core_media_client_disconnect, kfr_core_media_host_authorize_session,
         kfr_core_media_host_send_frame, kfr_core_media_host_start, kfr_core_media_host_stop,
         session::send_video_frames,
+        telemetry::{ClientTiming, SessionTiming, timing_now_us},
     },
     support::{quic_loopback, test_cert_paths},
 };
@@ -233,6 +237,10 @@ async fn frame_window_resets_unacked_p_streams_and_keeps_sending() {
                 tx.send(OutgoingFrame {
                     header: video_header(id, 0, 512),
                     payload: vec![0xAA; 512],
+                    timing: kfr_protocol::extensions::telemetry::FrameTimingStats {
+                        packetize_done_us: timing_now_us(),
+                        ..Default::default()
+                    },
                 })
                 .await
                 .unwrap();
@@ -254,6 +262,10 @@ async fn frame_window_resets_unacked_p_streams_and_keeps_sending() {
             tx.send(OutgoingFrame {
                 header: video_header(4, FRAME_FLAG_IDR, 1),
                 payload: vec![0xA5],
+                timing: kfr_protocol::extensions::telemetry::FrameTimingStats {
+                    packetize_done_us: timing_now_us(),
+                    ..Default::default()
+                },
             })
             .await
             .unwrap();
@@ -270,10 +282,14 @@ async fn frame_window_resets_unacked_p_streams_and_keeps_sending() {
             assert_eq!(bytes.last(), Some(&0xA5));
             cancel.notify_one();
         };
+        let timing = Arc::new(Mutex::new(SessionTiming::default()));
         tokio::join!(
-            send_video_frames(&host, &cancel, &accept, None, &mut rx),
+            send_video_frames(&host, &cancel, &accept, None, &mut rx, &timing),
             drive
         );
+        let value: serde_json::Value = serde_json::from_str(&timing.lock().unwrap().snapshot_json()).unwrap();
+        assert_eq!(value["accepted"], 1);
+        assert_eq!(value["dropped"], 3);
     })
     .await
     .unwrap();
@@ -353,7 +369,11 @@ async fn frame_window_drops_incomplete_frames_and_sends_encrypted_pli() {
             cancel.notify_one();
         };
         let ctx = SendCtx((&frames as *const async_mpsc::UnboundedSender<u64>).cast_mut().cast());
-        tokio::join!(receive_video(&client, &cancel, Some(&client_cipher), 144, Some(record_frame), ctx), drive);
+        let timing = Mutex::new(ClientTiming::default());
+        tokio::join!(receive_video(&client, &cancel, Some(&client_cipher), 144, Some(record_frame), ctx, &timing), drive);
+        let value: serde_json::Value = serde_json::from_str(&timing.lock().unwrap().session.snapshot_json()).unwrap();
+        assert_eq!(value["dropped"], 7);
+        assert_eq!(value["last_jank"], "FrameLoss");
     }).await.unwrap();
 }
 

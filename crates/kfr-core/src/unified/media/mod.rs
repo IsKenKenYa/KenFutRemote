@@ -42,9 +42,11 @@ mod handshake;
 mod session;
 mod client;
 mod ffi;
+mod ffi_timing;
 mod frame_window;
 mod host;
 pub mod relay;
+pub(crate) mod telemetry;
 
 pub(crate) use audio::{OpusAudioDecoder, OpusAudioEncoder, encoder_for_bitrate};
 pub use client::{ClientMediaPreferences, KfrMediaClientHandle};
@@ -53,6 +55,10 @@ pub use ffi::{
     kfr_core_media_client_disconnect, kfr_core_media_client_granted_permissions,
     kfr_core_media_client_send_input, kfr_core_media_host_authorize_session,
     kfr_core_media_host_send_frame, kfr_core_media_host_start, kfr_core_media_host_stop,
+};
+pub use ffi_timing::{
+    kfr_core_media_client_report_present, kfr_core_media_client_timing_json,
+    kfr_core_media_host_send_frame_timed, kfr_core_media_host_timing_json, kfr_core_media_timing_now_us,
 };
 pub use host::KfrMediaHostHandle;
 pub(crate) use accept::{BootstrapContext, MediaHostContext, accept_connections};
@@ -333,4 +339,5 @@ fn frame_header_aad(header: &VideoFrameHeader) -> [u8; VIDEO_FRAME_HEADER_LEN] {
 pub(crate) struct OutgoingFrame {
     pub(crate) header: VideoFrameHeader,
     pub(crate) payload: Vec<u8>,
+    pub(crate) timing: crate::extensions::telemetry::FrameTimingStats,
 }
