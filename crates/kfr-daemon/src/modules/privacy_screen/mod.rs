@@ -1,8 +1,16 @@
 //! Transactional activation and restoration of host display and audio state.
 
+pub mod controller;
+pub mod windows_backend;
+
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use thiserror::Error;
+
+pub use controller::{
+    PrivacyBackendError, PrivacyCapabilities, PrivacyPlatformOps, PrivacyRecoveryTrigger,
+    PrivacyScreenController, PrivacyStatus, WindowsPrivacyMethod,
+};
 
 use super::virtual_display::{DisplayMode, VirtualDisplay};
 

@@ -12,7 +12,9 @@ use kfr_daemon::modules::lan_direct::{
     bootstrap_lan_direct, default_identity_dir, load_identity_files, load_or_generate_identity,
     parse_spki_fingerprint, serve_lan_direct_with_sessions,
 };
-use kfr_daemon::modules::local_ipc::{DaemonHost, DaemonIpcState, default_ipc_endpoint, serve_local_ipc};
+use kfr_daemon::modules::local_ipc::{
+    DaemonHost, DaemonHostControls, DaemonIpcState, default_ipc_endpoint, serve_local_ipc,
+};
 
 mod service;
 use kfr_protocol::auth::DevicePlatform;
@@ -197,6 +199,7 @@ async fn serve_bootstrap(
             key_path: key_path_str,
             host: DaemonHost::Bootstrap(Arc::clone(&verifier)),
             authorized_sessions: Arc::clone(&authorized_sessions),
+            controls: Arc::new(DaemonHostControls::new()),
             shutdown: Arc::clone(&shutdown),
         });
         Some(tokio::spawn(async move {

@@ -8,7 +8,9 @@ use kfr_core::{
     store::{KfrStateStore, default_data_root},
     unified::host::KfrCoreHostHandle,
 };
-use kfr_daemon::modules::local_ipc::{DaemonHost, DaemonIpcState, default_ipc_endpoint, serve_local_ipc};
+use kfr_daemon::modules::local_ipc::{
+    DaemonHost, DaemonHostControls, DaemonIpcState, default_ipc_endpoint, serve_local_ipc,
+};
 use tokio::sync::Notify;
 
 use super::{Args, LAN_DIRECT_PORT, device_name, read_passcode};
@@ -37,6 +39,7 @@ pub async fn serve(args: Args, bind: SocketAddr) -> Result<()> {
         }
     };
     tokio::task::spawn_blocking(move || -> Result<()> {
+        state.controls.recover_all_on_shutdown();
         if let DaemonHost::Unified(host) = &state.host
             && let Some(host) = host.lock().map_err(|_| anyhow::anyhow!("host lock poisoned"))?.take()
         {
@@ -80,6 +83,7 @@ fn start(args: &Args, bind: SocketAddr) -> Result<Arc<DaemonIpcState>> {
         key_path: info.key_path,
         host: mode,
         authorized_sessions: Arc::new(Mutex::new(VecDeque::new())),
+        controls: Arc::new(DaemonHostControls::new()),
         shutdown: Arc::new(Notify::new()),
     }))
 }

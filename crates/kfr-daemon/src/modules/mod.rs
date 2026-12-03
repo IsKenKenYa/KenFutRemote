@@ -10,3 +10,4 @@ pub mod port_forward;
 pub mod privacy_screen;
 pub mod session_supervisor;
 pub mod virtual_display;
+pub mod win_session;

@@ -15,6 +15,9 @@ use tokio::sync::Notify;
 
 use super::lan_direct::BootstrapVerifier;
 
+pub mod host_controls;
+pub use host_controls::DaemonHostControls;
+
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
 
 #[cfg(windows)]
@@ -43,6 +46,22 @@ pub enum DaemonIpcRequest {
     SetPasscode { passcode: String },
     SetIncomingEnabled { enabled: bool },
     PollAuthorizedSessions,
+    DesktopStatus,
+    SendSas,
+    VirtualDisplayCapability,
+    AttachVirtualDisplay {
+        width: u32,
+        height: u32,
+        refresh_hz: u16,
+        #[serde(default)]
+        hidpi: bool,
+    },
+    DetachVirtualDisplay { id: u32 },
+    SetPrivacyScreen {
+        enabled: bool,
+        #[serde(default)]
+        block_local_input: bool,
+    },
     Shutdown,
 }
 
@@ -74,6 +93,8 @@ pub struct DaemonIpcResponse {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorized_sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
 }
 
 pub struct DaemonIpcState {
@@ -84,6 +105,7 @@ pub struct DaemonIpcState {
     pub key_path: String,
     pub host: DaemonHost,
     pub authorized_sessions: Arc<Mutex<VecDeque<String>>>,
+    pub controls: Arc<DaemonHostControls>,
     pub shutdown: Arc<Notify>,
 }
 
@@ -150,6 +172,7 @@ impl DaemonIpcState {
                 status: Some(self.snapshot()),
                 error: None,
                 authorized_sessions: Vec::new(),
+                payload: None,
             },
             DaemonIpcRequest::SetPasscode { passcode } => {
                 let result = self.host.update(Some(&passcode), None);
@@ -159,12 +182,14 @@ impl DaemonIpcState {
                         status: Some(self.snapshot()),
                         error: None,
                         authorized_sessions: Vec::new(),
+                        payload: None,
                     },
                     Err(err) => DaemonIpcResponse {
                         ok: false,
                         status: Some(self.snapshot()),
                         error: Some(err.to_string()),
                         authorized_sessions: Vec::new(),
+                        payload: None,
                     },
                 }
             }
@@ -176,12 +201,14 @@ impl DaemonIpcState {
                         status: Some(self.snapshot()),
                         error: None,
                         authorized_sessions: Vec::new(),
+                        payload: None,
                     },
                     Err(err) => DaemonIpcResponse {
                         ok: false,
                         status: None,
                         error: Some(err.to_string()),
                         authorized_sessions: Vec::new(),
+                        payload: None,
                     },
                 }
             }
@@ -196,9 +223,34 @@ impl DaemonIpcState {
                     status: Some(self.snapshot()),
                     error: None,
                     authorized_sessions: drained,
+                    payload: None,
                 }
             }
+            DaemonIpcRequest::DesktopStatus => self.payload_response(self.controls.desktop_status()),
+            DaemonIpcRequest::SendSas => self.payload_response(self.controls.send_sas()),
+            DaemonIpcRequest::VirtualDisplayCapability => {
+                self.payload_response(self.controls.virtual_display_capability())
+            }
+            DaemonIpcRequest::AttachVirtualDisplay {
+                width,
+                height,
+                refresh_hz,
+                hidpi,
+            } => self.payload_response(
+                self.controls
+                    .attach_virtual_display(width, height, refresh_hz, hidpi),
+            ),
+            DaemonIpcRequest::DetachVirtualDisplay { id } => {
+                self.payload_response(self.controls.detach_virtual_display(id))
+            }
+            DaemonIpcRequest::SetPrivacyScreen {
+                enabled,
+                block_local_input,
+            } => self.payload_response(
+                self.controls.set_privacy_screen(enabled, block_local_input),
+            ),
             DaemonIpcRequest::Shutdown => {
+                self.controls.recover_all_on_shutdown();
                 let snap = self.snapshot();
                 self.shutdown.notify_waiters();
                 DaemonIpcResponse {
@@ -206,8 +258,28 @@ impl DaemonIpcState {
                     status: Some(snap),
                     error: None,
                     authorized_sessions: Vec::new(),
+                    payload: None,
                 }
             }
+        }
+    }
+
+    fn payload_response(&self, result: std::result::Result<serde_json::Value, String>) -> DaemonIpcResponse {
+        match result {
+            Ok(payload) => DaemonIpcResponse {
+                ok: true,
+                status: Some(self.snapshot()),
+                error: None,
+                authorized_sessions: Vec::new(),
+                payload: Some(payload),
+            },
+            Err(err) => DaemonIpcResponse {
+                ok: false,
+                status: Some(self.snapshot()),
+                error: Some(err),
+                authorized_sessions: Vec::new(),
+                payload: None,
+            },
         }
     }
 }
@@ -246,6 +318,7 @@ async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, state: 
                 status: None,
                 error: Some(format!("invalid IPC request JSON: {err}")),
                 authorized_sessions: Vec::new(),
+                payload: None,
             },
         },
         Err(err) => DaemonIpcResponse {
@@ -253,6 +326,7 @@ async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, state: 
             status: None,
             error: Some(format!("failed reading IPC frame: {err}")),
             authorized_sessions: Vec::new(),
+            payload: None,
         },
     };
     if let Ok(encoded) = serde_json::to_vec(&response) {

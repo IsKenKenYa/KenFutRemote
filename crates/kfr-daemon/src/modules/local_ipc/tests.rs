@@ -31,6 +31,7 @@ async fn local_ipc_round_trips_status_passcode_toggle_and_shutdown() {
         key_path: String::new(),
         host: DaemonHost::Bootstrap(Arc::clone(&verifier)),
         authorized_sessions: Arc::new(Mutex::new(VecDeque::new())),
+        controls: Arc::new(DaemonHostControls::new()),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -58,6 +59,12 @@ async fn local_ipc_round_trips_status_passcode_toggle_and_shutdown() {
     assert!(off.ok);
     assert!(!off.status.unwrap().incoming_enabled);
     assert_eq!(verifier.lock().unwrap().verify("654321"), Err(BootstrapError::IncomingDisabled));
+
+    let vdisp = call_local_ipc(&endpoint, &DaemonIpcRequest::VirtualDisplayCapability)
+        .await
+        .unwrap();
+    assert!(vdisp.ok);
+    assert!(vdisp.payload.is_some());
 
     let bye = call_local_ipc(&endpoint, &DaemonIpcRequest::Shutdown).await.unwrap();
     assert!(bye.ok);
