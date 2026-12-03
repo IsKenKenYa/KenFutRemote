@@ -279,6 +279,46 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
         return unifiedCore.setHostAudioBitrate(hostHandle: handle, bitrateBps: bitrateBps)
     }
 
+    /// 读取宿主侧逐阶段延迟分位统计（capture / encode / packetize / pacer）。
+    public func timingSnapshot() -> MediaTimingSnapshotDTO? {
+        lock.lock()
+        let handle = hostHandle
+        lock.unlock()
+        guard let handle else { return nil }
+        return unifiedCore.hostTimingSnapshot(hostHandle: handle)
+    }
+
+    /// 收到信令服务器下发的 RelayTicket 后，先授权该中转会话，再在后台线程并发接入中转。
+    public func authorizeAndAttachRelay(
+        sessionId: String,
+        clientDeviceId: String,
+        clientEd25519PubHex: String,
+        relayAddr: String,
+        ticketIdHex: String,
+        relaySpkiPinHex: String
+    ) async -> Int32 {
+        let handle = lock.withLock { hostHandle }
+        guard let handle else { return -1 }
+        let authRc = unifiedCore.authorizeHostRelaySession(
+            hostHandle: handle,
+            sessionId: sessionId,
+            clientDeviceId: clientDeviceId,
+            clientEd25519PubHex: clientEd25519PubHex
+        )
+        guard authRc == 0 else { return authRc }
+        let core = unifiedCore
+        let handleAddr = UInt(bitPattern: handle)
+        return await Task.detached(priority: .userInitiated) {
+            guard let ptr = UnsafeMutableRawPointer(bitPattern: handleAddr) else { return Int32(-1) }
+            return core.attachHostRelay(
+                hostHandle: ptr,
+                relayAddr: relayAddr,
+                ticketIdHex: ticketIdHex,
+                relaySpkiPinHex: relaySpkiPinHex
+            )
+        }.value
+    }
+
     public func stop() {
         stopActiveCaptureAndEncoder()
         lock.lock()
@@ -522,14 +562,14 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
                     self?.onLog?("被控端编码异常：\(message)")
                     self?.onStreamError?(message)
                 }
-            ) { [weak self] frameId, ptsUs, cCode, isIdr, w16, h16, annexB in
+            ) { [weak self] frameId, ptsUs, cCode, isIdr, w16, h16, annexB, capStart, capDone, encStart, encDone in
                 guard let self else { return }
                 self.lock.lock()
                 let handle = self.hostHandle
                 self.lock.unlock()
                 guard let handle else { return }
                 let flags: UInt8 = isIdr ? 0x01 : 0x00
-                let rc = self.unifiedCore.sendHostFrame(
+                let rc = self.unifiedCore.sendHostFrameTimed(
                     hostHandle: handle,
                     frameId: frameId,
                     ptsUs: ptsUs,
@@ -537,7 +577,11 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
                     flags: flags,
                     width: w16,
                     height: h16,
-                    payload: annexB
+                    payload: annexB,
+                    captureStartUs: capStart,
+                    captureDoneUs: capDone,
+                    encodeStartUs: encStart,
+                    encodeDoneUs: encDone
                 )
                 if rc == 1 {
                     self.noteCongestionDrop()
@@ -546,6 +590,7 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
 
             let source = LocalScreenCaptureSource(
                 onFrame: { [weak self] pixelBuffer in
+                    let captureStartUs = self?.unifiedCore.mediaTimingNowUs ?? 0
                     let ptsUs = UInt64(max(0, (CFAbsoluteTimeGetCurrent() - startTime) * 1_000_000.0))
                     if let self {
                         var shouldEncode = true
@@ -554,7 +599,15 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
                         self.lock.unlock()
                         guard shouldEncode else { return }
                     }
-                    enc.encode(pixelBuffer: pixelBuffer, ptsUs: ptsUs)
+                    let captureDoneUs = self?.unifiedCore.mediaTimingNowUs ?? 0
+                    let coreRef = self?.unifiedCore
+                    enc.encode(
+                        pixelBuffer: pixelBuffer,
+                        ptsUs: ptsUs,
+                        captureStartUs: captureStartUs,
+                        captureDoneUs: captureDoneUs,
+                        timingNowUs: { coreRef?.mediaTimingNowUs ?? 0 }
+                    )
                 },
                 onAudioPcm16: { [weak self] samples, ptsUs in
                     guard let self else { return }
@@ -745,8 +798,24 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
             onSetupError: { [weak self] message in
                 self?.onStateChange(4, message)
             },
-            onDecoded: { pixelBuffer, _ in
-                renderController.submitPixelBuffer(pixelBuffer)
+            onDecoded: { [weak self] pixelBuffer, _, frameId, decodeStartUs, decodeDoneUs in
+                let clientRef = self
+                renderController.submitPixelBuffer(pixelBuffer) {
+                    guard let client = clientRef, frameId != 0, decodeStartUs != 0, decodeDoneUs != 0 else { return }
+                    client.lock.lock()
+                    let handle = client.clientHandle
+                    client.lock.unlock()
+                    guard let handle else { return }
+                    let presentDoneUs = client.rustCore.mediaTimingNowUs()
+                    guard presentDoneUs >= decodeDoneUs else { return }
+                    _ = client.rustCore.reportMediaClientPresent(
+                        handle: handle,
+                        frameId: frameId,
+                        decodeStartUs: decodeStartUs,
+                        decodeDoneUs: decodeDoneUs,
+                        presentDoneUs: presentDoneUs
+                    )
+                }
             },
             onDecodeError: { [weak self] in
                 self?.requestKeyframeThrottled(reason: "vt_decode_error")
@@ -769,6 +838,15 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
         return grantedPermissions
     }
 
+    /// 读取主控端逐阶段延迟分位统计（recv_to_assembly / decode / render / last_jank）。
+    public func timingSnapshot() -> MediaTimingSnapshotDTO? {
+        lock.lock()
+        let handle = clientHandle
+        lock.unlock()
+        guard let handle else { return nil }
+        return rustCore.mediaClientTimingSnapshot(handle: handle)
+    }
+
     public func connect(
         endpointAddr: String,
         spkiPinHex: String,
@@ -776,7 +854,8 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
         preferredWidth: UInt32,
         preferredHeight: UInt32,
         preferredFps: UInt16,
-        bitrateKbps: UInt32
+        bitrateKbps: UInt32,
+        enableE2ee: Bool = false
     ) -> Bool {
         disconnect()
         guard rustCore.isMediaTransportSupported else {
@@ -807,15 +886,23 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
             allowHdr10: allowHdr10,
             // 0 表示按 Rust 客户端默认的静止画面帧率请求，宿主会再 clamp 到自己的 1..15。
             staticFps: 0,
-            enableE2ee: true,
+            enableE2ee: enableE2ee,
             onFrame: { rawCtx, frameId, ptsUs, codecCode, flags, _, _, ptr, len in
                 guard let rawCtx, let ptr, len > 0 else { return }
                 let client = Unmanaged<MacRemoteMediaClient>.fromOpaque(rawCtx).takeUnretainedValue()
+                let decodeStartUs = client.rustCore.mediaTimingNowUs()
                 client.checkFrameGap(frameId: frameId, isIdr: (flags & 0x01) != 0)
                 // 帧头 HDR10 位（0x04）表示该码流是 10-bit PQ，解码器必须按 P010 输出。
                 client.decoder.setHdr10Output((flags & 0x04) != 0)
                 let buf = UnsafeBufferPointer(start: ptr, count: Int(len))
-                client.decoder.decode(annexB: buf, codecCode: codecCode, ptsUs: ptsUs)
+                client.decoder.decode(
+                    annexB: buf,
+                    codecCode: codecCode,
+                    ptsUs: ptsUs,
+                    frameId: frameId,
+                    decodeStartUs: decodeStartUs,
+                    timingNowUs: { client.rustCore.mediaTimingNowUs() }
+                )
             },
             onState: { rawCtx, state, detailPtr in
                 guard let rawCtx else { return }
@@ -828,9 +915,81 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
             },
             userCtx: ctx.toOpaque()
         )
+        return finishConnect(handle: handle, ctx: ctx, errorDetail: "无法发起 QUIC 媒体连接（参数或 SPKI 指纹无效）。")
+    }
+
+    /// 通过 kfr-server 中转通道建立媒体会话（Rust 核心强制启用内层 E2EE 与双向身份签名校验）。
+    public func connectRelay(
+        relayAddr: String,
+        ticketIdHex: String,
+        relaySpkiPinHex: String,
+        sessionId: String,
+        preferredWidth: UInt32,
+        preferredHeight: UInt32,
+        preferredFps: UInt16,
+        bitrateKbps: UInt32
+    ) -> Bool {
+        disconnect()
+        guard rustCore.isMediaTransportSupported else {
+            onStateChange(4, "当前 libkfr_core.dylib 不包含 kfr-media-v1 导出符号，请重新构建。")
+            return false
+        }
+
+        lock.lock()
+        lastFrameId = 0
+        lastPliRequestTime = 0
+        grantedPermissions = 0
+        lock.unlock()
+
+        let ctx = Unmanaged.passRetained(self)
+        let handle = rustCore.connectMediaClientRelay(
+            relayAddr: relayAddr,
+            ticketIdHex: ticketIdHex,
+            relaySpkiPinHex: relaySpkiPinHex,
+            sessionId: sessionId,
+            preferredWidth: preferredWidth,
+            preferredHeight: preferredHeight,
+            preferredFps: preferredFps,
+            bitrateKbps: bitrateKbps,
+            codecsMask: 0x03,
+            onFrame: { rawCtx, frameId, ptsUs, codecCode, flags, _, _, ptr, len in
+                guard let rawCtx, let ptr, len > 0 else { return }
+                let client = Unmanaged<MacRemoteMediaClient>.fromOpaque(rawCtx).takeUnretainedValue()
+                let decodeStartUs = client.rustCore.mediaTimingNowUs()
+                client.checkFrameGap(frameId: frameId, isIdr: (flags & 0x01) != 0)
+                client.decoder.setHdr10Output((flags & 0x04) != 0)
+                let buf = UnsafeBufferPointer(start: ptr, count: Int(len))
+                client.decoder.decode(
+                    annexB: buf,
+                    codecCode: codecCode,
+                    ptsUs: ptsUs,
+                    frameId: frameId,
+                    decodeStartUs: decodeStartUs,
+                    timingNowUs: { client.rustCore.mediaTimingNowUs() }
+                )
+            },
+            onState: { rawCtx, state, detailPtr in
+                guard let rawCtx else { return }
+                let client = Unmanaged<MacRemoteMediaClient>.fromOpaque(rawCtx).takeUnretainedValue()
+                let msg = detailPtr.map { String(cString: $0) } ?? ""
+                if state == 2 {
+                    client.publishGrantedPermissions()
+                }
+                client.onStateChange(state, msg)
+            },
+            userCtx: ctx.toOpaque()
+        )
+        return finishConnect(handle: handle, ctx: ctx, errorDetail: "relay_attach_failed")
+    }
+
+    private func finishConnect(
+        handle: UnsafeMutableRawPointer?,
+        ctx: Unmanaged<MacRemoteMediaClient>,
+        errorDetail: String
+    ) -> Bool {
         guard let handle else {
             ctx.release()
-            onStateChange(4, "无法发起 QUIC 媒体连接（参数或 SPKI 指纹无效）。")
+            onStateChange(4, errorDetail)
             return false
         }
 
@@ -840,7 +999,6 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
                 guard let rawCtx, let jsonPtr else { return }
                 let client = Unmanaged<MacRemoteMediaClient>.fromOpaque(rawCtx).takeUnretainedValue()
                 let json = String(cString: jsonPtr)
-                // 宿主撤销或刷新权限时立即回读权威权限位，再交给界面解释哪项能力被切断。
                 switch SessionControlPayload.decodeJson(json) {
                 case .sessionPermissions, .permissionRevoked:
                     client.publishGrantedPermissions()

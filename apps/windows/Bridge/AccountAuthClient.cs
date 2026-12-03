@@ -35,6 +35,55 @@ public sealed class SavedAccountSession
     public string RefreshToken { get; set; } = "";
 }
 
+public sealed class RelayTicketDto
+{
+    [JsonPropertyName("ticket_id")] public string TicketId { get; set; } = "";
+    [JsonPropertyName("session_id")] public string SessionId { get; set; } = "";
+    [JsonPropertyName("host_device_id")] public string HostDeviceId { get; set; } = "";
+    [JsonPropertyName("client_device_id")] public string ClientDeviceId { get; set; } = "";
+    [JsonPropertyName("role")] public string Role { get; set; } = "";
+    [JsonPropertyName("max_bitrate_kbps")] public uint MaxBitrateKbps { get; set; }
+    [JsonPropertyName("expires_at_unix")] public long ExpiresAtUnix { get; set; }
+}
+
+public sealed class RelayTicketPairResponseDto
+{
+    [JsonPropertyName("session_id")] public string SessionId { get; set; } = "";
+    [JsonPropertyName("relay_addr")] public string RelayAddr { get; set; } = "";
+    [JsonPropertyName("relay_spki_pin_hex")] public string RelaySpkiPinHex { get; set; } = "";
+    [JsonPropertyName("host_public_key_ed25519")] public string HostPublicKeyEd25519 { get; set; } = "";
+    [JsonPropertyName("client_ticket")] public RelayTicketDto ClientTicket { get; set; } = new();
+}
+
+public sealed class SignalChallengeDto
+{
+    [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    [JsonPropertyName("nonce_hex")] public string NonceHex { get; set; } = "";
+    [JsonPropertyName("expires_at_unix")] public long ExpiresAtUnix { get; set; }
+}
+
+public sealed class PresenceTokenDto
+{
+    [JsonPropertyName("token")] public string Token { get; set; } = "";
+    [JsonPropertyName("expires_at_unix")] public long ExpiresAtUnix { get; set; }
+}
+
+public sealed class SignalEventMessageDto
+{
+    [JsonPropertyName("type")] public string Type { get; set; } = "";
+    [JsonPropertyName("ticket_id")] public string? TicketId { get; set; }
+    [JsonPropertyName("session_id")] public string? SessionId { get; set; }
+    [JsonPropertyName("client_device_id")] public string? ClientDeviceId { get; set; }
+}
+
+public sealed class SignalEventDto
+{
+    [JsonPropertyName("message")] public SignalEventMessageDto Message { get; set; } = new();
+    [JsonPropertyName("peer_public_key_ed25519")] public string? PeerPublicKeyEd25519 { get; set; }
+    [JsonPropertyName("relay_addr")] public string? RelayAddr { get; set; }
+    [JsonPropertyName("relay_spki_pin_hex")] public string? RelaySpkiPinHex { get; set; }
+}
+
 public sealed class AccountAuthClient
 {
     private const uint CRYPTPROTECT_UI_FORBIDDEN = 0x1;
@@ -232,6 +281,128 @@ public sealed class AccountAuthClient
         }
 
         return (owned, shared);
+    }
+
+    public async Task<RelayTicketPairResponseDto> RequestRelayTicketsAsync(
+        string sessionId,
+        string hostDeviceId,
+        string clientDeviceId,
+        CancellationToken ct = default)
+    {
+        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/relay/tickets");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        req.Content = new StringContent(
+            JsonSerializer.Serialize(new
+            {
+                session_id = sessionId,
+                host_device_id = hostDeviceId,
+                client_device_id = clientDeviceId,
+            }),
+            Encoding.UTF8,
+            "application/json");
+        using var resp = await Http.SendAsync(req, ct);
+        string body = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"申请中转票据失败（HTTP {(int)resp.StatusCode}）：{body}");
+        return JsonSerializer.Deserialize<RelayTicketPairResponseDto>(body)
+            ?? throw new InvalidOperationException("服务端返回的中转票据响应无效。");
+    }
+
+    public async Task RegisterMyDeviceAsync(
+        string id,
+        string displayName,
+        string platform,
+        string publicKeyEd25519,
+        CancellationToken ct = default)
+    {
+        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/me/devices/register");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        req.Content = new StringContent(
+            JsonSerializer.Serialize(new
+            {
+                id,
+                display_name = displayName,
+                platform,
+                public_key_ed25519 = publicKeyEd25519,
+            }),
+            Encoding.UTF8,
+            "application/json");
+        using var resp = await Http.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode && (int)resp.StatusCode != 409)
+            throw new InvalidOperationException($"注册本机设备失败：HTTP {(int)resp.StatusCode}");
+    }
+
+    public async Task<PresenceTokenDto> AuthenticateDevicePresenceAsync(
+        string deviceId,
+        string publicKeyEd25519,
+        Func<SignalChallengeDto, string?> signChallenge,
+        CancellationToken ct = default)
+    {
+        if (CurrentSession is null) throw new InvalidOperationException("请先登录 kfr-server 账号。");
+        string baseUrl = ValidateServerUrl(CurrentSession.ServerUrl);
+        using var chContent = new StringContent(
+            JsonSerializer.Serialize(new
+            {
+                type = "request_challenge",
+                device_id = deviceId,
+                public_key_ed25519 = publicKeyEd25519,
+            }),
+            Encoding.UTF8,
+            "application/json");
+        using var chResp = await Http.PostAsync($"{baseUrl}/api/v1/signal/challenge", chContent, ct);
+        string chBody = await chResp.Content.ReadAsStringAsync(ct);
+        if (!chResp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"请求信令挑战失败：HTTP {(int)chResp.StatusCode}");
+        var challenge = JsonSerializer.Deserialize<SignalChallengeDto>(chBody)
+            ?? throw new InvalidOperationException("信令挑战响应无效。");
+        string? sig = signChallenge(challenge);
+        if (string.IsNullOrEmpty(sig))
+            throw new InvalidOperationException("无法使用本机 Ed25519 私钥签名信令挑战。");
+
+        using var vContent = new StringContent(
+            JsonSerializer.Serialize(new
+            {
+                type = "verify_challenge",
+                device_id = deviceId,
+                nonce_hex = challenge.NonceHex,
+                signature_ed25519_hex = sig,
+                lan_candidates = Array.Empty<string>(),
+            }),
+            Encoding.UTF8,
+            "application/json");
+        using var vResp = await Http.PostAsync($"{baseUrl}/api/v1/signal/verify", vContent, ct);
+        string vBody = await vResp.Content.ReadAsStringAsync(ct);
+        if (!vResp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"信令身份校验失败：HTTP {(int)vResp.StatusCode}");
+        return JsonSerializer.Deserialize<PresenceTokenDto>(vBody)
+            ?? throw new InvalidOperationException("在线凭证响应无效。");
+    }
+
+    public async Task<List<SignalEventDto>> PollSignalEventsAsync(
+        string deviceId,
+        string presenceToken,
+        CancellationToken ct = default)
+    {
+        if (CurrentSession is null) throw new InvalidOperationException("请先登录 kfr-server 账号。");
+        string baseUrl = ValidateServerUrl(CurrentSession.ServerUrl);
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/signal/events");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", presenceToken);
+        req.Content = new StringContent(JsonSerializer.Serialize(new { device_id = deviceId }), Encoding.UTF8, "application/json");
+        using var resp = await Http.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"轮询信令队列失败：HTTP {(int)resp.StatusCode}");
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        return await JsonSerializer.DeserializeAsync<List<SignalEventDto>>(stream, cancellationToken: ct) ?? [];
+    }
+
+    private async Task<(string BaseUrl, string AccessToken)> EnsureAccessTokenAsync(CancellationToken ct)
+    {
+        if (CurrentSession is null) throw new InvalidOperationException("请先登录 kfr-server 账号。");
+        if (string.IsNullOrEmpty(_accessToken) || DateTimeOffset.UtcNow >= _accessTokenExpiresAt.AddSeconds(-30))
+            await RefreshAsync(ct);
+        return (ValidateServerUrl(CurrentSession.ServerUrl), _accessToken ?? "");
     }
 
     private async Task<AuthTokenResponseDto> PostAuthAsync(string url, object payload, CancellationToken ct)

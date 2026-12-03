@@ -160,11 +160,26 @@ public static partial class KfrStreamNative
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_store_revoke_paired_client", StringMarshalling = StringMarshalling.Utf8)]
     public static partial int StoreRevokePairedClient(IntPtr handle, string ed25519PubHex);
 
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_store_sign_signal_challenge_hex", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial IntPtr StoreSignSignalChallengeHex(
+        IntPtr handle, string deviceId, string nonceHex, long expiresAtUnix, string candidatesJson);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_prepare_relay_identity", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int PrepareRelayIdentity(IntPtr storeHandle, string sessionId, string hostEd25519PubHex);
+
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_start", StringMarshalling = StringMarshalling.Utf8)]
     public static partial IntPtr CoreHostStart(
         IntPtr storeHandle, string bindAddr, string displayName, byte platformCode, string tempPasscode,
         uint nativeW, uint nativeH, ushort maxFps, byte codecsMask, ushort permissions, ushort staticFps,
         IntPtr onInputCb, IntPtr onSessionCb, IntPtr userCtx, out IntPtr errOut);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_authorize_relay_session", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int CoreHostAuthorizeRelaySession(
+        IntPtr hostHandle, string sessionId, string clientDeviceId, string clientEd25519PubHex);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_attach_relay", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int CoreHostAttachRelay(
+        IntPtr hostHandle, string relayAddr, string ticketIdHex, string relaySpkiPinHex);
 
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_set_assist_config", StringMarshalling = StringMarshalling.Utf8)]
     public static partial int CoreHostSetAssistConfig(
@@ -189,6 +204,18 @@ public static partial class KfrStreamNative
     public static unsafe partial int CoreHostSendFrame(
         IntPtr hostHandle, ulong frameId, ulong ptsUs, byte codec, byte flags,
         ushort width, ushort height, byte* payloadPtr, uint payloadLen);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_send_frame_timed")]
+    public static unsafe partial int CoreHostSendFrameTimed(
+        IntPtr hostHandle, ulong frameId, ulong ptsUs, byte codec, byte flags,
+        ushort width, ushort height, byte* payloadPtr, uint payloadLen,
+        ulong captureStartUs, ulong captureDoneUs, ulong encodeStartUs, ulong encodeDoneUs);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_timing_json")]
+    public static partial IntPtr CoreHostTimingJson(IntPtr hostHandle);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_timing_now_us")]
+    public static partial ulong MediaTimingNowUs();
 
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_set_control_callback")]
     public static partial int CoreHostSetControlCallback(IntPtr hostHandle, IntPtr onControlCb, IntPtr userCtx);
@@ -220,6 +247,19 @@ public static partial class KfrStreamNative
         uint prefW, uint prefH, ushort prefFps, uint bitrateKbps, byte codecsMask,
         byte allowChroma444, byte allowHdr10, ushort staticFps, byte enableE2ee,
         IntPtr onFrameCb, IntPtr onStateCb, IntPtr userCtx);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_connect_relay", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial IntPtr MediaClientConnectRelay(
+        string relayAddr, string ticketIdHex, string relaySpkiPinHex, string sessionId,
+        uint prefW, uint prefH, ushort prefFps, uint bitrateKbps, byte codecsMask, byte enableE2ee,
+        IntPtr onFrameCb, IntPtr onStateCb, IntPtr userCtx);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_report_present")]
+    public static partial int MediaClientReportPresent(
+        IntPtr handle, ulong frameId, ulong decodeStartUs, ulong decodeDoneUs, ulong presentDoneUs);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_timing_json")]
+    public static partial IntPtr MediaClientTimingJson(IntPtr handle);
 
     // 主机授予本次会话的权限位图；握手完成前为 0。
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_granted_permissions")]

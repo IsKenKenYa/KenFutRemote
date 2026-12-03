@@ -200,6 +200,31 @@ pub unsafe extern "C" fn kfr_core_policy_capabilities_json(
 }
 
 /// # Safety
+/// `host` must be live; string pointers must be valid NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_host_authorize_relay_session(
+    host: *mut KfrCoreHostHandle,
+    session_id: *const c_char,
+    client_device_id: *const c_char,
+    client_ed25519_pub_hex: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return -1;
+        };
+        let (Some(sid), Some(cid), Some(pub_hex)) = (
+            unsafe { cstr_to_str(session_id) },
+            unsafe { cstr_to_str(client_device_id) },
+            unsafe { cstr_to_str(client_ed25519_pub_hex) },
+        ) else {
+            return -6;
+        };
+        h.authorize_relay_session(sid, cid, pub_hex)
+    }))
+    .unwrap_or(-99)
+}
+
+/// # Safety
 /// `host` must be live; passcode pointers may be NULL to keep unchanged.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_core_host_set_assist_config(

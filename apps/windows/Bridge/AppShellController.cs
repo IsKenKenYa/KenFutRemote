@@ -33,6 +33,7 @@ internal sealed class AppShellController : IDisposable
     public List<DeviceItem> SharedDevices { get; } = [];
     public string TempAssistCode { get; private set; }
     public bool ShowAssistCode { get; set; } = true;
+    private CancellationTokenSource? _signalPollerCts;
 
     public AppShellController()
     {
@@ -58,6 +59,7 @@ internal sealed class AppShellController : IDisposable
         // 静态画面帧率跟随偏好设置，越界值按 1..15 夹紧，避免把非法参数交给核心。
         UnifiedHost.StaticFps = (ushort)Math.Clamp((int)State.Preferences.StaticFps, 1, 15);
         StartHostIfStopped();
+        StartSignalRelayPollerIfSignedIn();
     }
 
     public void RefreshState() => State = Store.GetState();
@@ -209,6 +211,7 @@ internal sealed class AppShellController : IDisposable
             if (register) await AccountAuth.RegisterAsync(url, user, pass, invite);
             else await AccountAuth.LoginAsync(url, user, pass);
             await SyncAccountDevicesAsync();
+            StartSignalRelayPollerIfSignedIn();
             return (true, "登录并同步设备成功");
         }
         catch (Exception ex) { return (false, ex.Message); }
@@ -220,6 +223,70 @@ internal sealed class AppShellController : IDisposable
         var (owned, shared) = await AccountAuth.ListMyDevicesAsync();
         ServerOwned.Clear(); ServerOwned.AddRange(owned);
         SharedDevices.Clear(); SharedDevices.AddRange(shared);
+    }
+
+    public void StartSignalRelayPollerIfSignedIn()
+    {
+        _signalPollerCts?.Cancel();
+        _signalPollerCts?.Dispose();
+        _signalPollerCts = null;
+        if (!AccountAuth.IsSignedIn || !Store.IsOpen || string.IsNullOrWhiteSpace(Store.Info.Ed25519PubHex)) return;
+
+        var cts = new CancellationTokenSource();
+        _signalPollerCts = cts;
+        string deviceId = Store.Info.LocalDeviceId;
+        string pubHex = Store.Info.Ed25519PubHex;
+        _ = Task.Run(async () =>
+        {
+            PresenceTokenDto? presence = null;
+            try
+            {
+                await AccountAuth.RegisterMyDeviceAsync(deviceId, Environment.MachineName, "windows", pubHex, cts.Token);
+            }
+            catch (Exception ex) { Diagnostics.Log("WARN", "signal", $"注册设备失败：{ex.Message}", RustCore); }
+
+            while (!cts.Token.IsCancellationRequested)
+            {
+                try
+                {
+                    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    if (presence is null || presence.ExpiresAtUnix <= now + 15)
+                    {
+                        presence = await AccountAuth.AuthenticateDevicePresenceAsync(
+                            deviceId,
+                            pubHex,
+                            ch => Store.SignSignalChallengeHex(ch.DeviceId, ch.NonceHex, ch.ExpiresAtUnix),
+                            cts.Token);
+                    }
+                    var events = await AccountAuth.PollSignalEventsAsync(deviceId, presence.Token, cts.Token);
+                    foreach (var ev in events)
+                    {
+                        if (!string.Equals(ev.Message.Type, "relay_ticket_issued", StringComparison.Ordinal)) continue;
+                        if (string.IsNullOrWhiteSpace(ev.Message.TicketId) ||
+                            string.IsNullOrWhiteSpace(ev.Message.SessionId) ||
+                            string.IsNullOrWhiteSpace(ev.Message.ClientDeviceId) ||
+                            string.IsNullOrWhiteSpace(ev.PeerPublicKeyEd25519) ||
+                            string.IsNullOrWhiteSpace(ev.RelayAddr) ||
+                            string.IsNullOrWhiteSpace(ev.RelaySpkiPinHex)) continue;
+                        _ = UnifiedHost.AuthorizeAndAttachRelayAsync(
+                            ev.Message.SessionId,
+                            ev.Message.ClientDeviceId,
+                            ev.PeerPublicKeyEd25519,
+                            ev.RelayAddr,
+                            ev.Message.TicketId,
+                            ev.RelaySpkiPinHex);
+                    }
+                }
+                catch (OperationCanceledException) { break; }
+                catch (Exception ex)
+                {
+                    presence = null;
+                    Diagnostics.Log("WARN", "signal", $"信令中转轮询异常：{ex.Message}", RustCore);
+                }
+                try { await Task.Delay(TimeSpan.FromSeconds(2), cts.Token); }
+                catch (OperationCanceledException) { break; }
+            }
+        }, cts.Token);
     }
 
     public static DeviceItem ToStreamDevice(string id, string fallbackName, DirectConnectResultDto res) => new()
@@ -275,6 +342,9 @@ internal sealed class AppShellController : IDisposable
 
     public void Dispose()
     {
+        _signalPollerCts?.Cancel();
+        _signalPollerCts?.Dispose();
+        _signalPollerCts = null;
         UnifiedHost.Dispose();
         RustCore.Dispose();
         Store.Dispose();

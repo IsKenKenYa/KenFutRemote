@@ -100,8 +100,14 @@ private struct StreamSessionWindowHost: View {
             permissions: store.permissions,
             diagnostics: store.diagnostics,
             rustCore: store.rustCore,
+            unifiedCore: store.unifiedCore,
+            forceRelay: store.forceRelay,
+            hasRelayAccount: store.signedInUser != nil,
             onRefreshSessionId: {
                 await store.refreshRemoteSessionId(for: session.device)
+            },
+            onRequestRelayTicket: { sid in
+                try await store.requestRelayFallbackTicket(for: session.device, sessionId: sid)
             }
         ) {
             Task {

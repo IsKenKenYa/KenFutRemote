@@ -13,7 +13,11 @@ struct StreamSessionView: View {
     let permissions: MacPermissionsManager
     let diagnostics: MacDiagnosticsManager
     let rustCore: RustCoreDynamicClient?
+    let unifiedCore: KfrUnifiedCoreBridge?
+    let forceRelay: Bool
+    let hasRelayAccount: Bool
     let onRefreshSessionId: (() async -> String?)?
+    let onRequestRelayTicket: (@MainActor @Sendable (String) async throws -> RelayTicketPairResponseDTO)?
     let onDisconnect: () -> Void
 
     @State private var renderController = StreamRenderController()
@@ -46,6 +50,10 @@ struct StreamSessionView: View {
     @State private var streamWindowRef = StreamWindowRef()
     @State private var didNotifyDisconnect = false
     @State private var activeLanSessionId: String?
+    @State private var activeRoute: ConnectionRoute
+    @State private var liveTiming: MediaTimingSnapshotDTO?
+    @State private var timingPollTask: Task<Void, Never>?
+    @State private var remoteConnectTask: Task<Void, Never>?
 
     // P0 Control Center state (audio, clipboard, cursor shape, multi-display, quality, privacy)
     @State private var clipboardSync = MacClipboardSyncController()
@@ -64,19 +72,28 @@ struct StreamSessionView: View {
         permissions: MacPermissionsManager,
         diagnostics: MacDiagnosticsManager,
         rustCore: RustCoreDynamicClient? = nil,
+        unifiedCore: KfrUnifiedCoreBridge? = nil,
+        forceRelay: Bool = false,
+        hasRelayAccount: Bool = false,
         onRefreshSessionId: (() async -> String?)? = nil,
+        onRequestRelayTicket: (@MainActor @Sendable (String) async throws -> RelayTicketPairResponseDTO)? = nil,
         onDisconnect: @escaping () -> Void
     ) {
         self.session = session
         self.permissions = permissions
         self.diagnostics = diagnostics
         self.rustCore = rustCore
+        self.unifiedCore = unifiedCore
+        self.forceRelay = forceRelay
+        self.hasRelayAccount = hasRelayAccount
         self.onRefreshSessionId = onRefreshSessionId
+        self.onRequestRelayTicket = onRequestRelayTicket
         self.onDisconnect = onDisconnect
         _activeResolution = State(initialValue: session.settings.captureResolution)
         _activeTargetFps = State(initialValue: session.settings.targetFps)
         _swapCtrlCmd = State(initialValue: session.device.platform == .windows)
         _activeLanSessionId = State(initialValue: session.device.lanSessionId)
+        _activeRoute = State(initialValue: session.negotiatedRoute)
         _activeBitrateKbps = State(initialValue: UInt32(max(4_000, session.settings.bitrateKbps)))
     }
 
@@ -225,7 +242,7 @@ struct StreamSessionView: View {
         HStack(spacing: 10) {
             Text(session.device.displayName)
                 .font(.headline)
-            Text(session.negotiatedRoute.shortLabel)
+            Text(activeRoute.shortLabel)
                 .font(.caption.weight(.medium))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
@@ -499,7 +516,7 @@ struct StreamSessionView: View {
     }
 
     private var telemetryOsdPanel: some View {
-        let jank = Self.inferLoopbackJankCause(
+        let jank = liveTiming?.last_jank ?? Self.inferLoopbackJankCause(
             rustCore: rustCore,
             captureFps: measuredCaptureFps,
             renderFps: measuredRenderFps,
@@ -515,12 +532,23 @@ struct StreamSessionView: View {
             Text(String(format: "Render %.1f FPS | Capture %.1f FPS | Display %.0f Hz", measuredRenderFps, measuredCaptureFps, displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps)))
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.green)
-            Text(String(format: "GPU %.2f ms | CPU Submit %.2f ms | Coalesced Drops %d | Idle %.0f/s", measuredGpuMs, measuredEncodeMs, coalescedDrops, idleCallbacksPerSec))
+            if let timing = liveTiming, timing.samples > 0 {
+                Text(
+                    "Recv p50/p90 \(MediaTimingSnapshotDTO.formatUsAsMs(timing.recv_to_assembly.p50))/\(MediaTimingSnapshotDTO.formatUsAsMs(timing.recv_to_assembly.p90))ms | Decode \(MediaTimingSnapshotDTO.formatUsAsMs(timing.decode.p50))/\(MediaTimingSnapshotDTO.formatUsAsMs(timing.decode.p90))ms | Render \(MediaTimingSnapshotDTO.formatUsAsMs(timing.render.p50))/\(MediaTimingSnapshotDTO.formatUsAsMs(timing.render.p90))ms"
+                )
                 .font(.caption2.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.88))
-            Text("Surface: \(captureWidth)×\(captureHeight) \(pixelFormatLabel) | Primary Bottleneck: \(jank)")
-                .font(.caption2.monospaced())
-                .foregroundStyle(.cyan)
+                .foregroundStyle(.white.opacity(0.92))
+                Text("Samples \(timing.samples) | Accepted \(timing.accepted) | Dropped \(timing.dropped) | JankCause: \(timing.last_jank)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.cyan)
+            } else {
+                Text(String(format: "GPU %.2f ms | CPU Submit %.2f ms | Coalesced Drops %d | Idle %.0f/s", measuredGpuMs, measuredEncodeMs, coalescedDrops, idleCallbacksPerSec))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.88))
+                Text("Surface: \(captureWidth)×\(captureHeight) \(pixelFormatLabel) | Primary Bottleneck: \(jank)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.cyan)
+            }
             if let verdict {
                 Text("Rust Policy: \(verdict.matched_rule_id ?? "Default") (max \(verdict.max_fps) FPS)")
                     .font(.caption2.monospaced())
@@ -675,21 +703,99 @@ struct StreamSessionView: View {
             captureError = "共享 Rust 核心 libkfr_core.dylib 未加载 kfr-media-v1 传输模块，请重新运行 ./scripts/build-macos.sh。"
             return
         }
-        guard let observed = session.device.observedAddress,
-              let spkiPin = session.device.lanSpkiPin,
-              let lanSessionId = activeLanSessionId ?? session.device.lanSessionId
-        else {
-            captureError = "该设备缺少已验证的 :52888 会话凭证与 SPKI 指纹，请先在「添加直连设备」或「发起或接受协助」完成认证后再进入远控。"
-            return
-        }
 
-        let hostIp = observed.split(separator: ":").first.map(String.init) ?? observed
+        let observed = session.device.observedAddress
+        let spkiPin = session.device.lanSpkiPin
+        let lanSessionId = activeLanSessionId ?? session.device.lanSessionId
+        let hasDirect = observed != nil && spkiPin != nil && lanSessionId != nil
+        let hostIp = observed?.split(separator: ":").first.map(String.init) ?? (observed ?? "")
         let mediaPort = session.device.mediaPort ?? 52_888
-        let mediaEndpoint = "\(hostIp):\(mediaPort)"
+        let mediaEndpoint = hasDirect ? "\(hostIp):\(mediaPort)" : ""
 
-        statusText = "正在通过 QUIC/TLS 1.3 + E2EE 连接 \(mediaEndpoint)…"
+        statusText = forceRelay
+            ? "已启用强制中转模式，正在向服务器申请 RelayTicket…"
+            : "正在探测直连路径（最长 2.5 秒），失败将自动切换中转…"
         showNoFrameTimeoutHint = false
 
+        remoteConnectTask?.cancel()
+        remoteConnectTask = Task { @MainActor in
+            let relaySessionId = "relay-\(UUID().uuidString.lowercased())"
+            let unified = unifiedCore
+            let reqTicket = onRequestRelayTicket
+            let plan = await MacRelayFallbackScheduler.decideRoute(
+                forceRelay: forceRelay,
+                hasDirectEndpoint: hasDirect,
+                hasRelayAccount: hasRelayAccount && reqTicket != nil,
+                probeDirect: { timeoutMs in
+                    guard let unified, !mediaEndpoint.isEmpty else { return true }
+                    let res = await unified.probeHost(endpointAddr: mediaEndpoint, timeoutMs: timeoutMs)
+                    return res.online
+                },
+                requestRelayTicket: {
+                    guard let reqTicket else {
+                        throw AccountAuthError.serverError(401, "未配置中转取票回调")
+                    }
+                    return try await reqTicket(relaySessionId)
+                }
+            )
+            guard !Task.isCancelled else { return }
+            switch plan {
+            case .failed(let reason):
+                captureError = reason
+                diagnostics.log(level: "ERROR", category: "relay-scheduler", reason)
+            case .direct:
+                guard let spkiPin, let lanSessionId, !mediaEndpoint.isEmpty else {
+                    captureError = "该设备缺少已验证的 :52888 会话凭证与 SPKI 指纹，请先在「添加直连设备」或「发起或接受协助」完成认证后再进入远控。"
+                    return
+                }
+                activeRoute = .l1DirectUdp
+                statusText = "正在通过 QUIC/TLS 1.3 直连 \(mediaEndpoint)…"
+                launchRemoteMediaClient(rustCore: rustCore) { client in
+                    // 局域网直连默认 enableE2ee = false（TLS 1.3 + TOFU 指纹已提供传输加密）。
+                    client.connect(
+                        endpointAddr: mediaEndpoint,
+                        spkiPinHex: spkiPin,
+                        sessionId: lanSessionId,
+                        preferredWidth: 0,
+                        preferredHeight: 0,
+                        preferredFps: UInt16(activeTargetFps),
+                        bitrateKbps: activeBitrateKbps,
+                        enableE2ee: false
+                    )
+                }
+            case .relay(let granted):
+                activeRoute = .l2QuicRelay
+                statusText = "正在通过加密中转（\(granted.relay_addr)）接入远端（强制内层 E2EE）…"
+                if let unified {
+                    let prepRc = unified.prepareRelayIdentity(
+                        sessionId: granted.session_id,
+                        hostEd25519PubHex: granted.host_public_key_ed25519
+                    )
+                    if prepRc != 0 {
+                        captureError = MediaStatusMapper.localizedMessage(for: "relay_identity_untrusted")
+                        return
+                    }
+                }
+                launchRemoteMediaClient(rustCore: rustCore) { client in
+                    client.connectRelay(
+                        relayAddr: granted.relay_addr,
+                        ticketIdHex: granted.client_ticket.ticket_id,
+                        relaySpkiPinHex: granted.relay_spki_pin_hex,
+                        sessionId: granted.session_id,
+                        preferredWidth: 0,
+                        preferredHeight: 0,
+                        preferredFps: UInt16(activeTargetFps),
+                        bitrateKbps: activeBitrateKbps
+                    )
+                }
+            }
+        }
+    }
+
+    private func launchRemoteMediaClient(
+        rustCore: RustCoreDynamicClient,
+        dial: (MacRemoteMediaClient) -> Bool
+    ) {
         let client = MacRemoteMediaClient(
             rustCore: rustCore,
             renderController: renderController,
@@ -717,46 +823,52 @@ struct StreamSessionView: View {
                 }
             }
         ) { state, detail in
+            let localized = MediaStatusMapper.localizedMessage(for: detail)
             Task { @MainActor in
                 switch state {
                 case 1:
-                    statusText = detail
+                    statusText = localized
                 case 2:
-                    statusText = detail
+                    statusText = localized
                     captureError = nil
-                    diagnostics.log(level: "INFO", category: "media-client", detail)
+                    diagnostics.log(level: "INFO", category: "media-client", "\(detail): \(localized)")
                 case 3:
-                    statusText = detail
+                    statusText = localized
                 case 4:
-                    captureError = detail
-                    diagnostics.log(level: "ERROR", category: "media-client", detail)
+                    captureError = localized
+                    diagnostics.log(level: "ERROR", category: "media-client", "\(detail): \(localized)")
                 default:
                     break
                 }
             }
         }
 
-        // Pass preferredWidth/Height = 0 so the host streams its full native physical resolution (e.g. 2560x1440).
-        let ok = client.connect(
-            endpointAddr: mediaEndpoint,
-            spkiPinHex: spkiPin,
-            sessionId: lanSessionId,
-            preferredWidth: 0,
-            preferredHeight: 0,
-            preferredFps: UInt16(activeTargetFps),
-            bitrateKbps: activeBitrateKbps
-        )
-        if ok {
+        if dial(client) {
             client.setAudioMuted(localAudioMuted)
             remoteClient = client
             installRemoteKeyboardMonitor(client: client)
             clipboardSync.start(enabled: clipboardSyncEnabled) { seq, text in
                 client.sendControl(.clipboardText(seq: seq, text: text))
             }
+            startTimingPolling(client: client)
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(4))
                 if presentedFrames == 0 && captureError == nil {
                     showNoFrameTimeoutHint = true
+                }
+            }
+        }
+    }
+
+    /// 4Hz（每 250ms）低频轮询 Rust 客户端逐阶段时延分位与 JankCause，避免高频桥接开销。
+    private func startTimingPolling(client: MacRemoteMediaClient) {
+        timingPollTask?.cancel()
+        timingPollTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { break }
+                if let snap = client.timingSnapshot() {
+                    liveTiming = snap
                 }
             }
         }
@@ -897,6 +1009,11 @@ struct StreamSessionView: View {
     }
 
     private func stopAllStreaming() async {
+        remoteConnectTask?.cancel()
+        remoteConnectTask = nil
+        timingPollTask?.cancel()
+        timingPollTask = nil
+        liveTiming = nil
         removeRemoteKeyboardMonitor()
         clipboardSync.stop()
         renderController.clearPendingFrame()

@@ -439,7 +439,7 @@ struct MacShellDiagnosticsTests {
         let width = 640
         let height = 360
         let decodedCount = OSAllocatedUnfairLock(initialState: 0)
-        let decoder = VideoToolboxAnnexBDecoder { pb, _ in
+        let decoder = VideoToolboxAnnexBDecoder { pb, _, _, _, _ in
             if CVPixelBufferGetIOSurface(pb) != nil && CVPixelBufferGetWidth(pb) == width {
                 decodedCount.withLock { $0 += 1 }
             }
@@ -453,7 +453,7 @@ struct MacShellDiagnosticsTests {
             height: height,
             targetFps: 60,
             bitrateKbps: 6_000
-        ) { _, ptsUs, codecCode, _, _, _, annexB in
+        ) { _, ptsUs, codecCode, _, _, _, annexB, _, _, _, _ in
             encodedCount.withLock { $0 += 1 }
             annexB.withUnsafeBytes { raw in
                 guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }

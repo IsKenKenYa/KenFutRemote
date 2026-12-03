@@ -10,13 +10,17 @@ use std::{
 use bytes::Bytes;
 use kfr_protocol::extensions::media::{DatagramPacket, HostMediaCapabilities, SessionPermissions};
 
-use crate::unified::{auth::AuthorizedSession, host::KfrCoreHostHandle};
+use crate::{
+    store::decode_hex_fixed,
+    unified::{auth::AuthorizedSession, c_api::KfrCoreStoreHandle, host::KfrCoreHostHandle},
+};
 
 use super::{
     ClientMediaPreferences, E2EE_DATAGRAM_AAD, KfrMediaClientHandle, KfrMediaClientStateCb,
     KfrMediaFrameCb, KfrMediaHostHandle, KfrMediaHostSessionCb, KfrMediaInputCb,
-    MAX_AUTHORIZED_SESSIONS, SESSION_TOKEN_TTL, SendCtx,
+    MAX_AUTHORIZED_SESSIONS, MediaIdentity, SESSION_TOKEN_TTL, SendCtx,
     ffi_timing::kfr_core_media_host_send_frame_timed, media_runtime, parse_spki_hex,
+    record_media_identity,
     relay::{INPUT_CHANNEL, RelayParams, RelayTrust, wrap_relay_datagram},
 };
 
@@ -247,6 +251,44 @@ unsafe fn relay_params(
         return None;
     }
     Some(RelayParams { addr, ticket_id: ticket.to_owned(), trust: RelayTrust::PinnedSpki(pin) })
+}
+
+/// 为仅通过中转建立的媒体会话预登记本机身份与目标宿主 Ed25519 公钥。
+///
+/// # Safety
+/// `store` must be live; string pointers must be valid NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_prepare_relay_identity(
+    store: *mut KfrCoreStoreHandle,
+    session_id: *const c_char,
+    host_ed25519_pub_hex: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(store_ref) = (unsafe { store.as_ref() }) else {
+            return -1;
+        };
+        let (Some(sid), Some(pub_hex)) = (
+            unsafe { cstr_to_str(session_id) },
+            unsafe { cstr_to_str(host_ed25519_pub_hex) },
+        ) else {
+            return -6;
+        };
+        if sid.is_empty() || sid.len() > 128 || decode_hex_fixed::<32>(pub_hex).is_err() {
+            return -6;
+        }
+        match record_media_identity(
+            sid.to_owned(),
+            MediaIdentity {
+                local: store_ref.inner.identity(),
+                host_pub_hex: Some(pub_hex.to_ascii_lowercase()),
+                host_spki: [0u8; 32],
+            },
+        ) {
+            Ok(()) => 0,
+            Err(_) => -4,
+        }
+    }))
+    .unwrap_or(-99)
 }
 
 /// 必须与 client connect 并发调用，否则会等配对超时（-10，relay_timeout）。

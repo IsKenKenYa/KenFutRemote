@@ -250,6 +250,38 @@ public sealed class WindowsUnifiedHost : IDisposable
             policyCode, tempCode, customCode) == 0;
     }
 
+    public MediaTimingSnapshotDto? GetTimingSnapshot()
+    {
+        IntPtr h;
+        lock (_lock) h = _hostHandle;
+        if (h == IntPtr.Zero) return null;
+        IntPtr ptr = KfrStreamNative.CoreHostTimingJson(h);
+        if (ptr == IntPtr.Zero) return null;
+        try
+        {
+            string? json = Marshal.PtrToStringUTF8(ptr);
+            return string.IsNullOrWhiteSpace(json) ? null : JsonSerializer.Deserialize<MediaTimingSnapshotDto>(json);
+        }
+        finally { KfrStreamNative.StringFree(ptr); }
+    }
+
+    public Task<int> AuthorizeAndAttachRelayAsync(
+        string sessionId,
+        string clientDeviceId,
+        string clientEd25519PubHex,
+        string relayAddr,
+        string ticketIdHex,
+        string relaySpkiPinHex) =>
+        Task.Run(() =>
+        {
+            IntPtr h;
+            lock (_lock) h = _hostHandle;
+            if (h == IntPtr.Zero) return -1;
+            int authRc = KfrStreamNative.CoreHostAuthorizeRelaySession(h, sessionId, clientDeviceId, clientEd25519PubHex);
+            if (authRc != 0) return authRc;
+            return KfrStreamNative.CoreHostAttachRelay(h, relayAddr, ticketIdHex, relaySpkiPinHex);
+        });
+
     public void Stop()
     {
         IntPtr h;
@@ -416,10 +448,13 @@ public sealed class WindowsUnifiedHost : IDisposable
     /// </summary>
     private unsafe int EncodeAndSendFrame(
         IntPtr enc, byte codec, IntPtr srcTex, uint encW, uint encH, ulong ptsUs,
-        byte* outBuf, int outCap, ref ulong frameId, ref int forceIdr)
+        byte* outBuf, int outCap, ref ulong frameId, ref int forceIdr,
+        ulong captureStartUs = 0, ulong captureDoneUs = 0)
     {
         byte forceIdrNow = (byte)Interlocked.Exchange(ref forceIdr, 0);
+        ulong encodeStartUs = KfrStreamNative.MediaTimingNowUs();
         int encRc = KfrStreamNative.WinEncEncodeTexture(enc, srcTex, ptsUs, forceIdrNow, outBuf, (uint)outCap, out uint outLen, out byte isIdr);
+        ulong encodeDoneUs = KfrStreamNative.MediaTimingNowUs();
         if (encRc < 0)
         {
             // 编码失败不能把关键帧请求丢掉，否则对端会一直等不到可解码画面。
@@ -433,8 +468,9 @@ public sealed class WindowsUnifiedHost : IDisposable
         if (hostHandle == IntPtr.Zero) return -2;
 
         frameId++;
-        int sendRc = KfrStreamNative.CoreHostSendFrame(
-            hostHandle, frameId, ptsUs, codec, isIdr != 0 ? (byte)0x01 : (byte)0x00, (ushort)encW, (ushort)encH, outBuf, outLen);
+        int sendRc = KfrStreamNative.CoreHostSendFrameTimed(
+            hostHandle, frameId, ptsUs, codec, isIdr != 0 ? (byte)0x01 : (byte)0x00, (ushort)encW, (ushort)encH,
+            outBuf, outLen, captureStartUs, captureDoneUs, encodeStartUs, encodeDoneUs);
         if (sendRc == 1) Interlocked.Exchange(ref forceIdr, 1);
         return 1;
     }
@@ -755,7 +791,9 @@ public sealed class WindowsUnifiedHost : IDisposable
                     var releaseFrame = (delegate* unmanaged[Stdcall]<IntPtr, int>)dVtbl[14];
                     DXGI_OUTDUPL_FRAME_INFO info = default;
                     IntPtr res = IntPtr.Zero;
+                    ulong captureStartUs = KfrStreamNative.MediaTimingNowUs();
                     int hr = acquire(dupl, waitMs, &info, &res);
+                    ulong captureDoneUs = KfrStreamNative.MediaTimingNowUs();
 
                     if (hr == DXGI_ERROR_ACCESS_LOST)
                     {
@@ -811,7 +849,7 @@ public sealed class WindowsUnifiedHost : IDisposable
                             bool forceIdrPending = Volatile.Read(ref _forceIdrFlag) != 0;
                             if (changed || !staticMode)
                             {
-                                if (EncodeAndSendFrame(enc, codec, srcTex, encW, encH, ptsUs, pOut, outBuf.Length, ref frameId, ref _forceIdrFlag) == -1)
+                                if (EncodeAndSendFrame(enc, codec, srcTex, encW, encH, ptsUs, pOut, outBuf.Length, ref frameId, ref _forceIdrFlag, captureStartUs, captureDoneUs) == -1)
                                 {
                                     _onLog?.Invoke("硬件编码失败，下一轮重新请求关键帧");
                                 }
@@ -891,7 +929,42 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
         Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
         uint initialW, uint initialH, float scaleX, float scaleY,
         string endpointAddr, string spkiPinHex, string sessionId,
-        uint prefW, uint prefH, ushort prefFps, uint bitrateKbps, ushort staticFps)
+        uint prefW, uint prefH, ushort prefFps, uint bitrateKbps, ushort staticFps,
+        bool enableE2ee = false)
+    {
+        return StartAndConnectCore(
+            panel, initialW, initialH, scaleX, scaleY,
+            codecsMask => KfrStreamNative.MediaClientConnect(
+                endpointAddr, spkiPinHex, sessionId, prefW, prefH, prefFps, bitrateKbps, codecsMask,
+                allowChroma444: 0, allowHdr10: 0,
+                staticFps: (ushort)Math.Clamp((int)staticFps, 1, 15),
+                enableE2ee: enableE2ee ? (byte)1 : (byte)0,
+                Marshal.GetFunctionPointerForDelegate(_frameCbKeepAlive!),
+                Marshal.GetFunctionPointerForDelegate(_stateCbKeepAlive!), IntPtr.Zero),
+            failDetail: "无法发起加密媒体连接（地址或指纹无效）。");
+    }
+
+    public bool StartAndConnectRelay(
+        Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
+        uint initialW, uint initialH, float scaleX, float scaleY,
+        string relayAddr, string ticketIdHex, string relaySpkiPinHex, string sessionId,
+        uint prefW, uint prefH, ushort prefFps, uint bitrateKbps)
+    {
+        return StartAndConnectCore(
+            panel, initialW, initialH, scaleX, scaleY,
+            codecsMask => KfrStreamNative.MediaClientConnectRelay(
+                relayAddr, ticketIdHex, relaySpkiPinHex, sessionId,
+                prefW, prefH, prefFps, bitrateKbps, codecsMask, enableE2ee: 1,
+                Marshal.GetFunctionPointerForDelegate(_frameCbKeepAlive!),
+                Marshal.GetFunctionPointerForDelegate(_stateCbKeepAlive!), IntPtr.Zero),
+            failDetail: "relay_attach_failed");
+    }
+
+    private bool StartAndConnectCore(
+        Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
+        uint initialW, uint initialH, float scaleX, float scaleY,
+        Func<byte, IntPtr> dialHandle,
+        string failDetail)
     {
         Disconnect();
 
@@ -913,16 +986,11 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
             OnNativeState(ctx, state, detail);
         };
 
-        IntPtr h = KfrStreamNative.MediaClientConnect(
-            endpointAddr, spkiPinHex, sessionId, prefW, prefH, prefFps, bitrateKbps, codecsMask,
-            allowChroma444: 0, allowHdr10: 0,
-            staticFps: (ushort)Math.Clamp((int)staticFps, 1, 15), enableE2ee: 1,
-            Marshal.GetFunctionPointerForDelegate(_frameCbKeepAlive),
-            Marshal.GetFunctionPointerForDelegate(_stateCbKeepAlive), IntPtr.Zero);
+        IntPtr h = dialHandle(codecsMask);
 
         if (h == IntPtr.Zero)
         {
-            _onStateChange(4, "无法发起加密媒体连接（地址或指纹无效）。");
+            _onStateChange(4, failDetail);
             Disconnect();
             return false;
         }
@@ -949,6 +1017,21 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
             return false;
         }
         return true;
+    }
+
+    public MediaTimingSnapshotDto? GetTimingSnapshot()
+    {
+        IntPtr h;
+        lock (_handleLock) h = _clientHandle;
+        if (h == IntPtr.Zero) return null;
+        IntPtr ptr = KfrStreamNative.MediaClientTimingJson(h);
+        if (ptr == IntPtr.Zero) return null;
+        try
+        {
+            string? json = Marshal.PtrToStringUTF8(ptr);
+            return string.IsNullOrWhiteSpace(json) ? null : JsonSerializer.Deserialize<MediaTimingSnapshotDto>(json);
+        }
+        finally { KfrStreamNative.StringFree(ptr); }
     }
 
     public void RequestResize(uint pxW, uint pxH, float scaleX, float scaleY)
@@ -1066,12 +1149,21 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
             if (_lastFrameId > 0 && frameId > _lastFrameId + 1 && !isIdr) RequestKeyframeThrottled("frame_gap");
             if (frameId > _lastFrameId) _lastFrameId = frameId;
 
+            ulong decodeStartUs = KfrStreamNative.MediaTimingNowUs();
             int decRc = KfrStreamNative.WinDecDecode(_decoder, (byte*)payload, payloadLen, ptsUs, _decodedTex, out uint outW, out uint outH);
+            ulong decodeDoneUs = KfrStreamNative.MediaTimingNowUs();
             if (decRc < 0) { RequestKeyframeThrottled("win_dec_err"); return; }
             if (decRc == 1)
             {
                 _surface.WaitFrameLatency(32);
                 _surface.PresentSrv(_decodedSrv, outW > 0 ? outW : _decW, outH > 0 ? outH : _decH, vsync: true);
+                ulong presentDoneUs = KfrStreamNative.MediaTimingNowUs();
+                IntPtr clientHandle;
+                lock (_handleLock) clientHandle = _clientHandle;
+                if (clientHandle != IntPtr.Zero && decodeStartUs > 0 && decodeDoneUs >= decodeStartUs && presentDoneUs >= decodeDoneUs)
+                {
+                    KfrStreamNative.MediaClientReportPresent(clientHandle, frameId, decodeStartUs, decodeDoneUs, presentDoneUs);
+                }
                 _renderMsAccum += (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
                 _framesInWindow++;
 

@@ -32,6 +32,7 @@ public sealed class KfrPreferencesDto
     [JsonPropertyName("assist_code_policy")] public string AssistCodePolicy { get; set; } = "temp_only";
     [JsonPropertyName("custom_assist_code")] public string CustomAssistCode { get; set; } = "";
     [JsonPropertyName("server_url")] public string ServerUrl { get; set; } = "";
+    [JsonPropertyName("force_relay")] public bool ForceRelay { get; set; }
     [JsonPropertyName("onboarding_completed")] public bool OnboardingCompleted { get; set; }
     [JsonPropertyName("diagnostics_opt_in")] public bool DiagnosticsOptIn { get; set; }
 }
@@ -129,6 +130,18 @@ public sealed class KfrUnifiedStoreClient : IDisposable
 
     public bool RevokePairedClient(string ed25519PubHex) =>
         _handle != IntPtr.Zero && KfrStreamNative.StoreRevokePairedClient(_handle, ed25519PubHex) == 0;
+
+    public string? SignSignalChallengeHex(string deviceId, string nonceHex, long expiresAtUnix, string candidatesJson = "[]")
+    {
+        if (_handle == IntPtr.Zero) return null;
+        IntPtr ptr = KfrStreamNative.StoreSignSignalChallengeHex(_handle, deviceId, nonceHex, expiresAtUnix, candidatesJson);
+        if (ptr == IntPtr.Zero) return null;
+        try { return Marshal.PtrToStringUTF8(ptr); }
+        finally { KfrStreamNative.StringFree(ptr); }
+    }
+
+    public int PrepareRelayIdentity(string sessionId, string hostEd25519PubHex) =>
+        _handle == IntPtr.Zero ? -1 : KfrStreamNative.PrepareRelayIdentity(_handle, sessionId, hostEd25519PubHex);
 
     public Task<DirectConnectResultDto> DirectConnectAsync(
         string endpointAddr, string? passcodeOrNull, bool pairPermanently,

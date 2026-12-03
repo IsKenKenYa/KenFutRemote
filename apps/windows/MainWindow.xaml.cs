@@ -195,7 +195,17 @@ public sealed partial class MainWindow : Window
         string sid = device.LanDirectSessionId ?? Guid.NewGuid().ToString("N");
         _activeSession = new ActiveStreamSession { Id = sid, Device = device, Settings = settings, EffectivePermission = permission, NegotiatedRoute = ConnectionRoute.L1DirectUdp };
         _ctrl.RustCore.BeginLocalSession(device.Id, sid, ConnectionRoute.L1DirectUdp, settings, Math.Max(1280, _ctrl.GpuReport.PrimaryDisplay.Width), Math.Max(720, _ctrl.GpuReport.PrimaryDisplay.Height));
-        _streamWindow = new StreamSessionWindow(_activeSession, _ctrl.GpuReport.AllowTearingDirectFlipReady, _ctrl.GpuReport.PrimaryDisplay.RefreshHz, _ctrl.RustCore, _ctrl.ClientPolicy, _ctrl.Diagnostics, _ => DispatcherQueue.TryEnqueue(DisconnectActiveSession));
+        _streamWindow = new StreamSessionWindow(
+            _activeSession,
+            _ctrl.GpuReport.AllowTearingDirectFlipReady,
+            _ctrl.GpuReport.PrimaryDisplay.RefreshHz,
+            _ctrl.RustCore,
+            _ctrl.ClientPolicy,
+            _ctrl.Diagnostics,
+            _ => DispatcherQueue.TryEnqueue(DisconnectActiveSession),
+            _ctrl.Store,
+            _ctrl.AccountAuth,
+            _ctrl.State.Preferences.ForceRelay);
         _streamWindow.Activate();
         RenderStage();
     }

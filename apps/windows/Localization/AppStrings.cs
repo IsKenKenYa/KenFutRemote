@@ -19,6 +19,16 @@ public static class AppStrings
 
     public static string F(string key, params object[] args) => string.Format(T(key), args);
 
+    public static string MediaStatus(string code)
+    {
+        if (string.IsNullOrWhiteSpace(code)) return "";
+        string key = "media_status." + code;
+        var table = IsEnglish ? EnTable : ZhTable;
+        if (table.TryGetValue(key, out string? mapped)) return mapped;
+        if (ZhTable.TryGetValue(key, out string? zhMapped)) return zhMapped;
+        return code;
+    }
+
     private static readonly Dictionary<string, string> ZhTable = new()
     {
         // Sidebar & Navigation
@@ -139,6 +149,31 @@ public static class AppStrings
         ["stream.reauth_title"] = "输入「{0}」的 6 位验证码",
         ["stream.reauth_desc"] = "为保障安全，每次重新连接需要核对对方屏幕上的 6 位验证码。",
         ["stream.reauth_btn"] = "立即连接",
+
+        // Media Status Codes (23 canonical codes from kfr-protocol)
+        ["media_status.media_session_connecting"] = "正在建立加密媒体连接…",
+        ["media_status.media_session_ready"] = "加密媒体通道已就绪",
+        ["media_status.media_session_closed"] = "远端媒体会话已断开",
+        ["media_status.media_connect_timeout"] = "直连远端超时，请检查目标网络或切换至中转通道。",
+        ["media_status.relay_timeout"] = "中转服务器配对超时，请确认被控端在线后重试。",
+        ["media_status.relay_tls_failed"] = "中转服务器 TLS 证书校验失败，请检查服务器证书与指纹配置。",
+        ["media_status.relay_attach_failed"] = "无法接入中转服务器，请检查中转地址与票据是否过期。",
+        ["media_status.tls_spki_mismatch"] = "对端设备证书指纹与本地信任记录不一致，请核实后重新配对。",
+        ["media_status.tls_handshake_failed"] = "TLS 1.3 握手失败，请确认对端已启动服务且放行 UDP 52888。",
+        ["media_status.e2ee_negotiation_failed"] = "端到端加密密钥协商失败，请升级双端版本后重试。",
+        ["media_status.media_negotiation_failed"] = "视频与音频参数协商失败，请重新连接。",
+        ["media_status.audio_decoder_init_failed"] = "音频解码器初始化失败，画面将继续传输但无远端声音。",
+        ["media_status.media_session_rejected"] = "远端主机拒绝了媒体会话请求，请重新验证后连接。",
+        ["media_status.unauthorized_session"] = "会话凭证无效或已过期，请重新验证后再进入远控。",
+        ["media_status.invalid_auth"] = "身份验证报文格式错误，请确认双端协议版本一致。",
+        ["media_status.identity_mismatch"] = "对端身份签名校验未通过，已中断连接以防中间人攻击。",
+        ["media_status.relay_identity_untrusted"] = "中转链路缺少受信任的宿主身份公钥，请通过账号同步或直连配对后重试。",
+        ["media_status.permission_denied_clipboard"] = "对端未授予剪贴板权限，本次剪贴板同步已被拒绝。",
+        ["media_status.no_common_codec"] = "双方没有共同支持的硬件视频编码格式，请在设置中改选 H.264 或 HEVC。",
+        ["media_status.host_busy"] = "被控端当前正被其他设备控制，请稍后再试。",
+        ["media_status.queue_full"] = "被控端并发连接队列已满，请稍后重试。",
+        ["media_status.view_permission_denied"] = "被控端已关闭画面查看权限，请在被控端设置中开启。",
+        ["media_status.preempted_by_owner"] = "当前控制会话已被设备拥有者接管并断开。",
     };
 
     private static readonly Dictionary<string, string> EnTable = new()
@@ -261,5 +296,30 @@ public static class AppStrings
         ["stream.reauth_title"] = "Enter 6-Digit Code for \"{0}\"",
         ["stream.reauth_desc"] = "For security, enter the 6-digit verification code shown on the remote device to start streaming.",
         ["stream.reauth_btn"] = "Connect Now",
+
+        // Media Status Codes (23 canonical codes from kfr-protocol)
+        ["media_status.media_session_connecting"] = "Establishing encrypted media session...",
+        ["media_status.media_session_ready"] = "Encrypted media channel ready",
+        ["media_status.media_session_closed"] = "Remote media session closed",
+        ["media_status.media_connect_timeout"] = "Direct connection timed out. Check target network or use relay.",
+        ["media_status.relay_timeout"] = "Relay pairing timed out. Ensure the host is online and retry.",
+        ["media_status.relay_tls_failed"] = "Relay TLS certificate verification failed. Check server certificate pin.",
+        ["media_status.relay_attach_failed"] = "Failed to attach to relay server. Check relay address and ticket.",
+        ["media_status.tls_spki_mismatch"] = "Peer certificate fingerprint does not match saved trust. Re-pair after verifying.",
+        ["media_status.tls_handshake_failed"] = "TLS 1.3 handshake failed. Ensure host service is running on UDP 52888.",
+        ["media_status.e2ee_negotiation_failed"] = "End-to-end encryption key exchange failed. Update both sides and retry.",
+        ["media_status.media_negotiation_failed"] = "Media stream negotiation failed. Please reconnect.",
+        ["media_status.audio_decoder_init_failed"] = "Audio decoder initialization failed. Video continues without audio.",
+        ["media_status.media_session_rejected"] = "Remote host rejected the media session. Re-authenticate and try again.",
+        ["media_status.unauthorized_session"] = "Session token is invalid or expired. Re-authenticate to connect.",
+        ["media_status.invalid_auth"] = "Invalid authentication payload. Verify client and host versions match.",
+        ["media_status.identity_mismatch"] = "Peer identity signature verification failed. Connection aborted.",
+        ["media_status.relay_identity_untrusted"] = "Trusted host identity key missing for relay. Pair or sync via account first.",
+        ["media_status.permission_denied_clipboard"] = "Clipboard permission is not granted by the remote host.",
+        ["media_status.no_common_codec"] = "No common video codec available. Switch to H.264 or HEVC in settings.",
+        ["media_status.host_busy"] = "Remote host is currently controlled by another session.",
+        ["media_status.queue_full"] = "Remote host connection queue is full. Retry shortly.",
+        ["media_status.view_permission_denied"] = "Screen viewing permission is disabled on the remote host.",
+        ["media_status.preempted_by_owner"] = "Session was closed because the device owner took control.",
     };
 }

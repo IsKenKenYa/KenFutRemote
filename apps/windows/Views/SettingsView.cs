@@ -319,6 +319,17 @@ internal static class SettingsView
             ? "LAN and mesh direct devices work completely offline without any account. Sign in only if you run your own kfr-server."
             : "局域网与组网直连完全免账号运行。仅在自建 kfr-server 需要跨网同步设备时登录。"));
 
+        body.Children.Add(ToggleRow(
+            AppStrings.IsEnglish
+                ? "Force Relay (Debug): skip 2.5s direct probe and stream via encrypted relay"
+                : "强制走中转调试（Force Relay）：跳过 2.5s 直连探测，直接申请中转票据并启用内层 E2EE",
+            state.Preferences.ForceRelay,
+            isOn =>
+            {
+                state.Preferences.ForceRelay = isOn;
+                onSave(state.Preferences);
+            }));
+
         if (auth.IsSignedIn && auth.CurrentSession is { } sess)
         {
             body.Children.Add(UiFactory.KeyValueRow("服务器", sess.ServerUrl));

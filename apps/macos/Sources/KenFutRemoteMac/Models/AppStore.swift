@@ -49,6 +49,7 @@ final class AppStore {
     var localDeviceId: String = "000000000"
     var allowRemoteAssist: Bool = false
     var allowUnattendedPaired: Bool = true
+    var forceRelay: Bool = false
     var localTemporaryPasscode: String = String(format: "%06d", Int.random(in: 0...999_999))
     var customAssistPasscode: String = ""
     var assistCodePolicy: String = "temp_only" // temp_only | custom_only | both
@@ -77,6 +78,7 @@ final class AppStore {
 
     private var remoteMediaHost: MacRemoteMediaHost?
     private var presenceLoopTask: Task<Void, Never>?
+    private var signalRelayPollerTask: Task<Void, Never>?
     private var appActivePresenceObserver: NSObjectProtocol?
     private var localMacDisplayName: String = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
 
@@ -121,6 +123,7 @@ final class AppStore {
                 try? await client.saveSettings(settings)
                 allowRemoteAssist = p.allow_remote_assist && permissions.isScreenCaptureGranted
                 allowUnattendedPaired = p.allow_unattended_paired
+                forceRelay = p.force_relay
                 assistCodePolicy = p.assist_code_policy
                 customAssistPasscode = p.custom_assist_code
                 savedHosts = st.saved_hosts
@@ -154,6 +157,7 @@ final class AppStore {
 
         startUnifiedSinglePortHost()
         startPresenceMonitoring()
+        startSignalRelayPollerIfSignedIn()
     }
 
     func reloadUnifiedStateFromRust() {
@@ -456,6 +460,86 @@ final class AppStore {
         hostStatus = remoteMediaHost?.currentStatus()
     }
 
+    func setForceRelay(_ enabled: Bool) {
+        forceRelay = enabled
+        persistPreferencesToRust()
+    }
+
+    func requestRelayFallbackTicket(for device: DeviceItem, sessionId: String) async throws -> RelayTicketPairResponseDTO {
+        let clientDeviceId = storeInfo?.local_device_id ?? localDeviceId
+        return try await accountAuth.requestRelayTickets(
+            sessionId: sessionId,
+            hostDeviceId: device.id,
+            clientDeviceId: clientDeviceId
+        )
+    }
+
+    /// 登录 kfr-server 后自动注册本机并维持信令在线态，收到 RelayTicketIssued 立即触发宿主并发接入中转。
+    func startSignalRelayPollerIfSignedIn() {
+        signalRelayPollerTask?.cancel()
+        signalRelayPollerTask = nil
+        guard signedInUser != nil,
+              let unified = unifiedCore,
+              let info = unified.info
+        else { return }
+        let auth = accountAuth
+        let displayName = localMacDisplayName
+        let deviceId = info.local_device_id
+        let pubKey = info.ed25519_pub_hex
+        signalRelayPollerTask = Task { [weak self] in
+            var presenceToken: PresenceTokenDTO?
+            try? await auth.registerMyDevice(
+                id: deviceId,
+                displayName: displayName,
+                platform: "macos",
+                publicKeyEd25519: pubKey
+            )
+            while !Task.isCancelled {
+                let now = Int64(Date().timeIntervalSince1970)
+                if presenceToken == nil || (presenceToken?.expires_at_unix ?? 0) <= now + 15 {
+                    presenceToken = try? await auth.authenticateDevicePresence(
+                        deviceId: deviceId,
+                        publicKeyEd25519: pubKey,
+                        signChallenge: { challenge in
+                            unified.signSignalChallengeHex(
+                                deviceId: challenge.device_id,
+                                nonceHex: challenge.nonce_hex,
+                                expiresAtUnix: challenge.expires_at_unix
+                            )
+                        }
+                    )
+                }
+                if let tok = presenceToken?.token,
+                   let events = try? await auth.pollSignalEvents(deviceId: deviceId, presenceToken: tok)
+                {
+                    for ev in events where ev.message.type == "relay_ticket_issued" {
+                        guard let ticketId = ev.message.ticket_id,
+                              let sid = ev.message.session_id,
+                              let cid = ev.message.client_device_id,
+                              let peerPub = ev.peer_public_key_ed25519,
+                              let relayAddr = ev.relay_addr,
+                              let relayPin = ev.relay_spki_pin_hex
+                        else { continue }
+                        let hostRef = await MainActor.run { self?.remoteMediaHost }
+                        Task.detached(priority: .userInitiated) {
+                            _ = await hostRef?.authorizeAndAttachRelay(
+                                sessionId: sid,
+                                clientDeviceId: cid,
+                                clientEd25519PubHex: peerPub,
+                                relayAddr: relayAddr,
+                                ticketIdHex: ticketId,
+                                relaySpkiPinHex: relayPin
+                            )
+                        }
+                    }
+                } else {
+                    presenceToken = nil
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
     func persistPreferencesToRust() {
         guard let unified = unifiedCore, unified.isOpen else { return }
         let dto = KfrPreferencesDTO(
@@ -468,6 +552,7 @@ final class AppStore {
             assist_code_policy: assistCodePolicy,
             custom_assist_code: customAssistPasscode,
             server_url: settings.serverUrl,
+            force_relay: forceRelay,
             onboarding_completed: true,
             diagnostics_opt_in: diagnostics.verboseLoggingEnabled
         )
@@ -764,6 +849,8 @@ final class AppStore {
     func shutdownForExit() {
         presenceLoopTask?.cancel()
         presenceLoopTask = nil
+        signalRelayPollerTask?.cancel()
+        signalRelayPollerTask = nil
         if let obs = appActivePresenceObserver {
             NotificationCenter.default.removeObserver(obs)
             appActivePresenceObserver = nil

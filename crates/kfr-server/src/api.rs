@@ -20,7 +20,10 @@ use tokio::sync::Semaphore;
 
 use crate::{
     auth::{ARGON2ID_PREFIX, hash_password, is_argon2id_hash, verify_password},
-    signal::{PresenceToken, SignalError, SignalEvent, SignalService, decode_hex},
+    signal::{
+        PresenceToken, RelayEndpointInfo, RelayTicketPairResponse, SignalError, SignalEvent,
+        SignalService, decode_hex,
+    },
     storage::{ServerStorage, StorageError},
     unix_now,
 };
@@ -42,6 +45,7 @@ struct ApiState {
     login_password_workers: Arc<Semaphore>,
     token_signing_key: Arc<ring::hmac::Key>,
     auth_policy: AuthPolicy,
+    relay_info: RelayEndpointInfo,
 }
 
 /// An unset operator token is for trusted local development only.
@@ -58,6 +62,22 @@ pub fn router_with_policy(
     signal: SignalService,
     admin_token: Option<String>,
     auth_policy: AuthPolicy,
+) -> Router {
+    router_with_relay(
+        storage,
+        signal,
+        admin_token,
+        auth_policy,
+        RelayEndpointInfo::default(),
+    )
+}
+
+pub fn router_with_relay(
+    storage: Arc<dyn ServerStorage>,
+    signal: SignalService,
+    admin_token: Option<String>,
+    auth_policy: AuthPolicy,
+    relay_info: RelayEndpointInfo,
 ) -> Router {
     // Always use an independent high-entropy 32-byte signing secret (never derive from admin_token
     // so account tokens cannot be used to offline-guess the operator credential).
@@ -104,6 +124,7 @@ pub fn router_with_policy(
         .route("/api/v1/signal/offer", post(offer))
         .route("/api/v1/signal/answer", post(answer))
         .route("/api/v1/signal/events", post(events))
+        .route("/api/v1/relay/tickets", post(request_relay_tickets))
         .merge(management)
         .with_state(ApiState {
             storage,
@@ -112,6 +133,7 @@ pub fn router_with_policy(
             login_password_workers: Arc::new(Semaphore::new(4)),
             token_signing_key,
             auth_policy,
+            relay_info,
         })
 }
 
@@ -748,6 +770,32 @@ async fn events(
         &input.device_id,
         bearer(&headers).ok_or(SignalError::Unauthorized)?,
     )?))
+}
+
+#[derive(Deserialize)]
+struct RelayTicketRequest {
+    session_id: String,
+    host_device_id: String,
+    client_device_id: String,
+}
+
+async fn request_relay_tickets(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(input): Json<RelayTicketRequest>,
+) -> Result<Json<RelayTicketPairResponse>> {
+    let claims = require_user_claims(&state, &headers)?;
+    let granted = state
+        .signal
+        .request_relay_tickets(
+            &claims.user_id,
+            &input.session_id,
+            &input.host_device_id,
+            &input.client_device_id,
+            &state.relay_info,
+        )
+        .await?;
+    Ok(Json(granted))
 }
 
 #[cfg(test)]

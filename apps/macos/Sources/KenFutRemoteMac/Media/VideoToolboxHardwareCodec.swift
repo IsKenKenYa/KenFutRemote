@@ -68,7 +68,11 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
         _ isIdr: Bool,
         _ width: UInt16,
         _ height: UInt16,
-        _ annexB: Data
+        _ annexB: Data,
+        _ captureStartUs: UInt64,
+        _ captureDoneUs: UInt64,
+        _ encodeStartUs: UInt64,
+        _ encodeDoneUs: UInt64
     ) -> Void
 
     private let lock = NSLock()
@@ -216,7 +220,13 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func encode(pixelBuffer: CVPixelBuffer, ptsUs: UInt64) {
+    public func encode(
+        pixelBuffer: CVPixelBuffer,
+        ptsUs: UInt64,
+        captureStartUs: UInt64 = 0,
+        captureDoneUs: UInt64 = 0,
+        timingNowUs: (@Sendable () -> UInt64)? = nil
+    ) {
         lock.lock()
         guard let sess = session else {
             lock.unlock()
@@ -239,6 +249,7 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
         let code = KfrStreamCodecCode.code(for: codecLocal)
         let cb = self.onEncoded
         let errCb = onEncodeError
+        let encodeStartUs = timingNowUs?() ?? 0
 
         let submitStatus = VTCompressionSessionEncodeFrame(
             sess,
@@ -256,7 +267,11 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
                 errCb?("VideoToolbox \(codecLocal.displayName) 编码输出无法转换为 Annex-B，已跳过该帧。")
                 return
             }
-            cb(frameId, ptsUs, code, isIdr, w16, h16, annexB)
+            let encodeDoneUs = timingNowUs?() ?? 0
+            cb(
+                frameId, ptsUs, code, isIdr, w16, h16, annexB,
+                captureStartUs, captureDoneUs, encodeStartUs, encodeDoneUs
+            )
         }
         if submitStatus != noErr {
             errCb?("VideoToolbox \(codecLocal.displayName) 提交编码帧失败（OSStatus \(submitStatus)），请在对端降低分辨率或帧率后重试。")
@@ -367,7 +382,13 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
 /// (8-bit NV12 for SDR, 10-bit P010 / `x420` when the stream negotiated HDR10) for direct
 /// presentation on `CAMetalDisplayLink`.
 public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
-    public typealias DecodedFrameCallback = @Sendable (CVPixelBuffer, UInt64) -> Void
+    public typealias DecodedFrameCallback = @Sendable (
+        _ pixelBuffer: CVPixelBuffer,
+        _ ptsUs: UInt64,
+        _ frameId: UInt64,
+        _ decodeStartUs: UInt64,
+        _ decodeDoneUs: UInt64
+    ) -> Void
 
     private let lock = NSLock()
     private var session: VTDecompressionSession?
@@ -411,7 +432,14 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func decode(annexB: UnsafeBufferPointer<UInt8>, codecCode: UInt8, ptsUs: UInt64) {
+    public func decode(
+        annexB: UnsafeBufferPointer<UInt8>,
+        codecCode: UInt8,
+        ptsUs: UInt64,
+        frameId: UInt64 = 0,
+        decodeStartUs: UInt64 = 0,
+        timingNowUs: (@Sendable () -> UInt64)? = nil
+    ) {
         let nalus = Self.splitAnnexBNalus(annexB)
         guard !nalus.isEmpty else { return }
 
@@ -551,7 +579,8 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
                 errCb?()
                 return
             }
-            cb(imageBuffer, ptsUs)
+            let decodeDoneUs = timingNowUs?() ?? 0
+            cb(imageBuffer, ptsUs, frameId, decodeStartUs, decodeDoneUs)
         }
         if submitStatus != noErr {
             errCb?()

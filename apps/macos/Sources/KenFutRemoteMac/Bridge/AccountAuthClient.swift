@@ -28,6 +28,54 @@ public struct StoredAccountSession: Codable, Sendable, Equatable {
     public let refreshToken: String
 }
 
+public struct RelayTicketDTO: Codable, Sendable, Equatable {
+    public let ticket_id: String
+    public let session_id: String
+    public let tenant_id: String
+    public let host_device_id: String
+    public let client_device_id: String
+    public let requesting_user_id: String
+    public let role: String
+    public let allow_datagrams: Bool
+    public let allow_reliable_streams: Bool
+    public let max_bitrate_kbps: UInt32
+    public let expires_at_unix: Int64
+}
+
+public struct RelayTicketPairResponseDTO: Codable, Sendable, Equatable {
+    public let session_id: String
+    public let relay_addr: String
+    public let relay_spki_pin_hex: String
+    public let host_public_key_ed25519: String
+    public let client_ticket: RelayTicketDTO
+}
+
+public struct SignalChallengeDTO: Codable, Sendable, Equatable {
+    public let device_id: String
+    public let nonce_hex: String
+    public let expires_at_unix: Int64
+}
+
+public struct PresenceTokenDTO: Codable, Sendable, Equatable {
+    public let token: String
+    public let expires_at_unix: Int64
+}
+
+public struct SignalEventMessageDTO: Decodable, Sendable {
+    public let type: String
+    public let ticket_id: String?
+    public let session_id: String?
+    public let host_device_id: String?
+    public let client_device_id: String?
+}
+
+public struct SignalEventDTO: Decodable, Sendable {
+    public let message: SignalEventMessageDTO
+    public let peer_public_key_ed25519: String?
+    public let relay_addr: String?
+    public let relay_spki_pin_hex: String?
+}
+
 public enum AccountAuthError: Error, LocalizedError, Sendable {
     case insecureRemoteUrl
     case invalidUrl
@@ -187,6 +235,132 @@ public final class MacAccountAuthClient: @unchecked Sendable {
                 sharePermission: isOwner ? nil : .control
             )
         }
+    }
+
+    public func requestRelayTickets(
+        sessionId: String,
+        hostDeviceId: String,
+        clientDeviceId: String
+    ) async throws -> RelayTicketPairResponseDTO {
+        let (base, accessToken) = try await validAccessSession()
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/relay/tickets"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 5.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "session_id": sessionId,
+            "host_device_id": hostDeviceId,
+            "client_device_id": clientDeviceId,
+        ])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
+        }
+        return try JSONDecoder().decode(RelayTicketPairResponseDTO.self, from: data)
+    }
+
+    public func registerMyDevice(
+        id: String,
+        displayName: String,
+        platform: String,
+        publicKeyEd25519: String
+    ) async throws {
+        let (base, accessToken) = try await validAccessSession()
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/me/devices/register"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "id": id,
+            "display_name": displayName,
+            "platform": platform,
+            "public_key_ed25519": publicKeyEd25519,
+        ])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) || http.statusCode == 409
+        else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
+        }
+    }
+
+    public func authenticateDevicePresence(
+        deviceId: String,
+        publicKeyEd25519: String,
+        signChallenge: @Sendable (SignalChallengeDTO) -> String?
+    ) async throws -> PresenceTokenDTO {
+        guard let stored = loadStoredSession() else {
+            throw AccountAuthError.serverError(401, "请先登录账号")
+        }
+        let base = try Self.validateServerUrl(stored.serverUrl)
+        struct ChallengeReply: Decodable {
+            let device_id: String
+            let nonce_hex: String
+            let expires_at_unix: Int64
+        }
+        let reply: ChallengeReply = try await postJson(
+            url: base.appendingPathComponent("api/v1/signal/challenge"),
+            body: [
+                "type": "request_challenge",
+                "device_id": deviceId,
+                "public_key_ed25519": publicKeyEd25519,
+            ]
+        )
+        let challenge = SignalChallengeDTO(
+            device_id: reply.device_id,
+            nonce_hex: reply.nonce_hex,
+            expires_at_unix: reply.expires_at_unix
+        )
+        guard let sigHex = signChallenge(challenge), !sigHex.isEmpty else {
+            throw AccountAuthError.serverError(500, "无法使用本机 Ed25519 身份签名信令挑战")
+        }
+        return try await postJson(
+            url: base.appendingPathComponent("api/v1/signal/verify"),
+            body: [
+                "type": "verify_challenge",
+                "device_id": deviceId,
+                "nonce_hex": challenge.nonce_hex,
+                "signature_ed25519_hex": sigHex,
+                "lan_candidates": [],
+            ]
+        )
+    }
+
+    public func pollSignalEvents(deviceId: String, presenceToken: String) async throws -> [SignalEventDTO] {
+        guard let stored = loadStoredSession() else {
+            throw AccountAuthError.serverError(401, "请先登录账号")
+        }
+        let base = try Self.validateServerUrl(stored.serverUrl)
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/signal/events"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(presenceToken)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["device_id": deviceId])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
+        }
+        return try JSONDecoder().decode([SignalEventDTO].self, from: data)
+    }
+
+    private func validAccessSession() async throws -> (URL, String) {
+        guard let stored = loadStoredSession() else {
+            throw AccountAuthError.serverError(401, "请先登录账号")
+        }
+        let now = Int64(Date().timeIntervalSince1970)
+        let accessToken: String
+        if let tok = cachedAccessToken, cachedAccessExpiry > now + 30 {
+            accessToken = tok
+        } else {
+            accessToken = try await refreshSession().access_token
+        }
+        return (try Self.validateServerUrl(stored.serverUrl), accessToken)
     }
 
     // MARK: - Keychain Zero-Plaintext Storage

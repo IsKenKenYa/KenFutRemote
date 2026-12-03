@@ -121,6 +121,7 @@ pub struct KfrPreferences {
     pub assist_code_policy: String,
     pub custom_assist_code: String,
     pub server_url: String,
+    pub force_relay: bool,
     pub onboarding_completed: bool,
     pub diagnostics_opt_in: bool,
 }
@@ -139,6 +140,7 @@ impl Default for KfrPreferences {
             assist_code_policy: "temp_only".to_owned(),
             custom_assist_code: String::new(),
             server_url: String::new(),
+            force_relay: false,
             onboarding_completed: false,
             diagnostics_opt_in: false,
         }

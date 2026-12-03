@@ -189,6 +189,7 @@ struct YCbCrUniforms {
 
 private struct SendablePixelBuffer: @unchecked Sendable {
     let buffer: CVPixelBuffer
+    let onPresented: (@Sendable () -> Void)?
 }
 
 /// Thread-safe handle owned by `StreamSessionView` so `MetalStreamView.makeNSView` never mutates
@@ -213,7 +214,7 @@ public final class StreamRenderController: @unchecked Sendable {
             return pending
         }
         if let buffered {
-            renderer.submitPixelBuffer(buffered.buffer)
+            renderer.submitPixelBuffer(buffered.buffer, onPresented: buffered.onPresented)
         }
     }
 
@@ -225,8 +226,11 @@ public final class StreamRenderController: @unchecked Sendable {
         }
     }
 
-    public func submitPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
-        let wrapped = SendablePixelBuffer(buffer: pixelBuffer)
+    public func submitPixelBuffer(
+        _ pixelBuffer: CVPixelBuffer,
+        onPresented: (@Sendable () -> Void)? = nil
+    ) {
+        let wrapped = SendablePixelBuffer(buffer: pixelBuffer, onPresented: onPresented)
         let target = lock.withLock { state -> MetalStreamRenderer? in
             state.submittedFrameCount += 1
             if let renderer = state.renderer {
@@ -235,7 +239,7 @@ public final class StreamRenderController: @unchecked Sendable {
             state.preAttachBuffer = wrapped
             return nil
         }
-        target?.submitPixelBuffer(wrapped.buffer)
+        target?.submitPixelBuffer(wrapped.buffer, onPresented: wrapped.onPresented)
     }
 
     public var submittedFrameCount: Int {
@@ -535,8 +539,11 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
 
     /// Zero-copy submission: atomically replaces the pending slot (coalescing stale frames)
     /// so `CAMetalDisplayLink` always draws the freshest IOSurface with minimum latency.
-    func submitPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
-        let wrapped = SendablePixelBuffer(buffer: pixelBuffer)
+    func submitPixelBuffer(
+        _ pixelBuffer: CVPixelBuffer,
+        onPresented: (@Sendable () -> Void)? = nil
+    ) {
+        let wrapped = SendablePixelBuffer(buffer: pixelBuffer, onPresented: onPresented)
         stateLock.withLock { st in
             if st.latestBuffer != nil {
                 st.coalescedDropsInWindow += 1
@@ -590,11 +597,17 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
             return
         }
 
-        presentPixelBuffer(wrapped.buffer, drawable: update.drawable, drawableSize: taken.1)
+        presentPixelBuffer(
+            wrapped.buffer,
+            onPresented: wrapped.onPresented,
+            drawable: update.drawable,
+            drawableSize: taken.1
+        )
     }
 
     private func presentPixelBuffer(
         _ pixelBuffer: CVPixelBuffer,
+        onPresented: (@Sendable () -> Void)?,
         drawable: CAMetalDrawable,
         drawableSize: CGSize
     ) {
@@ -722,6 +735,11 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
 
             guard stateLock.withLock({ $0.isActive }) else {
                 return
+            }
+            if let onPresented {
+                commandBuffer.addCompletedHandler { _ in
+                    onPresented()
+                }
             }
             releasedSemaphoreToGpu = true
             commandBuffer.present(drawable)

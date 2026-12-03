@@ -53,12 +53,36 @@ pub struct PresenceToken {
     pub expires_at_unix: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelayEndpointInfo {
+    pub relay_addr: String,
+    pub relay_spki_pin_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayTicketPairResponse {
+    pub session_id: String,
+    pub relay_addr: String,
+    pub relay_spki_pin_hex: String,
+    pub host_public_key_ed25519: String,
+    pub client_ticket: RelayTicket,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalEvent {
     pub message: SignalMessage,
     /// Included with offers so the receiving host can enforce the granted permission.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access: Option<AccessDecision>,
+    /// 对端设备 Ed25519 公钥（随中转票据下发给宿主，用于中转隧道内双向身份绑定）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_public_key_ed25519: Option<String>,
+    /// 中转服务器 QUIC 监听地址（host:port）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_addr: Option<String>,
+    /// 中转服务器 TLS 证书 SPKI SHA-256 指纹（64 位十六进制）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_spki_pin_hex: Option<String>,
 }
 
 #[derive(Clone)]
@@ -334,6 +358,9 @@ impl SignalService {
                 candidate_addrs,
             },
             access: Some(access.clone()),
+            peer_public_key_ed25519: None,
+            relay_addr: None,
+            relay_spki_pin_hex: None,
         });
         state.offers.insert(
             session_id,
@@ -466,6 +493,9 @@ impl SignalService {
                 reject_reason,
             },
             access,
+            peer_public_key_ed25519: None,
+            relay_addr: None,
+            relay_spki_pin_hex: None,
         });
         if let Some((host_ticket, client_ticket)) = pair {
             client.events.push_back(ticket_event(client_ticket));
@@ -479,12 +509,107 @@ impl SignalService {
         state.offers.remove(&session_id);
         Ok(())
     }
+
+    /// 已认证主控端直接申请一对一次性 RelayTicket，并通过信令队列通知在线被控端并发挂载中转。
+    pub async fn request_relay_tickets(
+        &self,
+        requesting_user_id: &str,
+        session_id: &str,
+        host_device_id: &str,
+        client_device_id: &str,
+        relay_info: &RelayEndpointInfo,
+    ) -> Result<RelayTicketPairResponse, SignalError> {
+        if !self.tickets.enabled
+            || relay_info.relay_addr.trim().is_empty()
+            || decode_hex::<32>(&relay_info.relay_spki_pin_hex).is_none()
+        {
+            return Err(SignalError::Unavailable);
+        }
+        if session_id.is_empty()
+            || session_id.len() > 128
+            || host_device_id.is_empty()
+            || client_device_id.is_empty()
+            || host_device_id == client_device_id
+        {
+            return Err(SignalError::InvalidMessage);
+        }
+        let client_device = self
+            .storage
+            .get_device(client_device_id)
+            .await?
+            .ok_or(SignalError::Unauthorized)?;
+        if client_device.owner_user_id != requesting_user_id {
+            return Err(SignalError::Unauthorized);
+        }
+        let target = self
+            .storage
+            .get_device(host_device_id)
+            .await?
+            .ok_or(SignalError::Unavailable)?;
+        let now = unix_now();
+        let access = self
+            .storage
+            .check_device_access(requesting_user_id, host_device_id, now)
+            .await?;
+        if !access.allowed || access.effective_max_relay_bitrate_kbps == 0 {
+            return Err(SignalError::Forbidden);
+        }
+
+        let mut state = self.state.lock().unwrap();
+        state.prune(now);
+        let host = state
+            .online
+            .get_mut(host_device_id)
+            .ok_or(SignalError::Unavailable)?;
+        if host.events.len() >= MAX_EVENTS {
+            return Err(SignalError::Busy);
+        }
+
+        let view_only = access.effective_permission == Some(SharePermission::ViewOnly);
+        let host_ticket = RelayTicket {
+            ticket_id: secret()?,
+            session_id: session_id.to_owned(),
+            tenant_id: target.tenant_id.clone(),
+            host_device_id: target.id.clone(),
+            client_device_id: client_device.id.clone(),
+            requesting_user_id: requesting_user_id.to_owned(),
+            role: RelayPeerRole::Host,
+            allow_datagrams: true,
+            allow_reliable_streams: true,
+            max_bitrate_kbps: access.effective_max_relay_bitrate_kbps,
+            expires_at_unix: now + TICKET_TTL,
+        };
+        let client_ticket = RelayTicket {
+            ticket_id: secret()?,
+            role: RelayPeerRole::Client,
+            ..host_ticket.clone()
+        };
+        self.tickets
+            .insert_pair(&host_ticket, &client_ticket, view_only, now)?;
+        host.events.push_back(SignalEvent {
+            message: SignalMessage::RelayTicketIssued(host_ticket),
+            access: Some(access),
+            peer_public_key_ed25519: Some(client_device.public_key_ed25519),
+            relay_addr: Some(relay_info.relay_addr.clone()),
+            relay_spki_pin_hex: Some(relay_info.relay_spki_pin_hex.clone()),
+        });
+        Ok(RelayTicketPairResponse {
+            session_id: session_id.to_owned(),
+            relay_addr: relay_info.relay_addr.clone(),
+            relay_spki_pin_hex: relay_info.relay_spki_pin_hex.clone(),
+            host_public_key_ed25519: target.public_key_ed25519,
+            client_ticket,
+        })
+    }
 }
 
 fn ticket_event(ticket: RelayTicket) -> SignalEvent {
     SignalEvent {
         message: SignalMessage::RelayTicketIssued(ticket),
         access: None,
+        peer_public_key_ed25519: None,
+        relay_addr: None,
+        relay_spki_pin_hex: None,
     }
 }
 

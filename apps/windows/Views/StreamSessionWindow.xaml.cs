@@ -35,12 +35,17 @@ public sealed partial class StreamSessionWindow : Window
     private readonly int _displayRefreshHz;
     private readonly RustCoreControllerClient? _rustCore;
     private readonly WindowsDiagnosticsManager? _diagnostics;
+    private readonly KfrUnifiedStoreClient? _store;
+    private readonly AccountAuthClient? _accountAuth;
+    private readonly bool _forceRelay;
     private readonly Action<string> _onDisconnected;
     private readonly StreamInputRouter _inputRouter;
+    private readonly DispatcherTimer _timingPollTimer;
 
     private LocalSurfacePreview? _preview;
     private WindowsRemoteMediaClient? _remoteClient;
     private DirectFlipStreamWindow? _directFlipWindow;
+    private MediaTimingSnapshotDto? _lastTimingSnapshot;
     private bool _excludeSelfFromCapture = true;
     private bool _showTelemetryOsd;
     private bool _disconnectNotified;
@@ -52,14 +57,20 @@ public sealed partial class StreamSessionWindow : Window
     public StreamSessionWindow(
         ActiveStreamSession session, bool allowTearing, int displayRefreshHz,
         RustCoreControllerClient? rustCore, RustPolicyVerdictDto? clientPolicyVerdict,
-        WindowsDiagnosticsManager? diagnostics, Action<string> onDisconnected)
+        WindowsDiagnosticsManager? diagnostics, Action<string> onDisconnected,
+        KfrUnifiedStoreClient? store = null, AccountAuthClient? accountAuth = null, bool forceRelay = false)
     {
         _session = session;
         _allowTearing = allowTearing;
         _displayRefreshHz = displayRefreshHz > 0 ? displayRefreshHz : session.Settings.TargetFps;
         _rustCore = rustCore;
         _diagnostics = diagnostics;
+        _store = store;
+        _accountAuth = accountAuth;
+        _forceRelay = forceRelay;
         _onDisconnected = onDisconnected;
+        _timingPollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _timingPollTimer.Tick += OnTimingPollTick;
 
         InitializeComponent();
         _inputRouter = new StreamInputRouter(VideoInputSurface, session.Device.Platform);
@@ -105,17 +116,42 @@ public sealed partial class StreamSessionWindow : Window
         };
     }
 
-    private void StartRemoteClient()
+    private async void StartRemoteClient()
     {
         StopRemoteClient();
         ErrorOverlay.Visibility = Visibility.Collapsed;
         string endpoint = _session.Device.ObservedAddress ?? "";
         string spkiPin = _session.Device.LanDirectSpkiPin ?? "";
         string sid = _session.Device.LanDirectSessionId ?? _session.Id;
-        if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(spkiPin))
+        bool hasDirect = !string.IsNullOrWhiteSpace(endpoint) && !string.IsNullOrWhiteSpace(spkiPin);
+        bool hasRelayAccount = _accountAuth is { IsSignedIn: true } && _store is { IsOpen: true };
+
+        HudTelemetryText.Text = _forceRelay
+            ? "已启用强制中转模式，正在向服务器申请 RelayTicket…"
+            : "正在探测直连路径（最长 2.5 秒），失败将自动切换中转…";
+
+        string relaySessionId = "relay-" + Guid.NewGuid().ToString("N");
+        var decision = await WindowsRelayFallbackScheduler.DecideRouteAsync(
+            _forceRelay,
+            hasDirect,
+            hasRelayAccount,
+            async timeoutMs =>
+            {
+                if (_store is null || string.IsNullOrWhiteSpace(endpoint)) return true;
+                var probe = await _store.ProbeHostAsync(endpoint, timeoutMs);
+                return probe.Online;
+            },
+            () => _accountAuth!.RequestRelayTicketsAsync(
+                relaySessionId,
+                _session.Device.Id,
+                _store!.Info.LocalDeviceId));
+
+        if (_disconnectNotified) return;
+        if (!string.IsNullOrWhiteSpace(decision.ErrorMessage))
         {
-            ErrorDetailText.Text = "缺少远端地址或安全指纹，请重新发起连接。";
+            ErrorDetailText.Text = decision.ErrorMessage;
             ErrorOverlay.Visibility = Visibility.Visible;
+            HudTelemetryText.Text = "远端连接失败";
             return;
         }
 
@@ -125,18 +161,23 @@ public sealed partial class StreamSessionWindow : Window
         var client = new WindowsRemoteMediaClient(
             (state, detail) => DispatcherQueue.TryEnqueue(() =>
             {
-                if (state == 2)
+                string localized = AppStrings.MediaStatus(detail);
+                if (state == 1)
+                {
+                    HudTelemetryText.Text = localized;
+                }
+                else if (state == 2)
                 {
                     ErrorOverlay.Visibility = Visibility.Collapsed;
-                    HudTelemetryText.Text = $"已连接 ({detail}) · 等待首帧…";
+                    HudTelemetryText.Text = $"{localized} · 等待首帧…";
                 }
                 else if (state is 3 or 4)
                 {
-                    ErrorDetailText.Text = string.IsNullOrWhiteSpace(detail)
+                    ErrorDetailText.Text = string.IsNullOrWhiteSpace(localized)
                         ? $"连接远端 ({endpoint}) 失败或超时，请确认对端已在线并放行 UDP 52888。"
-                        : detail;
+                        : localized;
                     ErrorOverlay.Visibility = Visibility.Visible;
-                    HudTelemetryText.Text = "远端连接已断开";
+                    HudTelemetryText.Text = AppStrings.MediaStatus("media_session_closed");
                 }
             }),
             t =>
@@ -151,15 +192,51 @@ public sealed partial class StreamSessionWindow : Window
 
         try
         {
-            if (client.StartAndConnect(
-                StreamSwapChainPanel, pxW, pxH,
-                StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY,
-                endpoint, spkiPin, sid, 0, 0,
-                (ushort)Math.Clamp(_session.Settings.TargetFps, 30, 240),
-                (uint)Math.Clamp(_session.Settings.BitrateKbps, 2000, 500_000),
-                _session.Settings.StaticFps))
+            bool connected;
+            if (decision.UseRelay && decision.RelayTicket is { } relay)
+            {
+                HudRouteLabel.Text = "L2 QUIC Relay";
+                int prepRc = _store?.PrepareRelayIdentity(relay.SessionId, relay.HostPublicKeyEd25519) ?? -1;
+                if (prepRc != 0)
+                {
+                    client.Dispose();
+                    ErrorDetailText.Text = AppStrings.MediaStatus("relay_identity_untrusted");
+                    ErrorOverlay.Visibility = Visibility.Visible;
+                    return;
+                }
+                connected = client.StartAndConnectRelay(
+                    StreamSwapChainPanel, pxW, pxH,
+                    StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY,
+                    relay.RelayAddr, relay.ClientTicket.TicketId, relay.RelaySpkiPinHex, relay.SessionId,
+                    0, 0,
+                    (ushort)Math.Clamp(_session.Settings.TargetFps, 30, 240),
+                    (uint)Math.Clamp(_session.Settings.BitrateKbps, 2000, 500_000));
+            }
+            else
+            {
+                if (!hasDirect)
+                {
+                    client.Dispose();
+                    ErrorDetailText.Text = "缺少远端地址或安全指纹，请重新发起连接。";
+                    ErrorOverlay.Visibility = Visibility.Visible;
+                    return;
+                }
+                HudRouteLabel.Text = "L1 Direct";
+                // 局域网直连默认 enableE2ee = false（TLS 1.3 + TOFU 指纹已提供传输加密）。
+                connected = client.StartAndConnect(
+                    StreamSwapChainPanel, pxW, pxH,
+                    StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY,
+                    endpoint, spkiPin, sid, 0, 0,
+                    (ushort)Math.Clamp(_session.Settings.TargetFps, 30, 240),
+                    (uint)Math.Clamp(_session.Settings.BitrateKbps, 2000, 500_000),
+                    _session.Settings.StaticFps,
+                    enableE2ee: false);
+            }
+
+            if (connected)
             {
                 _remoteClient = client;
+                _timingPollTimer.Start();
             }
             else client.Dispose();
         }
@@ -168,6 +245,23 @@ public sealed partial class StreamSessionWindow : Window
             client.Dispose();
             ErrorDetailText.Text = ex.Message;
             ErrorOverlay.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void OnTimingPollTick(object? sender, object e)
+    {
+        if (_remoteClient is null) return;
+        var snap = _remoteClient.GetTimingSnapshot();
+        if (snap is null) return;
+        _lastTimingSnapshot = snap;
+        if (_showTelemetryOsd && snap.Samples > 0)
+        {
+            OsdTimingLine.Text =
+                $"Recv {MediaTimingSnapshotDto.FormatUsAsMs(snap.RecvToAssembly.P50)}/{MediaTimingSnapshotDto.FormatUsAsMs(snap.RecvToAssembly.P90)}ms | " +
+                $"Decode {MediaTimingSnapshotDto.FormatUsAsMs(snap.Decode.P50)}/{MediaTimingSnapshotDto.FormatUsAsMs(snap.Decode.P90)}ms | " +
+                $"Render {MediaTimingSnapshotDto.FormatUsAsMs(snap.Render.P50)}/{MediaTimingSnapshotDto.FormatUsAsMs(snap.Render.P90)}ms";
+            OsdBottleneckLine.Text =
+                $"Samples {snap.Samples} | Dropped {snap.Dropped} | JankCause: {snap.LastJank}";
         }
     }
 
@@ -229,7 +323,13 @@ public sealed partial class StreamSessionWindow : Window
     }
 
     private void StopPreview() { _preview?.Dispose(); _preview = null; }
-    private void StopRemoteClient() { _remoteClient?.Dispose(); _remoteClient = null; }
+    private void StopRemoteClient()
+    {
+        _timingPollTimer.Stop();
+        _lastTimingSnapshot = null;
+        _remoteClient?.Dispose();
+        _remoteClient = null;
+    }
 
     private void OnSwapChainPanelSizeChanged(object sender, SizeChangedEventArgs e)
     {

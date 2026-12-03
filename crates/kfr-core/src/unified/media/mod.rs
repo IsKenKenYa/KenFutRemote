@@ -58,6 +58,7 @@ pub use ffi::{
     kfr_core_media_client_disconnect, kfr_core_media_client_granted_permissions,
     kfr_core_media_client_send_input, kfr_core_media_host_authorize_session,
     kfr_core_media_host_send_frame, kfr_core_media_host_start, kfr_core_media_host_stop,
+    kfr_core_prepare_relay_identity,
 };
 pub use ffi_timing::{
     kfr_core_media_client_report_present, kfr_core_media_client_timing_json,

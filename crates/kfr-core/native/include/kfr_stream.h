@@ -229,6 +229,11 @@ int32_t kfr_core_store_update_preferences_json(KfrCoreStoreHandle *handle, const
 int32_t kfr_core_store_upsert_host_json(KfrCoreStoreHandle *handle, const char *host_json);
 int32_t kfr_core_store_remove_host(KfrCoreStoreHandle *handle, const char *endpoint_or_id);
 int32_t kfr_core_store_revoke_paired_client(KfrCoreStoreHandle *handle, const char *ed25519_pub_hex);
+char *kfr_core_store_sign_signal_challenge_hex(
+    KfrCoreStoreHandle *handle, const char *device_id, const char *nonce_hex,
+    int64_t expires_at_unix, const char *candidates_json);
+int32_t kfr_core_prepare_relay_identity(
+    KfrCoreStoreHandle *store, const char *session_id, const char *host_ed25519_pub_hex);
 
 KfrCoreHostHandle *kfr_core_host_start(
     KfrCoreStoreHandle *store, const char *bind_addr,
@@ -237,6 +242,9 @@ KfrCoreHostHandle *kfr_core_host_start(
     uint16_t permissions, uint16_t static_fps,
     KfrMediaInputCb on_input, KfrMediaHostSessionCb on_session, void *user_ctx,
     char **err_out);
+int32_t kfr_core_host_authorize_relay_session(
+    KfrCoreHostHandle *host, const char *session_id,
+    const char *client_device_id, const char *client_ed25519_pub_hex);
 /* Call concurrently with client connect; relay pairing waits up to 10 seconds.
  * Returns 0 on success, -10 (relay_timeout) on timeout, -8 on attach failure. */
 int32_t kfr_core_host_attach_relay(KfrCoreHostHandle *host, const char *relay_addr,

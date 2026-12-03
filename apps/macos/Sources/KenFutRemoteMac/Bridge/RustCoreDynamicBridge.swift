@@ -95,6 +95,16 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         UInt32, UInt32, UInt16, UInt32, UInt8, UInt8, UInt8, UInt16, UInt8,
         MediaFrameCallback?, MediaClientStateCallback?, UnsafeMutableRawPointer?
     ) -> UnsafeMutableRawPointer?
+    private typealias FnMediaClientConnectRelay = @convention(c) (
+        UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
+        UInt32, UInt32, UInt16, UInt32, UInt8, UInt8,
+        MediaFrameCallback?, MediaClientStateCallback?, UnsafeMutableRawPointer?
+    ) -> UnsafeMutableRawPointer?
+    private typealias FnMediaTimingNowUs = @convention(c) () -> UInt64
+    private typealias FnMediaClientReportPresent = @convention(c) (
+        UnsafeMutableRawPointer?, UInt64, UInt64, UInt64, UInt64
+    ) -> Int32
+    private typealias FnMediaClientTimingJson = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
     private typealias FnMediaClientGrantedPermissions = @convention(c) (UnsafeMutableRawPointer?) -> UInt16
     private typealias FnMediaClientSendInput = @convention(c) (
         UnsafeMutableRawPointer?, UInt8, Int32, Int32, Int32, Int32
@@ -133,6 +143,10 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
     private let fnMediaHostSendFrame: FnMediaHostSendFrame?
     private let fnMediaHostStop: FnMediaHostStop?
     private let fnMediaClientConnect: FnMediaClientConnect?
+    private let fnMediaClientConnectRelay: FnMediaClientConnectRelay?
+    private let fnMediaTimingNowUs: FnMediaTimingNowUs?
+    private let fnMediaClientReportPresent: FnMediaClientReportPresent?
+    private let fnMediaClientTimingJson: FnMediaClientTimingJson?
     private let fnMediaClientGrantedPermissions: FnMediaClientGrantedPermissions?
     private let fnMediaClientSendInput: FnMediaClientSendInput?
     private let fnMediaClientSetControlCb: FnMediaClientSetControlCb?
@@ -177,6 +191,10 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnMediaHostSendFrame = nil
             self.fnMediaHostStop = nil
             self.fnMediaClientConnect = nil
+            self.fnMediaClientConnectRelay = nil
+            self.fnMediaTimingNowUs = nil
+            self.fnMediaClientReportPresent = nil
+            self.fnMediaClientTimingJson = nil
             self.fnMediaClientGrantedPermissions = nil
             self.fnMediaClientSendInput = nil
             self.fnMediaClientSetControlCb = nil
@@ -228,6 +246,10 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnMediaHostSendFrame = nil
             self.fnMediaHostStop = nil
             self.fnMediaClientConnect = nil
+            self.fnMediaClientConnectRelay = nil
+            self.fnMediaTimingNowUs = nil
+            self.fnMediaClientReportPresent = nil
+            self.fnMediaClientTimingJson = nil
             self.fnMediaClientGrantedPermissions = nil
             self.fnMediaClientSendInput = nil
             self.fnMediaClientSetControlCb = nil
@@ -263,6 +285,10 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         self.fnMediaHostSendFrame = sym("kfr_core_media_host_send_frame", as: FnMediaHostSendFrame.self)
         self.fnMediaHostStop = sym("kfr_core_media_host_stop", as: FnMediaHostStop.self)
         self.fnMediaClientConnect = sym("kfr_core_media_client_connect", as: FnMediaClientConnect.self)
+        self.fnMediaClientConnectRelay = sym("kfr_core_media_client_connect_relay", as: FnMediaClientConnectRelay.self)
+        self.fnMediaTimingNowUs = sym("kfr_core_media_timing_now_us", as: FnMediaTimingNowUs.self)
+        self.fnMediaClientReportPresent = sym("kfr_core_media_client_report_present", as: FnMediaClientReportPresent.self)
+        self.fnMediaClientTimingJson = sym("kfr_core_media_client_timing_json", as: FnMediaClientTimingJson.self)
         self.fnMediaClientGrantedPermissions = sym("kfr_core_media_client_granted_permissions", as: FnMediaClientGrantedPermissions.self)
         self.fnMediaClientSendInput = sym("kfr_core_media_client_send_input", as: FnMediaClientSendInput.self)
         self.fnMediaClientSetControlCb = sym("kfr_core_media_client_set_control_callback", as: FnMediaClientSetControlCb.self)
@@ -531,6 +557,61 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    public func connectMediaClientRelay(
+        relayAddr: String,
+        ticketIdHex: String,
+        relaySpkiPinHex: String,
+        sessionId: String,
+        preferredWidth: UInt32,
+        preferredHeight: UInt32,
+        preferredFps: UInt16,
+        bitrateKbps: UInt32,
+        codecsMask: UInt8,
+        onFrame: MediaFrameCallback?,
+        onState: MediaClientStateCallback?,
+        userCtx: UnsafeMutableRawPointer?
+    ) -> UnsafeMutableRawPointer? {
+        guard let fnMediaClientConnectRelay else { return nil }
+        return relayAddr.withCString { addrPtr in
+            ticketIdHex.withCString { tickPtr in
+                relaySpkiPinHex.withCString { pinPtr in
+                    sessionId.withCString { sidPtr in
+                        fnMediaClientConnectRelay(
+                            addrPtr, tickPtr, pinPtr, sidPtr,
+                            preferredWidth, preferredHeight, preferredFps, bitrateKbps,
+                            codecsMask, 1,
+                            onFrame, onState, userCtx
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    public func mediaTimingNowUs() -> UInt64 {
+        fnMediaTimingNowUs?() ?? 0
+    }
+
+    @discardableResult
+    public func reportMediaClientPresent(
+        handle: UnsafeMutableRawPointer,
+        frameId: UInt64,
+        decodeStartUs: UInt64,
+        decodeDoneUs: UInt64,
+        presentDoneUs: UInt64
+    ) -> Int32 {
+        guard let fnMediaClientReportPresent else { return -99 }
+        return fnMediaClientReportPresent(handle, frameId, decodeStartUs, decodeDoneUs, presentDoneUs)
+    }
+
+    public func mediaClientTimingSnapshot(handle: UnsafeMutableRawPointer) -> MediaTimingSnapshotDTO? {
+        guard let fnMediaClientTimingJson, let fnStringFree else { return nil }
+        guard let rawPtr = fnMediaClientTimingJson(handle) else { return nil }
+        defer { fnStringFree(rawPtr) }
+        let json = String(cString: rawPtr)
+        return try? JSONDecoder().decode(MediaTimingSnapshotDTO.self, from: Data(json.utf8))
     }
 
     /// Capability bitmap the host granted to this session; 0 before the handshake completes.

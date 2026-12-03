@@ -552,6 +552,22 @@ struct SettingsSheetView: View {
                     TextField("kfr-server 地址（本机可用 http://127.0.0.1:4432，公网需 https://）", text: $store.settings.serverUrl)
                         .textFieldStyle(.roundedBorder)
 
+                    Toggle(
+                        isOn: Binding(
+                            get: { store.forceRelay },
+                            set: { store.setForceRelay($0) }
+                        )
+                    ) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("强制走中转调试（Force Relay）")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("跳过局域网 2.5s 直连探测，直接向 kfr-server 申请 RelayTicket 并启用内层 E2EE 中转。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
                     if let user = store.signedInUser {
                         HStack(spacing: 10) {
                             Image(systemName: "person.crop.circle.badge.checkmark")
@@ -611,6 +627,7 @@ struct SettingsSheetView: View {
                                             password: authPassword
                                         )
                                         store.signedInUser = pair.user
+                                        store.startSignalRelayPollerIfSignedIn()
                                         authPassword = ""
                                         store.accountAuthStatus = "登录成功：\(pair.user.username)（Refresh Token 已写入 Keychain）"
                                     } catch {
@@ -634,6 +651,7 @@ struct SettingsSheetView: View {
                                             inviteCode: authInviteCode
                                         )
                                         store.signedInUser = pair.user
+                                        store.startSignalRelayPollerIfSignedIn()
                                         authPassword = ""
                                         store.accountAuthStatus = "注册并登录成功：\(pair.user.username)"
                                     } catch {

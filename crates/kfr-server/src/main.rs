@@ -5,10 +5,11 @@ use clap::{Parser, ValueEnum};
 use kfr_protocol::extensions::media::MEDIA_ALPN;
 use kfr_server::{
     api, relay,
-    signal::{RelayTickets, SignalService},
+    signal::{RelayEndpointInfo, RelayTickets, SignalService},
     storage::{ServerStorage, SqliteStorage},
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::server::ParsedCertificate;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Mode {
@@ -26,6 +27,9 @@ struct Args {
     api_bind: SocketAddr,
     #[arg(long, default_value = "0.0.0.0:4433")]
     relay_bind: SocketAddr,
+    /// 对外通告的中转 QUIC 地址（默认回用 --relay-bind）。
+    #[arg(long)]
+    relay_public_addr: Option<String>,
     #[arg(long, default_value = "sqlite://kfrs.db")]
     database_url: String,
     #[arg(long, env = "KFR_ADMIN_TOKEN", hide_env_values = true)]
@@ -48,7 +52,7 @@ struct Args {
     dry_run: bool,
 }
 
-fn relay_config(args: &Args) -> Result<quinn::ServerConfig> {
+fn relay_config(args: &Args) -> Result<(quinn::ServerConfig, RelayEndpointInfo)> {
     let cert = args
         .relay_cert
         .as_ref()
@@ -61,6 +65,25 @@ fn relay_config(args: &Args) -> Result<quinn::ServerConfig> {
         .context("opening relay certificate chain")?
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("reading relay certificate chain")?;
+    let leaf = cert
+        .first()
+        .context("relay certificate chain must contain at least one certificate")?;
+    let parsed = ParsedCertificate::try_from(leaf)
+        .map_err(|e| anyhow::anyhow!("parsing relay X.509 certificate: {e}"))?;
+    let spki_digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        parsed.subject_public_key_info().as_ref(),
+    );
+    let relay_spki_pin_hex: String = spki_digest
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let relay_addr = args
+        .relay_public_addr
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| args.relay_bind.to_string());
     let key = PrivateKeyDer::from_pem_file(key).context("reading relay private key")?;
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -70,15 +93,23 @@ fn relay_config(args: &Args) -> Result<quinn::ServerConfig> {
     .with_single_cert(cert, key)
     .context("configuring relay TLS identity")?;
     tls.alpn_protocols = vec![MEDIA_ALPN.to_vec()];
-    Ok(quinn::ServerConfig::with_crypto(Arc::new(
+    let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
-    )))
+    ));
+    Ok((
+        server_cfg,
+        RelayEndpointInfo {
+            relay_addr,
+            relay_spki_pin_hex,
+        },
+    ))
 }
 
 async fn serve_api(
     args: &Args,
     storage: Arc<dyn ServerStorage>,
     tickets: RelayTickets,
+    relay_info: RelayEndpointInfo,
 ) -> Result<()> {
     let admin_token = args.admin_token.clone();
     ensure!(
@@ -96,7 +127,7 @@ async fn serve_api(
             "loopback management API has no operator token (--allow-insecure-local-admin); do NOT expose via reverse proxy"
         );
     }
-    let router = api::router_with_policy(
+    let router = api::router_with_relay(
         storage.clone(),
         SignalService::new(storage, tickets),
         admin_token,
@@ -104,6 +135,7 @@ async fn serve_api(
             allow_public_register: args.allow_public_register,
             invite_code: args.invite_code.clone(),
         },
+        relay_info,
     );
     let listener = tokio::net::TcpListener::bind(args.api_bind)
         .await
@@ -132,22 +164,22 @@ async fn main() -> Result<()> {
     let tickets = RelayTickets::new(args.mode == Mode::All);
     match args.mode {
         Mode::All => {
-            let config = relay_config(&args)?;
+            let (config, relay_info) = relay_config(&args)?;
             let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
             storage.ensure_default_tenant().await?;
             let storage_dyn: Arc<dyn ServerStorage> = storage;
             tokio::try_join!(
-                serve_api(&args, storage_dyn.clone(), tickets.clone()),
+                serve_api(&args, storage_dyn.clone(), tickets.clone(), relay_info),
                 relay::serve(args.relay_bind, config, tickets, Some(storage_dyn))
             )?;
         }
         Mode::Signal => {
             let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
             storage.ensure_default_tenant().await?;
-            serve_api(&args, storage, tickets).await?;
+            serve_api(&args, storage, tickets, RelayEndpointInfo::default()).await?;
         }
         Mode::Relay => {
-            let config = relay_config(&args)?;
+            let (config, _) = relay_config(&args)?;
             tracing::warn!(
                 "standalone relay has no ticket issuer; use --mode all to relay sessions"
             );

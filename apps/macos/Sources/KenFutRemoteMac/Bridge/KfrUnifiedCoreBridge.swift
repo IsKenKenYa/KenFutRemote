@@ -27,6 +27,7 @@ public struct KfrPreferencesDTO: Codable, Sendable, Equatable {
     public var assist_code_policy: String
     public var custom_assist_code: String
     public var server_url: String
+    public var force_relay: Bool
     public var onboarding_completed: Bool
     public var diagnostics_opt_in: Bool
 
@@ -40,9 +41,54 @@ public struct KfrPreferencesDTO: Codable, Sendable, Equatable {
         assist_code_policy: "temp_only",
         custom_assist_code: "",
         server_url: "",
+        force_relay: false,
         onboarding_completed: false,
         diagnostics_opt_in: false
     )
+
+    public init(
+        language: String,
+        preferred_codec: String,
+        target_fps: UInt16,
+        bitrate_mbps: UInt16,
+        allow_remote_assist: Bool,
+        allow_unattended_paired: Bool,
+        assist_code_policy: String,
+        custom_assist_code: String,
+        server_url: String,
+        force_relay: Bool = false,
+        onboarding_completed: Bool,
+        diagnostics_opt_in: Bool
+    ) {
+        self.language = language
+        self.preferred_codec = preferred_codec
+        self.target_fps = target_fps
+        self.bitrate_mbps = bitrate_mbps
+        self.allow_remote_assist = allow_remote_assist
+        self.allow_unattended_paired = allow_unattended_paired
+        self.assist_code_policy = assist_code_policy
+        self.custom_assist_code = custom_assist_code
+        self.server_url = server_url
+        self.force_relay = force_relay
+        self.onboarding_completed = onboarding_completed
+        self.diagnostics_opt_in = diagnostics_opt_in
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.language = try c.decodeIfPresent(String.self, forKey: .language) ?? "zh-CN"
+        self.preferred_codec = try c.decodeIfPresent(String.self, forKey: .preferred_codec) ?? "hevc"
+        self.target_fps = try c.decodeIfPresent(UInt16.self, forKey: .target_fps) ?? 144
+        self.bitrate_mbps = try c.decodeIfPresent(UInt16.self, forKey: .bitrate_mbps) ?? 50
+        self.allow_remote_assist = try c.decodeIfPresent(Bool.self, forKey: .allow_remote_assist) ?? false
+        self.allow_unattended_paired = try c.decodeIfPresent(Bool.self, forKey: .allow_unattended_paired) ?? true
+        self.assist_code_policy = try c.decodeIfPresent(String.self, forKey: .assist_code_policy) ?? "temp_only"
+        self.custom_assist_code = try c.decodeIfPresent(String.self, forKey: .custom_assist_code) ?? ""
+        self.server_url = try c.decodeIfPresent(String.self, forKey: .server_url) ?? ""
+        self.force_relay = try c.decodeIfPresent(Bool.self, forKey: .force_relay) ?? false
+        self.onboarding_completed = try c.decodeIfPresent(Bool.self, forKey: .onboarding_completed) ?? false
+        self.diagnostics_opt_in = try c.decodeIfPresent(Bool.self, forKey: .diagnostics_opt_in) ?? false
+    }
 }
 
 public struct SavedDirectHostDTO: Codable, Sendable, Equatable, Identifiable {
@@ -193,6 +239,23 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
     private typealias FnHostSendFrame = @convention(c) (
         UnsafeMutableRawPointer?, UInt64, UInt64, UInt8, UInt8, UInt16, UInt16, UnsafePointer<UInt8>?, UInt32
     ) -> Int32
+    private typealias FnHostSendFrameTimed = @convention(c) (
+        UnsafeMutableRawPointer?, UInt64, UInt64, UInt8, UInt8, UInt16, UInt16, UnsafePointer<UInt8>?, UInt32,
+        UInt64, UInt64, UInt64, UInt64
+    ) -> Int32
+    private typealias FnHostTimingJson = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
+    private typealias FnHostAuthorizeRelaySession = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?
+    ) -> Int32
+    private typealias FnHostAttachRelay = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?
+    ) -> Int32
+    private typealias FnStoreSignChallengeHex = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, Int64, UnsafePointer<CChar>?
+    ) -> UnsafeMutablePointer<CChar>?
+    private typealias FnPrepareRelayIdentity = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?
+    ) -> Int32
     private typealias FnHostSetControlCb = @convention(c) (
         UnsafeMutableRawPointer?, RustCoreDynamicClient.MediaControlCallback?, UnsafeMutableRawPointer?
     ) -> Int32
@@ -231,6 +294,12 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
     private let fnHostGrantedPermissions: FnHostGrantedPermissions?
     private let fnHostCapabilitiesJson: FnHostCapabilitiesJson?
     private let fnHostSendFrame: FnHostSendFrame?
+    private let fnHostSendFrameTimed: FnHostSendFrameTimed?
+    private let fnHostTimingJson: FnHostTimingJson?
+    private let fnHostAuthorizeRelaySession: FnHostAuthorizeRelaySession?
+    private let fnHostAttachRelay: FnHostAttachRelay?
+    private let fnStoreSignChallengeHex: FnStoreSignChallengeHex?
+    private let fnPrepareRelayIdentity: FnPrepareRelayIdentity?
     private let fnHostSetControlCb: FnHostSetControlCb?
     private let fnHostSendControlJson: FnHostSendControlJson?
     private let fnHostSendAudioPcm16: FnHostSendAudioPcm16?
@@ -262,6 +331,12 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
             self.fnHostGrantedPermissions = nil
             self.fnHostCapabilitiesJson = nil
             self.fnHostSendFrame = nil
+            self.fnHostSendFrameTimed = nil
+            self.fnHostTimingJson = nil
+            self.fnHostAuthorizeRelaySession = nil
+            self.fnHostAttachRelay = nil
+            self.fnStoreSignChallengeHex = nil
+            self.fnPrepareRelayIdentity = nil
             self.fnHostSetControlCb = nil
             self.fnHostSendControlJson = nil
             self.fnHostSendAudioPcm16 = nil
@@ -296,6 +371,12 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         self.fnHostGrantedPermissions = sym("kfr_core_host_granted_permissions", as: FnHostGrantedPermissions.self)
         self.fnHostCapabilitiesJson = sym("kfr_core_host_capabilities_json", as: FnHostCapabilitiesJson.self)
         self.fnHostSendFrame = sym("kfr_core_host_send_frame", as: FnHostSendFrame.self)
+        self.fnHostSendFrameTimed = sym("kfr_core_host_send_frame_timed", as: FnHostSendFrameTimed.self)
+        self.fnHostTimingJson = sym("kfr_core_host_timing_json", as: FnHostTimingJson.self)
+        self.fnHostAuthorizeRelaySession = sym("kfr_core_host_authorize_relay_session", as: FnHostAuthorizeRelaySession.self)
+        self.fnHostAttachRelay = sym("kfr_core_host_attach_relay", as: FnHostAttachRelay.self)
+        self.fnStoreSignChallengeHex = sym("kfr_core_store_sign_signal_challenge_hex", as: FnStoreSignChallengeHex.self)
+        self.fnPrepareRelayIdentity = sym("kfr_core_prepare_relay_identity", as: FnPrepareRelayIdentity.self)
         self.fnHostSetControlCb = sym("kfr_core_host_set_control_callback", as: FnHostSetControlCb.self)
         self.fnHostSendControlJson = sym("kfr_core_host_send_control_json", as: FnHostSendControlJson.self)
         self.fnHostSendAudioPcm16 = sym("kfr_core_host_send_audio_pcm16", as: FnHostSendAudioPcm16.self)
@@ -506,6 +587,110 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
             let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
             return fnHostSendFrame(hostHandle, frameId, ptsUs, codec, flags, width, height, ptr, UInt32(payload.count))
         }
+    }
+
+    @discardableResult
+    public func sendHostFrameTimed(
+        hostHandle: UnsafeMutableRawPointer,
+        frameId: UInt64,
+        ptsUs: UInt64,
+        codec: UInt8,
+        flags: UInt8,
+        width: UInt16,
+        height: UInt16,
+        payload: Data,
+        captureStartUs: UInt64,
+        captureDoneUs: UInt64,
+        encodeStartUs: UInt64,
+        encodeDoneUs: UInt64
+    ) -> Int32 {
+        guard let fnHostSendFrameTimed else {
+            return sendHostFrame(
+                hostHandle: hostHandle, frameId: frameId, ptsUs: ptsUs,
+                codec: codec, flags: flags, width: width, height: height, payload: payload
+            )
+        }
+        return payload.withUnsafeBytes { raw in
+            let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            return fnHostSendFrameTimed(
+                hostHandle, frameId, ptsUs, codec, flags, width, height, ptr, UInt32(payload.count),
+                captureStartUs, captureDoneUs, encodeStartUs, encodeDoneUs
+            )
+        }
+    }
+
+    public func hostTimingSnapshot(hostHandle: UnsafeMutableRawPointer) -> MediaTimingSnapshotDTO? {
+        guard let fnHostTimingJson else { return nil }
+        return Self.decodeAndFree(fnHostTimingJson(hostHandle), free: fnStringFree)
+    }
+
+    @discardableResult
+    public func authorizeHostRelaySession(
+        hostHandle: UnsafeMutableRawPointer,
+        sessionId: String,
+        clientDeviceId: String,
+        clientEd25519PubHex: String
+    ) -> Int32 {
+        guard let fnHostAuthorizeRelaySession else { return -99 }
+        return sessionId.withCString { sidPtr in
+            clientDeviceId.withCString { cidPtr in
+                clientEd25519PubHex.withCString { pubPtr in
+                    fnHostAuthorizeRelaySession(hostHandle, sidPtr, cidPtr, pubPtr)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    public func attachHostRelay(
+        hostHandle: UnsafeMutableRawPointer,
+        relayAddr: String,
+        ticketIdHex: String,
+        relaySpkiPinHex: String
+    ) -> Int32 {
+        guard let fnHostAttachRelay else { return -99 }
+        return relayAddr.withCString { addrPtr in
+            ticketIdHex.withCString { tickPtr in
+                relaySpkiPinHex.withCString { pinPtr in
+                    fnHostAttachRelay(hostHandle, addrPtr, tickPtr, pinPtr)
+                }
+            }
+        }
+    }
+
+    public func signSignalChallengeHex(
+        deviceId: String,
+        nonceHex: String,
+        expiresAtUnix: Int64,
+        candidatesJson: String = "[]"
+    ) -> String? {
+        let store = lock.withLock { storeHandle }
+        guard let store, let fnStoreSignChallengeHex, let fnStringFree else { return nil }
+        let ptr: UnsafeMutablePointer<CChar>? = deviceId.withCString { devPtr in
+            nonceHex.withCString { noncePtr in
+                candidatesJson.withCString { candPtr in
+                    fnStoreSignChallengeHex(store, devPtr, noncePtr, expiresAtUnix, candPtr)
+                }
+            }
+        }
+        guard let ptr else { return nil }
+        defer { fnStringFree(ptr) }
+        return String(cString: ptr)
+    }
+
+    @discardableResult
+    public func prepareRelayIdentity(sessionId: String, hostEd25519PubHex: String) -> Int32 {
+        let store = lock.withLock { storeHandle }
+        guard let store, let fnPrepareRelayIdentity else { return -99 }
+        return sessionId.withCString { sidPtr in
+            hostEd25519PubHex.withCString { pubPtr in
+                fnPrepareRelayIdentity(store, sidPtr, pubPtr)
+            }
+        }
+    }
+
+    public var mediaTimingNowUs: UInt64 {
+        rustCore.mediaTimingNowUs()
     }
 
     @discardableResult

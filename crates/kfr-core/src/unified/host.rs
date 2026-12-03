@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, mpsc as sync_mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use kfr_protocol::auth::DevicePlatform;
@@ -20,9 +21,9 @@ use crate::media_control::{
     ActiveMediaLink, AudioSendState, ControlCallbackSlot, KfrMediaControlCb,
     send_audio_pcm16_datagram, send_control_json_async,
 };
-use crate::store::{KfrStateStore, PersistentIdentity};
+use crate::store::{KfrStateStore, PersistentIdentity, decode_hex_fixed};
 
-use super::auth::{AssistCodePolicy, HostAuthState};
+use super::auth::{AssistCodePolicy, AuthorizedSession, HostAuthState};
 use super::media::{
     BootstrapContext, DenialKind, HostPermissionGate, KfrMediaHostSessionCb, KfrMediaInputCb,
     MediaHostContext, OutgoingFrame, RELAY_ATTACH_TIMEOUT, SendCtx, accept_connections, codec_from_code,
@@ -58,6 +59,7 @@ pub struct KfrCoreHostHandle {
     store: Arc<KfrStateStore>,
     local_addr: SocketAddr,
     auth_state: Arc<Mutex<HostAuthState>>,
+    authorized: Arc<Mutex<HashMap<String, AuthorizedSession>>>,
     active_sender: Arc<Mutex<Option<mpsc::Sender<OutgoingFrame>>>>,
     active_link: ActiveMediaLink,
     control_cb: ControlCallbackSlot,
@@ -138,7 +140,7 @@ impl KfrCoreHostHandle {
             endpoint,
             shutdown.clone(),
             MediaHostContext {
-                authorized,
+                authorized: authorized.clone(),
                 identity: Some(identity.clone()),
                 sender: active_sender.clone(),
                 timing: timing.clone(),
@@ -168,6 +170,7 @@ impl KfrCoreHostHandle {
             store,
             local_addr,
             auth_state,
+            authorized,
             active_sender,
             active_link,
             control_cb,
@@ -184,6 +187,46 @@ impl KfrCoreHostHandle {
         // connects; a failure here must abort start-up instead of producing a silent session.
         handle.set_audio_bitrate(audio_bitrate_bps)?;
         Ok(handle)
+    }
+
+    /// 登记经信令服务器鉴权后的中转会话及其对端 Ed25519 公钥，供中转接入握手校验。
+    pub fn authorize_relay_session(
+        &self,
+        session_id: &str,
+        client_device_id: &str,
+        client_ed25519_pub_hex: &str,
+    ) -> i32 {
+        if session_id.is_empty()
+            || session_id.len() > 128
+            || client_device_id.is_empty()
+            || client_device_id.len() > 128
+            || decode_hex_fixed::<32>(client_ed25519_pub_hex).is_err()
+        {
+            return -6;
+        }
+        let Ok(mut map) = self.authorized.lock() else {
+            return -3;
+        };
+        let now = Instant::now();
+        map.retain(|_, session| session.expires > now);
+        if map.len() >= 32
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, session)| session.expires)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(
+            session_id.to_owned(),
+            AuthorizedSession {
+                client_device_id: client_device_id.to_owned(),
+                client_ed25519_pub_hex: Some(client_ed25519_pub_hex.to_ascii_lowercase()),
+                paired: true,
+                expires: now + Duration::from_secs(60),
+            },
+        );
+        0
     }
 
     pub(crate) fn attach_relay(&self, relay: RelayParams) -> i32 {
@@ -313,9 +356,30 @@ impl KfrCoreHostHandle {
                 ..Default::default()
             },
         };
+        if ![
+            capture_start_us,
+            capture_done_us,
+            encode_start_us,
+            encode_done_us,
+            frame.timing.packetize_done_us,
+        ]
+        .into_iter()
+        .filter(|&ts| ts != 0)
+        .is_sorted()
+        {
+            return -6;
+        }
         match tx.try_send(frame) {
             Ok(()) => 0,
-            Err(mpsc::error::TrySendError::Full(_)) => 1,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if let Ok(sender) = self.active_sender.lock()
+                    && sender.as_ref().is_some_and(|current| current.same_channel(&tx))
+                    && let Ok(mut timing) = self.timing.lock()
+                {
+                    timing.record_dropped(1);
+                }
+                1
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => -4,
         }
     }
