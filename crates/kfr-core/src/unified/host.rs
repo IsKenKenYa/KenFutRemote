@@ -28,6 +28,7 @@ use super::media::{
     MediaHostContext, OutgoingFrame, RELAY_ATTACH_TIMEOUT, SendCtx, accept_connections, codec_from_code,
     encoder_for_bitrate, media_runtime, media_transport_config,
     relay::{RelayParams, attach_relay},
+    telemetry::{SessionTiming, timing_now_us},
 };
 
 pub const LAN_DIRECT_ALPN: &[u8] = b"kfr-lan-direct-v1";
@@ -59,6 +60,8 @@ pub struct KfrCoreHostHandle {
     active_link: ActiveMediaLink,
     control_cb: ControlCallbackSlot,
     shutdown: Arc<Notify>,
+    /// Per-session frame timing aggregate shared with the media host task.
+    timing: Arc<Mutex<SessionTiming>>,
     /// Encoder/negotiated capabilities are owned here so the UI can change them live.
     capabilities: Arc<HostMediaCapabilities>,
     permissions: Arc<HostPermissionGate>,
@@ -121,6 +124,7 @@ impl KfrCoreHostHandle {
         });
         let permission_gate = Arc::new(HostPermissionGate::new(permissions));
         let audio_state = Arc::new(Mutex::new(AudioSendState::default()));
+        let timing = Arc::new(Mutex::new(SessionTiming::default()));
         let audio_bitrate_bps = host_caps.audio_bitrate_bps;
         let (relay_tx, relay_rx) = mpsc::channel(4);
         let worker = rt.spawn(accept_connections(
@@ -129,7 +133,7 @@ impl KfrCoreHostHandle {
             MediaHostContext {
                 authorized,
                 sender: active_sender.clone(),
-                timing: Arc::new(Mutex::new(Default::default())),
+                timing: timing.clone(),
                 link: Some(active_link.clone()),
                 control: Some(control_cb.clone()),
                 caps: host_caps.clone(),
@@ -160,6 +164,7 @@ impl KfrCoreHostHandle {
             active_link,
             control_cb,
             shutdown,
+            timing,
             capabilities: host_caps,
             permissions: permission_gate,
             audio: audio_state,
@@ -239,6 +244,7 @@ impl KfrCoreHostHandle {
             .update_config(allow_assist, allow_unattended, policy, temp_code, custom_code)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send_frame(
         &self,
         frame_id: u64,
@@ -248,6 +254,26 @@ impl KfrCoreHostHandle {
         width: u16,
         height: u16,
         payload: &[u8],
+    ) -> i32 {
+        self.send_frame_timed(
+            frame_id, pts_us, codec_code, flags, width, height, payload, 0, 0, 0, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_frame_timed(
+        &self,
+        frame_id: u64,
+        pts_us: u64,
+        codec_code: u8,
+        flags: u8,
+        width: u16,
+        height: u16,
+        payload: &[u8],
+        capture_start_us: u64,
+        capture_done_us: u64,
+        encode_start_us: u64,
+        encode_done_us: u64,
     ) -> i32 {
         let Some(codec) = codec_from_code(codec_code) else {
             return -5;
@@ -271,7 +297,11 @@ impl KfrCoreHostHandle {
             payload: payload.to_vec(),
             timing: crate::extensions::telemetry::FrameTimingStats {
                 frame_index: frame_id,
-                packetize_done_us: super::media::telemetry::timing_now_us(),
+                capture_start_us,
+                capture_done_us,
+                encode_start_us,
+                encode_done_us,
+                packetize_done_us: timing_now_us(),
                 ..Default::default()
             },
         };
@@ -280,6 +310,13 @@ impl KfrCoreHostHandle {
             Err(mpsc::error::TrySendError::Full(_)) => 1,
             Err(mpsc::error::TrySendError::Closed(_)) => -4,
         }
+    }
+
+    pub fn timing_json(&self) -> String {
+        self.timing
+            .lock()
+            .map(|g| g.snapshot_json())
+            .unwrap_or_else(|_| "{\"samples\":0}".to_owned())
     }
 
     pub(crate) fn set_control_callback(&self, cb: Option<KfrMediaControlCb>, ctx: SendCtx) {

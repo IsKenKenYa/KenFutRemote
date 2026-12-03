@@ -123,6 +123,45 @@ fn single_port_pair_once_then_unattended_zero_code_stream_and_revoke() {
     }
     assert!(cctx.frames.load(Ordering::SeqCst) >= 1);
 
+    // 4a-2. Timed send must populate the host timing aggregate (capture/encode stages).
+    // Send three timed frames so the percentile window contains at least one timed sample
+    // independent of the earlier untimed frame (capture/encode = 0).
+    let now_us = super::media::telemetry::timing_now_us();
+    for frame_id in 2..=4 {
+        assert_eq!(
+            host.send_frame_timed(
+                frame_id,
+                frame_id * 1_000,
+                2,
+                1,
+                1920,
+                1080,
+                &[0, 0, 0, 1, 0x67, 0x42],
+                now_us.saturating_sub(1_500),
+                now_us.saturating_sub(1_000),
+                now_us.saturating_sub(1_000),
+                now_us.saturating_sub(100),
+            ),
+            0
+        );
+    }
+    let mut timing = serde_json::json!({});
+    for _ in 0..50 {
+        timing = serde_json::from_str(&host.timing_json()).unwrap();
+        if timing["samples"].as_u64().unwrap_or(0) >= 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        timing["samples"].as_u64().unwrap_or(0) >= 3,
+        "host timing must record the timed samples: {timing}"
+    );
+    let capture_p50 = timing["capture"]["p50"].as_u64().unwrap_or(0);
+    let encode_p50 = timing["encode"]["p50"].as_u64().unwrap_or(0);
+    assert!((400..=600).contains(&capture_p50), "capture p50 {capture_p50} out of range");
+    assert!((800..=1_000).contains(&encode_p50), "encode p50 {encode_p50} out of range");
+
     // 4b. Verify bidirectional E2EE SessionControlMsg (clipboard + display/cursor + PLI) & stereo ADPCM audio!
     let ctrl_received_client = Arc::new(AtomicUsize::new(0));
     let audio_samples_client = Arc::new(AtomicUsize::new(0));

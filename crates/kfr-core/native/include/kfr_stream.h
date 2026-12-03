@@ -253,6 +253,15 @@ char *kfr_core_host_capabilities_json(KfrCoreHostHandle *host);
 int32_t kfr_core_host_send_frame(
     KfrCoreHostHandle *host, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags,
     uint16_t width, uint16_t height, const uint8_t *payload_ptr, uint32_t payload_len);
+/* Same as send_frame, but records capture/encode timestamps (microseconds in the
+ * kfr_core_media_timing_now_us clock domain) for per-stage p50/p90/p99 telemetry. */
+int32_t kfr_core_host_send_frame_timed(
+    KfrCoreHostHandle *host, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags,
+    uint16_t width, uint16_t height, const uint8_t *payload_ptr, uint32_t payload_len,
+    uint64_t capture_start_us, uint64_t capture_done_us,
+    uint64_t encode_start_us, uint64_t encode_done_us);
+/* Returns the host session timing aggregate as JSON; free with kfr_core_string_free. */
+char *kfr_core_host_timing_json(KfrCoreHostHandle *host);
 int32_t kfr_core_host_set_control_callback(
     KfrCoreHostHandle *host, KfrMediaControlCb on_control, void *user_ctx);
 int32_t kfr_core_host_send_control_json(
