@@ -151,7 +151,7 @@ public sealed partial class MainWindow : Window
                 HeaderLeftHost.Children.Add(UiFactory.Title(AppStrings.T("nav.preferences"), 16));
                 MainStageHost.Children.Add(SettingsView.Build(
                     _settingsTab, _ctrl.State, _ctrl.Store.Info, _ctrl.SystemSetup.Snapshot,
-                    _ctrl.UnifiedHost.IsRunning, _ctrl.UnifiedHost.LastError, _ctrl.GpuReport, _ctrl.ClientPolicy, _ctrl.HostPolicy,
+                    BuildHostLiveState(), _ctrl.GpuReport, _ctrl.ClientPolicy, _ctrl.HostPolicy,
                     _ctrl.AccountAuth, _ctrl.Diagnostics,
                     tab => { _settingsTab = tab; RenderStage(); },
                     prefs => { _ctrl.SavePreferences(prefs); RefreshAll(); },
@@ -163,6 +163,30 @@ public sealed partial class MainWindow : Window
                 break;
         }
     }
+
+    /// <summary>
+    /// 把主机侧实时状态打包给设置页：权限位图来自 kfr_core_host_granted_permissions，
+    /// 静态帧率来自正在运行的采集循环，界面只回显与下发，不维护第二份状态。
+    /// </summary>
+    private HostLiveState BuildHostLiveState() => new(
+        _ctrl.UnifiedHost.IsRunning,
+        _ctrl.UnifiedHost.LastError,
+        _ctrl.UnifiedHost.GrantedPermissions(),
+        _ctrl.UnifiedHost.StaticFps,
+        _ctrl.UnifiedHost.LastAudioError,
+        mask =>
+        {
+            ushort revoked = _ctrl.UnifiedHost.SetPermissions(mask);
+            RenderStage();
+            return revoked;
+        },
+        fps =>
+        {
+            _ctrl.UnifiedHost.StaticFps = fps;
+            _ctrl.State.Preferences.StaticFps = fps;
+            _ctrl.SavePreferences(_ctrl.State.Preferences);
+            RefreshAll();
+        });
 
     private void OpenStreamWindow(DeviceItem device, SharePermission permission)
     {

@@ -221,6 +221,8 @@ struct MacShellDiagnosticsTests {
             nativeHeight: 1080,
             maxFps: 144,
             codecsMask: 0x03,
+            permissions: HostPermission.allBits,
+            staticFps: 5,
             onInput: nil,
             onSession: nil,
             userCtx: nil

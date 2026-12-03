@@ -120,6 +120,7 @@ struct SettingsSheetView: View {
         .onAppear {
             selectedTab = store.settingsInitialTab
             store.permissions.refreshAllNoPrompt()
+            store.refreshHostPermissions()
             store.diagnostics.refreshHardwareProfile(rustCore: store.rustCore)
         }
         .onChange(of: store.settingsInitialTab) { _, nextTab in
@@ -306,6 +307,53 @@ struct SettingsSheetView: View {
                         }
                         permissionRow(kind)
                     }
+                }
+            }
+
+            settingsCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("被控端权限（本机被远控时对方能做什么）")
+                                .font(.system(size: 13.5, weight: .semibold))
+                            Text("开关通过 kfr_core_host_set_permissions 实时写入 Rust 宿主；关闭某项后对方正在使用的该能力会立刻被切断。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            store.refreshHostPermissions()
+                        } label: {
+                            Label("读取生效值", systemImage: "arrow.clockwise")
+                        }
+                        .controlSize(.small)
+                    }
+
+                    ForEach(HostPermission.toggleable) { permission in
+                        Toggle(
+                            isOn: Binding(
+                                get: { (store.hostPermissions & permission.rawValue) != 0 },
+                                set: { enabled in
+                                    store.setHostPermission(permission, enabled: enabled)
+                                }
+                            )
+                        ) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(permission.title)
+                                    .font(.system(size: 13.5, weight: .medium))
+                                Text(permission.consequence)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
+                    }
+
+                    Divider().opacity(0.4)
+
+                    Text(store.hostPermissionStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 

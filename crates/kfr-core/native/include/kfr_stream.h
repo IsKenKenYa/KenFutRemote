@@ -17,6 +17,39 @@ extern "C" {
 #define KFR_STREAM_CHROMA_YUV420 1u
 #define KFR_STREAM_CHROMA_YUV444 2u
 
+/* Capability bitmap granted to a remote session. The host is the only authority: it clamps
+ * whatever the controlling device asks for and re-checks every inbound packet. */
+#define KFR_PERM_VIEW 0x0001u
+#define KFR_PERM_INPUT 0x0002u
+#define KFR_PERM_AUDIO 0x0004u
+#define KFR_PERM_CLIPBOARD 0x0008u
+#define KFR_PERM_FILE_TRANSFER 0x0010u
+#define KFR_PERM_PORT_FORWARD 0x0020u
+#define KFR_PERM_PRIVACY_MODE 0x0040u
+#define KFR_PERM_ALL 0x007Fu
+
+/* codecs_mask bits shared by host/client start-up and kfr-policy overrides. */
+#define KFR_CODEC_MASK_H264 0x01u
+#define KFR_CODEC_MASK_HEVC 0x02u
+#define KFR_CODEC_MASK_AV1 0x04u
+/* Set only when the hardware encoder was proven able to emit 4:4:4 / 10-bit HDR10.
+ * Leaving these clear negotiates 4:2:0 SDR instead of guessing. */
+#define KFR_CODEC_MASK_ALLOW_CHROMA_444 0x08u
+#define KFR_CODEC_MASK_ALLOW_HDR10 0x10u
+
+/* Errors returned by the media entry points. */
+#define KFR_MEDIA_ERR_AUDIO_PERMISSION_DENIED (-9)
+#define KFR_MEDIA_ERR_NO_CONNECTION (-4)
+#define KFR_MEDIA_ERR_NOT_READY (-5)
+#define KFR_MEDIA_ERR_INVALID_ARGUMENT (-6)
+#define KFR_MEDIA_ERR_SEND_FAILED (-8)
+#define KFR_MEDIA_ERR_RELAY_TIMEOUT (-10)
+
+/* Audio is Opus 48 kHz stereo, 10 ms frames, one packet per QUIC DATAGRAM. */
+#define KFR_AUDIO_SAMPLE_RATE 48000u
+#define KFR_AUDIO_CHANNELS 2u
+#define KFR_AUDIO_FRAME_MS 10u
+
 typedef struct KfrStreamSession KfrStreamSession;
 
 typedef struct KfrStreamConfig {
@@ -115,7 +148,7 @@ uint8_t kfr_core_telemetry_classify_jank(uint64_t capture_us, uint64_t encode_us
 /* Returns zero for a valid port, -1 for port zero, or -2 for Apollo admin HTTPS. */
 int32_t kfr_core_port_forward_validate(uint16_t remote_port);
 
-/* Live single-QUIC cross-machine media C ABI (`ALPN "kfr-media-v1"`, default UDP :52889). */
+/* Live single-QUIC cross-machine media C ABI (`ALPN "kfr-media-v1"` on the unified UDP :52888). */
 typedef struct KfrMediaHostHandle KfrMediaHostHandle;
 typedef struct KfrMediaClientHandle KfrMediaClientHandle;
 
@@ -126,30 +159,38 @@ typedef void (*KfrMediaClientStateCb)(void *ctx, uint8_t state, const char *deta
 typedef void (*KfrMediaControlCb)(void *ctx, const char *json_utf8);
 typedef void (*KfrMediaAudioCb)(void *ctx, uint32_t seq, uint64_t timestamp_us, const int16_t *pcm16, uint32_t sample_count);
 
-KfrMediaHostHandle *kfr_media_host_start(
+KfrMediaHostHandle *kfr_core_media_host_start(
     const char *bind_addr, const char *cert_pem_path, const char *key_pem_path,
     uint32_t native_w, uint32_t native_h, uint16_t max_fps, uint8_t codecs_mask,
     KfrMediaInputCb on_input, KfrMediaHostSessionCb on_session, void *user_ctx);
-int32_t kfr_media_host_authorize_session(KfrMediaHostHandle *handle, const char *session_id);
-int32_t kfr_media_host_send_frame(
+int32_t kfr_core_media_host_authorize_session(KfrMediaHostHandle *handle, const char *session_id);
+int32_t kfr_core_media_host_send_frame(
     KfrMediaHostHandle *handle, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags,
     uint16_t width, uint16_t height, const uint8_t *payload_ptr, uint32_t payload_len);
-void kfr_media_host_stop(KfrMediaHostHandle *handle);
+void kfr_core_media_host_stop(KfrMediaHostHandle *handle);
 
-KfrMediaClientHandle *kfr_media_client_connect(
+KfrMediaClientHandle *kfr_core_media_client_connect(
     const char *endpoint_addr, const char *spki_pin_hex, const char *session_id,
     uint32_t pref_w, uint32_t pref_h, uint16_t pref_fps, uint32_t bitrate_kbps,
-    uint8_t codecs_mask, uint8_t enable_e2ee,
+    uint8_t codecs_mask, uint8_t allow_chroma_444, uint8_t allow_hdr10, uint16_t static_fps,
+    uint8_t enable_e2ee,
     KfrMediaFrameCb on_frame, KfrMediaClientStateCb on_state, void *user_ctx);
-int32_t kfr_media_client_send_input(
+KfrMediaClientHandle *kfr_core_media_client_connect_relay(
+    const char *relay_addr, const char *ticket_id_hex, const char *relay_spki_pin_hex,
+    const char *session_id, uint32_t pref_w, uint32_t pref_h, uint16_t pref_fps,
+    uint32_t bitrate_kbps, uint8_t codecs_mask, uint8_t enable_e2ee,
+    KfrMediaFrameCb on_frame, KfrMediaClientStateCb on_state, void *user_ctx);
+/* Bitmap the host granted to this session; 0 before the handshake completes. */
+uint16_t kfr_core_media_client_granted_permissions(KfrMediaClientHandle *handle);
+int32_t kfr_core_media_client_send_input(
     KfrMediaClientHandle *handle, uint8_t packet_type, int32_t a, int32_t b, int32_t c, int32_t d);
-int32_t kfr_media_client_set_control_callback(
+int32_t kfr_core_media_client_set_control_callback(
     KfrMediaClientHandle *handle, KfrMediaControlCb on_control, void *user_ctx);
-int32_t kfr_media_client_set_audio_callback(
+int32_t kfr_core_media_client_set_audio_callback(
     KfrMediaClientHandle *handle, KfrMediaAudioCb on_audio, void *user_ctx);
-int32_t kfr_media_client_send_control_json(
+int32_t kfr_core_media_client_send_control_json(
     KfrMediaClientHandle *handle, const char *json_utf8);
-void kfr_media_client_disconnect(KfrMediaClientHandle *handle);
+void kfr_core_media_client_disconnect(KfrMediaClientHandle *handle);
 
 /* Unified Single-Directory State Store + Single-Port (:52888) Single-Cert Host
  * + Zero-Code Ed25519 Unattended Pairing C ABI (shared by Windows & macOS). */
@@ -169,11 +210,24 @@ KfrCoreHostHandle *kfr_core_host_start(
     KfrCoreStoreHandle *store, const char *bind_addr,
     const char *display_name, uint8_t platform_code, const char *temp_passcode,
     uint32_t native_w, uint32_t native_h, uint16_t max_fps, uint8_t codecs_mask,
+    uint16_t permissions, uint16_t static_fps,
     KfrMediaInputCb on_input, KfrMediaHostSessionCb on_session, void *user_ctx,
     char **err_out);
+/* Call concurrently with client connect; relay pairing waits up to 10 seconds.
+ * Returns 0 on success, -10 (relay_timeout) on timeout, -8 on attach failure. */
+int32_t kfr_core_host_attach_relay(KfrCoreHostHandle *host, const char *relay_addr,
+    const char *ticket_id_hex, const char *relay_spki_pin_hex);
 int32_t kfr_core_host_set_assist_config(
     KfrCoreHostHandle *host, uint8_t allow_remote_assist, uint8_t allow_unattended_paired,
     uint8_t policy_code, const char *temp_passcode, const char *custom_passcode);
+/* Replaces the granted bitmap; revoked capabilities stop working on the next packet and the
+ * live controlling device receives a permission_revoked control message. Returns the newly
+ * revoked bits so the UI can explain the change. */
+uint16_t kfr_core_host_set_permissions(KfrCoreHostHandle *host, uint16_t permissions);
+uint16_t kfr_core_host_granted_permissions(KfrCoreHostHandle *host);
+/* JSON HostMediaCapabilities: negotiated codecs, 4:4:4/HDR support, max/static FPS, audio bitrate.
+ * Free with kfr_core_string_free. */
+char *kfr_core_host_capabilities_json(KfrCoreHostHandle *host);
 int32_t kfr_core_host_send_frame(
     KfrCoreHostHandle *host, uint64_t frame_id, uint64_t pts_us, uint8_t codec, uint8_t flags,
     uint16_t width, uint16_t height, const uint8_t *payload_ptr, uint32_t payload_len);
@@ -181,8 +235,14 @@ int32_t kfr_core_host_set_control_callback(
     KfrCoreHostHandle *host, KfrMediaControlCb on_control, void *user_ctx);
 int32_t kfr_core_host_send_control_json(
     KfrCoreHostHandle *host, const char *json_utf8);
+/* Encodes interleaved 48 kHz stereo PCM16 into Opus 10 ms packets and sends them as QUIC
+ * DATAGRAMs. Any chunk length is accepted; the host assigns packet sequence numbers itself.
+ * Returns the number of packets queued, or KFR_MEDIA_ERR_AUDIO_PERMISSION_DENIED when the
+ * session lacks KFR_PERM_AUDIO. */
 int32_t kfr_core_host_send_audio_pcm16(
-    KfrCoreHostHandle *host, uint32_t seq, uint64_t timestamp_us, const int16_t *pcm16_ptr, uint32_t sample_count);
+    KfrCoreHostHandle *host, uint64_t timestamp_us, const int16_t *pcm16_ptr, uint32_t sample_count);
+/* Re-installs the Opus encoder at a new target bitrate (6000..510000 bps). Returns 0 on success. */
+int32_t kfr_core_host_set_audio_bitrate(KfrCoreHostHandle *host, uint32_t bitrate_bps);
 char *kfr_core_host_status_json(KfrCoreHostHandle *host);
 void kfr_core_host_stop(KfrCoreHostHandle *host);
 

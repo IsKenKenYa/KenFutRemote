@@ -2,6 +2,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
+use kfr_protocol::extensions::media::MEDIA_ALPN;
 use kfr_server::{
     api, relay,
     signal::{RelayTickets, SignalService},
@@ -61,7 +62,17 @@ fn relay_config(args: &Args) -> Result<quinn::ServerConfig> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("reading relay certificate chain")?;
     let key = PrivateKeyDer::from_pem_file(key).context("reading relay private key")?;
-    quinn::ServerConfig::with_single_cert(cert, key).context("configuring relay TLS identity")
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_no_client_auth()
+    .with_single_cert(cert, key)
+    .context("configuring relay TLS identity")?;
+    tls.alpn_protocols = vec![MEDIA_ALPN.to_vec()];
+    Ok(quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
+    )))
 }
 
 async fn serve_api(

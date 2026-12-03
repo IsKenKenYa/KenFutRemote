@@ -1,6 +1,8 @@
 //! Unified single-directory state store (`kfr-state.json` + `identity/`) for Windows & macOS.
 
+mod hosts;
 pub mod identity;
+mod migrate;
 
 use std::collections::HashMap;
 use std::fs;
@@ -14,6 +16,7 @@ use kfr_protocol::DEFAULT_LAN_DIRECT_PORT;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
+pub use hosts::device_id_from_spki_hex;
 pub use identity::{
     PersistentIdentity, decode_hex_fixed, encode_hex, load_or_generate_identity, spki_sha256,
     verify_ed25519_signature, write_atomic,
@@ -21,7 +24,7 @@ pub use identity::{
 
 const STATE_FILENAME: &str = "kfr-state.json";
 const IDENTITY_SUBDIR: &str = "identity";
-const CURRENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
 const MAX_SAVED_HOSTS: usize = 128;
 const MAX_PAIRED_CLIENTS: usize = 128;
 
@@ -109,6 +112,10 @@ pub struct KfrPreferences {
     pub preferred_codec: String,
     pub target_fps: u16,
     pub bitrate_mbps: u16,
+    /// Capture/encode rate used while the remote desktop is not changing, 1..=15.
+    pub static_fps: u16,
+    /// Bitmap of capabilities granted to remote sessions (see `SessionPermissions`).
+    pub host_permissions: u16,
     pub allow_remote_assist: bool,
     pub allow_unattended_paired: bool,
     pub assist_code_policy: String,
@@ -125,6 +132,8 @@ impl Default for KfrPreferences {
             preferred_codec: "auto".to_owned(),
             target_fps: 120,
             bitrate_mbps: 24,
+            static_fps: 5,
+            host_permissions: kfr_protocol::extensions::media::SessionPermissions::ALL.0,
             allow_remote_assist: false,
             allow_unattended_paired: true,
             assist_code_policy: "temp_only".to_owned(),
@@ -138,7 +147,11 @@ impl Default for KfrPreferences {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedDirectHost {
+    /// 与 device_id 相同，保留原 JSON 字段名。
     pub id: String,
+    #[serde(default)]
+    pub device_id: String,
+    /// 最近连接地址（last_endpoint），不作为设备身份。
     pub endpoint: String,
     pub display_name: String,
     pub platform: String,
@@ -166,6 +179,7 @@ pub struct PairedClientRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KfrAppState {
+    #[serde(default = "migrate::legacy_schema_version")]
     pub schema_version: u32,
     pub local_device_id: String,
     pub local_display_name: String,
@@ -176,6 +190,8 @@ pub struct KfrAppState {
     pub paired_clients: Vec<PairedClientRecord>,
     #[serde(default)]
     pub tofu_pins: HashMap<String, String>,
+    #[serde(default)]
+    pub endpoint_index: HashMap<String, String>,
 }
 
 impl Default for KfrAppState {
@@ -188,6 +204,7 @@ impl Default for KfrAppState {
             saved_hosts: Vec::new(),
             paired_clients: Vec::new(),
             tofu_pins: HashMap::new(),
+            endpoint_index: HashMap::new(),
         }
     }
 }
@@ -240,21 +257,6 @@ impl KfrStateStore {
             identity,
             state: Mutex::new(state),
         })
-    }
-
-    fn read_state_file(state_path: &Path) -> Result<KfrAppState> {
-        let raw = fs::read_to_string(state_path)
-            .with_context(|| format!("reading {}", state_path.display()))?;
-        let mut parsed: KfrAppState = serde_json::from_str(&raw)
-            .with_context(|| format!("parsing {}", state_path.display()))?;
-        if parsed.local_device_id.trim().is_empty() {
-            parsed.local_device_id = generate_device_id_9digits();
-        }
-        if parsed.local_display_name.trim().is_empty() {
-            parsed.local_display_name = default_host_display_name();
-        }
-        parsed.schema_version = CURRENT_SCHEMA_VERSION;
-        Ok(parsed)
     }
 
     fn mutate_transactional<R>(&self, f: impl FnOnce(&mut KfrAppState) -> Result<R>) -> Result<R> {
@@ -325,102 +327,6 @@ impl KfrStateStore {
         })
     }
 
-    pub fn upsert_host(&self, mut host: SavedDirectHost) -> Result<()> {
-        let normalized = normalize_endpoint(&host.endpoint)?.to_string();
-        let pin = host.spki_sha256_hex.trim().to_ascii_lowercase();
-        if !pin.is_empty() {
-            decode_hex_fixed::<32>(&pin).context("invalid host SPKI SHA-256 hex")?;
-        }
-        host.endpoint = normalized.clone();
-        host.id = normalized;
-        host.spki_sha256_hex = pin.clone();
-        if host.display_name.trim().is_empty() {
-            host.display_name = host.endpoint.clone();
-        }
-        let now = now_unix_secs();
-        if host.added_at_unix == 0 {
-            host.added_at_unix = now;
-        }
-        if host.last_connected_unix == 0 {
-            host.last_connected_unix = now;
-        }
-        self.mutate_transactional(|st| {
-            if !pin.is_empty() {
-                st.tofu_pins.insert(host.endpoint.clone(), pin);
-            }
-            if let Some(existing) = st
-                .saved_hosts
-                .iter_mut()
-                .find(|h| h.endpoint.eq_ignore_ascii_case(&host.endpoint))
-            {
-                host.added_at_unix = existing.added_at_unix.min(host.added_at_unix);
-                *existing = host;
-            } else {
-                ensure!(st.saved_hosts.len() < MAX_SAVED_HOSTS, "saved host limit reached");
-                st.saved_hosts.push(host);
-            }
-            Ok(())
-        })
-    }
-
-    pub fn record_tofu_pin(&self, endpoint: &str, spki_hex: &str) -> Result<()> {
-        let normalized = normalize_endpoint(endpoint)?.to_string();
-        let pin = spki_hex.trim().to_ascii_lowercase();
-        decode_hex_fixed::<32>(&pin).context("invalid TOFU SPKI SHA-256 hex")?;
-        self.mutate_transactional(|st| {
-            st.tofu_pins.insert(normalized, pin);
-            Ok(())
-        })
-    }
-
-    pub fn resolve_stored_pin(&self, endpoint: &str) -> Result<Option<[u8; 32]>> {
-        let normalized = normalize_endpoint(endpoint)?.to_string();
-        let st = self.snapshot()?;
-        if let Some(host) = st
-            .saved_hosts
-            .iter()
-            .find(|h| h.endpoint.eq_ignore_ascii_case(&normalized))
-            && !host.spki_sha256_hex.trim().is_empty()
-        {
-            return Ok(Some(
-                decode_hex_fixed::<32>(&host.spki_sha256_hex)
-                    .context("corrupted SPKI fingerprint in saved_hosts")?,
-            ));
-        }
-        if let Some(pin_hex) = st.tofu_pins.get(&normalized) {
-            return Ok(Some(
-                decode_hex_fixed::<32>(pin_hex)
-                    .context("corrupted SPKI fingerprint in tofu_pins")?,
-            ));
-        }
-        Ok(None)
-    }
-
-    pub fn remove_host(&self, endpoint_or_id: &str) -> Result<bool> {
-        let needle = normalize_endpoint(endpoint_or_id)
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| endpoint_or_id.trim().to_owned());
-        self.mutate_transactional(|st| {
-            let before = st.saved_hosts.len();
-            st.saved_hosts.retain(|h| {
-                !h.endpoint.eq_ignore_ascii_case(&needle) && !h.id.eq_ignore_ascii_case(&needle)
-            });
-            st.tofu_pins.remove(&needle);
-            Ok(st.saved_hosts.len() < before)
-        })
-    }
-
-    pub fn find_host(&self, endpoint: &str) -> Option<SavedDirectHost> {
-        let needle = normalize_endpoint(endpoint)
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| endpoint.trim().to_owned());
-        self.snapshot().ok().and_then(|g| {
-            g.saved_hosts
-                .into_iter()
-                .find(|h| h.endpoint.eq_ignore_ascii_case(&needle))
-        })
-    }
-
     pub fn record_paired_client(&self, mut client: PairedClientRecord) -> Result<()> {
         let pub_norm = client.ed25519_pub_hex.trim().to_ascii_lowercase();
         decode_hex_fixed::<32>(&pub_norm).context("invalid paired client Ed25519 public key")?;
@@ -477,5 +383,7 @@ impl KfrStateStore {
     }
 }
 
+#[cfg(test)]
+mod migration_tests;
 #[cfg(test)]
 mod tests;

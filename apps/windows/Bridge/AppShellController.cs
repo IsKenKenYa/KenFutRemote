@@ -55,6 +55,8 @@ internal sealed class AppShellController : IDisposable
 
         TempAssistCode = GenerateSixDigitCode();
         UnifiedHost = new WindowsUnifiedHost(msg => Diagnostics.Log("INFO", "host", msg, RustCore));
+        // 静态画面帧率跟随偏好设置，越界值按 1..15 夹紧，避免把非法参数交给核心。
+        UnifiedHost.StaticFps = (ushort)Math.Clamp((int)State.Preferences.StaticFps, 1, 15);
         StartHostIfStopped();
     }
 
@@ -79,7 +81,7 @@ internal sealed class AppShellController : IDisposable
             if (f != IntPtr.Zero) System.Runtime.InteropServices.Marshal.Release(f);
         }
         ushort maxFps = (ushort)Math.Clamp(GpuReport.PrimaryDisplay.RefreshHz, 60, 240);
-        UnifiedHost.Start(Store, Environment.MachineName, TempAssistCode, w, h, maxFps);
+        UnifiedHost.Start(Store, Environment.MachineName, TempAssistCode, w, h, maxFps, UnifiedHost.StaticFps);
         SystemSetup.RefreshFast();
     }
 
@@ -151,6 +153,7 @@ internal sealed class AppShellController : IDisposable
         },
         TargetFps = State.Preferences.TargetFps,
         BitrateKbps = State.Preferences.BitrateMbps * 1000,
+        StaticFps = UnifiedHost.StaticFps,
         ServerUrl = State.Preferences.ServerUrl,
     };
 

@@ -37,7 +37,8 @@ pub struct LanBootstrapResponse {
     pub accepted: bool,
     pub host_display_name: String,
     pub host_platform: DevicePlatform,
-    pub gamestream_port: u16,
+    #[serde(alias = "gamestream_port")]
+    pub media_port: u16,
     pub spki_sha256_hex: String,
     pub session_id: Option<String>,
     pub reason: Option<String>,
@@ -62,4 +63,20 @@ pub fn unattended_auth_transcript(
         nonce_hex.trim().to_ascii_lowercase()
     )
     .into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LanBootstrapResponse;
+
+    #[test]
+    fn bootstrap_response_accepts_legacy_port_and_emits_media_port() {
+        let legacy = r#"{"accepted":true,"host_display_name":"example","host_platform":"windows","gamestream_port":52888,"spki_sha256_hex":"","session_id":null,"reason":null}"#;
+        let response: LanBootstrapResponse = serde_json::from_str(legacy).unwrap();
+        assert_eq!(response.media_port, 52888);
+        let encoded = serde_json::to_value(&response).unwrap();
+        assert_eq!(encoded["media_port"], 52888);
+        assert!(encoded.get("gamestream_port").is_none());
+        assert_eq!(serde_json::from_value::<LanBootstrapResponse>(encoded).unwrap(), response);
+    }
 }

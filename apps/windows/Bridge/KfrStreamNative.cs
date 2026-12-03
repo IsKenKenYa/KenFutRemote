@@ -21,6 +21,54 @@ public static partial class KfrStreamNative
 {
     public const uint AbiVersion = 1;
 
+    // `kfr_stream.h` 的远程会话权限位图（KFR_PERM_*）。主机是唯一权威，按位授予并按包复核，
+    // 撤销后对端下一条数据包立即失效。
+    public const ushort PermView = 0x0001;
+    public const ushort PermInput = 0x0002;
+    public const ushort PermAudio = 0x0004;
+    public const ushort PermClipboard = 0x0008;
+    public const ushort PermFileTransfer = 0x0010;
+    public const ushort PermPortForward = 0x0020;
+    public const ushort PermPrivacyMode = 0x0040;
+    public const ushort PermAll = 0x007F;
+
+    // `kfr_stream.h` 的 codecs_mask 位：低三位是编解码能力，0x08 / 0x10 只有在硬件探测
+    // 拿到确凿证据后才允许置位，置位即代表同意协商 4:4:4 / HDR10，不允许猜测。
+    public const byte CodecMaskH264 = 0x01;
+    public const byte CodecMaskHevc = 0x02;
+    public const byte CodecMaskAv1 = 0x04;
+    public const byte CodecMaskAllowChroma444 = 0x08;
+    public const byte CodecMaskAllowHdr10 = 0x10;
+
+    // `kfr_stream.h` 的媒体返回码，C# 侧按码给出可操作的提示而不是统一报「失败」。
+    public const int MediaErrAudioPermissionDenied = -9;
+    public const int MediaErrNoConnection = -4;
+    public const int MediaErrNotReady = -5;
+    public const int MediaErrInvalidArgument = -6;
+    public const int MediaErrSendFailed = -8;
+
+    // 音频通道固定参数（KFR_AUDIO_*），Windows 环回采集按此格式转换后再送进 Opus 编码器。
+    public const uint AudioSampleRate = 48_000;
+    public const uint AudioChannels = 2;
+
+    /// <summary>
+    /// `kfr_win_codec.cpp` 中 `KfrWinEncoderCaps` 的托管镜像，字段顺序与 C++ 结构体逐字节一致。
+    /// 每一位都来自 Media Foundation 枚举到的硬件 MFT 事实。
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WinEncoderCaps
+    {
+        public byte H264;
+        public byte Hevc;
+        public byte Av1;
+        public byte HevcMain10;
+        public byte Av1TenBit;
+        public byte Chroma444;
+        // 端到端是否真能按 4:4:4 / 10-bit 编码；编码封装没有 AYUV / P010 输入路径时恒为 0。
+        public byte HighFidelityEncodePath;
+        public byte Reserved1;
+    }
+
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_abi_version")]
     public static partial uint GetCoreAbiVersion();
 
@@ -115,13 +163,27 @@ public static partial class KfrStreamNative
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_start", StringMarshalling = StringMarshalling.Utf8)]
     public static partial IntPtr CoreHostStart(
         IntPtr storeHandle, string bindAddr, string displayName, byte platformCode, string tempPasscode,
-        uint nativeW, uint nativeH, ushort maxFps, byte codecsMask,
+        uint nativeW, uint nativeH, ushort maxFps, byte codecsMask, ushort permissions, ushort staticFps,
         IntPtr onInputCb, IntPtr onSessionCb, IntPtr userCtx, out IntPtr errOut);
 
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_set_assist_config", StringMarshalling = StringMarshalling.Utf8)]
     public static partial int CoreHostSetAssistConfig(
         IntPtr hostHandle, byte allowRemoteAssist, byte allowUnattendedPaired,
         byte policyCode, string? tempPasscode, string? customPasscode);
+
+    // 替换整张权限位图并返回本次被撤销的位，防止界面上出现「看起来关了但实际仍放行」的假开关。
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_set_permissions")]
+    public static partial ushort CoreHostSetPermissions(IntPtr hostHandle, ushort permissions);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_granted_permissions")]
+    public static partial ushort CoreHostGrantedPermissions(IntPtr hostHandle);
+
+    // 返回 HostMediaCapabilities JSON；用 kfr_core_string_free 释放。
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_capabilities_json")]
+    public static partial IntPtr CoreHostCapabilitiesJson(IntPtr hostHandle);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_set_audio_bitrate")]
+    public static partial int CoreHostSetAudioBitrate(IntPtr hostHandle, uint bitrateBps);
 
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_send_frame")]
     public static unsafe partial int CoreHostSendFrame(
@@ -134,9 +196,11 @@ public static partial class KfrStreamNative
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_send_control_json", StringMarshalling = StringMarshalling.Utf8)]
     public static partial int CoreHostSendControlJson(IntPtr hostHandle, string jsonUtf8);
 
+    // 任意长度的交错立体声 PCM16 都会被重新切分成 10 ms Opus 包，序号由主机自己分配。
+    // 返回本次排队的包数，或 MediaErrAudioPermissionDenied 表示会话缺少声音权限。
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_send_audio_pcm16")]
     public static unsafe partial int CoreHostSendAudioPcm16(
-        IntPtr hostHandle, uint seq, ulong timestampUs, short* pcm16Ptr, uint sampleCount);
+        IntPtr hostHandle, ulong timestampUs, short* pcm16Ptr, uint sampleCount);
 
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_stop")]
     public static partial void CoreHostStop(IntPtr hostHandle);
@@ -150,30 +214,44 @@ public static partial class KfrStreamNative
     public static partial IntPtr CoreProbeHostJson(IntPtr storeHandle, string endpointAddr, uint timeoutMs);
 
     // Media client (`kfr-media-v1` on single port :52888)
-    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_connect", StringMarshalling = StringMarshalling.Utf8)]
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_connect", StringMarshalling = StringMarshalling.Utf8)]
     public static partial IntPtr MediaClientConnect(
         string endpointAddr, string spkiPinHex, string sessionId,
-        uint prefW, uint prefH, ushort prefFps, uint bitrateKbps, byte codecsMask, byte enableE2ee,
+        uint prefW, uint prefH, ushort prefFps, uint bitrateKbps, byte codecsMask,
+        byte allowChroma444, byte allowHdr10, ushort staticFps, byte enableE2ee,
         IntPtr onFrameCb, IntPtr onStateCb, IntPtr userCtx);
 
-    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_send_input")]
+    // 主机授予本次会话的权限位图；握手完成前为 0。
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_granted_permissions")]
+    public static partial ushort MediaClientGrantedPermissions(IntPtr handle);
+
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_send_input")]
     public static partial int MediaClientSendInput(IntPtr handle, byte packetType, int a, int b, int c, int d);
 
-    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_set_control_callback")]
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_set_control_callback")]
     public static partial int MediaClientSetControlCallback(IntPtr handle, IntPtr onControlCb, IntPtr userCtx);
 
-    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_set_audio_callback")]
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_set_audio_callback")]
     public static partial int MediaClientSetAudioCallback(IntPtr handle, IntPtr onAudioCb, IntPtr userCtx);
 
-    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_send_control_json", StringMarshalling = StringMarshalling.Utf8)]
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_send_control_json", StringMarshalling = StringMarshalling.Utf8)]
     public static partial int MediaClientSendControlJson(IntPtr handle, string jsonUtf8);
 
-    [LibraryImport("kfr_core", EntryPoint = "kfr_media_client_disconnect")]
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_disconnect")]
     public static partial void MediaClientDisconnect(IntPtr handle);
 
     // Native WMF/D3D11VA Hardware Codec (compiled into kfr_core.dll)
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_win_codec_probe_decoder")]
     public static partial int WinCodecProbeDecoder(byte codec);
+
+    // 硬件编码器能力探测（直接由 `kfr_win_codec.cpp` 导出，不经过 Rust 包装）。
+    // 返回 0 表示探测完成，负数为 Media Foundation 启动失败；caps 的每一位都来自真实 MFT 枚举。
+    [LibraryImport("kfr_core", EntryPoint = "kfr_win_codec_probe_encoder_caps")]
+    public static partial int WinCodecProbeEncoderCaps(out WinEncoderCaps caps);
+
+    // 编码器诊断文本（借用指针，生命周期到 kfr_core_win_enc_destroy 为止），例如 ICodecAPI 缺失的说明。
+    [LibraryImport("kfr_core", EntryPoint = "kfr_win_enc_diagnostic")]
+    public static partial IntPtr WinEncDiagnostic(IntPtr enc);
 
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_win_enc_create")]
     public static partial IntPtr WinEncCreate(IntPtr d3d11Device, byte codec, uint width, uint height, ushort fps, uint bitrateKbps);

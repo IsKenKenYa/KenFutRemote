@@ -1,0 +1,433 @@
+use std::{
+    ffi::CString,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::Result;
+use kfr_protocol::extensions::media::{
+    DatagramPacket, FRAME_FLAG_ENCRYPTED, MEDIA_ALPN, MediaAccept, MediaHello, SessionPermissions,
+    VIDEO_FRAME_HEADER_LEN, VideoFrameHeader,
+};
+use quinn::{Endpoint, crypto::rustls::QuicClientConfig};
+use rustls::client::Resumption;
+use tokio::sync::Notify;
+
+use crate::e2ee::{E2eeKeyExchange, E2eeRole, parse_x25519_hex};
+use crate::media_control::{
+    ActiveMediaLink, AudioCallbackSlot, ControlCallbackSlot, read_control_stream_json,
+};
+
+use super::{
+    E2EE_DATAGRAM_AAD, KfrMediaClientStateCb, KfrMediaFrameCb, MAX_CONTROL_JSON_BYTES,
+    OpusAudioDecoder, PinnedSpkiVerifier, RELAY_ATTACH_TIMEOUT, SendCtx, codec_to_code, codecs_from_mask,
+    frame_header_aad, media_runtime, media_transport_config,
+    relay::{AUDIO_CHANNEL, RelayParams, attach_relay, media_datagram_payload},
+};
+
+/// What the controlling user asked for; the host converts this into the authoritative
+/// `MediaAccept` after clamping it against its own capabilities and permission bitmap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientMediaPreferences {
+    pub preferred_width: u32,
+    pub preferred_height: u32,
+    pub preferred_fps: u16,
+    pub static_fps: u16,
+    pub bitrate_kbps: u32,
+    pub codecs_mask: u8,
+    pub allow_chroma_444: bool,
+    pub allow_hdr10: bool,
+}
+
+impl Default for ClientMediaPreferences {
+    fn default() -> Self {
+        Self {
+            preferred_width: 0,
+            preferred_height: 0,
+            preferred_fps: 60,
+            static_fps: 5,
+            bitrate_kbps: 24_000,
+            codecs_mask: 0x07,
+            allow_chroma_444: true,
+            allow_hdr10: true,
+        }
+    }
+}
+
+pub struct KfrMediaClientHandle {
+    pub(crate) conn: ActiveMediaLink,
+    pub(crate) control_cb: ControlCallbackSlot,
+    pub(crate) audio_cb: AudioCallbackSlot,
+    /// Bitmap granted by the host for this session, readable by the native shell.
+    pub(crate) permissions: Arc<std::sync::atomic::AtomicU16>,
+    pub(super) shutdown: Arc<Notify>,
+    pub(super) worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl KfrMediaClientHandle {
+    pub(crate) fn granted_permissions(&self) -> SessionPermissions {
+        SessionPermissions(
+            self.permissions
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+}
+
+fn notify_client_state(cb: Option<KfrMediaClientStateCb>, ctx: SendCtx, state: u8, detail: &str) {
+    if let Some(cb) = cb
+        && let Ok(cstr) = CString::new(detail)
+    {
+        cb(ctx.0, state, cstr.as_ptr());
+    }
+}
+
+impl KfrMediaClientHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn connect(
+        endpoint_addr: SocketAddr,
+        spki_pin: [u8; 32],
+        relay: Option<RelayParams>,
+        session_id: String,
+        prefs: ClientMediaPreferences,
+        enable_e2ee: bool,
+        on_frame: Option<KfrMediaFrameCb>,
+        on_state: Option<KfrMediaClientStateCb>,
+        user_ctx: SendCtx,
+    ) -> Result<Self> {
+        let rt = media_runtime()?;
+        let _guard = rt.enter();
+        let endpoint = if relay.is_none() {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let verifier = Arc::new(PinnedSpkiVerifier {
+                expected_ip: endpoint_addr.ip(),
+                expected_pin: spki_pin,
+                provider: Arc::clone(&provider),
+            });
+            let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            tls.resumption = Resumption::disabled();
+            tls.alpn_protocols = vec![MEDIA_ALPN.to_vec()];
+            let mut quic_cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+            quic_cfg.transport_config(media_transport_config());
+            let local_addr = match endpoint_addr {
+                SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            };
+            let mut endpoint = Endpoint::client(local_addr)?;
+            endpoint.set_default_client_config(quic_cfg);
+            Some(endpoint)
+        } else {
+            None
+        };
+
+        let conn_slot = Arc::new(Mutex::new(None));
+        let control_cb = ControlCallbackSlot::default();
+        let audio_cb = AudioCallbackSlot::default();
+        let permissions = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let permissions_clone = Arc::clone(&permissions);
+        let shutdown = Arc::new(Notify::new());
+        let conn_clone = Arc::clone(&conn_slot);
+        let ctrl_clone = control_cb.clone();
+        let audio_clone = audio_cb.clone();
+        let shut_clone = Arc::clone(&shutdown);
+        let supported_codecs = codecs_from_mask(prefs.codecs_mask);
+
+        let worker = rt.spawn(async move {
+            notify_client_state(on_state, user_ctx, 1, "正在建立 QUIC/TLS 1.3 媒体加密连接…");
+
+            let (connection, relay_tag) = if let Some(relay) = relay {
+                let attached = tokio::select! {
+                    _ = shut_clone.notified() => return,
+                    result = tokio::time::timeout(RELAY_ATTACH_TIMEOUT, attach_relay(relay.addr, &relay.ticket_id, relay.trust)) => result.map_err(anyhow::Error::from).and_then(|r| r),
+                };
+                match attached {
+                    Ok((connection, tag)) => (connection, Some(tag)),
+                    Err(err) => {
+                        notify_client_state(on_state, user_ctx, 4, &format!("Relay 连接失败：{err}"));
+                        return;
+                    }
+                }
+            } else {
+                let Some(endpoint) = endpoint.as_ref() else { return };
+                let server_name = endpoint_addr.ip().to_string();
+                let connecting = match endpoint.connect(endpoint_addr, &server_name) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        notify_client_state(on_state, user_ctx, 4, &format!("QUIC 拨号失败：{err}"));
+                        return;
+                    }
+                };
+                let connected = tokio::select! {
+                    _ = shut_clone.notified() => return,
+                    result = tokio::time::timeout(Duration::from_secs(5), connecting) => result,
+                };
+                match connected {
+                    Ok(Ok(c)) => (c, None),
+                    Ok(Err(err)) => {
+                        notify_client_state(
+                            on_state,
+                            user_ctx,
+                            4,
+                            &format!("远端媒体端口 (:52888) TLS/SPKI 握手失败：{err}"),
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        notify_client_state(
+                            on_state,
+                            user_ctx,
+                            4,
+                            "连接远端媒体端口 (:52888) 超时，请确认对端已启动 KFR 主机并放行 UDP 52888。",
+                        );
+                        return;
+                    }
+                }
+            };
+
+            let (client_kx, pub_hex) = if enable_e2ee {
+                match E2eeKeyExchange::generate() {
+                    Ok(kx) => {
+                        let h = kx.public_key_hex();
+                        (Some(kx), Some(h))
+                    }
+                    Err(err) => {
+                        notify_client_state(on_state, user_ctx, 4, &format!("E2EE 初始化失败：{err}"));
+                        return;
+                    }
+                }
+            } else {
+                (None, None)
+            };
+
+            let hello = MediaHello {
+                session_id: session_id.clone(),
+                supported_codecs,
+                allow_chroma_444: prefs.allow_chroma_444,
+                allow_hdr10: prefs.allow_hdr10,
+                preferred_width: prefs.preferred_width,
+                preferred_height: prefs.preferred_height,
+                preferred_fps: prefs.preferred_fps,
+                static_fps: prefs.static_fps,
+                bitrate_kbps: prefs.bitrate_kbps,
+                audio_opus_48k_stereo: true,
+                e2ee_x25519_pub_hex: pub_hex,
+            };
+
+            let negotiation = async {
+                let (mut send, mut recv) = connection.open_bi().await?;
+                send.write_all(&serde_json::to_vec(&hello)?).await?;
+                send.finish()?;
+                let raw = recv.read_to_end(MAX_CONTROL_JSON_BYTES).await?;
+                Ok::<_, anyhow::Error>(serde_json::from_slice::<MediaAccept>(&raw)?)
+            };
+            let outcome = tokio::select! {
+                _ = shut_clone.notified() => return,
+                result = negotiation => result,
+            };
+            let accept: MediaAccept = match outcome {
+                Ok(a) => a,
+                Err(err) => {
+                    notify_client_state(on_state, user_ctx, 4, &format!("媒体协商失败：{err}"));
+                    connection.close(1u8.into(), b"handshake failed");
+                    return;
+                }
+            };
+
+            if !accept.accepted {
+                let reason = accept.reason.as_deref().unwrap_or("host rejected");
+                notify_client_state(on_state, user_ctx, 4, &format!("被控端拒绝媒体连接：{reason}"));
+                connection.close(2u8.into(), b"rejected");
+                return;
+            }
+
+            let e2ee = match (client_kx, &accept.e2ee_x25519_pub_hex) {
+                (Some(kx), Some(host_hex)) => {
+                    match parse_x25519_hex(host_hex)
+                        .and_then(|pub_key| kx.complete(E2eeRole::Client, &pub_key, &session_id))
+                    {
+                        Ok(c) => Some(Arc::new(c)),
+                        Err(err) => {
+                            notify_client_state(on_state, user_ctx, 4, &format!("E2EE 协商失败：{err}"));
+                            return;
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    notify_client_state(on_state, user_ctx, 4, "被控端未返回 E2EE 公钥，已中止连接");
+                    return;
+                }
+                _ => None,
+            };
+
+            if let Ok(mut guard) = conn_clone.lock() {
+                *guard = Some((connection.clone(), e2ee.clone(), relay_tag));
+            }
+
+            // Install the Opus decoder before the connection is announced as ready so the first
+            // audio DATAGRAM is never dropped for lack of a decoder.
+            if accept.audio_enabled {
+                match OpusAudioDecoder::new() {
+                    Ok(decoder) => {
+                        if audio_clone.install_decoder(decoder).is_err() {
+                            notify_client_state(
+                                on_state,
+                                user_ctx,
+                                4,
+                                "音频解码器初始化失败，本次会话将无声音",
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        notify_client_state(
+                            on_state,
+                            user_ctx,
+                            4,
+                            &format!("音频解码器初始化失败：{err}"),
+                        );
+                    }
+                }
+            }
+            permissions_clone.store(accept.permissions.0, std::sync::atomic::Ordering::Release);
+            notify_client_state(
+                on_state,
+                user_ctx,
+                2,
+                &format!(
+                    "已建立 kfr-media-v1 加密串流 ({:?} {}x{} @ {} FPS)",
+                    accept.codec, accept.width, accept.height, accept.target_fps
+                ),
+            );
+
+            // Concurrent client control bi-stream & audio DATAGRAM receivers (zero video HOL blocking).
+            let c_bi_conn = connection.clone();
+            let c_bi_e2ee = e2ee.clone();
+            let c_bi_cb = ctrl_clone.clone();
+            let client_ctrl_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = c_bi_conn.closed() => break,
+                        incoming_bi = c_bi_conn.accept_bi() => {
+                            let Ok((_send, recv)) = incoming_bi else { break };
+                            if let Some((text, _parsed)) = read_control_stream_json(recv, c_bi_e2ee.as_deref()).await {
+                                c_bi_cb.notify_json(&text);
+                            }
+                        }
+                    }
+                }
+            });
+
+            let c_dg_conn = connection.clone();
+            let c_dg_e2ee = e2ee.clone();
+            let c_dg_audio = audio_clone.clone();
+            let client_audio_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = c_dg_conn.closed() => break,
+                        dgram = c_dg_conn.read_datagram() => {
+                            let Ok(raw_dgram) = dgram else { break };
+                            let Some(payload) = media_datagram_payload(&raw_dgram, relay_tag, AUDIO_CHANNEL) else { continue };
+                            let plain = if let Some(cipher) = c_dg_e2ee.as_deref() {
+                                match cipher.open(E2EE_DATAGRAM_AAD, payload) {
+                                    Ok(pt) => pt,
+                                    Err(_) => continue,
+                                }
+                            } else {
+                                payload.to_vec()
+                            };
+                            if let Some(DatagramPacket::OpusAudioFrame { seq, timestamp_us, payload }) =
+                                DatagramPacket::decode(&plain)
+                            {
+                                c_dg_audio.dispatch_encoded_audio(seq, timestamp_us, &payload);
+                            }
+                        }
+                    }
+                }
+            });
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shut_clone.notified() => {
+                        connection.close(0u8.into(), b"client disconnect");
+                        break;
+                    }
+                    _ = connection.closed() => break,
+                    incoming_uni = connection.accept_uni() => {
+                        let Ok(mut uni) = incoming_uni else { break };
+                        let mut hdr_buf = [0u8; VIDEO_FRAME_HEADER_LEN];
+                        if uni.read_exact(&mut hdr_buf).await.is_err() {
+                            continue;
+                        }
+                        let Some(header) = VideoFrameHeader::decode(&hdr_buf) else {
+                            continue;
+                        };
+                        let mut wire = vec![0u8; header.payload_len as usize];
+                        if uni.read_exact(&mut wire).await.is_err() {
+                            continue;
+                        }
+                        let payload = match e2ee.as_deref() {
+                            Some(cipher) => {
+                                if (header.flags & FRAME_FLAG_ENCRYPTED) == 0 {
+                                    continue;
+                                }
+                                let aad = frame_header_aad(&header);
+                                match cipher.open(&aad, &wire) {
+                                    Ok(pt) => pt,
+                                    Err(_) => continue,
+                                }
+                            }
+                            None => {
+                                if (header.flags & FRAME_FLAG_ENCRYPTED) != 0 {
+                                    continue;
+                                }
+                                wire
+                            }
+                        };
+                        if let Some(cb) = on_frame {
+                            cb(
+                                user_ctx.0,
+                                header.frame_id,
+                                header.pts_us,
+                                codec_to_code(header.codec),
+                                header.flags,
+                                header.width,
+                                header.height,
+                                payload.as_ptr(),
+                                payload.len() as u32,
+                            );
+                        }
+                    }
+                }
+            }
+
+            client_ctrl_task.abort();
+            client_audio_task.abort();
+            let _ = client_ctrl_task.await;
+            let _ = client_audio_task.await;
+
+            if let Ok(mut guard) = conn_clone.lock() {
+                *guard = None;
+            }
+            // Release the Opus decoder with the session so a reconnect always starts from a
+            // clean decoder state instead of replaying the previous stream's history.
+            audio_clone.clear_decoder();
+            if let Some(endpoint) = endpoint {
+                endpoint.wait_idle().await;
+            }
+            notify_client_state(on_state, user_ctx, 3, "远控媒体会话已断开");
+        });
+
+        Ok(Self {
+            conn: conn_slot,
+            control_cb,
+            audio_cb,
+            permissions,
+            shutdown,
+            worker: Mutex::new(Some(worker)),
+        })
+    }
+}

@@ -16,5 +16,11 @@
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 KenFutRemote 贡献者。以 AGPL-3.0-only 许可发布。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>KenFutRemote 需要「录屏与系统录音」权限来采集本机画面，共享给已在信任列表中或本次输入 6 位验证码的远控设备。未授权时本机无法被远控，对方只能看到黑屏。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>KenFutRemote 通过 ScreenCaptureKit 的系统音频通道采集本机正在播放的声音并转给已授权的远控设备，macOS 把这条通道归在麦克风权限下。未授权时对方听不到本机声音，画面串流仍然可用。</string>
 </dict>
 </plist>

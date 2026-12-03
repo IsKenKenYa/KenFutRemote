@@ -10,8 +10,8 @@ use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use kfr_core::e2ee::{E2eeKeyExchange, E2eeRole, E2eeSessionCipher, parse_x25519_hex};
 use kfr_protocol::extensions::media::{
-    DatagramPacket, FRAME_FLAG_ENCRYPTED, MAX_VIDEO_FRAME_BYTES, MediaAccept, MediaHello,
-    VIDEO_FRAME_HEADER_LEN, VideoFrameHeader, negotiate_codec,
+    AUDIO_CODEC_OPUS, DatagramPacket, FRAME_FLAG_ENCRYPTED, MAX_VIDEO_FRAME_BYTES, MediaAccept,
+    MediaHello, SessionPermissions, VIDEO_FRAME_HEADER_LEN, VideoFrameHeader, negotiate_codec,
 };
 use kfr_protocol::stream::{ChromaFormat, VideoCodec};
 use quinn::{Connection, TransportConfig, congestion::BbrConfig};
@@ -75,6 +75,8 @@ pub async fn accept_media_session(
             static_fps: 5,
             bitrate_kbps: hello.bitrate_kbps,
             audio_enabled: false,
+            audio_codec: AUDIO_CODEC_OPUS,
+            permissions: SessionPermissions::NONE,
             e2ee_x25519_pub_hex: None,
             reason: Some("no common hardware codec supported".into()),
         };
@@ -115,6 +117,8 @@ pub async fn accept_media_session(
         static_fps,
         bitrate_kbps: hello.bitrate_kbps.clamp(1_000, 500_000),
         audio_enabled: hello.audio_opus_48k_stereo && caps.audio_supported,
+        audio_codec: AUDIO_CODEC_OPUS,
+        permissions: SessionPermissions::ALL,
         e2ee_x25519_pub_hex: e2ee_pub_hex,
         reason: None,
     };

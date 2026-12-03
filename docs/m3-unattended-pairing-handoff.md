@@ -63,5 +63,5 @@ char               *kfr_core_direct_connect_json(
 1. Pull latest branch and rebuild `libkfr_core.dylib`: `cargo build --release -p kfr-core --lib`.
 2. Open `kfr_core_store_open(NULL)` in `AppStore` and replace `AppPreferencesStore` / `kfrd` spawning with `kfr_core_store_get_state_json` + `kfr_core_host_start(store, "0.0.0.0:52888", ...)`.
 3. Forward ScreenCaptureKit VideoToolbox Annex-B frames into `kfr_core_host_send_frame` (and delete `:52889` references).
-4. When clicking Connect on a saved paired device, call `kfr_core_direct_connect_json(store, endpoint, NULL, 0, hostName, 1, 4500)` → dial `media_endpoint` (`:52888`) with `kfr_media_client_connect` immediately (0 popups!). Only prompt for 6-digit code if `paired == false` or `needs_passcode == true`.
+4. When clicking Connect on a saved paired device, call `kfr_core_direct_connect_json(store, endpoint, NULL, 0, hostName, 1, 4500)` → dial `media_endpoint` (`:52888`) with `kfr_core_media_client_connect` immediately (0 popups!). For relay fallback, call `kfr_core_host_attach_relay` / `kfr_core_media_client_connect_relay` concurrently. Only prompt for 6-digit code if `paired == false` or `needs_passcode == true`.
 

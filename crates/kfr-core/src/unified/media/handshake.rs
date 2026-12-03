@@ -1,0 +1,247 @@
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use kfr_protocol::extensions::media::{
+    HostMediaCapabilities, MediaAccept, MediaHello, MediaRejectReason, SessionPermissions,
+    negotiate_media_stream,
+};
+use quinn::{Connection, SendStream};
+use tokio::{sync::OwnedSemaphorePermit, time::timeout};
+
+use crate::e2ee::{E2eeKeyExchange, E2eeRole, parse_x25519_hex};
+
+use super::{
+    MAX_CONTROL_JSON_BYTES, MediaHostContext, arbitration::MediaArbitrator, session::stream_session,
+};
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const REJECT_DELIVERY_TIMEOUT: Duration = Duration::from_millis(800);
+
+async fn read_hello(conn: &Connection) -> Option<(SendStream, Option<MediaHello>)> {
+    let (send, mut recv) = timeout(HELLO_TIMEOUT, conn.accept_bi()).await.ok()?.ok()?;
+    let hello = timeout(HELLO_TIMEOUT, recv.read_to_end(MAX_CONTROL_JSON_BYTES))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|raw| serde_json::from_slice(&raw).ok());
+    Some((send, hello))
+}
+
+async fn reject(
+    conn: &Connection,
+    mut send: SendStream,
+    caps: &HostMediaCapabilities,
+    w: u32,
+    h: u32,
+    reason: MediaRejectReason,
+) {
+    let response = MediaAccept::reject(reason, caps, w, h);
+    // 对端可能提前关闭连接；即使未收到确认，也要在限定时间内结束拒绝握手。
+    let _ = timeout(REJECT_DELIVERY_TIMEOUT, async {
+        send.write_all(&serde_json::to_vec(&response)?).await?;
+        send.finish()?;
+        // QUIC CONNECTION_CLOSE 不保证交付尚未确认的 STREAM 数据。
+        send.stopped().await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    let code = match reason {
+        MediaRejectReason::ViewPermissionDenied => 3u8,
+        MediaRejectReason::PreemptedByOwner => 4u8,
+        _ => 2u8,
+    };
+    conn.close(code.into(), reason.as_str().as_bytes());
+}
+
+pub(super) async fn reject_connection(
+    conn: Connection,
+    caps: &HostMediaCapabilities,
+    w: u32,
+    h: u32,
+    reason: MediaRejectReason,
+) {
+    if let Some((send, _)) = read_hello(&conn).await {
+        reject(&conn, send, caps, w, h, reason).await;
+    } else {
+        conn.close(2u8.into(), reason.as_str().as_bytes());
+    }
+}
+
+pub(crate) async fn run_host_connection(
+    conn: Connection,
+    host: &MediaHostContext,
+    arbitrator: &MediaArbitrator,
+    permit: OwnedSemaphorePermit,
+) {
+    serve_relay_connection(conn, None, host, arbitrator, permit).await;
+}
+
+pub(crate) async fn serve_relay_connection(
+    conn: Connection,
+    relay_tag: Option<u64>,
+    host: &MediaHostContext,
+    arbitrator: &MediaArbitrator,
+    permit: OwnedSemaphorePermit,
+) {
+    let Some((mut send, hello)) = read_hello(&conn).await else {
+        conn.close(
+            2u8.into(),
+            MediaRejectReason::InvalidAuth.as_str().as_bytes(),
+        );
+        return;
+    };
+    let Some(hello) = hello else {
+        reject(
+            &conn,
+            send,
+            &host.caps,
+            host.native_w,
+            host.native_h,
+            MediaRejectReason::InvalidAuth,
+        )
+        .await;
+        return;
+    };
+    let now = Instant::now();
+    let authorized = host.authorized.lock().ok().and_then(|mut map| {
+        map.retain(|_, session| session.expires > now);
+        map.remove(&hello.session_id)
+    });
+    let Some(authorized) = authorized else {
+        reject(
+            &conn,
+            send,
+            &host.caps,
+            host.native_w,
+            host.native_h,
+            MediaRejectReason::UnauthorizedSession,
+        )
+        .await;
+        return;
+    };
+    let claim = match arbitrator
+        .claim(&authorized.client_device_id, &hello.session_id)
+        .await
+    {
+        Ok(claim) => claim,
+        Err(reason) => {
+            reject(
+                &conn,
+                send,
+                &host.caps,
+                host.native_w,
+                host.native_h,
+                reason,
+            )
+            .await;
+            return;
+        }
+    };
+    let Some(negotiated) = negotiate_media_stream(
+        &hello.supported_codecs,
+        hello.allow_chroma_444,
+        hello.allow_hdr10,
+        &host.caps,
+    ) else {
+        reject(
+            &conn,
+            send,
+            &host.caps,
+            host.native_w,
+            host.native_h,
+            MediaRejectReason::NoCommonCodec,
+        )
+        .await;
+        return;
+    };
+    let effective = SessionPermissions::ALL.clamp_to(host.gate.snapshot());
+    if !effective.allows_view() {
+        reject(
+            &conn,
+            send,
+            &host.caps,
+            host.native_w,
+            host.native_h,
+            MediaRejectReason::ViewPermissionDenied,
+        )
+        .await;
+        return;
+    }
+    let e2ee = hello
+        .e2ee_x25519_pub_hex
+        .as_deref()
+        .map(|client_hex| {
+            let client_pub = parse_x25519_hex(client_hex)?;
+            let host_kx = E2eeKeyExchange::generate()?;
+            let pub_hex = host_kx.public_key_hex();
+            let cipher = host_kx.complete(E2eeRole::Host, &client_pub, &hello.session_id)?;
+            Ok::<_, anyhow::Error>((pub_hex, Arc::new(cipher)))
+        })
+        .transpose();
+    let (e2ee_pub_hex, e2ee_cipher) = match e2ee {
+        Ok(Some((pub_hex, cipher))) => (Some(pub_hex), Some(cipher)),
+        Ok(None) => (None, None),
+        Err(_) => {
+            reject(
+                &conn,
+                send,
+                &host.caps,
+                host.native_w,
+                host.native_h,
+                MediaRejectReason::InvalidAuth,
+            )
+            .await;
+            return;
+        }
+    };
+    let max_w = host.native_w.max(640);
+    let max_h = host.native_h.max(360);
+    let neg_w = if hello.preferred_width == 0 {
+        max_w
+    } else {
+        hello.preferred_width.min(max_w).max(640)
+    };
+    let neg_h = if hello.preferred_height == 0 {
+        max_h
+    } else {
+        hello.preferred_height.min(max_h).max(360)
+    };
+    let accept = MediaAccept {
+        accepted: true,
+        codec: negotiated.codec,
+        chroma: negotiated.chroma,
+        hdr10: negotiated.hdr10,
+        width: neg_w,
+        height: neg_h,
+        target_fps: hello.preferred_fps.clamp(30, host.max_fps.max(30)),
+        static_fps: hello
+            .static_fps
+            .clamp(1, 15)
+            .min(host.caps.default_static_fps.max(1)),
+        bitrate_kbps: hello.bitrate_kbps.clamp(1_000, 500_000),
+        audio_enabled: hello.audio_opus_48k_stereo && effective.grants(SessionPermissions::AUDIO),
+        audio_codec: negotiated.audio_codec,
+        permissions: effective,
+        e2ee_x25519_pub_hex: e2ee_pub_hex,
+        reason: None,
+    };
+    let sent = tokio::select! {
+        biased;
+        _ = claim.cancel.notified() => {
+            conn.close(4u8.into(), MediaRejectReason::PreemptedByOwner.as_str().as_bytes());
+            return;
+        }
+        sent = timeout(HELLO_TIMEOUT, async {
+            send.write_all(&serde_json::to_vec(&accept)?).await?;
+            send.finish()?;
+            Ok::<_, anyhow::Error>(())
+        }) => sent,
+    };
+    if !matches!(sent, Ok(Ok(()))) {
+        return;
+    }
+    drop(permit);
+    stream_session(conn, relay_tag, host, &claim.cancel, accept, e2ee_cipher).await;
+}

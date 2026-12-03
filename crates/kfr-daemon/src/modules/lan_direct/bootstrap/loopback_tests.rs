@@ -32,7 +32,7 @@ impl Server {
         let host = LanDirectHostProfile {
             display_name: "Loopback host".into(),
             platform: DevicePlatform::Windows,
-            gamestream_port: 47989,
+            media_port: 52888,
         };
         let verifier = Arc::new(Mutex::new(BootstrapVerifier::new(PASSCODE).unwrap()));
         let (shutdown, signal) = oneshot::channel();
@@ -87,7 +87,7 @@ async fn first_connection_establishes_tofu_and_accepts_passcode() {
     assert_eq!(response.reason, None);
     assert_eq!(response.host_display_name, "Loopback host");
     assert_eq!(response.host_platform, DevicePlatform::Windows);
-    assert_eq!(response.gamestream_port, 47989);
+    assert_eq!(response.media_port, 52888);
     assert_eq!(
         response.spki_sha256_hex,
         "24d5a34bdd295230dfad861e0be0ede6bee86bce7a7c58804d7ea90aae3ca25d"

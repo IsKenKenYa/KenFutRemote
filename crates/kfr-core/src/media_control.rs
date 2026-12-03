@@ -1,5 +1,5 @@
-//! Shared E2EE control-stream (`SessionControlMsg`) and low-latency audio (`IMA-ADPCM 48kHz stereo`)
-//! helpers for `kfr-media-v1`, keeping `media_c_api.rs` and `unified/host.rs` modular and concise.
+//! Shared E2EE control-stream (`SessionControlMsg`) and low-latency Opus 48 kHz stereo audio
+//! helpers for `kfr-media-v1`, keeping `unified/media/` and `unified/host.rs` modular and concise.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -7,13 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use kfr_protocol::extensions::media::{
-    DatagramPacket, MAX_CONTROL_MSG_BYTES, SessionControlMsg, decode_stereo_adpcm_to_pcm16,
-    encode_stereo_pcm16_adpcm,
+    DatagramPacket, MAX_CONTROL_MSG_BYTES, SessionControlMsg, SessionPermissions,
 };
 use quinn::Connection;
 
 use crate::e2ee::E2eeSessionCipher;
-use crate::media_c_api::{KfrMediaClientHandle, SendCtx, media_runtime};
+use crate::unified::media::{
+    KfrMediaClientHandle, OpusAudioDecoder, OpusAudioEncoder, SendCtx, media_runtime,
+    relay::{AUDIO_CHANNEL, wrap_relay_datagram},
+};
 
 pub(crate) const E2EE_CONTROL_AAD: &[u8] = b"kfr-media-ctrl-v1";
 pub(crate) const E2EE_AUDIO_DATAGRAM_AAD: &[u8] = b"kfr-media-dgram-v1";
@@ -49,67 +51,157 @@ impl ControlCallbackSlot {
     }
 }
 
-#[derive(Clone, Default)]
+/// Client-side audio sink: owns the Opus decoder so packet decoding never allocates per frame.
+#[derive(Clone)]
 pub(crate) struct AudioCallbackSlot {
-    inner: Arc<Mutex<Option<(KfrMediaAudioCb, SendCtx)>>>,
+    inner: Arc<Mutex<AudioSlotState>>,
+}
+
+#[derive(Default)]
+struct AudioSlotState {
+    sink: Option<(KfrMediaAudioCb, SendCtx)>,
+    decoder: Option<OpusAudioDecoder>,
+}
+
+impl Default for AudioCallbackSlot {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(AudioSlotState::default())),
+        }
+    }
 }
 
 impl AudioCallbackSlot {
     pub(crate) fn set(&self, cb: Option<KfrMediaAudioCb>, ctx: SendCtx) {
         if let Ok(mut g) = self.inner.lock() {
-            *g = cb.map(|f| (f, ctx));
+            g.sink = cb.map(|f| (f, ctx));
         }
     }
 
-    pub(crate) fn dispatch_encoded_audio(&self, seq: u32, timestamp_us: u64, payload: &[u8]) {
-        let maybe = self.inner.lock().ok().and_then(|g| *g);
-        let Some((cb, ctx)) = maybe else { return };
-        if let Some(pcm) = decode_stereo_adpcm_to_pcm16(payload)
-            && !pcm.is_empty()
-        {
-            cb(ctx.0, seq, timestamp_us, pcm.as_ptr(), pcm.len() as u32);
+    /// Installs the Opus decoder; `Ok(())` is returned so a codec initialisation failure
+    /// surfaces at connect time instead of silently producing silence.
+    pub(crate) fn install_decoder(&self, decoder: OpusAudioDecoder) -> Result<(), ()> {
+        let Ok(mut g) = self.inner.lock() else {
+            return Err(());
+        };
+        g.decoder = Some(decoder);
+        Ok(())
+    }
+
+    pub(crate) fn clear_decoder(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.decoder = None;
         }
+    }
+    pub(crate) fn dispatch_encoded_audio(&self, seq: u32, timestamp_us: u64, payload: &[u8]) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let Some((cb, ctx)) = guard.sink else {
+            return;
+        };
+        let Some(decoder) = guard.decoder.as_mut() else {
+            return;
+        };
+        let Some(pcm) = decoder.decode(payload) else {
+            return;
+        };
+        if pcm.is_empty() {
+            return;
+        }
+        cb(ctx.0, seq, timestamp_us, pcm.as_ptr(), pcm.len() as u32);
     }
 }
 
-pub(crate) type ActiveMediaLink = Arc<Mutex<Option<(Connection, Option<Arc<E2eeSessionCipher>>)>>>;
+pub(crate) type ActiveMediaLink =
+    Arc<Mutex<Option<(Connection, Option<Arc<E2eeSessionCipher>>, Option<u64>)>>>;
 
-/// Encodes interleaved 48 kHz stereo PCM16 via 4:1 IMA-ADPCM and transmits it over an E2EE QUIC DATAGRAM.
+/// Host-side audio encoder plus the monotonic frame sequence assigned by the host.
+///
+/// The sequence lives here (not in the caller) so one captured PCM chunk that straddles a
+/// 10 ms boundary still yields strictly increasing packet numbers.
+#[derive(Default)]
+pub(crate) struct AudioSendState {
+    encoder: Option<OpusAudioEncoder>,
+    next_seq: u32,
+    packets: Vec<Vec<u8>>,
+}
+
+impl AudioSendState {
+    pub(crate) fn install_encoder(&mut self, encoder: OpusAudioEncoder) {
+        self.encoder = Some(encoder);
+        self.next_seq = 0;
+    }
+
+    pub(crate) fn has_encoder(&self) -> bool {
+        self.encoder.is_some()
+    }
+
+    /// Drops the encoder; used when the host stops so a stale instance cannot linger.
+    pub(crate) fn clear(&mut self) {
+        self.encoder = None;
+        self.packets.clear();
+        self.next_seq = 0;
+    }
+}
+
+/// Encodes interleaved 48 kHz stereo PCM16 with Opus and transmits every completed 10 ms frame
+/// as its own E2EE QUIC DATAGRAM. Returns the number of packets queued, or a negative error code.
 pub(crate) fn send_audio_pcm16_datagram(
     link: &ActiveMediaLink,
-    seq: u32,
+    state: &Mutex<AudioSendState>,
     timestamp_us: u64,
     pcm16: &[i16],
+    permissions: SessionPermissions,
 ) -> i32 {
-    if pcm16.len() < 2 || pcm16.len() > 2300 {
+    if !permissions.grants(SessionPermissions::AUDIO) {
+        return -9;
+    }
+    if pcm16.len() < 2 {
         return -6;
     }
     let active = link.lock().ok().and_then(|g| g.clone());
-    let Some((conn, e2ee)) = active else {
+    let Some((conn, e2ee, relay_tag)) = active else {
         return -4;
     };
-    let adpcm = encode_stereo_pcm16_adpcm(pcm16);
-    if adpcm.is_empty() {
-        return -6;
-    }
-    let pkt = DatagramPacket::OpusAudioFrame {
-        seq,
-        timestamp_us,
-        payload: adpcm,
+    let Ok(mut guard) = state.lock() else {
+        return -5;
     };
-    let encoded = pkt.encode();
-    let wire = if let Some(cipher) = e2ee.as_deref() {
-        match cipher.seal(E2EE_AUDIO_DATAGRAM_AAD, &encoded) {
-            Ok(ct) => ct,
-            Err(_) => return -7,
+    if !guard.has_encoder() {
+        return -5;
+    }
+    let mut encoded = std::mem::take(&mut guard.packets);
+    if let Some(encoder) = guard.encoder.as_mut() {
+        encoder.push_pcm16(pcm16, &mut encoded);
+    }
+    let mut sent = 0i32;
+    for frame in encoded.drain(..) {
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        let pkt = DatagramPacket::OpusAudioFrame {
+            seq,
+            timestamp_us,
+            payload: frame,
+        };
+        let encoded_pkt = pkt.encode();
+        let wire = if let Some(cipher) = e2ee.as_deref() {
+            match cipher.seal(E2EE_AUDIO_DATAGRAM_AAD, &encoded_pkt) {
+                Ok(ct) => ct,
+                Err(_) => continue,
+            }
+        } else {
+            encoded_pkt
+        };
+        let wire = match relay_tag {
+            Some(tag) => wrap_relay_datagram(tag, AUDIO_CHANNEL, &wire),
+            None => Bytes::from(wire),
+        };
+        if conn.send_datagram(wire).is_ok() {
+            sent += 1;
         }
-    } else {
-        encoded
-    };
-    match conn.send_datagram(Bytes::from(wire)) {
-        Ok(()) => 0,
-        Err(_) => -8,
     }
+    guard.packets = encoded;
+    sent
 }
 
 /// Validates a `SessionControlMsg` JSON string and queues an E2EE control stream send onto the QUIC connection.
@@ -125,7 +217,7 @@ pub(crate) fn send_control_json_async(
         return -2;
     }
     let active = link.lock().ok().and_then(|g| g.clone());
-    let Some((conn, e2ee)) = active else {
+    let Some((conn, e2ee, _)) = active else {
         return -4;
     };
     let plain = json_utf8.as_bytes().to_vec();
@@ -161,9 +253,9 @@ pub(crate) async fn read_control_stream_json(
 }
 
 /// # Safety
-/// `handle` must be a live handle returned by `kfr_media_client_connect`.
+/// `handle` must be a live media client handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kfr_media_client_set_control_callback(
+pub unsafe extern "C" fn kfr_core_media_client_set_control_callback(
     handle: *mut KfrMediaClientHandle,
     on_control: Option<KfrMediaControlCb>,
     user_ctx: *mut c_void,
@@ -179,9 +271,9 @@ pub unsafe extern "C" fn kfr_media_client_set_control_callback(
 }
 
 /// # Safety
-/// `handle` must be a live handle returned by `kfr_media_client_connect`.
+/// `handle` must be a live media client handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kfr_media_client_set_audio_callback(
+pub unsafe extern "C" fn kfr_core_media_client_set_audio_callback(
     handle: *mut KfrMediaClientHandle,
     on_audio: Option<KfrMediaAudioCb>,
     user_ctx: *mut c_void,
@@ -199,7 +291,7 @@ pub unsafe extern "C" fn kfr_media_client_set_audio_callback(
 /// # Safety
 /// `handle` must be live and `json_utf8` must be a NUL-terminated UTF-8 `SessionControlMsg` JSON.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kfr_media_client_send_control_json(
+pub unsafe extern "C" fn kfr_core_media_client_send_control_json(
     handle: *mut KfrMediaClientHandle,
     json_utf8: *const c_char,
 ) -> i32 {
@@ -219,4 +311,50 @@ pub unsafe extern "C" fn kfr_media_client_send_control_json(
         send_control_json_async(rt, &client.conn, json_s)
     }))
     .unwrap_or(-99)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kfr_protocol::extensions::media::AUDIO_FRAME_PCM16_VALUES;
+
+    fn empty_link() -> ActiveMediaLink {
+        Arc::new(Mutex::new(None))
+    }
+
+    #[test]
+    fn audio_send_without_audio_permission_is_rejected_before_touching_the_link() {
+        let link = empty_link();
+        let state = Mutex::new(AudioSendState::default());
+        let rc = send_audio_pcm16_datagram(
+            &link,
+            &state,
+            0,
+            &[0i16; AUDIO_FRAME_PCM16_VALUES],
+            SessionPermissions::VIEW,
+        );
+        assert_eq!(rc, -9, "view-only sessions must never receive audio");
+    }
+
+    #[test]
+    fn audio_send_without_encoder_or_link_reports_distinct_errors() {
+        let link = empty_link();
+        let state = Mutex::new(AudioSendState::default());
+        // Granted permission but nothing connected: -4 wins over the missing encoder.
+        assert_eq!(
+            send_audio_pcm16_datagram(
+                &link,
+                &state,
+                0,
+                &[0i16; 32],
+                SessionPermissions::ALL
+            ),
+            -4
+        );
+        // Rejects absurdly small buffers instead of encoding a single sample.
+        assert_eq!(
+            send_audio_pcm16_datagram(&link, &state, 0, &[1], SessionPermissions::ALL),
+            -6
+        );
+    }
 }

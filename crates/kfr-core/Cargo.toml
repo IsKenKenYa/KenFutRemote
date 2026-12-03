@@ -15,6 +15,7 @@ anyhow.workspace = true
 bytes.workspace = true
 kfr-auth.workspace = true
 kfr-protocol.workspace = true
+opus = "0.3"
 quinn.workspace = true
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 regex-automata = { version = "0.4", default-features = false, features = ["meta", "std", "syntax", "unicode"] }

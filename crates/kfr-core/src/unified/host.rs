@@ -4,36 +4,33 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, mpsc as sync_mpsc};
 
 use anyhow::{Context, Result, anyhow};
 use kfr_protocol::auth::DevicePlatform;
-use kfr_protocol::extensions::lan_direct::{LanBootstrapRequest, LanBootstrapResponse};
-use kfr_protocol::extensions::media::{MAX_VIDEO_FRAME_BYTES, MEDIA_ALPN, VideoFrameHeader};
-use quinn::Endpoint;
-use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
+use kfr_protocol::extensions::media::{
+    HostMediaCapabilities, MAX_VIDEO_FRAME_BYTES, MEDIA_ALPN, SessionControlMsg,
+    SessionPermissions, VideoFrameHeader,
+};
+use quinn::{Connection, Endpoint, crypto::rustls::QuicServerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
-use tokio::task::JoinSet;
-use tokio::time::timeout;
 
-use crate::media_c_api::{
-    KfrMediaHostSessionCb, KfrMediaInputCb, OutgoingFrame, SendCtx, codec_from_code,
-    codecs_from_mask, media_runtime, media_transport_config, run_host_connection,
-};
 use crate::media_control::{
-    ActiveMediaLink, ControlCallbackSlot, KfrMediaControlCb, send_audio_pcm16_datagram,
-    send_control_json_async,
+    ActiveMediaLink, AudioSendState, ControlCallbackSlot, KfrMediaControlCb,
+    send_audio_pcm16_datagram, send_control_json_async,
 };
 use crate::store::{KfrStateStore, PersistentIdentity};
 
-use super::auth::{AssistCodePolicy, HostAuthState, evaluate_auth_request};
+use super::auth::{AssistCodePolicy, HostAuthState};
+use super::media::{
+    BootstrapContext, DenialKind, HostPermissionGate, KfrMediaHostSessionCb, KfrMediaInputCb,
+    MediaHostContext, OutgoingFrame, RELAY_ATTACH_TIMEOUT, SendCtx, accept_connections, codec_from_code,
+    encoder_for_bitrate, media_runtime, media_transport_config,
+    relay::{RelayParams, attach_relay},
+};
 
 pub const LAN_DIRECT_ALPN: &[u8] = b"kfr-lan-direct-v1";
-const MAX_BOOTSTRAP_BYTES: usize = 8 * 1024;
-const MAX_CONCURRENT_AUTH_CONNS: usize = 32;
-const AUTH_CONN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnifiedHostStatusDto {
@@ -44,6 +41,13 @@ pub struct UnifiedHostStatusDto {
     pub allow_remote_assist: bool,
     pub allow_unattended_paired: bool,
     pub paired_clients_count: usize,
+    /// Capability bitmap the host currently grants to remote sessions.
+    pub permissions: u16,
+    /// Packets dropped because the peer lacked a capability: input, control, audio.
+    pub permission_denials: [u64; 3],
+    /// Set when the granted bitmap could not be written to disk; the live session still honours it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions_persist_error: Option<String>,
 }
 
 /// Single-port (`:52888`), single-certificate unified Host.
@@ -55,7 +59,14 @@ pub struct KfrCoreHostHandle {
     active_link: ActiveMediaLink,
     control_cb: ControlCallbackSlot,
     shutdown: Arc<Notify>,
+    /// Encoder/negotiated capabilities are owned here so the UI can change them live.
+    capabilities: Arc<HostMediaCapabilities>,
+    permissions: Arc<HostPermissionGate>,
+    audio: Arc<Mutex<AudioSendState>>,
+    /// Last error from persisting the granted permission bitmap, surfaced through `status()`.
+    persist_error: Mutex<Option<String>>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    relay_tx: mpsc::Sender<(Connection, u64)>,
 }
 
 impl KfrCoreHostHandle {
@@ -69,7 +80,8 @@ impl KfrCoreHostHandle {
         native_w: u32,
         native_h: u32,
         max_fps: u16,
-        codecs_mask: u8,
+        capabilities: HostMediaCapabilities,
+        permissions: SessionPermissions,
         on_input: Option<KfrMediaInputCb>,
         on_session: Option<KfrMediaHostSessionCb>,
         user_ctx: SendCtx,
@@ -92,116 +104,54 @@ impl KfrCoreHostHandle {
             .with_context(|| format!("port_in_use: failed to bind unified QUIC port {bind_addr}"))?;
         let local_addr = endpoint.local_addr()?;
 
-        let authorized = Arc::new(Mutex::new(HashMap::<String, Instant>::new()));
+        let authorized = Arc::new(Mutex::new(HashMap::new()));
         let active_sender = Arc::new(Mutex::new(None::<mpsc::Sender<OutgoingFrame>>));
         let active_link: ActiveMediaLink = Arc::new(Mutex::new(None));
         let control_cb = ControlCallbackSlot::default();
         let shutdown = Arc::new(Notify::new());
 
-        let store_c = Arc::clone(&store);
-        let id_c = Arc::clone(&identity);
-        let auth_c = Arc::clone(&auth_state);
-        let sess_c = Arc::clone(&authorized);
-        let sender_c = Arc::clone(&active_sender);
-        let link_c = Arc::clone(&active_link);
-        let ctrl_c = control_cb.clone();
-        let shut_c = Arc::clone(&shutdown);
         let host_name = if display_name.trim().is_empty() {
             snap.local_display_name.clone()
         } else {
             display_name
         };
-        let host_codecs = codecs_from_mask(codecs_mask);
-        let bound_port = local_addr.port();
-
-        let worker = rt.spawn(async move {
-            let mut conn_tasks = JoinSet::new();
-            let (media_tx, mut media_rx) = mpsc::channel::<quinn::Connection>(4);
-            let mut active_media: Option<(Arc<Notify>, tokio::task::JoinHandle<()>)> = None;
-
-            loop {
-                tokio::select! {
-                    _ = shut_c.notified() => break,
-                    incoming = endpoint.accept() => {
-                        let Some(incoming) = incoming else { break };
-                        if conn_tasks.len() >= MAX_CONCURRENT_AUTH_CONNS {
-                            incoming.refuse();
-                            continue;
-                        }
-                        let st = Arc::clone(&store_c);
-                        let id = Arc::clone(&id_c);
-                        let cfg = Arc::clone(&auth_c);
-                        let sess = Arc::clone(&sess_c);
-                        let name = host_name.clone();
-                        let mtx = media_tx.clone();
-                        // Perform TLS 1.3 handshake + auth off the accept loop (bounded concurrency + timeout).
-                        conn_tasks.spawn(async move {
-                            let _ = timeout(AUTH_CONN_TIMEOUT, async move {
-                                let Ok(conn) = incoming.await else { return };
-                                if negotiated_alpn(&conn).as_deref() == Some(MEDIA_ALPN) {
-                                    if mtx.try_send(conn).is_err() {
-                                        // Queue full; drop cleanly
-                                    }
-                                } else {
-                                    let _ = handle_auth_stream(conn, st, id, cfg, sess, name, platform, bound_port).await;
-                                }
-                            }).await;
-                        });
-                    }
-                    Some(media_conn) = media_rx.recv() => {
-                        // Orderly shutdown of previous media session so on_session(disconnected) ALWAYS fires!
-                        if let Some((prev_cancel, prev_handle)) = active_media.take() {
-                            prev_cancel.notify_waiters();
-                            let _ = timeout(Duration::from_millis(800), prev_handle).await;
-                        }
-                        let session_cancel = Arc::new(Notify::new());
-                        let m_sess = Arc::clone(&sess_c);
-                        let m_sender = Arc::clone(&sender_c);
-                        let m_link = Arc::clone(&link_c);
-                        let m_ctrl = ctrl_c.clone();
-                        let m_cancel = Arc::clone(&session_cancel);
-                        let m_codecs = host_codecs.clone();
-                        let handle = tokio::spawn(async move {
-                            run_host_connection(
-                                media_conn,
-                                &m_sess,
-                                &m_sender,
-                                Some(&m_link),
-                                Some(&m_ctrl),
-                                &m_cancel,
-                                &m_codecs,
-                                native_w,
-                                native_h,
-                                max_fps,
-                                on_input,
-                                on_session,
-                                user_ctx,
-                            )
-                            .await;
-                        });
-                        active_media = Some((session_cancel, handle));
-                    }
-                    _ = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-                }
-            }
-
-            if let Some((prev_cancel, prev_handle)) = active_media.take() {
-                prev_cancel.notify_waiters();
-                let _ = timeout(Duration::from_millis(800), prev_handle).await;
-            }
-            if let Ok(mut g) = sender_c.lock() {
-                *g = None;
-            }
-            let _ = timeout(Duration::from_millis(400), async {
-                while conn_tasks.join_next().await.is_some() {}
-            })
-            .await;
-            endpoint.close(0u8.into(), b"host stopping");
-            conn_tasks.shutdown().await;
-            endpoint.wait_idle().await;
+        let host_caps = Arc::new(HostMediaCapabilities {
+            max_fps: max_fps.max(30),
+            ..capabilities
         });
+        let permission_gate = Arc::new(HostPermissionGate::new(permissions));
+        let audio_state = Arc::new(Mutex::new(AudioSendState::default()));
+        let audio_bitrate_bps = host_caps.audio_bitrate_bps;
+        let (relay_tx, relay_rx) = mpsc::channel(4);
+        let worker = rt.spawn(accept_connections(
+            endpoint,
+            shutdown.clone(),
+            MediaHostContext {
+                authorized,
+                sender: active_sender.clone(),
+                link: Some(active_link.clone()),
+                control: Some(control_cb.clone()),
+                caps: host_caps.clone(),
+                gate: permission_gate.clone(),
+                native_w,
+                native_h,
+                max_fps,
+                on_input,
+                on_session,
+                user_ctx,
+            },
+            Some(BootstrapContext {
+                store: store.clone(),
+                identity,
+                auth_state: auth_state.clone(),
+                host_name,
+                platform,
+                bound_port: local_addr.port(),
+            }),
+            Some(relay_rx),
+        ));
 
-        Ok(Self {
+        let handle = Self {
             store,
             local_addr,
             auth_state,
@@ -209,8 +159,38 @@ impl KfrCoreHostHandle {
             active_link,
             control_cb,
             shutdown,
+            capabilities: host_caps,
+            permissions: permission_gate,
+            audio: audio_state,
+            persist_error: Mutex::new(None),
             worker: Mutex::new(Some(worker)),
-        })
+            relay_tx,
+        };
+        // Opus encoder ownership lives with the host so audio can start the instant a session
+        // connects; a failure here must abort start-up instead of producing a silent session.
+        handle.set_audio_bitrate(audio_bitrate_bps)?;
+        Ok(handle)
+    }
+
+    pub(crate) fn attach_relay(&self, relay: RelayParams) -> i32 {
+        let Ok(rt) = media_runtime() else { return -3 };
+        let (tx, rx) = sync_mpsc::sync_channel(1);
+        let dial = rt.spawn(async move {
+            let result = attach_relay(relay.addr, &relay.ticket_id, relay.trust).await;
+            // 调用方超时后会释放接收端；此时不能再注册该连接。
+            let _ = tx.send(result);
+        });
+        match rx.recv_timeout(RELAY_ATTACH_TIMEOUT) {
+            Ok(Ok(peer)) => match self.relay_tx.try_send(peer) {
+                Ok(()) => 0,
+                Err(_) => -4,
+            },
+            Err(sync_mpsc::RecvTimeoutError::Timeout) => {
+                dial.abort();
+                -10 // relay_timeout
+            }
+            _ => -8,
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -229,6 +209,7 @@ impl KfrCoreHostHandle {
             .map(|s| s.paired_clients.len())
             .unwrap_or(0);
         let id = self.store.identity();
+        let (denied_input, denied_control, denied_audio) = self.permissions.denial_snapshot();
         UnifiedHostStatusDto {
             running: true,
             bind_addr: self.local_addr.to_string(),
@@ -237,6 +218,9 @@ impl KfrCoreHostHandle {
             allow_remote_assist: allow_assist,
             allow_unattended_paired: allow_unattended,
             paired_clients_count,
+            permissions: self.permissions.snapshot().0,
+            permission_denials: [denied_input, denied_control, denied_audio],
+            permissions_persist_error: self.permissions_persist_error(),
         }
     }
 
@@ -303,28 +287,115 @@ impl KfrCoreHostHandle {
         send_control_json_async(rt, &self.active_link, json_utf8)
     }
 
-    pub fn send_audio_pcm16(&self, seq: u32, timestamp_us: u64, pcm16: &[i16]) -> i32 {
-        send_audio_pcm16_datagram(&self.active_link, seq, timestamp_us, pcm16)
+    pub fn send_audio_pcm16(&self, timestamp_us: u64, pcm16: &[i16]) -> i32 {
+        let rc = send_audio_pcm16_datagram(
+            &self.active_link,
+            &self.audio,
+            timestamp_us,
+            pcm16,
+            self.permissions.snapshot(),
+        );
+        if rc == -9 {
+            self.permissions.record_denial(DenialKind::Audio);
+        }
+        rc
+    }
+
+    /// Installs (or replaces) the host-side Opus encoder for the negotiated bitrate.
+    pub fn set_audio_bitrate(&self, bitrate_bps: u32) -> Result<()> {
+        let encoder = encoder_for_bitrate(bitrate_bps)
+            .with_context(|| format!("starting Opus encoder at {bitrate_bps} bps"))?;
+        let mut guard = self
+            .audio
+            .lock()
+            .map_err(|_| anyhow!("host audio lock poisoned"))?;
+        guard.install_encoder(encoder);
+        Ok(())
+    }
+
+    /// Replaces the capability bitmap granted to remote sessions and notifies the live session.
+    ///
+    /// Returns the newly revoked capabilities so the caller can surface them in the UI.
+    pub fn set_permissions(&self, permissions: SessionPermissions) -> SessionPermissions {
+        let (previous, revoked) = self.permissions.set(permissions);
+        self.persist_permissions();
+        if revoked.0 != 0
+            && let Ok(rt) = media_runtime()
+        {
+            if let Ok(json) = serde_json::to_string(&SessionControlMsg::SessionPermissions {
+                permissions: self.permissions.snapshot(),
+            }) {
+                let _ = send_control_json_async(rt, &self.active_link, &json);
+            }
+            for capability in [
+                SessionPermissions::INPUT,
+                SessionPermissions::AUDIO,
+                SessionPermissions::CLIPBOARD,
+                SessionPermissions::FILE_TRANSFER,
+                SessionPermissions::PORT_FORWARD,
+                SessionPermissions::PRIVACY_MODE,
+            ] {
+                if revoked.grants(capability)
+                    && let Ok(json) = serde_json::to_string(&SessionControlMsg::PermissionRevoked {
+                        permission: capability,
+                        reason: "host_revoked".into(),
+                    })
+                {
+                    let _ = send_control_json_async(rt, &self.active_link, &json);
+                }
+            }
+        }
+        SessionPermissions(previous.0 & !permissions.0)
+    }
+
+    pub fn permissions(&self) -> SessionPermissions {
+        self.permissions.snapshot()
+    }
+
+    /// Persists the granted bitmap so the choice survives an app restart.
+    ///
+    /// A write failure is recorded instead of being swallowed: the live session keeps working
+    /// with the new bitmap, and `status()` reports `permissions_persist_error` so the UI can say
+    /// that the change will not survive a restart.
+    fn persist_permissions(&self) {
+        let outcome = self.store.snapshot().and_then(|snap| {
+            let mut prefs = snap.preferences;
+            prefs.host_permissions = self.permissions.snapshot().0;
+            self.store.update_preferences(prefs)
+        });
+        if let Ok(mut guard) = self.persist_error.lock() {
+            *guard = outcome.err().map(|err| err.to_string());
+        }
+    }
+
+    /// Reason the last permission write could not be persisted, if any.
+    pub fn permissions_persist_error(&self) -> Option<String> {
+        self.persist_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Read-only view of what this host can encode, used by the UI to grey out unsupported modes.
+    pub fn capabilities(&self) -> &HostMediaCapabilities {
+        &self.capabilities
+    }
+
+    /// Counters for packets dropped because the peer lacked a capability: `(input, control, audio)`.
+    pub fn permission_denials(&self) -> (u64, u64, u64) {
+        self.permissions.denial_snapshot()
     }
 
     pub fn stop(self) {
-        self.shutdown.notify_waiters();
+        self.shutdown.notify_one();
+        if let Ok(mut audio) = self.audio.lock() {
+            audio.clear();
+        }
         if let Ok(rt) = media_runtime()
             && let Ok(mut g) = self.worker.lock()
             && let Some(h) = g.take()
         {
-            let _ = rt.block_on(async {
-                let _ = timeout(Duration::from_secs(2), h).await;
-            });
+            // 必须等待媒体任务清理原生回调后才能释放调用方的 user_ctx。
+            let _ = rt.block_on(h);
         }
     }
-}
-
-fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
-    conn.handshake_data()?
-        .downcast::<HandshakeData>()
-        .ok()?
-        .protocol
 }
 
 fn build_unified_server_config(identity: &PersistentIdentity) -> Result<quinn::ServerConfig> {
@@ -341,38 +412,4 @@ fn build_unified_server_config(identity: &PersistentIdentity) -> Result<quinn::S
     let mut quic = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     quic.transport_config(media_transport_config());
     Ok(quic)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_auth_stream(
-    conn: quinn::Connection,
-    store: Arc<KfrStateStore>,
-    identity: Arc<PersistentIdentity>,
-    auth_state: Arc<Mutex<HostAuthState>>,
-    authorized: Arc<Mutex<HashMap<String, Instant>>>,
-    host_display_name: String,
-    host_platform: DevicePlatform,
-    bound_port: u16,
-) -> Result<()> {
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let bytes = recv.read_to_end(MAX_BOOTSTRAP_BYTES).await?;
-    let req: LanBootstrapRequest = serde_json::from_slice(&bytes)?;
-
-    let (accepted, paired, session_id, reason) =
-        evaluate_auth_request(&req, store, Arc::clone(&identity), auth_state, authorized).await;
-
-    let resp = LanBootstrapResponse {
-        accepted,
-        host_display_name,
-        host_platform,
-        gamestream_port: bound_port, // Same single port (:52888)!
-        spki_sha256_hex: identity.spki_sha256_hex.clone(),
-        session_id,
-        reason: reason.map(str::to_owned),
-        paired,
-    };
-    send.write_all(&serde_json::to_vec(&resp)?).await?;
-    send.finish()?;
-    let _ = send.stopped().await;
-    Ok(())
 }

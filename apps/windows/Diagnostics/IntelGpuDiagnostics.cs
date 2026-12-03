@@ -60,6 +60,15 @@ public static unsafe class IntelGpuDiagnostics
     private static readonly Guid IID_IDXGIFactory5 = new("7632e1f5-ee65-4dca-87fd-84cd75f8838d");
     private static readonly Guid IID_ID3D11VideoDevice = new("10EC4D5B-975A-4689-B9E4-D0AAC30FE333");
 
+    // DisplayConfig：只读查询活动显示路径与高级颜色（HDR）状态。
+    private const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
+    private const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
+    private const uint DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9;
+    private const int ERROR_SUCCESS = 0;
+    // 大于原生 DISPLAYCONFIG_PATH_INFO（72 字节）与 DISPLAYCONFIG_MODE_INFO（64 字节）的步长。
+    private const int PathStride = 128;
+    private const int ModeStride = 256;
+
     // D3D11VA Hardware Decoder Profile GUIDs (from Windows SDK d3d11.h)
     private static readonly Guid D3D11_DECODER_PROFILE_H264_VLD_NOFGT = new("1b81be68-a0c7-11d3-b984-00c04f2e73c5");
     private static readonly Guid D3D11_DECODER_PROFILE_HEVC_VLD_MAIN = new("5b11d51b-2f4c-4452-bcc3-09f2a1160cc0");
@@ -106,6 +115,71 @@ public static unsafe class IntelGpuDiagnostics
     {
         public Guid guidMajorType;
         public Guid guidSubtype;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LUID
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_RATIONAL
+    {
+        public uint Numerator;
+        public uint Denominator;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_PATH_SOURCE_INFO
+    {
+        public LUID adapterId;
+        public uint id;
+        public uint modeInfoIdx;
+        public uint statusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_PATH_TARGET_INFO
+    {
+        public LUID adapterId;
+        public uint id;
+        public uint modeInfoIdx;
+        public uint outputTechnology;
+        public uint rotation;
+        public uint scaling;
+        public DISPLAYCONFIG_RATIONAL refreshRate;
+        public uint scanLineOrdering;
+        public int targetAvailable;
+        public uint statusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_PATH_INFO
+    {
+        public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo;
+        public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo;
+        public uint flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_DEVICE_INFO_HEADER
+    {
+        public uint type;
+        public uint size;
+        public LUID adapterId;
+        public uint id;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO
+    {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        // 位 0 = 支持高级颜色，位 1 = 已启用，位 2 = 强制广色域。
+        public uint advancedColorFlags;
+        public uint colorEncoding;
+        public uint bitsPerColorChannel;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -177,6 +251,17 @@ public static unsafe class IntelGpuDiagnostics
         out IntPtr pppMFTActivate,
         out uint pcMFTActivate);
 
+    [DllImport("user32.dll")]
+    private static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+
+    [DllImport("user32.dll")]
+    private static extern int QueryDisplayConfig(
+        uint flags, ref uint numPathArrayElements, IntPtr pathInfoArray,
+        ref uint numModeInfoArrayElements, IntPtr modeInfoArray, IntPtr currentTopologyId);
+
+    [DllImport("user32.dll")]
+    private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO requestPacket);
+
     public static DisplayModeInfo DetectPrimaryDisplayMode()
     {
         var dm = new DEVMODEW { dmSize = (ushort)sizeof(DEVMODEW) };
@@ -185,6 +270,72 @@ public static unsafe class IntelGpuDiagnostics
             return new DisplayModeInfo((int)dm.dmPelsWidth, (int)dm.dmPelsHeight, (int)Math.Max(60u, dm.dmDisplayFrequency));
         }
         return new DisplayModeInfo(1920, 1080, 60);
+    }
+
+    /// <summary>
+    /// 判断显示器此刻是否真的运行在 10-bit 高级颜色（HDR）模式，只用 Windows 文档化的
+    /// DisplayConfig 接口读取，不猜测 DXGI 虚表槽位。多显示器 HDR/SDR 混合时按未启用处理，
+    /// 宁可少宣告 HDR10，也不把 SDR 画面当 HDR 发给对端。
+    /// </summary>
+    public static (bool HdrActive, string Detail) DetectHdrDisplay()
+    {
+        int rc = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out uint pathCount, out uint modeCount);
+        if (rc != ERROR_SUCCESS) return (false, $"读取显示配置缓冲大小失败（错误码 {rc}）");
+        if (pathCount == 0) return (false, "当前没有活动的显示路径");
+
+        // 缓冲区按大于原生结构体的步长分配：即使结构体布局与驱动写入长度有出入也不会越界。
+        IntPtr paths = Marshal.AllocHGlobal((int)pathCount * PathStride);
+        IntPtr modes = Marshal.AllocHGlobal((int)Math.Max(1, modeCount) * ModeStride);
+        try
+        {
+            rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero);
+            if (rc != ERROR_SUCCESS) return (false, $"读取显示配置失败（错误码 {rc}）");
+
+            int activePaths = 0;
+            int advancedColorPaths = 0;
+            string sample = "";
+            for (uint i = 0; i < pathCount; i++)
+            {
+                var path = Marshal.PtrToStructure<DISPLAYCONFIG_PATH_INFO>(IntPtr.Add(paths, (int)i * PathStride));
+                if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                activePaths++;
+
+                var info = new DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO
+                {
+                    header = new DISPLAYCONFIG_DEVICE_INFO_HEADER
+                    {
+                        type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                        size = (uint)Marshal.SizeOf<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(),
+                        adapterId = path.targetInfo.adapterId,
+                        id = path.targetInfo.id,
+                    },
+                };
+                rc = DisplayConfigGetDeviceInfo(ref info);
+                if (rc != ERROR_SUCCESS)
+                {
+                    sample = $"查询高级颜色信息失败（错误码 {rc}）";
+                    continue;
+                }
+
+                bool supported = (info.advancedColorFlags & 0x1) != 0;
+                bool enabled = (info.advancedColorFlags & 0x2) != 0;
+                if (supported && enabled && info.bitsPerColorChannel >= 10) advancedColorPaths++;
+                if (sample.Length == 0)
+                {
+                    sample = $"{info.bitsPerColorChannel}-bit/通道，颜色编码={info.colorEncoding}，" +
+                             $"高级颜色={(enabled ? "已开启" : "未开启")}";
+                }
+            }
+
+            if (activePaths == 0) return (false, "当前没有活动的显示路径");
+            bool hdrActive = advancedColorPaths == activePaths;
+            return (hdrActive, $"{advancedColorPaths}/{activePaths} 条活动显示路径为 10-bit 高级颜色；{sample}");
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(paths);
+            Marshal.FreeHGlobal(modes);
+        }
     }
 
     public static GpuDiagnosticReport Run()

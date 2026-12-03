@@ -74,6 +74,9 @@ public sealed class StreamSettings
     public int BitrateKbps { get; set; } = 24_000;
     public string ServerUrl { get; set; } = "http://127.0.0.1:4432";
 
+    /// <summary>静态画面时的目标帧率（1..15 帧/秒），画面一变或远端输入立刻回到 TargetFps。</summary>
+    public ushort StaticFps { get; set; } = 5;
+
     public string CodecDisplayName => Codec switch
     {
         VideoCodec.H264 => "H.264",

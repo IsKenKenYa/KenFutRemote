@@ -345,6 +345,40 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         return (IntPtr.Zero, IntPtr.Zero);
     }
 
+    /// <summary>按源纹理的尺寸与格式建一张离屏纹理，供静态画面缓存这类整块拷贝场景使用。</summary>
+    internal static unsafe bool TryCreateCopyTarget(IntPtr device, IntPtr srcTex, out IntPtr target)
+    {
+        target = IntPtr.Zero;
+        var srcDesc = default(D3D11_TEXTURE2D_DESC);
+        // ID3D11Texture2D::GetDesc 在整个继承链上排在虚表槽位 10。
+        ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, void>)(*(IntPtr**)srcTex)[10])(srcTex, &srcDesc);
+        if (srcDesc.Width < 2 || srcDesc.Height < 2) return false;
+
+        var desc = new D3D11_TEXTURE2D_DESC
+        {
+            Width = srcDesc.Width,
+            Height = srcDesc.Height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = srcDesc.Format,
+            SampleDesc = new DXGI_SAMPLE_DESC { Count = 1 },
+            // D3D11_USAGE_DEFAULT 才能用 CopyResource 从桌面复制纹理里整块拷贝。
+            Usage = 0,
+            BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+        };
+        IntPtr created = IntPtr.Zero;
+        // ID3D11Device::CreateTexture2D 在虚表槽位 5。
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, IntPtr, IntPtr*, int>)(*(IntPtr**)device)[5])(
+            device, &desc, IntPtr.Zero, &created);
+        if (hr < 0 || created == IntPtr.Zero) return false;
+        target = created;
+        return true;
+    }
+
+    /// <summary>ID3D11DeviceContext::CopyResource（虚表槽位 47）整块拷贝纹理内容。</summary>
+    internal static unsafe void CopyTextureResource(IntPtr context, IntPtr dst, IntPtr src) =>
+        ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, void>)(*(IntPtr**)context)[47])(context, dst, src);
+
     private void InitDevice(bool bindPrimaryOutput, bool videoSupport)
     {
         uint flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | (videoSupport ? D3D11_CREATE_DEVICE_VIDEO_SUPPORT : 0u);

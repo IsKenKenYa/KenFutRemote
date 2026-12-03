@@ -510,7 +510,7 @@ impl RelayTickets {
         }
     }
 
-    pub(crate) fn insert_pair(
+    pub fn insert_pair(
         &self,
         host: &RelayTicket,
         client: &RelayTicket,

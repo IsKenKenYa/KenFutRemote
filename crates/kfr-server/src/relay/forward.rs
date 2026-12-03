@@ -1,0 +1,174 @@
+use std::{future::pending, sync::Arc};
+
+use anyhow::Result;
+use bytes::Bytes;
+use quinn::{Connection, ReadError, RecvStream, SendStream, VarInt, WriteError};
+use tokio::{sync::Semaphore, task::JoinSet};
+
+use super::{MAX_CONCURRENT_UNI_STREAMS, Peer, RelayDatagramFrame};
+
+const COPY_CHUNK_BYTES: usize = 8 * 1024;
+const FORWARD_ERROR: VarInt = VarInt::from_u32(1);
+
+pub(super) async fn forward(a: &Peer, b: &Peer) {
+    let streams = a.grant.ticket.allow_reliable_streams && b.grant.ticket.allow_reliable_streams;
+    let a_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_STREAMS as usize));
+    let b_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_STREAMS as usize));
+    let mut uni_tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            datagram = a.connection.read_datagram() => match datagram {
+                Ok(bytes) => forward_datagram(a, b, bytes),
+                Err(_) => break,
+            },
+            datagram = b.connection.read_datagram() => match datagram {
+                Ok(bytes) => forward_datagram(b, a, bytes),
+                Err(_) => break,
+            },
+            stream = a.connection.accept_bi() => match stream {
+                Ok((send, recv)) => reliable_stream_hook(streams, &b.connection, send, recv),
+                Err(_) => break,
+            },
+            stream = b.connection.accept_bi() => match stream {
+                Ok((send, recv)) => reliable_stream_hook(streams, &a.connection, send, recv),
+                Err(_) => break,
+            },
+            stream = a.connection.accept_uni() => match stream {
+                Ok(recv) => start_uni(streams, b, recv, &a_limit, &mut uni_tasks),
+                Err(_) => break,
+            },
+            stream = b.connection.accept_uni() => match stream {
+                Ok(recv) => start_uni(streams, a, recv, &b_limit, &mut uni_tasks),
+                Err(_) => break,
+            },
+            _ = uni_tasks.join_next(), if !uni_tasks.is_empty() => {},
+        }
+    }
+    uni_tasks.shutdown().await;
+}
+
+fn start_uni(
+    allowed: bool,
+    to: &Peer,
+    mut recv: RecvStream,
+    limit: &Arc<Semaphore>,
+    tasks: &mut JoinSet<()>,
+) {
+    if !allowed {
+        let _ = recv.stop(FORWARD_ERROR);
+        return;
+    }
+    let Ok(permit) = limit.clone().try_acquire_owned() else {
+        let _ = recv.stop(FORWARD_ERROR);
+        return;
+    };
+    let to = to.connection.clone();
+    tasks.spawn(async move {
+        let _permit = permit;
+        forward_uni(to, recv).await;
+    });
+}
+
+async fn forward_uni(to: Connection, mut recv: RecvStream) {
+    let Ok(mut send) = to.open_uni().await else {
+        let _ = recv.stop(FORWARD_ERROR);
+        return;
+    };
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    loop {
+        let chunk = tokio::select! {
+            result = &mut stopped => {
+                let _ = recv.stop(result.ok().flatten().unwrap_or(FORWARD_ERROR));
+                return;
+            }
+            result = recv.read_chunk(COPY_CHUNK_BYTES, true) => match result {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => {
+                    let _ = send.finish();
+                    return;
+                }
+                Err(error) => {
+                    let code = match error {
+                        ReadError::Reset(code) => code,
+                        _ => FORWARD_ERROR,
+                    };
+                    let _ = send.reset(code);
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut stopped => {
+                let _ = recv.stop(result.ok().flatten().unwrap_or(FORWARD_ERROR));
+                return;
+            }
+            // 目标流写入被流量控制阻塞时，源端仍可能主动 reset。
+            code = async {
+                match recv.received_reset().await {
+                    Ok(Some(code)) => code,
+                    Ok(None) => pending().await,
+                    Err(_) => FORWARD_ERROR,
+                }
+            } => {
+                let _ = send.reset(code);
+                return;
+            }
+            result = send.write_all(&chunk.bytes) => {
+                if let Err(error) = result {
+                    let code = match error {
+                        WriteError::Stopped(code) => code,
+                        _ => FORWARD_ERROR,
+                    };
+                    let _ = recv.stop(code);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn forward_datagram(from: &Peer, to: &Peer, bytes: Bytes) {
+    if from.grant.send_datagrams
+        && from.grant.ticket.allow_datagrams
+        && to.grant.ticket.allow_datagrams
+        && RelayDatagramFrame::header(&bytes).is_ok_and(|(tag, _)| tag == from.grant.session_tag)
+    {
+        // Unsupported/oversized datagrams are dropped; Quinn may evict old queued datagrams.
+        let _ = to.connection.send_datagram(bytes);
+    }
+}
+
+fn reliable_stream_hook(
+    allowed: bool,
+    peer: &Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) {
+    if !allowed {
+        let _ = send.reset(1u8.into());
+        let _ = recv.stop(1u8.into());
+        return;
+    }
+    let peer = peer.clone();
+    tokio::spawn(async move {
+        let result = async {
+            let (mut other_send, mut other_recv) = peer.open_bi().await?;
+            tokio::try_join!(
+                copy_stream(&mut recv, &mut other_send),
+                copy_stream(&mut other_recv, &mut send)
+            )?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::debug!(%error, "relay stream ended");
+        }
+    });
+}
+
+async fn copy_stream(recv: &mut RecvStream, send: &mut SendStream) -> Result<()> {
+    tokio::io::copy(recv, send).await?;
+    send.finish()?;
+    Ok(())
+}

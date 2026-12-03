@@ -34,4 +34,5 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+kfr-core = { path = "../kfr-core" }
 tower = { version = "0.5", features = ["util"] }

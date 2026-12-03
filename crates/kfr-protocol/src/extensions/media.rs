@@ -1,23 +1,116 @@
 //! Single-QUIC native media protocol (`kfr-media-v1`) shared by Windows and macOS:
-//! - Control bi-stream: capability negotiation (`HEVC -> AV1 -> H.264`), static-desktop FPS, E2EE key exchange
+//! - Control bi-stream: capability negotiation (`HEVC -> AV1 -> H.264`), chroma/HDR/audio codec, session permissions
 //! - Per-frame uni-streams: 26-byte binary `VideoFrameHeader` + raw Annex-B H.264/HEVC or AV1 OBU bytes
 //! - RFC 9221 `QUIC DATAGRAM`: compact binary input events (abs/rel mouse, keyboard w/ Ctrl<->Cmd) + Opus 48kHz stereo audio + clock sync
 
 use serde::{Deserialize, Serialize};
 
+use crate::auth::SharePermission;
 use crate::stream::{ChromaFormat, VideoCodec};
 
 pub const MEDIA_ALPN: &[u8] = b"kfr-media-v1";
 pub const UNIFIED_ALPN: &[u8] = b"kfr-unified-v1";
 pub const DEFAULT_MEDIA_PORT: u16 = 52_888;
 pub const VIDEO_FRAME_HEADER_LEN: usize = 26;
+/// Bit assignments for the `codecs_mask` byte crossing the C ABI and `kfr-policy` overrides.
+pub const CODEC_MASK_H264: u8 = 0x01;
+pub const CODEC_MASK_HEVC: u8 = 0x02;
+pub const CODEC_MASK_AV1: u8 = 0x04;
+/// Opt-in bit: hardware encoder can produce 4:4:4 for at least one supported codec.
+pub const CODEC_MASK_ALLOW_CHROMA_444: u8 = 0x08;
+/// Opt-in bit: hardware encoder can produce 10-bit HDR10.
+pub const CODEC_MASK_ALLOW_HDR10: u8 = 0x10;
 pub const MAX_VIDEO_FRAME_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard bound per frame
 pub const MAX_OPUS_DATAGRAM_BYTES: usize = 1200;
 pub const MAX_CONTROL_MSG_BYTES: usize = 256 * 1024; // 256 KiB bound for clipboard/control JSON
+/// Clipboard images travel as base64 PNG inside one control stream message; bound the decoded PNG.
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Longest accepted clipboard text payload, matching the Windows and macOS clipboard adapters.
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 64 * 1024;
 
 pub const AUDIO_CODEC_OPUS: u8 = 0x00;
-pub const AUDIO_CODEC_IMA_ADPCM_48K_STEREO: u8 = 0x01;
-pub const AUDIO_CODEC_PCM16_48K_STEREO: u8 = 0x02;
+
+/// Opus always runs 48 kHz stereo with 10 ms frames so one packet fits one QUIC DATAGRAM.
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: usize = 2;
+pub const AUDIO_FRAME_MS: u32 = 10;
+pub const AUDIO_FRAME_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize / 1000) * AUDIO_FRAME_MS as usize;
+pub const AUDIO_FRAME_PCM16_VALUES: usize = AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS;
+/// Default Opus target bitrate for stereo music/desktop audio; overridden per session by policy.
+pub const AUDIO_DEFAULT_BITRATE_BPS: i32 = 96_000;
+
+// ---- Session permissions ---------------------------------------------------------------
+
+/// Bitmap of capabilities granted to one authenticated remote session.
+///
+/// The host owns the authoritative copy: it stamps every accepted session and re-validates
+/// each inbound input, clipboard, file and forwarding request against it. Revocation is
+/// effective on the next packet because the bitmap lives behind a shared snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionPermissions(pub u16);
+
+impl SessionPermissions {
+    pub const VIEW: Self = Self(1 << 0);
+    pub const INPUT: Self = Self(1 << 1);
+    pub const AUDIO: Self = Self(1 << 2);
+    pub const CLIPBOARD: Self = Self(1 << 3);
+    pub const FILE_TRANSFER: Self = Self(1 << 4);
+    pub const PORT_FORWARD: Self = Self(1 << 5);
+    pub const PRIVACY_MODE: Self = Self(1 << 6);
+    /// Every capability this protocol version understands.
+    pub const ALL: Self = Self(0b0111_1111);
+    pub const NONE: Self = Self(0);
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn grants(self, other: Self) -> bool {
+        self.contains(other)
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Trusted-device and full-control sessions may drive the remote pointer and keyboard.
+    pub const fn allows_input(self) -> bool {
+        self.contains(Self::INPUT)
+    }
+
+    pub const fn allows_view(self) -> bool {
+        self.contains(Self::VIEW)
+    }
+
+    /// Maps the account-level friend sharing level onto the session bitmap.
+    pub const fn from_share_permission(permission: SharePermission) -> Self {
+        match permission {
+            SharePermission::ViewOnly => Self::VIEW,
+            SharePermission::Control => Self(
+                Self::VIEW.0 | Self::INPUT.0 | Self::AUDIO.0 | Self::CLIPBOARD.0 | Self::PRIVACY_MODE.0,
+            ),
+            SharePermission::Admin => Self::ALL,
+        }
+    }
+
+    /// Clamps a requested bitmap to `allowed`, so a client can never escalate by asking for more.
+    pub const fn clamp_to(self, allowed: Self) -> Self {
+        Self(self.0 & allowed.0)
+    }
+}
+
+/// Kind of change applied to a session permission snapshot (used for audit logging).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionChange {
+    Granted,
+    Revoked,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayDescriptor {
@@ -51,6 +144,22 @@ pub enum CursorShapeKind {
 pub enum SessionControlMsg {
     /// Bidirectional UTF-8 clipboard sync (loop-guarded by sequence & content hash on endpoints).
     ClipboardText { seq: u64, text: String },
+    /// Bidirectional clipboard image sync. `data_base64` holds PNG bytes; capped by
+    /// `MAX_CLIPBOARD_IMAGE_BYTES` after decoding so a hostile peer cannot exhaust memory.
+    ClipboardImage {
+        seq: u64,
+        mime: String,
+        width: u32,
+        height: u32,
+        data_base64: String,
+    },
+    /// Host -> Client: current authoritative session capability bitmap.
+    SessionPermissions { permissions: SessionPermissions },
+    /// Host -> Client: emitted once per revoked capability so the UI can explain the change.
+    PermissionRevoked {
+        permission: SessionPermissions,
+        reason: String,
+    },
     /// Client -> Host: request an immediate IDR keyframe (PLI) after decode error or packet loss.
     RequestKeyframe { reason: String },
     /// Client -> Host: live stream quality / FPS / display switch request.
@@ -74,121 +183,27 @@ pub enum SessionControlMsg {
     PrivacyMode { enabled: bool },
 }
 
-/// Pure-Rust 4:1 IMA-ADPCM encoder/decoder for 48 kHz interleaved stereo PCM16 (10 ms = 480 frames -> 488 bytes),
-/// enabling zero-dependency cross-platform low-latency audio inside a single 1200-byte QUIC DATAGRAM.
-const IMA_INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
-const IMA_STEP_TABLE: [i32; 89] = [
-    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
-    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
-    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
-    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
-    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
-];
-
-fn ima_encode_sample(sample: i16, predictor: &mut i32, step_index: &mut i32) -> u8 {
-    let step = IMA_STEP_TABLE[*step_index as usize];
-    let mut diff = i32::from(sample) - *predictor;
-    let mut nibble: u8 = 0;
-    if diff < 0 {
-        nibble = 8;
-        diff = -diff;
+impl SessionControlMsg {
+    /// Capability required before the peer may act on this message, if any.
+    pub fn required_permission(&self) -> Option<SessionPermissions> {
+        match self {
+            Self::ClipboardText { .. } | Self::ClipboardImage { .. } => {
+                Some(SessionPermissions::CLIPBOARD)
+            }
+            Self::PrivacyMode { .. } => Some(SessionPermissions::PRIVACY_MODE),
+            Self::AudioConfig { .. } => Some(SessionPermissions::AUDIO),
+            Self::RequestKeyframe { .. } | Self::ReconfigureStream { .. } => {
+                Some(SessionPermissions::VIEW)
+            }
+            Self::SessionPermissions { .. }
+            | Self::PermissionRevoked { .. }
+            | Self::DisplayList { .. }
+            | Self::CursorShape { .. } => None,
+        }
     }
-    let mut vpdiff = step >> 3;
-    if diff >= step {
-        nibble |= 4;
-        diff -= step;
-        vpdiff += step;
-    }
-    if diff >= (step >> 1) {
-        nibble |= 2;
-        diff -= step >> 1;
-        vpdiff += step >> 1;
-    }
-    if diff >= (step >> 2) {
-        nibble |= 1;
-        vpdiff += step >> 2;
-    }
-    if (nibble & 8) != 0 {
-        *predictor -= vpdiff;
-    } else {
-        *predictor += vpdiff;
-    }
-    *predictor = (*predictor).clamp(-32_768, 32_767);
-    *step_index = (*step_index + i32::from(IMA_INDEX_TABLE[nibble as usize])).clamp(0, 88);
-    nibble
 }
 
-fn ima_decode_sample(nibble: u8, predictor: &mut i32, step_index: &mut i32) -> i16 {
-    let step = IMA_STEP_TABLE[*step_index as usize];
-    let mut vpdiff = step >> 3;
-    if (nibble & 4) != 0 {
-        vpdiff += step;
-    }
-    if (nibble & 2) != 0 {
-        vpdiff += step >> 1;
-    }
-    if (nibble & 1) != 0 {
-        vpdiff += step >> 2;
-    }
-    if (nibble & 8) != 0 {
-        *predictor -= vpdiff;
-    } else {
-        *predictor += vpdiff;
-    }
-    *predictor = (*predictor).clamp(-32_768, 32_767);
-    *step_index = (*step_index + i32::from(IMA_INDEX_TABLE[(nibble & 0x0F) as usize])).clamp(0, 88);
-    *predictor as i16
-}
-
-/// Encodes interleaved stereo PCM16 (`[L0, R0, L1, R1, ...]`) into a self-contained packet
-/// prefixed with `[AUDIO_CODEC_IMA_ADPCM_48K_STEREO, predL(2), idxL(1), predR(2), idxR(1), nibbles...]`.
-pub fn encode_stereo_pcm16_adpcm(interleaved_pcm: &[i16]) -> Vec<u8> {
-    let frames = interleaved_pcm.len() / 2;
-    if frames == 0 {
-        return Vec::new();
-    }
-    let mut pred_l = i32::from(interleaved_pcm[0]);
-    let mut pred_r = i32::from(interleaved_pcm[1]);
-    let mut idx_l: i32 = 24;
-    let mut idx_r: i32 = 24;
-
-    let mut out = Vec::with_capacity(7 + frames);
-    out.push(AUDIO_CODEC_IMA_ADPCM_48K_STEREO);
-    out.extend_from_slice(&(pred_l as i16).to_le_bytes());
-    out.push(idx_l as u8);
-    out.extend_from_slice(&(pred_r as i16).to_le_bytes());
-    out.push(idx_r as u8);
-
-    for f in 1..frames {
-        let nl = ima_encode_sample(interleaved_pcm[f * 2], &mut pred_l, &mut idx_l);
-        let nr = ima_encode_sample(interleaved_pcm[f * 2 + 1], &mut pred_r, &mut idx_r);
-        out.push((nl & 0x0F) | ((nr & 0x0F) << 4));
-    }
-    out
-}
-
-/// Decodes a packet produced by `encode_stereo_pcm16_adpcm` back into interleaved stereo PCM16.
-pub fn decode_stereo_adpcm_to_pcm16(packet: &[u8]) -> Option<Vec<i16>> {
-    if packet.len() < 7 || packet[0] != AUDIO_CODEC_IMA_ADPCM_48K_STEREO {
-        return None;
-    }
-    let mut pred_l = i32::from(i16::from_le_bytes([packet[1], packet[2]]));
-    let mut idx_l = i32::from(packet[3].min(88));
-    let mut pred_r = i32::from(i16::from_le_bytes([packet[4], packet[5]]));
-    let mut idx_r = i32::from(packet[6].min(88));
-
-    let extra_frames = packet.len() - 7;
-    let mut out = Vec::with_capacity((extra_frames + 1) * 2);
-    out.push(pred_l as i16);
-    out.push(pred_r as i16);
-    for &byte in &packet[7..] {
-        let sl = ima_decode_sample(byte & 0x0F, &mut pred_l, &mut idx_l);
-        let sr = ima_decode_sample((byte >> 4) & 0x0F, &mut pred_r, &mut idx_r);
-        out.push(sl);
-        out.push(sr);
-    }
-    Some(out)
-}
+// ---- Capability negotiation ------------------------------------------------------------
 
 pub const FRAME_FLAG_IDR: u8 = 0x01;
 pub const FRAME_FLAG_CHROMA_444: u8 = 0x02;
@@ -201,6 +216,162 @@ pub const DEFAULT_CODEC_PREFERENCE: [VideoCodec; 3] = [
     VideoCodec::Av1,
     VideoCodec::H264,
 ];
+
+/// What this host machine can actually encode, after the declarative policy table is applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostMediaCapabilities {
+    pub codecs: Vec<VideoCodec>,
+    pub allow_chroma_444: bool,
+    pub allow_hdr10: bool,
+    pub max_fps: u16,
+    pub default_static_fps: u16,
+    /// Opus target bitrate the host will produce.
+    pub audio_bitrate_bps: u32,
+}
+
+impl Default for HostMediaCapabilities {
+    fn default() -> Self {
+        Self {
+            codecs: vec![VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264],
+            allow_chroma_444: true,
+            allow_hdr10: true,
+            max_fps: 165,
+            default_static_fps: 5,
+            audio_bitrate_bps: AUDIO_DEFAULT_BITRATE_BPS as u32,
+        }
+    }
+}
+
+impl HostMediaCapabilities {
+    /// Builds the capability set from the platform-provided `codecs_mask` byte.
+    ///
+    /// Only bits explicitly requested by the native shell are honoured: a missing
+    /// `CODEC_MASK_ALLOW_CHROMA_444` / `CODEC_MASK_ALLOW_HDR10` bit means the encoder was not
+    /// proven capable, so the host will negotiate 4:2:0 SDR instead of guessing.
+    pub fn from_mask(codecs_mask: u8, max_fps: u16, default_static_fps: u16) -> Self {
+        let mut codecs = Vec::with_capacity(3);
+        if codecs_mask & CODEC_MASK_HEVC != 0 {
+            codecs.push(VideoCodec::Hevc);
+        }
+        if codecs_mask & CODEC_MASK_AV1 != 0 {
+            codecs.push(VideoCodec::Av1);
+        }
+        if codecs_mask & CODEC_MASK_H264 != 0 {
+            codecs.push(VideoCodec::H264);
+        }
+        if codecs.is_empty() {
+            codecs.push(VideoCodec::Hevc);
+            codecs.push(VideoCodec::H264);
+        }
+        Self {
+            codecs,
+            allow_chroma_444: codecs_mask & CODEC_MASK_ALLOW_CHROMA_444 != 0,
+            allow_hdr10: codecs_mask & CODEC_MASK_ALLOW_HDR10 != 0,
+            max_fps: max_fps.max(30),
+            default_static_fps: default_static_fps.clamp(1, 15),
+            audio_bitrate_bps: AUDIO_DEFAULT_BITRATE_BPS as u32,
+        }
+    }
+
+    /// Inverse of [`Self::from_mask`], used when the native shell reads capabilities back.
+    pub fn to_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        if self.codecs.contains(&VideoCodec::H264) {
+            mask |= CODEC_MASK_H264;
+        }
+        if self.codecs.contains(&VideoCodec::Hevc) {
+            mask |= CODEC_MASK_HEVC;
+        }
+        if self.codecs.contains(&VideoCodec::Av1) {
+            mask |= CODEC_MASK_AV1;
+        }
+        if self.allow_chroma_444 {
+            mask |= CODEC_MASK_ALLOW_CHROMA_444;
+        }
+        if self.allow_hdr10 {
+            mask |= CODEC_MASK_ALLOW_HDR10;
+        }
+        mask
+    }
+
+    /// Applies one `config/kfr-policy.default.json` verdict so the policy table really drives
+    /// encoder selection instead of only describing it in the UI.
+    ///
+    /// Codecs named in `disable_codecs` (`"av1"`, `"hevc"`, `"h264"`) are removed. A policy that
+    /// would remove every codec is not honoured beyond capping FPS: refusing to stream at all
+    /// would be worse than a slow stream, and the caller still sees the policy `reason` in the UI.
+    pub fn apply_policy(
+        &self,
+        disable_codecs: &[String],
+        disable_chroma_444: bool,
+        disable_hdr: bool,
+        max_fps: u16,
+    ) -> Self {
+        let mut codecs: Vec<VideoCodec> = self
+            .codecs
+            .iter()
+            .copied()
+            .filter(|codec| {
+                !disable_codecs.iter().any(|raw| {
+                    raw.eq_ignore_ascii_case(match codec {
+                        VideoCodec::H264 => "h264",
+                        VideoCodec::Hevc => "hevc",
+                        VideoCodec::Av1 => "av1",
+                    })
+                })
+            })
+            .collect();
+        if codecs.is_empty() {
+            codecs = self.codecs.clone();
+        }
+        Self {
+            codecs,
+            allow_chroma_444: self.allow_chroma_444 && !disable_chroma_444,
+            allow_hdr10: self.allow_hdr10 && !disable_hdr,
+            max_fps: self.max_fps.min(if max_fps == 0 { self.max_fps } else { max_fps }),
+            default_static_fps: self.default_static_fps,
+            audio_bitrate_bps: self.audio_bitrate_bps,
+        }
+    }
+}
+
+/// Result of negotiating one session's media parameters against the host capability set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NegotiatedMedia {
+    pub codec: VideoCodec,
+    pub chroma: ChromaFormat,
+    pub hdr10: bool,
+    pub audio_codec: u8,
+}
+
+/// Picks the codec, chroma sampling, HDR mode and audio codec for a session.
+///
+/// HDR10 requires a 10-bit capable codec, so it is only granted for HEVC or AV1. 4:4:4 and
+/// HDR10 both require the client *and* the host to allow them; the client can therefore opt
+/// out per session while the host policy table remains the upper bound.
+pub fn negotiate_media_stream(
+    client_codecs: &[VideoCodec],
+    client_allow_chroma_444: bool,
+    client_allow_hdr10: bool,
+    host: &HostMediaCapabilities,
+) -> Option<NegotiatedMedia> {
+    let codec = negotiate_codec(client_codecs, &host.codecs)?;
+    let allow_444 = client_allow_chroma_444 && host.allow_chroma_444;
+    let chroma = if allow_444 {
+        ChromaFormat::Yuv444
+    } else {
+        ChromaFormat::Yuv420
+    };
+    let hdr10 = client_allow_hdr10
+        && host.allow_hdr10
+        && matches!(codec, VideoCodec::Hevc | VideoCodec::Av1);
+    Some(NegotiatedMedia {
+        codec,
+        chroma,
+        hdr10,
+        audio_codec: AUDIO_CODEC_OPUS,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaHello {
@@ -218,6 +389,32 @@ pub struct MediaHello {
     pub e2ee_x25519_pub_hex: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaRejectReason {
+    UnauthorizedSession,
+    InvalidAuth,
+    NoCommonCodec,
+    ViewPermissionDenied,
+    HostBusy,
+    PreemptedByOwner,
+    QueueFull,
+}
+
+impl MediaRejectReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnauthorizedSession => "unauthorized_session",
+            Self::InvalidAuth => "invalid_auth",
+            Self::NoCommonCodec => "no_common_codec",
+            Self::ViewPermissionDenied => "view_permission_denied",
+            Self::HostBusy => "host_busy",
+            Self::PreemptedByOwner => "preempted_by_owner",
+            Self::QueueFull => "queue_full",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaAccept {
     pub accepted: bool,
@@ -230,8 +427,40 @@ pub struct MediaAccept {
     pub static_fps: u16,
     pub bitrate_kbps: u32,
     pub audio_enabled: bool,
+    /// Wire codec for the audio DATAGRAM stream (`AUDIO_CODEC_OPUS` when enabled).
+    #[serde(default)]
+    pub audio_codec: u8,
+    /// Authoritative capability bitmap granted to this session.
+    #[serde(default = "SessionPermissions::default")]
+    pub permissions: SessionPermissions,
     pub e2ee_x25519_pub_hex: Option<String>,
     pub reason: Option<String>,
+}
+
+impl MediaAccept {
+    pub fn reject(
+        reason: MediaRejectReason,
+        caps: &HostMediaCapabilities,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            accepted: false,
+            codec: VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            hdr10: false,
+            width,
+            height,
+            target_fps: 60,
+            static_fps: caps.default_static_fps,
+            bitrate_kbps: 0,
+            audio_enabled: false,
+            audio_codec: AUDIO_CODEC_OPUS,
+            permissions: SessionPermissions::NONE,
+            e2ee_x25519_pub_hex: None,
+            reason: Some(reason.as_str().into()),
+        }
+    }
 }
 
 /// Negotiates the highest-priority codec supported by both endpoints (`HEVC -> AV1 -> H.264`).
@@ -334,6 +563,18 @@ pub enum DatagramPacket {
 }
 
 impl DatagramPacket {
+    /// Whether this packet injects remote input and therefore needs the `INPUT` permission.
+    pub fn requires_input_permission(&self) -> bool {
+        matches!(
+            self,
+            Self::MouseAbs { .. }
+                | Self::MouseRel { .. }
+                | Self::MouseButton { .. }
+                | Self::MouseWheel { .. }
+                | Self::KeyEvent { .. }
+        )
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::MouseAbs { x_norm, y_norm } => {
@@ -471,6 +712,127 @@ mod tests {
     }
 
     #[test]
+    fn media_negotiation_only_grants_capabilities_both_sides_allow() {
+        let host = HostMediaCapabilities::default();
+        let client = [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264];
+
+        let full = negotiate_media_stream(&client, true, true, &host).expect("negotiate");
+        assert_eq!(full.codec, VideoCodec::Hevc);
+        assert_eq!(full.chroma, ChromaFormat::Yuv444);
+        assert!(full.hdr10);
+
+        // Client opting out never forces the host to send 4:4:4 / HDR.
+        let client_off = negotiate_media_stream(&client, false, false, &host).expect("negotiate");
+        assert_eq!(client_off.chroma, ChromaFormat::Yuv420);
+        assert!(!client_off.hdr10);
+
+        // Host policy caps what the client asks for.
+        let restricted = HostMediaCapabilities {
+            allow_chroma_444: false,
+            allow_hdr10: false,
+            ..HostMediaCapabilities::default()
+        };
+        let capped = negotiate_media_stream(&client, true, true, &restricted).expect("negotiate");
+        assert_eq!(capped.chroma, ChromaFormat::Yuv420);
+        assert!(!capped.hdr10);
+
+        // H.264-only sessions cannot claim HDR10.
+        let h264_host = HostMediaCapabilities {
+            codecs: vec![VideoCodec::H264],
+            ..HostMediaCapabilities::default()
+        };
+        let only_h264 =
+            negotiate_media_stream(&client, true, true, &h264_host).expect("negotiate h264");
+        assert_eq!(only_h264.codec, VideoCodec::H264);
+        assert!(!only_h264.hdr10);
+
+        // No shared codec at all is a hard failure, never a silent fallback.
+        let disjoint = HostMediaCapabilities {
+            codecs: vec![VideoCodec::Av1],
+            ..HostMediaCapabilities::default()
+        };
+        assert!(negotiate_media_stream(&[VideoCodec::H264], true, true, &disjoint).is_none());
+    }
+
+    #[test]
+    fn session_permissions_map_from_sharing_and_clamp_requests() {
+        assert_eq!(
+            SessionPermissions::from_share_permission(SharePermission::ViewOnly),
+            SessionPermissions::VIEW
+        );
+        assert!(!SessionPermissions::from_share_permission(SharePermission::ViewOnly).allows_input());
+        assert!(
+            SessionPermissions::from_share_permission(SharePermission::Control).allows_input()
+        );
+        assert_eq!(
+            SessionPermissions::from_share_permission(SharePermission::Admin),
+            SessionPermissions::ALL
+        );
+
+        let granted = SessionPermissions::VIEW.union(SessionPermissions::CLIPBOARD);
+        assert!(granted.contains(SessionPermissions::VIEW));
+        assert!(!granted.contains(SessionPermissions::INPUT));
+        assert_eq!(
+            SessionPermissions::ALL.clamp_to(granted),
+            granted,
+            "a client must never escalate beyond the granted bitmap"
+        );
+        assert_eq!(granted.without(SessionPermissions::VIEW), SessionPermissions::CLIPBOARD);
+
+        // Every control message that mutates host state must name its capability.
+        assert_eq!(
+            SessionControlMsg::ClipboardText {
+                seq: 1,
+                text: String::new()
+            }
+            .required_permission(),
+            Some(SessionPermissions::CLIPBOARD)
+        );
+        assert_eq!(
+            SessionControlMsg::PrivacyMode { enabled: true }.required_permission(),
+            Some(SessionPermissions::PRIVACY_MODE)
+        );
+        assert_eq!(
+            SessionControlMsg::SessionPermissions {
+                permissions: SessionPermissions::VIEW
+            }
+            .required_permission(),
+            None
+        );
+    }
+
+    #[test]
+    fn input_datagrams_are_flagged_for_permission_checks() {
+        assert!(
+            DatagramPacket::KeyEvent {
+                scancode: 0x1E,
+                pressed: true,
+                modifiers: 0
+            }
+            .requires_input_permission()
+        );
+        assert!(
+            DatagramPacket::MouseAbs {
+                x_norm: 1,
+                y_norm: 2
+            }
+            .requires_input_permission()
+        );
+        assert!(
+            !DatagramPacket::ClockPing { client_us: 1 }.requires_input_permission(),
+            "clock sync must keep working on view-only sessions"
+        );
+        assert!(
+            !DatagramPacket::OpusAudioFrame {
+                seq: 1,
+                timestamp_us: 1,
+                payload: vec![0]
+            }
+            .requires_input_permission()
+        );
+    }
+
+    #[test]
     fn frame_header_and_datagram_packets_round_trip() {
         let hdr = VideoFrameHeader {
             frame_id: 42,
@@ -516,11 +878,80 @@ mod tests {
     }
 
     #[test]
-    fn session_control_messages_and_stereo_adpcm_round_trip() {
+    fn mask_round_trips_including_capability_bits() {
+        let caps = HostMediaCapabilities::from_mask(
+            CODEC_MASK_H264 | CODEC_MASK_HEVC | CODEC_MASK_ALLOW_CHROMA_444,
+            120,
+            5,
+        );
+        assert_eq!(
+            caps.codecs,
+            vec![VideoCodec::Hevc, VideoCodec::H264],
+            "HEVC is preferred over H.264 when both are present"
+        );
+        assert!(caps.allow_chroma_444);
+        assert!(!caps.allow_hdr10, "the HDR bit was not set");
+        assert_eq!(caps.to_mask(), CODEC_MASK_H264 | CODEC_MASK_HEVC | CODEC_MASK_ALLOW_CHROMA_444);
+
+        // A mask with no codec bit at all must still yield a usable set rather than nothing.
+        let empty = HostMediaCapabilities::from_mask(0, 60, 0);
+        assert_eq!(empty.codecs, vec![VideoCodec::Hevc, VideoCodec::H264]);
+        assert_eq!(empty.default_static_fps, 1, "static fps is clamped to at least 1");
+    }
+
+    #[test]
+    fn policy_verdict_caps_capabilities_without_producing_an_empty_codec_set() {
+        let base = HostMediaCapabilities::default();
+
+        let no_av1 = base.apply_policy(&["av1".into()], false, false, 144);
+        assert!(!no_av1.codecs.contains(&VideoCodec::Av1));
+        assert!(no_av1.codecs.contains(&VideoCodec::Hevc));
+        assert!(no_av1.allow_chroma_444);
+        assert_eq!(no_av1.max_fps, 144);
+
+        let legacy = base.apply_policy(
+            &["av1".into(), "hevc".into()],
+            true,
+            true,
+            60,
+        );
+        assert_eq!(legacy.codecs, vec![VideoCodec::H264]);
+        assert!(!legacy.allow_chroma_444);
+        assert!(!legacy.allow_hdr10);
+        assert_eq!(legacy.max_fps, 60);
+
+        // Disabling every codec must not leave the host unable to stream.
+        let impossible = base.apply_policy(
+            &["av1".into(), "hevc".into(), "h264".into()],
+            false,
+            false,
+            0,
+        );
+        assert_eq!(impossible.codecs.len(), 3);
+        assert_eq!(impossible.max_fps, base.max_fps, "max_fps 0 means keep the current cap");
+    }
+
+    #[test]
+    fn session_control_messages_round_trip_including_permissions_and_images() {
+        let png = [0x89u8, b'P', b'N', b'G'];
         let msgs = [
             SessionControlMsg::ClipboardText {
                 seq: 1,
                 text: "hello 剪贴板".into(),
+            },
+            SessionControlMsg::ClipboardImage {
+                seq: 2,
+                mime: "image/png".into(),
+                width: 1920,
+                height: 1080,
+                data_base64: "iVBORw0K".into(),
+            },
+            SessionControlMsg::SessionPermissions {
+                permissions: SessionPermissions::VIEW.union(SessionPermissions::INPUT),
+            },
+            SessionControlMsg::PermissionRevoked {
+                permission: SessionPermissions::INPUT,
+                reason: "host_revoked".into(),
             },
             SessionControlMsg::RequestKeyframe {
                 reason: "vt_decode_err".into(),
@@ -554,26 +985,16 @@ mod tests {
             let back: SessionControlMsg = serde_json::from_slice(&json).expect("deserialize");
             assert_eq!(back, msg);
         }
+        assert_eq!(png.len(), 4);
 
-        // 10 ms at 48 kHz stereo = 480 frames = 960 i16 samples -> 486 bytes (< 1200-byte QUIC DATAGRAM!)
-        let mut pcm = Vec::with_capacity(480 * 2);
-        for i in 0..480 {
-            let t = i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0;
-            let s = (t.sin() * 12_000.0) as i16;
-            pcm.push(s);
-            pcm.push(-s);
-        }
-        let encoded = encode_stereo_pcm16_adpcm(&pcm);
-        assert_eq!(encoded.len(), 7 + 479);
-        assert!(encoded.len() <= MAX_OPUS_DATAGRAM_BYTES);
-        let decoded = decode_stereo_adpcm_to_pcm16(&encoded).expect("decode adpcm");
-        assert_eq!(decoded.len(), pcm.len());
-        let max_err = pcm
-            .iter()
-            .zip(decoded.iter())
-            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
-            .max()
-            .unwrap_or(0);
-        assert!(max_err < 1200, "unexpected ADPCM distortion: {max_err}");
+        // Permissions travel as a bare integer so the bitmap can grow without breaking peers.
+        let json = serde_json::to_vec(&SessionControlMsg::SessionPermissions {
+            permissions: SessionPermissions::ALL,
+        })
+        .expect("serialize permissions");
+        assert_eq!(
+            String::from_utf8(json).expect("utf8"),
+            r#"{"type":"session_permissions","permissions":127}"#
+        );
     }
 }

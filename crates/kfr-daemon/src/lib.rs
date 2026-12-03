@@ -1,5 +1,3 @@
-//! M1 host daemon: attach to an independent streaming process and describe relay routes.
+//! LAN Direct、本地 IPC 与媒体辅助模块。
 
-pub mod backend;
 pub mod modules;
-pub mod quic_bridge;

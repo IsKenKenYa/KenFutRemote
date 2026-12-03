@@ -10,17 +10,22 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 use quinn::{
-    Connection, Endpoint, Incoming, RecvStream, SendStream, ServerConfig, TransportConfig,
+    Connection, Endpoint, Incoming, SendStream, ServerConfig, TransportConfig,
     congestion::BbrConfig,
 };
 use thiserror::Error;
 use tokio::{sync::oneshot, time::timeout};
+
+mod forward;
+use forward::forward;
 
 use crate::{
     signal::{RelayGrant, RelayTickets, decode_hex},
     storage::ServerStorage,
     unix_now,
 };
+
+const MAX_CONCURRENT_UNI_STREAMS: u32 = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayDatagramFrame {
@@ -64,7 +69,7 @@ pub fn bbr_transport_config() -> TransportConfig {
     let mut transport = TransportConfig::default();
     transport
         .congestion_controller_factory(Arc::new(BbrConfig::default()))
-        .max_concurrent_uni_streams(0u8.into())
+        .max_concurrent_uni_streams(MAX_CONCURRENT_UNI_STREAMS.into())
         .max_concurrent_bidi_streams(16u8.into())
         .datagram_receive_buffer_size(Some(256 * 1024))
         .datagram_send_buffer_size(256 * 1024);
@@ -73,15 +78,26 @@ pub fn bbr_transport_config() -> TransportConfig {
 
 /// Accepts a 64-byte ticket ID on the first bidirectional stream (terminated by FIN).
 /// When both roles are attached, each receives the same eight-byte big-endian
-/// session tag on its auth stream. Later bidi streams are bridged independently.
+/// session tag on its auth stream. Later bidi and uni streams are bridged independently.
 pub async fn serve(
     bind: SocketAddr,
-    mut config: ServerConfig,
+    config: ServerConfig,
     tickets: RelayTickets,
     storage: Option<Arc<dyn ServerStorage>>,
 ) -> Result<()> {
+    serve_endpoint(self::bind(bind, config)?, tickets, storage).await
+}
+
+pub fn bind(bind: SocketAddr, mut config: ServerConfig) -> Result<Endpoint> {
     config.transport_config(Arc::new(bbr_transport_config()));
-    let endpoint = Endpoint::server(config, bind).context("binding QUIC relay endpoint")?;
+    Endpoint::server(config, bind).context("binding QUIC relay endpoint")
+}
+
+pub async fn serve_endpoint(
+    endpoint: Endpoint,
+    tickets: RelayTickets,
+    storage: Option<Arc<dyn ServerStorage>>,
+) -> Result<()> {
     tracing::info!(addr = %endpoint.local_addr()?, "QUIC relay listening");
     let waiting: Waiting = Arc::default();
     while let Some(incoming) = endpoint.accept().await {
@@ -193,75 +209,6 @@ async fn attach(
 async fn ack(stream: &mut SendStream, tag: u64) -> Result<()> {
     stream.write_all(&tag.to_be_bytes()).await?;
     stream.finish()?;
-    Ok(())
-}
-
-async fn forward(a: &Peer, b: &Peer) {
-    let streams = a.grant.ticket.allow_reliable_streams && b.grant.ticket.allow_reliable_streams;
-    loop {
-        tokio::select! {
-            datagram = a.connection.read_datagram() => match datagram {
-                Ok(bytes) => forward_datagram(a, b, bytes),
-                Err(_) => break,
-            },
-            datagram = b.connection.read_datagram() => match datagram {
-                Ok(bytes) => forward_datagram(b, a, bytes),
-                Err(_) => break,
-            },
-            stream = a.connection.accept_bi() => match stream {
-                Ok((send, recv)) => reliable_stream_hook(streams, &b.connection, send, recv),
-                Err(_) => break,
-            },
-            stream = b.connection.accept_bi() => match stream {
-                Ok((send, recv)) => reliable_stream_hook(streams, &a.connection, send, recv),
-                Err(_) => break,
-            },
-        }
-    }
-}
-
-fn forward_datagram(from: &Peer, to: &Peer, bytes: Bytes) {
-    if from.grant.send_datagrams
-        && from.grant.ticket.allow_datagrams
-        && to.grant.ticket.allow_datagrams
-        && RelayDatagramFrame::header(&bytes).is_ok_and(|(tag, _)| tag == from.grant.session_tag)
-    {
-        // Unsupported/oversized datagrams are dropped; Quinn may evict old queued datagrams.
-        let _ = to.connection.send_datagram(bytes);
-    }
-}
-
-fn reliable_stream_hook(
-    allowed: bool,
-    peer: &Connection,
-    mut send: SendStream,
-    mut recv: RecvStream,
-) {
-    if !allowed {
-        let _ = send.reset(1u8.into());
-        let _ = recv.stop(1u8.into());
-        return;
-    }
-    let peer = peer.clone();
-    tokio::spawn(async move {
-        let result = async {
-            let (mut other_send, mut other_recv) = peer.open_bi().await?;
-            tokio::try_join!(
-                copy_stream(&mut recv, &mut other_send),
-                copy_stream(&mut other_recv, &mut send)
-            )?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if let Err(error) = result {
-            tracing::debug!(%error, "relay stream ended");
-        }
-    });
-}
-
-async fn copy_stream(recv: &mut RecvStream, send: &mut SendStream) -> Result<()> {
-    tokio::io::copy(recv, send).await?;
-    send.finish()?;
     Ok(())
 }
 

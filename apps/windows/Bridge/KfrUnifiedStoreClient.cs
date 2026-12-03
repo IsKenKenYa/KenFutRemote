@@ -25,6 +25,8 @@ public sealed class KfrPreferencesDto
     [JsonPropertyName("preferred_codec")] public string PreferredCodec { get; set; } = "auto";
     [JsonPropertyName("target_fps")] public ushort TargetFps { get; set; } = 120;
     [JsonPropertyName("bitrate_mbps")] public ushort BitrateMbps { get; set; } = 24;
+    // 静态画面帧率（1..15）：桌面连续不变时按此帧率采集与编码，画面一变立刻恢复实时帧率。
+    [JsonPropertyName("static_fps")] public ushort StaticFps { get; set; } = 5;
     [JsonPropertyName("allow_remote_assist")] public bool AllowRemoteAssist { get; set; }
     [JsonPropertyName("allow_unattended_paired")] public bool AllowUnattendedPaired { get; set; } = true;
     [JsonPropertyName("assist_code_policy")] public string AssistCodePolicy { get; set; } = "temp_only";

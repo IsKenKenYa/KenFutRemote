@@ -24,6 +24,7 @@ KenFutRemote is licensed under the **GNU Affero General Public License v3.0 (`AG
 | **Wolf** | `https://github.com/games-on-whales/wolf` | `10f286b` | MIT | Reference for Moonlight pairing flow and Unix socket host management on Linux |
 | **Osmium** | `https://github.com/OsmiumRemote/Osmium` | `9a80da0` | MIT | Reference for native relative mouse capture (SDL3) and lean client ergonomics |
 | **Quinn** | `https://github.com/quinn-rs/quinn` | `7f61297` | MIT OR Apache-2.0 | Pure-Rust QUIC transport (`runtime-tokio`, `rustls-ring`, BBR, `DATAGRAM`) |
+| **libopus** | `https://gitlab.xiph.org/xiph/opus` | crate `audiopus_sys 0.2.2`（内置 libopus 源码，构建期由 CMake 编译） | BSD-3-Clause | 实时音频编码：48 kHz 立体声、10 ms 帧、限制低延迟模式，供 `kfr-media-v1` 音频数据报使用 |
 | **SDL3** | `https://github.com/libsdl-org/SDL` | crate `sdl3` | Zlib | Cross-platform windowing, raw relative mouse & gamepad input in native prototypes |
 
 ## Verification Before Release

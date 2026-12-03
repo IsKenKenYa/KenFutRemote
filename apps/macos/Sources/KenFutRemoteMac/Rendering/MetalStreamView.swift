@@ -76,7 +76,8 @@ struct YCbCrUniforms {
     float yOffset;
     float yScale;
     float cbcrScale;
-    float _pad;
+    /// 采样值到 [0,1] 的换算系数：8-bit 通道为 1.0，10-bit P010（10 bit 放在 16 bit 高位）为 1024/1023。
+    float rawScale;
 };
 
 vertex VertexOut kfr_quad_vertex(uint vid [[vertex_id]], constant AspectUniforms &u [[buffer(0)]]) {
@@ -111,28 +112,79 @@ fragment half4 kfr_nv12_fragment(
 ) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     // FP16 (half) arithmetic doubles ALU throughput and halves register pressure on Apple Silicon GPUs.
-    half y = (texY.sample(s, in.uv).r - half(u.yOffset)) * half(u.yScale);
-    half2 cbcr = (texCbCr.sample(s, in.uv).rg - half2(0.5h, 0.5h)) * half(u.cbcrScale);
+    half y = (texY.sample(s, in.uv).r * half(u.rawScale) - half(u.yOffset)) * half(u.yScale);
+    half2 cbcr = (texCbCr.sample(s, in.uv).rg * half(u.rawScale) - half2(0.5h, 0.5h)) * half(u.cbcrScale);
     // ITU-R BT.709 YCbCr -> RGB matrix
     half r = y + 1.5748h * cbcr.y;
     half g = y - 0.1873h * cbcr.x - 0.4681h * cbcr.y;
     half b = y + 1.8556h * cbcr.x;
     return half4(saturate(half3(r, g, b)), 1.0h);
 }
+
+// HDR10 码流按 BT.2020 + ST.2084 (PQ) 编码；这里还原线性光、转到 BT.709 色域并按 SDR 参考白
+// 100 nit 曝光，最后做 BT.709 伽马压缩，让 10-bit P010 帧在 SDR 显示通道上可读。
+inline float3 kfr_pq_eotf(float3 encoded) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(max(encoded, 0.0), float3(1.0 / m2));
+    float3 numerator = max(p - c1, 0.0);
+    float3 denominator = max(c2 - c3 * p, 1.0e-6);
+    return pow(numerator / denominator, float3(1.0 / m1));
+}
+
+fragment half4 kfr_nv12_hdr_fragment(
+    VertexOut in [[stage_in]],
+    texture2d<float> texY [[texture(0)]],
+    texture2d<float> texCbCr [[texture(1)]],
+    constant YCbCrUniforms &u [[buffer(0)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float y = (texY.sample(s, in.uv).r * u.rawScale - u.yOffset) * u.yScale;
+    float2 cbcr = (texCbCr.sample(s, in.uv).rg * u.rawScale - float2(0.5, 0.5)) * u.cbcrScale;
+    // BT.2020 非恒定亮度 YCbCr -> RGB
+    float3 rgb = float3(
+        y + 1.4746 * cbcr.y,
+        y - 0.1646 * cbcr.x - 0.5714 * cbcr.y,
+        y + 1.8814 * cbcr.x
+    );
+    float3 linear2020 = kfr_pq_eotf(clamp(rgb, 0.0, 1.0));
+    // BT.2020 -> BT.709 色域矩阵
+    const float3x3 rec2020ToRec709 = float3x3(
+        float3( 1.6605, -0.1246, -0.0182),
+        float3(-0.5876,  1.1329, -0.1006),
+        float3(-0.0728, -0.0083,  1.1187)
+    );
+    float3 linear709 = max(rec2020ToRec709 * linear2020, 0.0);
+    // PQ 以 10000 nit 归一，SDR 参考白为 100 nit，因此放大 100 倍后压到 [0,1] 并做伽马压缩。
+    float3 sdr = pow(clamp(linear709 * 100.0, 0.0, 1.0), float3(1.0 / 2.2));
+    return half4(half3(sdr), 1.0h);
+}
 """
 
-private struct YCbCrUniforms {
+struct YCbCrUniforms {
     var yOffset: Float
     var yScale: Float
     var cbcrScale: Float
-    var pad: Float = 0
+    var rawScale: Float
 
-    static let fullRange = YCbCrUniforms(yOffset: 0.0, yScale: 1.0, cbcrScale: 1.0)
+    static let fullRange = YCbCrUniforms(yOffset: 0.0, yScale: 1.0, cbcrScale: 1.0, rawScale: 1.0)
     static let videoRange = YCbCrUniforms(
         yOffset: 16.0 / 255.0,
         yScale: 255.0 / 219.0,
-        cbcrScale: 255.0 / 224.0
+        cbcrScale: 255.0 / 224.0,
+        rawScale: 1.0
     )
+    /// P010 10-bit 视频范围：10 bit 存放在 16 bit 高位，采样归一化后需乘 1024/1023 才回到 10 bit 刻度。
+    static let videoRange10Bit = YCbCrUniforms(
+        yOffset: 64.0 / 1023.0,
+        yScale: 1023.0 / 876.0,
+        cbcrScale: 1023.0 / 896.0,
+        rawScale: 1024.0 / 1023.0
+    )
+    static let fullRange10Bit = YCbCrUniforms(yOffset: 0.0, yScale: 1.0, cbcrScale: 1.0, rawScale: 1024.0 / 1023.0)
 }
 
 private struct SendablePixelBuffer: @unchecked Sendable {
@@ -204,6 +256,7 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
     struct Pipelines {
         let bgra: MTLRenderPipelineState
         let nv12: MTLRenderPipelineState
+        let nv12Hdr: MTLRenderPipelineState
     }
 
     private struct SharedState: @unchecked Sendable {
@@ -311,7 +364,8 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
         }
         guard let vertexFn = library.makeFunction(name: "kfr_quad_vertex"),
               let bgraFn = library.makeFunction(name: "kfr_bgra_fragment"),
-              let nv12Fn = library.makeFunction(name: "kfr_nv12_fragment")
+              let nv12Fn = library.makeFunction(name: "kfr_nv12_fragment"),
+              let nv12HdrFn = library.makeFunction(name: "kfr_nv12_hdr_fragment")
         else {
             return .failure(.shaderCompilationFailed("Missing Metal shader entry point"))
         }
@@ -326,241 +380,19 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
         nv12Desc.fragmentFunction = nv12Fn
         nv12Desc.colorAttachments[0].pixelFormat = .bgra8Unorm
 
+        let nv12HdrDesc = MTLRenderPipelineDescriptor()
+        nv12HdrDesc.vertexFunction = vertexFn
+        nv12HdrDesc.fragmentFunction = nv12HdrFn
+        nv12HdrDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+
         do {
             let bgraState = try device.makeRenderPipelineState(descriptor: bgraDesc)
             let nv12State = try device.makeRenderPipelineState(descriptor: nv12Desc)
-            return .success(Pipelines(bgra: bgraState, nv12: nv12State))
+            let nv12HdrState = try device.makeRenderPipelineState(descriptor: nv12HdrDesc)
+            return .success(Pipelines(bgra: bgraState, nv12: nv12State, nv12Hdr: nv12HdrState))
         } catch {
             return .failure(.pipelineCreationFailed(error.localizedDescription))
         }
-    }
-
-    // MARK: - Headless GPU Self-Tests
-
-    static func renderOffscreenSelfTest(
-        bgraColor: (b: UInt8, g: UInt8, r: UInt8, a: UInt8),
-        width: Int = 64,
-        height: Int = 64
-    ) throws -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8) {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw MetalRendererError.noMetalDevice
-        }
-        guard let queue = device.makeCommandQueue() else {
-            throw MetalRendererError.commandQueueCreationFailed
-        }
-        let pipelines = try buildPipelines(device: device).get()
-
-        var cache: CVMetalTextureCache?
-        let cacheStatus = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
-        guard cacheStatus == kCVReturnSuccess, let cache else {
-            throw MetalRendererError.textureCacheCreationFailed(cacheStatus)
-        }
-
-        let attrs: [String: Any] = [
-            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
-            kCVPixelBufferMetalCompatibilityKey as String: true,
-        ]
-        var pixelBufferOpt: CVPixelBuffer?
-        let pbStatus = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            width,
-            height,
-            kCVPixelFormatType_32BGRA,
-            attrs as CFDictionary,
-            &pixelBufferOpt
-        )
-        guard pbStatus == kCVReturnSuccess, let pixelBuffer = pixelBufferOpt else {
-            throw MetalRendererError.textureCreationFailed(pbStatus)
-        }
-
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
-        if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
-            let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-            for y in 0..<height {
-                let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: UInt8.self)
-                for x in 0..<width {
-                    let offset = x * 4
-                    row[offset] = bgraColor.b
-                    row[offset + 1] = bgraColor.g
-                    row[offset + 2] = bgraColor.r
-                    row[offset + 3] = bgraColor.a
-                }
-            }
-        }
-        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
-
-        var cvTex: CVMetalTexture?
-        let texStatus = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, pixelBuffer, nil, .bgra8Unorm, width, height, 0, &cvTex
-        )
-        guard texStatus == kCVReturnSuccess,
-              let cvTex,
-              let srcTex = CVMetalTextureGetTexture(cvTex)
-        else {
-            throw MetalRendererError.textureCreationFailed(texStatus)
-        }
-
-        let dstTex = try makeOffscreenTarget(device: device, width: width, height: height)
-        guard let cmd = queue.makeCommandBuffer() else {
-            throw MetalRendererError.offscreenTextureFailed
-        }
-
-        var scale = SIMD2<Float>(1.0, 1.0)
-        let pass = makeClearPass(target: dstTex)
-        if let encoder = cmd.makeRenderCommandEncoder(descriptor: pass) {
-            encoder.setRenderPipelineState(pipelines.bgra)
-            encoder.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
-            encoder.setFragmentTexture(srcTex, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            encoder.endEncoding()
-        }
-        cmd.commit()
-        cmd.waitUntilCompleted()
-
-        CVMetalTextureCacheFlush(cache, 0)
-        return readCenterPixel(from: dstTex, width: width, height: height)
-    }
-
-    static func renderOffscreenNV12SelfTest(
-        yVal: UInt8,
-        cbVal: UInt8,
-        crVal: UInt8,
-        width: Int = 64,
-        height: Int = 64
-    ) throws -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8) {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw MetalRendererError.noMetalDevice
-        }
-        guard let queue = device.makeCommandQueue() else {
-            throw MetalRendererError.commandQueueCreationFailed
-        }
-        let pipelines = try buildPipelines(device: device).get()
-
-        var cache: CVMetalTextureCache?
-        let cacheStatus = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
-        guard cacheStatus == kCVReturnSuccess, let cache else {
-            throw MetalRendererError.textureCacheCreationFailed(cacheStatus)
-        }
-
-        let attrs: [String: Any] = [
-            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
-            kCVPixelBufferMetalCompatibilityKey as String: true,
-        ]
-        var pixelBufferOpt: CVPixelBuffer?
-        let pbStatus = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            width,
-            height,
-            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-            attrs as CFDictionary,
-            &pixelBufferOpt
-        )
-        guard pbStatus == kCVReturnSuccess, let pixelBuffer = pixelBufferOpt else {
-            throw MetalRendererError.textureCreationFailed(pbStatus)
-        }
-
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
-        if let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) {
-            let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-            for y in 0..<height {
-                memset(yBase.advanced(by: y * yStride), Int32(yVal), width)
-            }
-        }
-        if let uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1) {
-            let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
-            let uvH = height / 2
-            let uvW = width / 2
-            for y in 0..<uvH {
-                let row = uvBase.advanced(by: y * uvStride).assumingMemoryBound(to: UInt8.self)
-                for x in 0..<uvW {
-                    row[x * 2] = cbVal
-                    row[x * 2 + 1] = crVal
-                }
-            }
-        }
-        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
-
-        var cvTexY: CVMetalTexture?
-        var cvTexUV: CVMetalTexture?
-        let sY = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, pixelBuffer, nil, .r8Unorm, width, height, 0, &cvTexY
-        )
-        let sUV = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, pixelBuffer, nil, .rg8Unorm, width / 2, height / 2, 1, &cvTexUV
-        )
-        guard sY == kCVReturnSuccess, sUV == kCVReturnSuccess,
-              let cvTexY, let cvTexUV,
-              let texY = CVMetalTextureGetTexture(cvTexY),
-              let texUV = CVMetalTextureGetTexture(cvTexUV)
-        else {
-            throw MetalRendererError.textureCreationFailed(sY != kCVReturnSuccess ? sY : sUV)
-        }
-
-        let dstTex = try makeOffscreenTarget(device: device, width: width, height: height)
-        guard let cmd = queue.makeCommandBuffer() else {
-            throw MetalRendererError.offscreenTextureFailed
-        }
-
-        var scale = SIMD2<Float>(1.0, 1.0)
-        var ycbcr = YCbCrUniforms.fullRange
-        let pass = makeClearPass(target: dstTex)
-        if let encoder = cmd.makeRenderCommandEncoder(descriptor: pass) {
-            encoder.setRenderPipelineState(pipelines.nv12)
-            encoder.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
-            encoder.setFragmentTexture(texY, index: 0)
-            encoder.setFragmentTexture(texUV, index: 1)
-            encoder.setFragmentBytes(&ycbcr, length: MemoryLayout<YCbCrUniforms>.stride, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            encoder.endEncoding()
-        }
-        cmd.commit()
-        cmd.waitUntilCompleted()
-
-        CVMetalTextureCacheFlush(cache, 0)
-        return readCenterPixel(from: dstTex, width: width, height: height)
-    }
-
-    private static func makeOffscreenTarget(
-        device: MTLDevice,
-        width: Int,
-        height: Int
-    ) throws -> MTLTexture {
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        desc.usage = [.renderTarget, .shaderRead]
-        desc.storageMode = .shared
-        guard let tex = device.makeTexture(descriptor: desc) else {
-            throw MetalRendererError.offscreenTextureFailed
-        }
-        return tex
-    }
-
-    private static func makeClearPass(target: MTLTexture) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        return pass
-    }
-
-    private static func readCenterPixel(
-        from tex: MTLTexture,
-        width: Int,
-        height: Int
-    ) -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8) {
-        var pixel = [UInt8](repeating: 0, count: 4)
-        tex.getBytes(
-            &pixel,
-            bytesPerRow: width * 4,
-            from: MTLRegionMake2D(width / 2, height / 2, 1, 1),
-            mipmapLevel: 0
-        )
-        return (b: pixel[0], g: pixel[1], r: pixel[2], a: pixel[3])
     }
 
     // MARK: - Lifecycle & Display Link
@@ -785,11 +617,15 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
         guard srcW > 0, srcH > 0 else { return }
 
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        let isBiPlanarNV12 = CVPixelBufferGetPlaneCount(pixelBuffer) >= 2 && (
+        let isTenBitBiPlanar = CVPixelBufferGetPlaneCount(pixelBuffer) >= 2 && (
+            pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
+            pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        )
+        let isBiPlanarNV12 = !isTenBitBiPlanar && CVPixelBufferGetPlaneCount(pixelBuffer) >= 2 && (
             pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
             pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         )
-        let formatLabel = isBiPlanarNV12 ? "NV12" : "BGRA"
+        let formatLabel = isTenBitBiPlanar ? "P010" : (isBiPlanarNV12 ? "NV12" : "BGRA")
 
         let encodeStart = CFAbsoluteTimeGetCurrent()
         var presentedThisFrame = false
@@ -817,54 +653,38 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
             let sem = inFlightSemaphore
             let lockRef = stateLock
 
-            if isBiPlanarNV12 {
-                let uvW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
-                let uvH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
-                var cvTexY: CVMetalTexture?
-                var cvTexUV: CVMetalTexture?
-                let sY = CVMetalTextureCacheCreateTextureFromImage(
-                    kCFAllocatorDefault, textureCache, pixelBuffer, nil, .r8Unorm, srcW, srcH, 0, &cvTexY
-                )
-                let sUV = CVMetalTextureCacheCreateTextureFromImage(
-                    kCFAllocatorDefault, textureCache, pixelBuffer, nil, .rg8Unorm, uvW, uvH, 1, &cvTexUV
-                )
-                guard sY == kCVReturnSuccess, sUV == kCVReturnSuccess,
-                      let cvTexY, let cvTexUV,
-                      let texY = CVMetalTextureGetTexture(cvTexY),
-                      let texUV = CVMetalTextureGetTexture(cvTexUV)
-                else {
-                    onError?(MetalRendererError.textureCreationFailed(sY != kCVReturnSuccess ? sY : sUV).localizedDescription)
-                    return
-                }
-
-                var ycbcr = (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+            if isTenBitBiPlanar {
+                let ycbcr = (pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+                    ? YCbCrUniforms.videoRange10Bit
+                    : YCbCrUniforms.fullRange10Bit
+                guard encodeBiPlanar(
+                    pixelBuffer: pixelBuffer,
+                    commandBuffer: commandBuffer,
+                    pass: pass,
+                    textureCache: textureCache,
+                    scale: &scale,
+                    lumaFormat: .r16Unorm,
+                    chromaFormat: .rg16Unorm,
+                    pipeline: pipelines.nv12Hdr,
+                    ycbcr: ycbcr,
+                    semaphore: sem
+                ) else { return }
+            } else if isBiPlanarNV12 {
+                let ycbcr = (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
                     ? YCbCrUniforms.videoRange
                     : YCbCrUniforms.fullRange
-
-                if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
-                    encoder.setRenderPipelineState(pipelines.nv12)
-                    encoder.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
-                    encoder.setFragmentTexture(texY, index: 0)
-                    encoder.setFragmentTexture(texUV, index: 1)
-                    encoder.setFragmentBytes(&ycbcr, length: MemoryLayout<YCbCrUniforms>.stride, index: 0)
-                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                    encoder.endEncoding()
-                }
-
-                nonisolated(unsafe) let keepY = cvTexY
-                nonisolated(unsafe) let keepUV = cvTexUV
-                commandBuffer.addCompletedHandler { completed in
-                    _ = keepY
-                    _ = keepUV
-                    let gpuMs = (completed.gpuEndTime - completed.gpuStartTime) * 1000.0
-                    if gpuMs >= 0 && gpuMs < 1000 {
-                        lockRef.withLock { st in
-                            st.gpuMsAccum += gpuMs
-                            st.gpuSamplesInWindow += 1
-                        }
-                    }
-                    sem.signal()
-                }
+                guard encodeBiPlanar(
+                    pixelBuffer: pixelBuffer,
+                    commandBuffer: commandBuffer,
+                    pass: pass,
+                    textureCache: textureCache,
+                    scale: &scale,
+                    lumaFormat: .r8Unorm,
+                    chromaFormat: .rg8Unorm,
+                    pipeline: pipelines.nv12,
+                    ycbcr: ycbcr,
+                    semaphore: sem
+                ) else { return }
             } else {
                 var cvTex: CVMetalTexture?
                 let status = CVMetalTextureCacheCreateTextureFromImage(
@@ -960,6 +780,71 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
                 )
             )
         }
+    }
+
+    /// 双平面零拷贝纹理 + YCbCr 着色器提交，8-bit NV12 与 10-bit P010 共用同一路径，
+    /// 只有纹理格式、像素着色器与归一化系数不同。
+    private func encodeBiPlanar(
+        pixelBuffer: CVPixelBuffer,
+        commandBuffer: MTLCommandBuffer,
+        pass: MTLRenderPassDescriptor,
+        textureCache: CVMetalTextureCache,
+        scale: inout SIMD2<Float>,
+        lumaFormat: MTLPixelFormat,
+        chromaFormat: MTLPixelFormat,
+        pipeline: MTLRenderPipelineState,
+        ycbcr: YCbCrUniforms,
+        semaphore: DispatchSemaphore
+    ) -> Bool {
+        let srcW = CVPixelBufferGetWidth(pixelBuffer)
+        let srcH = CVPixelBufferGetHeight(pixelBuffer)
+        let uvW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+        let uvH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
+        var cvTexY: CVMetalTexture?
+        var cvTexUV: CVMetalTexture?
+        let sY = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, textureCache, pixelBuffer, nil, lumaFormat, srcW, srcH, 0, &cvTexY
+        )
+        let sUV = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, textureCache, pixelBuffer, nil, chromaFormat, uvW, uvH, 1, &cvTexUV
+        )
+        guard sY == kCVReturnSuccess, sUV == kCVReturnSuccess,
+              let cvTexY, let cvTexUV,
+              let texY = CVMetalTextureGetTexture(cvTexY),
+              let texUV = CVMetalTextureGetTexture(cvTexUV)
+        else {
+            onError?(MetalRendererError.textureCreationFailed(sY != kCVReturnSuccess ? sY : sUV).localizedDescription)
+            return false
+        }
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
+            return false
+        }
+        var uniforms = ycbcr
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+        encoder.setFragmentTexture(texY, index: 0)
+        encoder.setFragmentTexture(texUV, index: 1)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<YCbCrUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+
+        nonisolated(unsafe) let keepY = cvTexY
+        nonisolated(unsafe) let keepUV = cvTexUV
+        let lockRef = stateLock
+        commandBuffer.addCompletedHandler { completed in
+            _ = keepY
+            _ = keepUV
+            let gpuMs = (completed.gpuEndTime - completed.gpuStartTime) * 1000.0
+            if gpuMs >= 0 && gpuMs < 1000 {
+                lockRef.withLock { st in
+                    st.gpuMsAccum += gpuMs
+                    st.gpuSamplesInWindow += 1
+                }
+            }
+            semaphore.signal()
+        }
+        return true
     }
 
     private static func frameRateRange(targetFps: Int, screenMaxFps: Int) -> CAFrameRateRange {

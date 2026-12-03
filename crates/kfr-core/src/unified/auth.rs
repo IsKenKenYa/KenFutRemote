@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use kfr_auth::{hash_password, verify_password};
 use kfr_protocol::auth::DevicePlatform;
-use kfr_protocol::extensions::lan_direct::{LanBootstrapRequest, unattended_auth_transcript};
+use kfr_protocol::extensions::{
+    lan_direct::{LanBootstrapRequest, LanBootstrapResponse, unattended_auth_transcript},
+    media::MediaRejectReason,
+};
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::store::{
@@ -15,6 +18,9 @@ use crate::store::{
     now_unix_secs, verify_ed25519_signature,
 };
 
+use super::media::BootstrapContext;
+
+const MAX_BOOTSTRAP_BYTES: usize = 8 * 1024;
 const SESSION_TOKEN_TTL: Duration = Duration::from_secs(60);
 const MAX_AUTHORIZED_SESSIONS: usize = 32;
 const MAX_PASSCODE_FAILURES: u8 = 5;
@@ -224,12 +230,18 @@ fn hash_if_valid(code: &str) -> Result<Option<String>> {
     }
 }
 
+pub struct AuthorizedSession {
+    pub client_device_id: String,
+    pub paired: bool,
+    pub expires: Instant,
+}
+
 pub async fn evaluate_auth_request(
     req: &LanBootstrapRequest,
     store: Arc<KfrStateStore>,
     identity: Arc<PersistentIdentity>,
     auth_state: Arc<Mutex<HostAuthState>>,
-    authorized: Arc<Mutex<HashMap<String, Instant>>>,
+    authorized: Arc<Mutex<HashMap<String, AuthorizedSession>>>,
 ) -> (bool, bool, Option<String>, Option<&'static str>) {
     // Path A: PublicKeyAuth (Ed25519 unattended reconnect — zero passcode!)
     if let (Some(pub_hex), Some(ts), Some(nonce_hex), Some(sig_hex)) = (
@@ -267,7 +279,7 @@ pub async fn evaluate_auth_request(
         if let Err(reason) = nonce_ok {
             return (false, false, None, Some(reason));
         }
-        return match issue_media_session(&authorized) {
+        return match issue_media_session(&authorized, &req.client_device_id, true) {
             Ok(sid) => (true, true, Some(sid), None),
             Err(_) => (false, false, None, Some("internal_error")),
         };
@@ -310,24 +322,82 @@ pub async fn evaluate_auth_request(
         }
     }
 
-    match issue_media_session(&authorized) {
+    match issue_media_session(&authorized, &req.client_device_id, paired) {
         Ok(sid) => (true, paired, Some(sid), None),
         Err(_) => (false, false, None, Some("internal_error")),
     }
 }
 
-pub fn issue_media_session(authorized: &Arc<Mutex<HashMap<String, Instant>>>) -> Result<String> {
+pub fn issue_media_session(
+    authorized: &Arc<Mutex<HashMap<String, AuthorizedSession>>>,
+    client_device_id: &str,
+    paired: bool,
+) -> Result<String> {
     let sid = generate_random_hex::<16>()?;
     let mut map = authorized
         .lock()
         .map_err(|_| anyhow!("authorized session map poisoned"))?;
     let now = Instant::now();
-    map.retain(|_, exp| *exp > now);
+    map.retain(|_, session| session.expires > now);
     if map.len() >= MAX_AUTHORIZED_SESSIONS
-        && let Some(oldest) = map.iter().min_by_key(|(_, exp)| *exp).map(|(k, _)| k.clone())
+        && let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, session)| session.expires)
+            .map(|(k, _)| k.clone())
     {
         map.remove(&oldest);
     }
-    map.insert(sid.clone(), now + SESSION_TOKEN_TTL);
+    map.insert(
+        sid.clone(),
+        AuthorizedSession {
+            client_device_id: if client_device_id.trim().is_empty() {
+                "unknown".into()
+            } else {
+                client_device_id.into()
+            },
+            paired,
+            expires: now + SESSION_TOKEN_TTL,
+        },
+    );
     Ok(sid)
+}
+
+pub(crate) async fn handle_auth_stream(
+    conn: quinn::Connection,
+    bootstrap: &BootstrapContext,
+    authorized: Arc<Mutex<HashMap<String, AuthorizedSession>>>,
+    overloaded: bool,
+) -> Result<()> {
+    let (mut send, mut recv) = conn.accept_bi().await?;
+    let bytes = recv.read_to_end(MAX_BOOTSTRAP_BYTES).await?;
+    let (accepted, paired, session_id, reason) = if overloaded {
+        (false, false, None, Some(MediaRejectReason::QueueFull.as_str()))
+    } else {
+        let req: LanBootstrapRequest = serde_json::from_slice(&bytes)?;
+        evaluate_auth_request(
+            &req,
+            bootstrap.store.clone(),
+            bootstrap.identity.clone(),
+            bootstrap.auth_state.clone(),
+            authorized,
+        )
+        .await
+    };
+    let resp = LanBootstrapResponse {
+        accepted,
+        host_display_name: bootstrap.host_name.clone(),
+        host_platform: bootstrap.platform,
+        media_port: bootstrap.bound_port,
+        spki_sha256_hex: bootstrap.identity.spki_sha256_hex.clone(),
+        session_id,
+        reason: reason.map(str::to_owned),
+        paired,
+    };
+    send.write_all(&serde_json::to_vec(&resp)?).await?;
+    send.finish()?;
+    let _ = send.stopped().await;
+    if overloaded {
+        conn.close(2u8.into(), MediaRejectReason::QueueFull.as_str().as_bytes());
+    }
+    Ok(())
 }

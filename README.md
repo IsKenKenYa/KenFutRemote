@@ -8,7 +8,7 @@
 ## Highlights
 
 - **Bidirectional Windows + macOS Hosts & Clients**:
-  - **Host (`kfr-daemon`)**: Orchestrates independent [Apollo](https://github.com/ClassicOldSong/Apollo) on Windows (GPU zero-copy NVENC/AMF/QSV, H.264/HEVC/AV1, HDR10 + 4:4:4, SudoVDA virtual display) and independent [Sunshine](https://github.com/LizardByte/Sunshine) on macOS (`ScreenCaptureKit` + `VideoToolbox` + `CGEvent/IOHID`) in M1, with a clean M2 migration seam for in-process capture & user-space `CGVirtualDisplay`.
+  - **Host (`kfr-core` unified `:52888`)**: In-process capture/encode/transport on both Windows (D3D11 + NVENC/AMF/QSV/WMF, H.264/HEVC/AV1, HDR10 + 4:4:4) and macOS (`ScreenCaptureKit` + `VideoToolbox` + `CGEvent/IOHID`); one QUIC port, one TLS 1.3 certificate, ALPN-multiplexed auth (`kfr-lan-direct-v1`) and E2EE media (`kfr-media-v1`). `kfr-daemon` only provides LAN Direct bootstrap, Sidecar, port mapping and local IPC — the M1 Apollo/Sunshine attach path has been removed.
   - **Shared Rust Core (`kfr-core`) + Authentic Native UI Shells (`apps/macos`, `apps/windows`)**: All networking, pairing, signaling, session state, and streaming FFI live in Rust. macOS uses pure **SwiftUI + AppKit + dedicated `CAMetalLayer`**; Windows uses **WinUI 3** for the main app shell and an independent **Win32 `HWND` + D3D11 `FLIP_DISCARD`** stream window to preserve DirectFlip zero-latency.
 - **Self-Hostable Multi-Tenant & Friend-Sharing Rust Server (`kfr-server`)**:
   - Single Rust binary (`kfrs`) built on **`axum` + `sqlx` (SQLite persistence, PostgreSQL-portable schema) + `quinn` (BBR QUIC `DATAGRAM` relay)**.
@@ -33,7 +33,7 @@ KenFutRemote/
 │   ├── kfr-protocol/              # Shared M1 wire models + M2+ extension placeholders
 │   ├── kfr-core/                  # Shared client Rust core + minimal C ABI (`kfr_stream.h`)
 │   ├── kfr-server/                # axum + sqlx(SQLite) + quinn(BBR) signaling & relay (`kfrs`)
-│   ├── kfr-daemon/                # Windows(Apollo) + macOS(Sunshine) host daemon (`kfrd`)
+│   ├── kfr-daemon/                # LAN Direct bootstrap + Sidecar + port mapping + local IPC (`kfrd`)
 │   └── kfr-cli/                   # Deterministic `--json` CLI & `KFR_IN_MUX=1` guard (`kfr-cli`)
 ├── apps/
 │   ├── macos/                     # Native SwiftUI + AppKit + dedicated MetalLayer shell (Swift 6)
@@ -44,6 +44,8 @@ KenFutRemote/
 ```
 
 ## Quick Verification
+
+构建前置条件：Rust 1.88 及以上，以及 CMake（`kfr-core` 通过 `audiopus_sys` 在构建期编译内置的 libopus 源码，用于 48 kHz 立体声 Opus 音频编码）。
 
 ```bash
 # Rust workspace (protocol, core + C ABI stub, server + SQLite + BBR QUIC relay, daemon, cli)

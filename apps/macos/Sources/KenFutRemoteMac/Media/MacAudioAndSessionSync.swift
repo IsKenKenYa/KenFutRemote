@@ -31,6 +31,10 @@ public enum SessionControlPayload {
     case cursorShape(shape: String)
     case audioConfig(enabled: Bool)
     case privacyMode(enabled: Bool)
+    /// 被控端推送的权威权限位（`SessionControlMsg::SessionPermissions`）。
+    case sessionPermissions(permissions: UInt16)
+    /// 被控端逐项撤销权限时推送（`SessionControlMsg::PermissionRevoked`），用于向用户解释哪项能力被切断。
+    case permissionRevoked(permission: UInt16, reason: String)
 
     public func encodeJson() -> String? {
         var obj: [String: Any]
@@ -68,6 +72,10 @@ public enum SessionControlPayload {
             obj = ["type": "audio_config", "enabled": enabled]
         case .privacyMode(let enabled):
             obj = ["type": "privacy_mode", "enabled": enabled]
+        case .sessionPermissions(let permissions):
+            obj = ["type": "session_permissions", "permissions": Int(permissions)]
+        case .permissionRevoked(let permission, let reason):
+            obj = ["type": "permission_revoked", "permission": Int(permission), "reason": reason]
         }
         guard let data = try? JSONSerialization.data(withJSONObject: obj),
               let str = String(data: data, encoding: .utf8)
@@ -117,6 +125,15 @@ public enum SessionControlPayload {
             return .audioConfig(enabled: obj["enabled"] as? Bool ?? true)
         case "privacy_mode":
             return .privacyMode(enabled: obj["enabled"] as? Bool ?? false)
+        case "session_permissions":
+            let permissions = (obj["permissions"] as? NSNumber)?.uint16Value ?? 0
+            return .sessionPermissions(permissions: permissions)
+        case "permission_revoked":
+            let permission = (obj["permission"] as? NSNumber)?.uint16Value ?? 0
+            return .permissionRevoked(
+                permission: permission,
+                reason: obj["reason"] as? String ?? "revoked"
+            )
         default:
             return nil
         }

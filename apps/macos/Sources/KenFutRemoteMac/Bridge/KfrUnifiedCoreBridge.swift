@@ -85,6 +85,67 @@ public struct UnifiedHostStatusDTO: Codable, Sendable, Equatable {
     public let paired_clients_count: Int
 }
 
+/// `kfr_stream.h` 的 `KFR_PERM_*` 能力位，同时驱动 `kfr_core_host_set_permissions` 与设置界面的开关。
+public enum HostPermission: UInt16, CaseIterable, Sendable, Identifiable {
+    case view = 0x0001
+    case input = 0x0002
+    case audio = 0x0004
+    case clipboard = 0x0008
+    case fileTransfer = 0x0010
+    case portForward = 0x0020
+    case privacyMode = 0x0040
+
+    public static let allBits: UInt16 = 0x007F
+
+    public var id: UInt16 { rawValue }
+
+    /// 界面只提供可远程授予的能力开关；画面查看是被控的前提，始终保留。
+    public static let toggleable: [HostPermission] = [
+        .input, .audio, .clipboard, .fileTransfer, .portForward, .privacyMode,
+    ]
+
+    public var title: String {
+        switch self {
+        case .view: "查看画面"
+        case .input: "键鼠控制"
+        case .audio: "声音"
+        case .clipboard: "剪贴板"
+        case .fileTransfer: "文件传输"
+        case .portForward: "端口映射"
+        case .privacyMode: "隐私屏"
+        }
+    }
+
+    public var consequence: String {
+        switch self {
+        case .view: "允许对方看到本机画面。"
+        case .input: "允许对方操作本机鼠标与键盘；关闭后对方只能看画面。"
+        case .audio: "允许对方听到本机系统声音；关闭后对方立即静音。"
+        case .clipboard: "允许双方复制粘贴文本；关闭后剪贴板不再互传。"
+        case .fileTransfer: "允许对方在本机读写共享文件；关闭后文件传输请求被拒绝。"
+        case .portForward: "允许对方在本机建立端口转发；关闭后已建立的转发被切断。"
+        case .privacyMode: "允许对方开启隐私屏遮挡本机显示器；关闭后对方无法开启。"
+        }
+    }
+
+    /// 把权限位翻译成中文名称列表，用于向用户说明本次撤销了哪些能力。
+    public static func titles(for mask: UInt16) -> String {
+        let names = allCases.filter { mask & $0.rawValue != 0 }.map(\.title)
+        return names.isEmpty ? "无" : names.joined(separator: "、")
+    }
+}
+
+/// Mirrors Rust `kfr_protocol::extensions::media::HostMediaCapabilities`, including the static-FPS
+/// value the host actually negotiated after clamping the native shell's request to 1..15.
+public struct HostMediaCapabilitiesDTO: Codable, Sendable, Equatable {
+    public let codecs: [String]
+    public let allow_chroma_444: Bool
+    public let allow_hdr10: Bool
+    public let max_fps: UInt16
+    public let default_static_fps: UInt16
+    public let audio_bitrate_bps: UInt32
+}
+
 public struct DirectConnectResultDTO: Codable, Sendable, Equatable {
     public let ok: Bool
     public let accepted: Bool
@@ -119,13 +180,16 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
 
     private typealias FnHostStart = @convention(c) (
         UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UInt8, UnsafePointer<CChar>?,
-        UInt32, UInt32, UInt16, UInt8,
+        UInt32, UInt32, UInt16, UInt8, UInt16, UInt16,
         RustCoreDynamicClient.MediaInputCallback?, RustCoreDynamicClient.MediaHostSessionCallback?,
         UnsafeMutableRawPointer?, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
     ) -> UnsafeMutableRawPointer?
     private typealias FnHostSetConfig = @convention(c) (
         UnsafeMutableRawPointer?, UInt8, UInt8, UInt8, UnsafePointer<CChar>?, UnsafePointer<CChar>?
     ) -> Int32
+    private typealias FnHostSetPermissions = @convention(c) (UnsafeMutableRawPointer?, UInt16) -> UInt16
+    private typealias FnHostGrantedPermissions = @convention(c) (UnsafeMutableRawPointer?) -> UInt16
+    private typealias FnHostCapabilitiesJson = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
     private typealias FnHostSendFrame = @convention(c) (
         UnsafeMutableRawPointer?, UInt64, UInt64, UInt8, UInt8, UInt16, UInt16, UnsafePointer<UInt8>?, UInt32
     ) -> Int32
@@ -136,8 +200,9 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         UnsafeMutableRawPointer?, UnsafePointer<CChar>?
     ) -> Int32
     private typealias FnHostSendAudioPcm16 = @convention(c) (
-        UnsafeMutableRawPointer?, UInt32, UInt64, UnsafePointer<Int16>?, UInt32
+        UnsafeMutableRawPointer?, UInt64, UnsafePointer<Int16>?, UInt32
     ) -> Int32
+    private typealias FnHostSetAudioBitrate = @convention(c) (UnsafeMutableRawPointer?, UInt32) -> Int32
     private typealias FnHostStatusJson = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
     private typealias FnHostStop = @convention(c) (UnsafeMutableRawPointer?) -> Void
 
@@ -162,10 +227,14 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
     private let fnStoreRevokePaired: FnStoreMutJson?
     private let fnHostStart: FnHostStart?
     private let fnHostSetConfig: FnHostSetConfig?
+    private let fnHostSetPermissions: FnHostSetPermissions?
+    private let fnHostGrantedPermissions: FnHostGrantedPermissions?
+    private let fnHostCapabilitiesJson: FnHostCapabilitiesJson?
     private let fnHostSendFrame: FnHostSendFrame?
     private let fnHostSetControlCb: FnHostSetControlCb?
     private let fnHostSendControlJson: FnHostSendControlJson?
     private let fnHostSendAudioPcm16: FnHostSendAudioPcm16?
+    private let fnHostSetAudioBitrate: FnHostSetAudioBitrate?
     private let fnHostStatusJson: FnHostStatusJson?
     private let fnHostStop: FnHostStop?
     private let fnDirectConnectJson: FnDirectConnectJson?
@@ -189,10 +258,14 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
             self.fnStoreRevokePaired = nil
             self.fnHostStart = nil
             self.fnHostSetConfig = nil
+            self.fnHostSetPermissions = nil
+            self.fnHostGrantedPermissions = nil
+            self.fnHostCapabilitiesJson = nil
             self.fnHostSendFrame = nil
             self.fnHostSetControlCb = nil
             self.fnHostSendControlJson = nil
             self.fnHostSendAudioPcm16 = nil
+            self.fnHostSetAudioBitrate = nil
             self.fnHostStatusJson = nil
             self.fnHostStop = nil
             self.fnDirectConnectJson = nil
@@ -219,10 +292,14 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         self.fnStoreRevokePaired = sym("kfr_core_store_revoke_paired_client", as: FnStoreMutJson.self)
         self.fnHostStart = sym("kfr_core_host_start", as: FnHostStart.self)
         self.fnHostSetConfig = sym("kfr_core_host_set_assist_config", as: FnHostSetConfig.self)
+        self.fnHostSetPermissions = sym("kfr_core_host_set_permissions", as: FnHostSetPermissions.self)
+        self.fnHostGrantedPermissions = sym("kfr_core_host_granted_permissions", as: FnHostGrantedPermissions.self)
+        self.fnHostCapabilitiesJson = sym("kfr_core_host_capabilities_json", as: FnHostCapabilitiesJson.self)
         self.fnHostSendFrame = sym("kfr_core_host_send_frame", as: FnHostSendFrame.self)
         self.fnHostSetControlCb = sym("kfr_core_host_set_control_callback", as: FnHostSetControlCb.self)
         self.fnHostSendControlJson = sym("kfr_core_host_send_control_json", as: FnHostSendControlJson.self)
         self.fnHostSendAudioPcm16 = sym("kfr_core_host_send_audio_pcm16", as: FnHostSendAudioPcm16.self)
+        self.fnHostSetAudioBitrate = sym("kfr_core_host_set_audio_bitrate", as: FnHostSetAudioBitrate.self)
         self.fnHostStatusJson = sym("kfr_core_host_status_json", as: FnHostStatusJson.self)
         self.fnHostStop = sym("kfr_core_host_stop", as: FnHostStop.self)
         self.fnDirectConnectJson = sym("kfr_core_direct_connect_json", as: FnDirectConnectJson.self)
@@ -315,6 +392,8 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
     }
 
     /// Starts the single-port (`:52888`) ALPN-multiplexed host (auth/pairing + E2EE media on ONE cert).
+    /// `permissions` is the initial capability bitmap (KFR_PERM_*) and `staticFps` the static-content
+    /// capture rate (0 lets the Rust host apply its own default of 1..15).
     public func startHost(
         bindAddr: String = "0.0.0.0:52888",
         displayName: String,
@@ -323,6 +402,8 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         nativeHeight: UInt32,
         maxFps: UInt16,
         codecsMask: UInt8,
+        permissions: UInt16,
+        staticFps: UInt16,
         onInput: RustCoreDynamicClient.MediaInputCallback?,
         onSession: RustCoreDynamicClient.MediaHostSessionCallback?,
         userCtx: UnsafeMutableRawPointer?
@@ -339,7 +420,7 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
                 tempPasscode.withCString { pPtr in
                     fnHostStart(
                         store, bPtr, nPtr, 1, pPtr, // platform_code 1 = macOS
-                        nativeWidth, nativeHeight, maxFps, codecsMask,
+                        nativeWidth, nativeHeight, maxFps, codecsMask, permissions, staticFps,
                         onInput, onSession, userCtx, &errPtr
                     )
                 }
@@ -351,6 +432,38 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
             fnStringFree?(errPtr)
         }
         return (handle, errMsg)
+    }
+
+    /// Replaces the granted capability bitmap live. Returns the newly revoked bits so the UI can
+    /// explain exactly which remote capability stopped working, or nil when the symbol is missing.
+    public func setHostPermissions(
+        hostHandle: UnsafeMutableRawPointer,
+        permissions: UInt16
+    ) -> UInt16? {
+        guard let fnHostSetPermissions else { return nil }
+        return fnHostSetPermissions(hostHandle, permissions)
+    }
+
+    /// Bitmap the host is currently enforcing; read back on load so toggles reflect reality.
+    public func grantedHostPermissions(hostHandle: UnsafeMutableRawPointer) -> UInt16? {
+        guard let fnHostGrantedPermissions else { return nil }
+        return fnHostGrantedPermissions(hostHandle)
+    }
+
+    /// Negotiated codec/chroma/HDR/FPS capabilities, including the clamped `default_static_fps`.
+    public func hostCapabilities(hostHandle: UnsafeMutableRawPointer) -> HostMediaCapabilitiesDTO? {
+        guard let fnHostCapabilitiesJson else { return nil }
+        return Self.decodeAndFree(fnHostCapabilitiesJson(hostHandle), free: fnStringFree)
+    }
+
+    /// Re-installs the host Opus encoder at `bitrateBps` (6000..510000). Returns the C ABI status.
+    @discardableResult
+    public func setHostAudioBitrate(
+        hostHandle: UnsafeMutableRawPointer,
+        bitrateBps: UInt32
+    ) -> Int32 {
+        guard let fnHostSetAudioBitrate else { return -99 }
+        return fnHostSetAudioBitrate(hostHandle, bitrateBps)
     }
 
     @discardableResult
@@ -414,16 +527,17 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         return json.withCString { fnHostSendControlJson(hostHandle, $0) }
     }
 
+    /// Encodes interleaved 48 kHz stereo PCM16 and sends it as Opus DATAGRAMs. Any chunk length is
+    /// accepted because the Rust host re-chunks into 10 ms frames and assigns sequence numbers itself.
     @discardableResult
     public func sendHostAudioPcm16(
         hostHandle: UnsafeMutableRawPointer,
-        seq: UInt32,
         timestampUs: UInt64,
         samples: [Int16]
     ) -> Int32 {
         guard let fnHostSendAudioPcm16, samples.count >= 2 else { return -99 }
         return samples.withUnsafeBufferPointer { buf in
-            fnHostSendAudioPcm16(hostHandle, seq, timestampUs, buf.baseAddress, UInt32(buf.count))
+            fnHostSendAudioPcm16(hostHandle, timestampUs, buf.baseAddress, UInt32(buf.count))
         }
     }
 

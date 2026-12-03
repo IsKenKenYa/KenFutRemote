@@ -30,7 +30,8 @@ public enum MacPermissionKind: String, CaseIterable, Identifiable, Sendable {
     public var subtitle: String {
         switch self {
         case .screenCapture: "被控端采集桌面画面与系统音频必需；未开启时禁止启用「允许本设备被控」。"
-        case .accessibility: "被控端注入鼠标移动、点击与键盘事件必需。"
+        case .accessibility:
+            "被控端注入鼠标移动、点击与键盘事件必需。macOS 的辅助功能弹窗不能自定义文案，本应用的说明以此处为准：未授权时对方只能看到画面，鼠标与键盘操作不会生效。"
         case .inputMonitoring: "主控端捕获全局快捷键并透传到远端时使用；macOS 授予「辅助功能」后会自动放行事件监听，此时系统「输入监控」列表为空属正常现象。"
         case .fullDiskAccess: "M2 文件传输与延迟物化剪贴板免逐目录弹窗授权时使用（可选）。"
         }

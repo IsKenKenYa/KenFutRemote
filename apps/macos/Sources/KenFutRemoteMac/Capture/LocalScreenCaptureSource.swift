@@ -50,8 +50,20 @@ public struct CaptureSourceTelemetry: Sendable, Equatable {
     public let displayRefreshHz: Double
 }
 
+/// 画面活动度：连续多帧内容不变时进入 `staticContent`，由被控端把采集与编码降到协商的 `static_fps`。
+public enum LocalCaptureActivity: Sendable, Equatable {
+    case live
+    case staticContent
+}
+
 /// Captures the main macOS display via `ScreenCaptureKit` in zero-copy NV12 (`420f` BT.709).
 final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    /// 连续多少帧内容不变才降帧；按 120Hz 计约 25ms 迟滞，避免轻微抖动在满帧与静止帧率之间反复切换。
+    static let staticFrameThreshold = 3
+    /// 内容签名网格：单帧只读 16×9=144 个亮度字节，避免整帧比对占用 WindowServer 带宽。
+    static let signatureColumns = 16
+    static let signatureRows = 9
+
     private let sampleQueue = DispatchQueue(
         label: "com.iskenkenya.kfremote.capture.sck",
         qos: .userInteractive
@@ -59,6 +71,7 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
     private let onFrame: @Sendable (CVPixelBuffer) -> Void
     private let onTelemetry: (@Sendable (CaptureSourceTelemetry) -> Void)?
     private let onAudioPcm16: (@Sendable ([Int16], UInt64) -> Void)?
+    private let onActivityChange: (@Sendable (LocalCaptureActivity) -> Void)?
     private let onError: @Sendable (String) -> Void
     private let audioQueue = DispatchQueue(label: "com.iskenkenya.kfremote.sck-audio", qos: .userInteractive)
 
@@ -73,15 +86,24 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
     private var telemetryWindowStart = CFAbsoluteTimeGetCurrent()
     private var audioAccumulator: [Int16] = []
 
+    /// 活动度状态需要同时被采集队列与远端输入回调读到（输入会立即恢复满帧），因此单独加锁。
+    private let activityLock = NSLock()
+    private var activity: LocalCaptureActivity = .live
+    private var consecutiveStaticFrames = 0
+    /// 上一帧内容签名，只在 `sampleQueue` 上读写。
+    private var lastSignature: [UInt8]?
+
     init(
         onFrame: @escaping @Sendable (CVPixelBuffer) -> Void,
         onTelemetry: (@Sendable (CaptureSourceTelemetry) -> Void)? = nil,
         onAudioPcm16: (@Sendable ([Int16], UInt64) -> Void)? = nil,
+        onActivityChange: (@Sendable (LocalCaptureActivity) -> Void)? = nil,
         onError: @escaping @Sendable (String) -> Void
     ) {
         self.onFrame = onFrame
         self.onTelemetry = onTelemetry
         self.onAudioPcm16 = onAudioPcm16
+        self.onActivityChange = onActivityChange
         self.onError = onError
         super.init()
     }
@@ -182,7 +204,30 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
         guard let scStream = stream else { return }
         stream = nil
         activeDisplay = nil
-        try? await scStream.stopCapture()
+        activityLock.withLock {
+            activity = .live
+            consecutiveStaticFrames = 0
+        }
+        do {
+            try await scStream.stopCapture()
+        } catch {
+            onError("停止 ScreenCaptureKit 采集失败：\(Self.mapCaptureError(error).localizedDescription)")
+        }
+    }
+
+    /// 远端按键/鼠标或本机输入事件立即打断静止节流，恢复满帧，不等待下一帧画面变化。
+    func notifyActivity() {
+        var transition: LocalCaptureActivity?
+        activityLock.lock()
+        consecutiveStaticFrames = 0
+        if activity == .staticContent {
+            activity = .live
+            transition = .live
+        }
+        activityLock.unlock()
+        if let transition {
+            onActivityChange?(transition)
+        }
     }
 
     func stream(
@@ -196,13 +241,14 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
         }
         guard type == .screen, sampleBuffer.isValid else { return }
 
-        var isIdle = false
-        if let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(
             sampleBuffer,
             createIfNecessary: false
-        ) as? [[SCStreamFrameInfo: Any]],
-            let statusRaw = attachmentsArray.first?[.status] as? Int,
-            let status = SCFrameStatus(rawValue: statusRaw)
+        ) as? [[SCStreamFrameInfo: Any]]
+
+        var isIdle = false
+        if let statusRaw = attachments?.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw)
         {
             if status == .idle || status == .blank || status == .suspended {
                 isIdle = true
@@ -215,6 +261,7 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
             idleFramesInWindow += 1
         } else if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
             activeFramesInWindow += 1
+            noteContentChange(pixelBuffer: pixelBuffer, attachments: attachments)
             onFrame(pixelBuffer)
         } else {
             idleFramesInWindow += 1
@@ -236,6 +283,98 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
                 )
             )
         }
+    }
+
+    /// 依据 `SCStreamFrameInfo.dirtyRects` 与本机 16×9 亮度签名判定画面是否真的变化：
+    /// 两者都表示“无变化”才累计静止帧，任一表示有变化都按活动帧处理，宁可多编码也不漏画面。
+    private func noteContentChange(
+        pixelBuffer: CVPixelBuffer,
+        attachments: [[SCStreamFrameInfo: Any]]?
+    ) {
+        let dirtyRects = Self.dirtyRects(from: attachments)
+        let signature = Self.lumaSignature(of: pixelBuffer)
+        let signatureChanged = if let signature, let lastSignature {
+            signature != lastSignature
+        } else {
+            // 首次取样或亮度面无法读取时按“有变化”处理，避免误判静止后停止出帧。
+            true
+        }
+        if let signature {
+            lastSignature = signature
+        }
+        let changed = if let dirtyRects {
+            !dirtyRects.isEmpty || signatureChanged
+        } else {
+            signatureChanged
+        }
+
+        var transition: LocalCaptureActivity?
+        activityLock.lock()
+        if changed {
+            consecutiveStaticFrames = 0
+            if activity == .staticContent {
+                activity = .live
+                transition = .live
+            }
+        } else {
+            consecutiveStaticFrames += 1
+            if activity == .live && consecutiveStaticFrames >= Self.staticFrameThreshold {
+                activity = .staticContent
+                transition = .staticContent
+            }
+        }
+        activityLock.unlock()
+
+        if let transition {
+            onActivityChange?(transition)
+        }
+    }
+
+    /// `dirtyRects` 缺失时返回 nil（交给亮度签名判定），存在但为空表示这一帧没有任何像素被重绘。
+    static func dirtyRects(from attachments: [[SCStreamFrameInfo: Any]]?) -> [CGRect]? {
+        guard let raw = attachments?.first?[.dirtyRects] else { return nil }
+        if let values = raw as? [NSValue] {
+            return values.map(\.rectValue)
+        }
+        if let rects = raw as? [CGRect] {
+            return rects
+        }
+        return nil
+    }
+
+    /// 低成本内容签名：在亮度平面上按固定网格取样，单帧只读 `signatureColumns × signatureRows` 个字节。
+    static func lumaSignature(
+        baseAddress: UnsafeRawPointer,
+        bytesPerRow: Int,
+        width: Int,
+        height: Int
+    ) -> [UInt8] {
+        guard width > 0, height > 0, bytesPerRow > 0 else { return [] }
+        let columns = min(signatureColumns, width)
+        let rows = min(signatureRows, height)
+        var signature = [UInt8](repeating: 0, count: columns * rows)
+        for row in 0..<rows {
+            let y = min(height - 1, (row * height) / rows)
+            let rowPointer = baseAddress.advanced(by: y * bytesPerRow).assumingMemoryBound(to: UInt8.self)
+            for column in 0..<columns {
+                let x = min(width - 1, (column * width) / columns)
+                signature[row * columns + column] = rowPointer[x]
+            }
+        }
+        return signature
+    }
+
+    private static func lumaSignature(of pixelBuffer: CVPixelBuffer) -> [UInt8]? {
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return nil }
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
+        return lumaSignature(
+            baseAddress: UnsafeRawPointer(base),
+            bytesPerRow: CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0),
+            width: CVPixelBufferGetWidthOfPlane(pixelBuffer, 0),
+            height: CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        )
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
@@ -354,8 +493,9 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
 
         // Explicitly pass `1 / effectiveFps` (e.g. 1/144) rather than `.zero`, which is more
         // consistent at unlocking 120/144Hz delivery across macOS ScreenCaptureKit releases.
-        let screenMax = max(60, Int(displayRefreshHz.rounded()))
-        let effectiveFps = max(30, min(240, min(targetFps, screenMax)))
+        // 下限放到 1 FPS：静止画面节流会按协商的 static_fps（1..15）主动降到这里。
+        let screenMax = max(30, Int(displayRefreshHz.rounded()))
+        let effectiveFps = max(1, min(240, min(targetFps, screenMax)))
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(effectiveFps))
 
         cfg.queueDepth = 8

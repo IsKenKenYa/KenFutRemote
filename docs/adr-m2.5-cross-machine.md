@@ -1,6 +1,6 @@
 # ADR: KenFutRemote M2.5 / M3 Cross-Machine Architecture & Security Baseline
 
-> **Status**: Locked via `/grilling` (Q1–Q14)
+> **Status**: Superseded by the unified single-port `:52888` architecture (M3). Historical decisions below are retained for context; current behavior is documented in `docs/architecture.md`.
 > **Scope**: Bidirectional Windows (WinUI 3 + D3D11/WMF) ↔ macOS (SwiftUI + Metal/VideoToolbox), Shared Rust Core (`kfr-core`), Host Daemon (`kfr-daemon`), and Multi-Tenant Server (`kfr-server`).
 > **License**: `AGPL-3.0-only`
 

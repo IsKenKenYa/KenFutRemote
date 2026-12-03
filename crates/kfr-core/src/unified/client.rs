@@ -19,13 +19,14 @@ use rustls::{CertificateError, DigitallySignedStruct, Error as TlsError, Signatu
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
-use crate::media_c_api::media_runtime;
 use crate::store::{
-    KfrStateStore, SavedDirectHost, encode_hex, normalize_endpoint, now_unix_secs, spki_sha256,
+    KfrStateStore, SavedDirectHost, device_id_from_spki_hex, encode_hex, normalize_endpoint,
+    now_unix_secs, spki_sha256,
 };
 
 use super::auth::{generate_random_hex, platform_to_str};
 use super::host::LAN_DIRECT_ALPN;
+use super::media::media_runtime;
 
 const MAX_BOOTSTRAP_BYTES: usize = 8 * 1024;
 
@@ -127,6 +128,8 @@ pub struct DirectConnectResultDto {
     pub paired: bool,
     pub needs_passcode: bool,
     pub endpoint: String,
+    /// TLS 握手完成（ok=true）即可确认身份，不受 accepted 授权结果影响。
+    pub device_id: String,
     pub media_endpoint: String,
     pub host_display_name: String,
     pub host_platform: String,
@@ -150,12 +153,10 @@ pub fn direct_connect(
         Err(err) => return err_result(endpoint_raw, format!("invalid_endpoint: {err}")),
     };
     let endpoint_str = endpoint.to_string();
-    let existing = store.find_host(&endpoint_str);
     let stored_pin = match store.resolve_stored_pin(&endpoint_str) {
         Ok(pin) => pin,
         Err(err) => return err_result(&endpoint_str, format!("invalid_saved_pin: {err}")),
     };
-
     let snap = match store.snapshot() {
         Ok(s) => s,
         Err(err) => return err_result(&endpoint_str, err.to_string()),
@@ -212,7 +213,7 @@ pub fn direct_connect(
                 .established_pin()
                 .context("TLS handshake did not establish SPKI pin")?;
             let host_spki_hex = encode_hex(&fp);
-
+            let device_id = device_id_from_spki_hex(&host_spki_hex)?;
             let request = if let Some(code) = code_trimmed {
                 LanBootstrapRequest {
                     passcode: code,
@@ -252,7 +253,7 @@ pub fn direct_connect(
                 "spki_mismatch: response SPKI does not match TLS certificate"
             );
             conn.close(0u8.into(), b"done");
-            Ok::<_, anyhow::Error>((resp, host_spki_hex))
+            Ok::<_, anyhow::Error>((resp, host_spki_hex, device_id))
         })
         .await;
 
@@ -264,22 +265,17 @@ pub fn direct_connect(
     });
 
     match outcome {
-        Ok((resp, spki_hex)) => {
-            // Single-port architecture: media defaults to the EXACT same port (:52888) unless an older peer explicitly advertises another.
-            let media_port = if resp.gamestream_port == 0 || resp.gamestream_port == 47_989 {
-                endpoint.port()
-            } else {
-                resp.gamestream_port
-            };
+        Ok((resp, spki_hex, device_id)) => {
+            let existing = store.find_host_by_device_id(&device_id).or_else(|| {
+                store.find_host(&endpoint_str).filter(|h| h.device_id.is_empty())
+            });
+            let media_port = if resp.media_port == 0 { endpoint.port() } else { resp.media_port };
             let media_ep = SocketAddr::new(endpoint.ip(), media_port).to_string();
             let plat_str = platform_to_str(resp.host_platform).to_owned();
             let final_paired =
                 resp.paired || existing.as_ref().is_some_and(|e| e.paired && resp.accepted);
 
-            if resp.accepted {
-                let _ = store.record_tofu_pin(&endpoint_str, &spki_hex);
-            }
-            if resp.accepted && (pair_permanently || resp.paired || existing.is_some()) {
+            let persist = if resp.accepted && (pair_permanently || resp.paired || existing.is_some()) {
                 let display = existing
                     .as_ref()
                     .map(|e| e.display_name.clone())
@@ -295,8 +291,9 @@ pub fn direct_connect(
                             resp.host_display_name.clone()
                         }
                     });
-                let _ = store.upsert_host(SavedDirectHost {
-                    id: endpoint_str.clone(),
+                store.upsert_host(SavedDirectHost {
+                    id: device_id.clone(),
+                    device_id: device_id.clone(),
                     endpoint: endpoint_str.clone(),
                     display_name: display,
                     platform: plat_str.clone(),
@@ -304,9 +301,14 @@ pub fn direct_connect(
                     paired: final_paired,
                     added_at_unix: existing.as_ref().map(|e| e.added_at_unix).unwrap_or(0),
                     last_connected_unix: now_unix_secs(),
-                });
+                })
+            } else if resp.accepted {
+                store.record_tofu_pin(&device_id, &spki_hex)
+                    .and_then(|()| store.record_endpoint(&device_id, &endpoint_str))
+            } else { Ok(()) };
+            if let Err(err) = persist {
+                return err_result(&endpoint_str, format!("persist_host: {err}"));
             }
-
             let needs_passcode = !resp.accepted
                 && matches!(
                     resp.reason.as_deref(),
@@ -319,6 +321,7 @@ pub fn direct_connect(
                 paired: final_paired,
                 needs_passcode,
                 endpoint: endpoint_str,
+                device_id,
                 media_endpoint: media_ep,
                 host_display_name: resp.host_display_name,
                 host_platform: plat_str,
@@ -435,6 +438,7 @@ pub fn err_result(endpoint: &str, err: String) -> DirectConnectResultDto {
         paired: false,
         needs_passcode: false,
         endpoint: endpoint.to_owned(),
+        device_id: String::new(),
         media_endpoint: String::new(),
         host_display_name: String::new(),
         host_platform: String::new(),

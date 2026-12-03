@@ -92,9 +92,10 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
 
     private typealias FnMediaClientConnect = @convention(c) (
         UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
-        UInt32, UInt32, UInt16, UInt32, UInt8, UInt8,
+        UInt32, UInt32, UInt16, UInt32, UInt8, UInt8, UInt8, UInt16, UInt8,
         MediaFrameCallback?, MediaClientStateCallback?, UnsafeMutableRawPointer?
     ) -> UnsafeMutableRawPointer?
+    private typealias FnMediaClientGrantedPermissions = @convention(c) (UnsafeMutableRawPointer?) -> UInt16
     private typealias FnMediaClientSendInput = @convention(c) (
         UnsafeMutableRawPointer?, UInt8, Int32, Int32, Int32, Int32
     ) -> Int32
@@ -132,6 +133,7 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
     private let fnMediaHostSendFrame: FnMediaHostSendFrame?
     private let fnMediaHostStop: FnMediaHostStop?
     private let fnMediaClientConnect: FnMediaClientConnect?
+    private let fnMediaClientGrantedPermissions: FnMediaClientGrantedPermissions?
     private let fnMediaClientSendInput: FnMediaClientSendInput?
     private let fnMediaClientSetControlCb: FnMediaClientSetControlCb?
     private let fnMediaClientSetAudioCb: FnMediaClientSetAudioCb?
@@ -175,6 +177,7 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnMediaHostSendFrame = nil
             self.fnMediaHostStop = nil
             self.fnMediaClientConnect = nil
+            self.fnMediaClientGrantedPermissions = nil
             self.fnMediaClientSendInput = nil
             self.fnMediaClientSetControlCb = nil
             self.fnMediaClientSetAudioCb = nil
@@ -225,6 +228,7 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnMediaHostSendFrame = nil
             self.fnMediaHostStop = nil
             self.fnMediaClientConnect = nil
+            self.fnMediaClientGrantedPermissions = nil
             self.fnMediaClientSendInput = nil
             self.fnMediaClientSetControlCb = nil
             self.fnMediaClientSetAudioCb = nil
@@ -254,16 +258,17 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         self.fnRankCandidatesJson = sym("kfr_core_rank_candidates_json", as: FnRankCandidatesJson.self)
         self.fnClassifyJank = sym("kfr_core_telemetry_classify_jank", as: FnClassifyJank.self)
         self.fnValidatePortForward = sym("kfr_core_port_forward_validate", as: FnValidatePortForward.self)
-        self.fnMediaHostStart = sym("kfr_media_host_start", as: FnMediaHostStart.self)
-        self.fnMediaHostAuthorizeSession = sym("kfr_media_host_authorize_session", as: FnMediaHostAuthorizeSession.self)
-        self.fnMediaHostSendFrame = sym("kfr_media_host_send_frame", as: FnMediaHostSendFrame.self)
-        self.fnMediaHostStop = sym("kfr_media_host_stop", as: FnMediaHostStop.self)
-        self.fnMediaClientConnect = sym("kfr_media_client_connect", as: FnMediaClientConnect.self)
-        self.fnMediaClientSendInput = sym("kfr_media_client_send_input", as: FnMediaClientSendInput.self)
-        self.fnMediaClientSetControlCb = sym("kfr_media_client_set_control_callback", as: FnMediaClientSetControlCb.self)
-        self.fnMediaClientSetAudioCb = sym("kfr_media_client_set_audio_callback", as: FnMediaClientSetAudioCb.self)
-        self.fnMediaClientSendControlJson = sym("kfr_media_client_send_control_json", as: FnMediaClientSendControlJson.self)
-        self.fnMediaClientDisconnect = sym("kfr_media_client_disconnect", as: FnMediaClientDisconnect.self)
+        self.fnMediaHostStart = sym("kfr_core_media_host_start", as: FnMediaHostStart.self)
+        self.fnMediaHostAuthorizeSession = sym("kfr_core_media_host_authorize_session", as: FnMediaHostAuthorizeSession.self)
+        self.fnMediaHostSendFrame = sym("kfr_core_media_host_send_frame", as: FnMediaHostSendFrame.self)
+        self.fnMediaHostStop = sym("kfr_core_media_host_stop", as: FnMediaHostStop.self)
+        self.fnMediaClientConnect = sym("kfr_core_media_client_connect", as: FnMediaClientConnect.self)
+        self.fnMediaClientGrantedPermissions = sym("kfr_core_media_client_granted_permissions", as: FnMediaClientGrantedPermissions.self)
+        self.fnMediaClientSendInput = sym("kfr_core_media_client_send_input", as: FnMediaClientSendInput.self)
+        self.fnMediaClientSetControlCb = sym("kfr_core_media_client_set_control_callback", as: FnMediaClientSetControlCb.self)
+        self.fnMediaClientSetAudioCb = sym("kfr_core_media_client_set_audio_callback", as: FnMediaClientSetAudioCb.self)
+        self.fnMediaClientSendControlJson = sym("kfr_core_media_client_send_control_json", as: FnMediaClientSendControlJson.self)
+        self.fnMediaClientDisconnect = sym("kfr_core_media_client_disconnect", as: FnMediaClientDisconnect.self)
 
         self.coreAbiVersion = abi
         self.streamApiReady = (fExchange?(1) != nil)
@@ -504,6 +509,9 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         preferredFps: UInt16,
         bitrateKbps: UInt32,
         codecsMask: UInt8,
+        allowChroma444: Bool,
+        allowHdr10: Bool,
+        staticFps: UInt16,
         enableE2ee: Bool,
         onFrame: MediaFrameCallback?,
         onState: MediaClientStateCallback?,
@@ -516,12 +524,18 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
                     fnMediaClientConnect(
                         epPtr, pinPtr, sidPtr,
                         preferredWidth, preferredHeight, preferredFps, bitrateKbps,
-                        codecsMask, enableE2ee ? 1 : 0,
+                        codecsMask, allowChroma444 ? 1 : 0, allowHdr10 ? 1 : 0, staticFps,
+                        enableE2ee ? 1 : 0,
                         onFrame, onState, userCtx
                     )
                 }
             }
         }
+    }
+
+    /// Capability bitmap the host granted to this session; 0 before the handshake completes.
+    public func mediaClientGrantedPermissions(handle: UnsafeMutableRawPointer) -> UInt16? {
+        fnMediaClientGrantedPermissions?(handle)
     }
 
     public func sendMediaClientInput(

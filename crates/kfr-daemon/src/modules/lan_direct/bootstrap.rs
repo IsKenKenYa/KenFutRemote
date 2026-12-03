@@ -31,7 +31,7 @@ pub struct LanDirectHostProfile {
     pub display_name: String,
     pub platform: DevicePlatform,
     /// GameStream's base HTTP port.
-    pub gamestream_port: u16,
+    pub media_port: u16,
 }
 
 /// Couples the TLS identity with the fingerprint advertised in bootstrap replies.
@@ -208,7 +208,7 @@ async fn respond(
         accepted: session_id.is_some(),
         host_display_name: host.display_name,
         host_platform: host.platform,
-        gamestream_port: host.gamestream_port,
+        media_port: host.media_port,
         spki_sha256_hex: encode_hex(&fingerprint),
         session_id,
         reason,

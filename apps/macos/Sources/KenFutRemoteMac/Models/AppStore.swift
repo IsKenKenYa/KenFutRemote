@@ -52,6 +52,10 @@ final class AppStore {
     var localTemporaryPasscode: String = String(format: "%06d", Int.random(in: 0...999_999))
     var customAssistPasscode: String = ""
     var assistCodePolicy: String = "temp_only" // temp_only | custom_only | both
+
+    /// 被控端授予远端的权限位（`kfr_stream.h` KFR_PERM_*），设置界面开关直接读写它。
+    var hostPermissions: UInt16 = HostPermission.allBits
+    var hostPermissionStatusText: String = "开关实时写入被控服务；关闭某项后对方对应操作会立即被拒绝。"
     var lastLanTargetAddress: String = "192.168.5.10:52888"
     var keepMacAwake: Bool = true
     var closeWindowBehavior: String = "隐藏到菜单栏"
@@ -292,6 +296,13 @@ final class AppStore {
                             priv.deactivate()
                         }
                     }
+                },
+                onStreamError: { [weak self] message in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.alertMessage = message
+                        self.diagnostics.log(level: "ERROR", category: "unified-host", message)
+                    }
                 }
             ) { msg in
                 Task { @MainActor in
@@ -302,7 +313,8 @@ final class AppStore {
         let res = remoteMediaHost?.start(
             bindAddr: "0.0.0.0:52888",
             displayName: localMacDisplayName,
-            tempPasscode: localTemporaryPasscode
+            tempPasscode: localTemporaryPasscode,
+            permissions: hostPermissions
         ) ?? (false, "主机初始化失败")
 
         if res.started {
@@ -312,10 +324,62 @@ final class AppStore {
             localLanEndpoint = "\(ip):\(port)"
             refreshHostStatusMessage()
             syncHostAssistConfigToRust()
+            refreshHostPermissions()
         } else {
             hostStatusMessage = "单端口 :52888 启动失败：\(res.error ?? "端口被占用")"
             diagnostics.log(level: "ERROR", category: "unified-host", hostStatusMessage)
         }
+    }
+
+    /// 读取宿主当前真正执行的权限位，供设置界面在打开时对齐开关状态。
+    func refreshHostPermissions() {
+        guard let host = remoteMediaHost else {
+            hostPermissionStatusText = "被控服务未运行，开关选择会在下次启动被控服务时生效。"
+            return
+        }
+        guard let granted = host.grantedPermissions() else {
+            hostPermissionStatusText = "无法读取被控端权限（libkfr_core.dylib 缺少 kfr_core_host_granted_permissions）。"
+            return
+        }
+        hostPermissions = granted | HostPermission.view.rawValue
+        hostPermissionStatusText = granted == 0
+            ? "宿主尚未对任何会话授权；开关在对方接入后立即生效。"
+            : "已同步宿主当前授予的权限：\(HostPermission.titles(for: hostPermissions))。"
+    }
+
+    /// 实时切换单项被控权限；宿主会切断正在使用该能力的会话并回传本次撤销的位。
+    func setHostPermission(_ permission: HostPermission, enabled: Bool) {
+        let previous = hostPermissions
+        var mask = previous
+        if enabled {
+            mask |= permission.rawValue
+        } else {
+            mask &= ~permission.rawValue
+        }
+        // 画面查看是被控会话的前提，始终保留，避免出现“已连接但永远黑屏”的不可解释状态。
+        mask |= HostPermission.view.rawValue
+        hostPermissions = mask
+
+        guard let host = remoteMediaHost else {
+            hostPermissionStatusText = "被控服务未运行，本次选择会在下次启动被控服务时生效。"
+            return
+        }
+        guard let revoked = host.setPermissions(mask) else {
+            // 写入失败时把开关退回真实状态，避免界面显示未生效的权限。
+            hostPermissions = previous
+            let message = "写入被控端权限失败：被控服务未运行，或 dylib 缺少 kfr_core_host_set_permissions。"
+            hostPermissionStatusText = message
+            alertMessage = message
+            diagnostics.log(level: "ERROR", category: "unified-host", message)
+            return
+        }
+        if let granted = host.grantedPermissions() {
+            hostPermissions = granted | HostPermission.view.rawValue
+        }
+        hostPermissionStatusText = revoked == 0
+            ? "已实时生效：当前授予 \(HostPermission.titles(for: hostPermissions))。"
+            : "已实时生效，并立即切断了对方正在使用的：\(HostPermission.titles(for: revoked))。"
+        diagnostics.log(level: "INFO", category: "unified-host", hostPermissionStatusText)
     }
 
     func setRemoteAssistEnabled(_ enabled: Bool) {

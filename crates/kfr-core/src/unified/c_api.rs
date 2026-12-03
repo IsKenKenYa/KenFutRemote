@@ -7,13 +7,14 @@ use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::Arc;
 
-use crate::media_c_api::{KfrMediaHostSessionCb, KfrMediaInputCb, SendCtx};
 use crate::media_control::KfrMediaControlCb;
 use crate::store::{KfrPreferences, KfrStateStore, SavedDirectHost};
+use kfr_protocol::extensions::media::{HostMediaCapabilities, SessionPermissions};
 
 use super::auth::{AssistCodePolicy, decode_platform};
 use super::client::{HostProbeResultDto, direct_connect, err_result, probe_host};
 use super::host::KfrCoreHostHandle;
+use super::media::{KfrMediaHostSessionCb, KfrMediaInputCb, SendCtx};
 
 pub struct KfrCoreStoreHandle {
     pub(crate) inner: Arc<KfrStateStore>,
@@ -218,6 +219,8 @@ pub unsafe extern "C" fn kfr_core_host_start(
     native_h: u32,
     max_fps: u16,
     codecs_mask: u8,
+    permissions: u16,
+    static_fps: u16,
     on_input: Option<KfrMediaInputCb>,
     on_session: Option<KfrMediaHostSessionCb>,
     user_ctx: *mut c_void,
@@ -237,6 +240,36 @@ pub unsafe extern "C" fn kfr_core_host_start(
             return null_mut();
         };
 
+        let capabilities = HostMediaCapabilities::from_mask(
+            codecs_mask,
+            max_fps,
+            if static_fps == 0 { 5 } else { static_fps },
+        );
+        // A zero argument means "use whatever the user last saved", so the native shell can pass
+        // the sentinel instead of duplicating defaults in C#/Swift.
+        let prefs = store_ref
+            .inner
+            .snapshot()
+            .map(|snap| snap.preferences)
+            .unwrap_or_default();
+        let effective_static_fps = if static_fps == 0 {
+            prefs.static_fps
+        } else {
+            static_fps
+        };
+        let effective_permissions = if permissions == 0 {
+            prefs.host_permissions
+        } else {
+            permissions
+        };
+        let capabilities = HostMediaCapabilities {
+            default_static_fps: capabilities.default_static_fps.min(
+                effective_static_fps.clamp(1, 15),
+            ),
+            ..capabilities
+        };
+        let granted = SessionPermissions(effective_permissions);
+
         match KfrCoreHostHandle::start(
             Arc::clone(&store_ref.inner),
             addr,
@@ -246,7 +279,8 @@ pub unsafe extern "C" fn kfr_core_host_start(
             native_w,
             native_h,
             max_fps,
-            codecs_mask,
+            capabilities,
+            granted,
             on_input,
             on_session,
             SendCtx(user_ctx),
@@ -257,6 +291,98 @@ pub unsafe extern "C" fn kfr_core_host_start(
                 null_mut()
             }
         }
+    }))
+    .unwrap_or(null_mut())
+}
+
+/// Replaces the capability bitmap granted to remote sessions; revocations apply immediately.
+///
+/// # Safety
+/// `host` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_host_set_permissions(
+    host: *mut KfrCoreHostHandle,
+    permissions: u16,
+) -> u16 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return 0;
+        };
+        h.set_permissions(SessionPermissions(permissions)).0
+    }))
+    .unwrap_or(0)
+}
+
+/// Returns the capability bitmap currently granted to remote sessions, or 0 on a NULL handle.
+///
+/// # Safety
+/// `host` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_host_granted_permissions(
+    host: *mut KfrCoreHostHandle,
+) -> u16 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return 0;
+        };
+        h.permissions().0
+    }))
+    .unwrap_or(0)
+}
+
+/// Returns the negotiated-capable media profile as JSON, or NULL on a NULL handle.
+///
+/// # Safety
+/// `host` must be live. Free the result with `kfr_core_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_host_capabilities_json(
+    host: *mut KfrCoreHostHandle,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return null_mut();
+        };
+        serde_json::to_string(h.capabilities())
+            .map(to_owned_c_string)
+            .unwrap_or(null_mut())
+    }))
+    .unwrap_or(null_mut())
+}
+
+/// Applies `config/kfr-policy.default.json` to the platform-probed capability mask and returns
+/// the resulting `HostMediaCapabilities` JSON, so the policy table really drives codec selection.
+///
+/// # Safety
+/// Non-null string pointers must be valid UTF-8. Free the result with `kfr_core_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_policy_capabilities_json(
+    role_code: u8,
+    platform: *const c_char,
+    gpu_name: *const c_char,
+    os_version: *const c_char,
+    codecs_mask: u8,
+    max_fps: u16,
+    static_fps: u16,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let role = match role_code {
+            1 => "client",
+            2 => "any",
+            _ => "host",
+        };
+        let platform_s = unsafe { cstr_to_str(platform) }.unwrap_or("");
+        let gpu_s = unsafe { cstr_to_str(gpu_name) }.unwrap_or("");
+        let os_s = unsafe { cstr_to_str(os_version) }.unwrap_or("");
+        let verdict = crate::policy::evaluate_default_policy_for_os(role, platform_s, gpu_s, os_s);
+        let caps = HostMediaCapabilities::from_mask(codecs_mask, max_fps, static_fps).apply_policy(
+            &verdict.disable_codecs,
+            verdict.disable_chroma_444,
+            verdict.disable_hdr,
+            verdict.max_fps,
+        );
+        serde_json::to_string(&caps)
+            .map(to_owned_c_string)
+            .unwrap_or(null_mut())
     }))
     .unwrap_or(null_mut())
 }
@@ -361,7 +487,6 @@ pub unsafe extern "C" fn kfr_core_host_send_control_json(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_core_host_send_audio_pcm16(
     host: *mut KfrCoreHostHandle,
-    seq: u32,
     timestamp_us: u64,
     pcm16_ptr: *const i16,
     sample_count: u32,
@@ -374,7 +499,31 @@ pub unsafe extern "C" fn kfr_core_host_send_audio_pcm16(
             return -6;
         }
         let samples = unsafe { std::slice::from_raw_parts(pcm16_ptr, sample_count as usize) };
-        h.send_audio_pcm16(seq, timestamp_us, samples)
+        h.send_audio_pcm16(timestamp_us, samples)
+    }))
+    .unwrap_or(-99)
+}
+
+/// Re-installs the host Opus encoder at a new target bitrate. Returns 0 on success.
+///
+/// # Safety
+/// `host` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_host_set_audio_bitrate(
+    host: *mut KfrCoreHostHandle,
+    bitrate_bps: u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return -1;
+        };
+        if bitrate_bps < 6_000 || bitrate_bps > 510_000 {
+            return -2;
+        }
+        match h.set_audio_bitrate(bitrate_bps) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
     }))
     .unwrap_or(-99)
 }

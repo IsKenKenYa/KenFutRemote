@@ -1,7 +1,8 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
 // Live streaming window:
 // - Local Mac loopback (`local-this-mac`): ScreenCaptureKit NV12 -> CAMetalDisplayLink zero-copy loop
-// - Remote cross-machine host (Windows / macOS): QUIC/TLS 1.3 `kfr-media-v1` (:52889) E2EE ->
+// - Remote cross-machine host (Windows / macOS): 单端口 UDP `:52888` 上按 ALPN 多路复用
+//   `kfr-lan-direct-v1`（配对认证）与 `kfr-media-v1`（E2EE 音视频/键鼠），共用同一张 TLS 1.3 证书 ->
 //   VideoToolbox hardware Annex-B decode -> CAMetalDisplayLink zero-copy render + mouse/key DATAGRAM input.
 
 import AppKit
@@ -22,6 +23,8 @@ struct StreamSessionView: View {
     @State private var activeTargetFps: Int
     @State private var filterMode: CaptureFilterMode = .sckWindowFilter
     @State private var showTelemetryOsd: Bool = false
+    /// 远端宿主为本会话实际授予的权限位（握手完成后由 kfr_core_media_client_granted_permissions 回读）。
+    @State private var remoteGrantedPermissions: UInt16 = 0
 
     @State private var measuredRenderFps: Double = 0
     @State private var measuredCaptureFps: Double = 0
@@ -260,6 +263,15 @@ struct StreamSessionView: View {
                 Text("\(session.settings.codec.displayName) · 目标 \(activeTargetFps) FPS · \(Int(session.settings.bitrateMbps))M")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            if !isLocalMacLoopback && remoteGrantedPermissions != 0 {
+                Text("对方授予：\(HostPermission.titles(for: remoteGrantedPermissions))")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.quaternary, in: Capsule())
             }
 
             Spacer()
@@ -620,7 +632,7 @@ struct StreamSessionView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Remote Cross-Machine QUIC Media Client (:52889)
+    // MARK: - Remote Cross-Machine QUIC Media Client (:52888 `kfr-media-v1` ALPN)
 
     /// Safe, type-checked HUD telemetry formatter (avoids C-varargs `String(format:)` arity mismatches
     /// between local loopback and remote E2EE QUIC modes).
@@ -692,9 +704,16 @@ struct StreamSessionView: View {
                         activeDisplayIndex = activeIndex
                     case .cursorShape(let shape):
                         remoteCursorShape = shape
+                    case .permissionRevoked(let permission, _):
+                        statusText = "对方撤销了远程权限：\(HostPermission.titles(for: permission))，对应操作已停止。"
                     default:
                         break
                     }
+                }
+            },
+            onGrantedPermissionsChange: { permissions in
+                Task { @MainActor in
+                    remoteGrantedPermissions = permissions
                 }
             }
         ) { state, detail in

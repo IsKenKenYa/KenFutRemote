@@ -156,7 +156,8 @@ public sealed partial class StreamSessionWindow : Window
                 StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY,
                 endpoint, spkiPin, sid, 0, 0,
                 (ushort)Math.Clamp(_session.Settings.TargetFps, 30, 240),
-                (uint)Math.Clamp(_session.Settings.BitrateKbps, 2000, 500_000)))
+                (uint)Math.Clamp(_session.Settings.BitrateKbps, 2000, 500_000),
+                _session.Settings.StaticFps))
             {
                 _remoteClient = client;
             }

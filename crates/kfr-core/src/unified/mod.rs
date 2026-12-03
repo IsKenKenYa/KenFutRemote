@@ -4,6 +4,7 @@ pub mod auth;
 pub mod c_api;
 pub mod client;
 pub mod host;
+pub mod media;
 
 #[cfg(test)]
 mod tests;

@@ -95,7 +95,8 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let ownerUsername: String?
     public let sharePermission: SharePermission?
     public let maxRelayBitrateKbps: UInt32?
-    /// Verified LAN Direct `:52888` bootstrap metadata used to dial `kfr-media-v1` on `:52889`.
+    /// 单端口 UDP `:52888` 上 `kfr-lan-direct-v1` 认证配对的结果：同一端口用 ALPN 多路复用
+    /// `kfr-media-v1` 音视频流，`lanSessionId` 与 `lanSpkiPin` 是该会话的凭证与证书指纹。
     public let lanSessionId: String?
     public let lanSpkiPin: String?
     public let mediaPort: UInt16?

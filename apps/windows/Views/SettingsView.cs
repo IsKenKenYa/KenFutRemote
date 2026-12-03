@@ -11,6 +11,19 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace KenFutRemote.WinUI.Views;
 
+/// <summary>
+/// 主机侧实时状态：权限位图、静态帧率与最近一次声音采集错误全部取自正在运行的 kfr_core 主机，
+/// 界面只做回显与下发，不自己维护第二份状态。
+/// </summary>
+internal sealed record HostLiveState(
+    bool Running,
+    string? Error,
+    ushort GrantedPermissions,
+    ushort StaticFps,
+    string? AudioError,
+    Func<ushort, ushort> SetPermissions,
+    Action<ushort> SetStaticFps);
+
 internal static class SettingsView
 {
     public static UIElement Build(
@@ -18,8 +31,7 @@ internal static class SettingsView
         KfrAppStateDto state,
         StoreInfoDto storeInfo,
         WindowsSystemSnapshot sysSnap,
-        bool hostRunning,
-        string? hostError,
+        HostLiveState host,
         GpuDiagnosticReport gpuReport,
         RustPolicyVerdictDto? clientPolicy,
         RustPolicyVerdictDto? hostPolicy,
@@ -61,10 +73,10 @@ internal static class SettingsView
                 root.Children.Add(BuildGeneralTab(state, storeInfo, onSavePrefs));
                 break;
             case 1:
-                root.Children.Add(BuildPermissionsTab(sysSnap, hostRunning, hostError, onRunSystemFix, onRefreshSystem));
+                root.Children.Add(BuildPermissionsTab(sysSnap, host, onRunSystemFix, onRefreshSystem));
                 break;
             case 2:
-                root.Children.Add(BuildStreamTab(state, onSavePrefs));
+                root.Children.Add(BuildStreamTab(state, host, onSavePrefs));
                 break;
             case 3:
                 root.Children.Add(BuildAccountTab(state, accountAuth, onSavePrefs, onAccountAuth, onAccountLogout));
@@ -110,8 +122,7 @@ internal static class SettingsView
 
     private static UIElement BuildPermissionsTab(
         WindowsSystemSnapshot snap,
-        bool hostRunning,
-        string? hostError,
+        HostLiveState host,
         Func<bool, Task<ElevatedActionResult>> onRunFix,
         Action onRefresh)
     {
@@ -125,8 +136,8 @@ internal static class SettingsView
 
         body.Children.Add(UiFactory.KeyValueRow(
             AppStrings.IsEnglish ? "Unified Single-Port Host" : "单端口单证书主机服务",
-            hostRunning ? "✓ 运行中（认证与媒体共用 UDP :52888 同一证书）" : $"✕ 未运行（{hostError ?? "端口被占用"}）",
-            hostRunning ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71)));
+            host.Running ? "✓ 运行中（认证与媒体共用 UDP :52888 同一证书）" : $"✕ 未运行（{host.Error ?? "端口被占用"}）",
+            host.Running ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71)));
 
         body.Children.Add(UiFactory.KeyValueRow(
             AppStrings.IsEnglish ? "Legacy Daemon / Dir" : "旧版残留后台 / 目录",
@@ -162,10 +173,72 @@ internal static class SettingsView
         btnRow.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Refresh Status" : "立即刷新状态", (_, _) => onRefresh()));
         body.Children.Add(btnRow);
         body.Children.Add(logBox);
-        return UiFactory.Card(body);
+
+        var cards = new StackPanel { Spacing = 14 };
+        cards.Children.Add(UiFactory.Card(body));
+
+        // 主机未运行时权限开关无法生效，此时不渲染任何假开关，只保留上面的服务状态说明。
+        if (host.Running) cards.Children.Add(UiFactory.Card(BuildHostPermissionBody(host)));
+        return cards;
     }
 
-    private static UIElement BuildStreamTab(KfrAppStateDto state, Action<KfrPreferencesDto> onSave)
+    /// <summary>
+    /// 六个真实生效的权限开关：读取主机当前授予的位图，切换后立刻调用 kfr_core_host_set_permissions。
+    /// </summary>
+    private static StackPanel BuildHostPermissionBody(HostLiveState host)
+    {
+        var body = new StackPanel { Spacing = 10 };
+        body.Children.Add(UiFactory.Title(AppStrings.T("perm.title"), 14.5));
+        body.Children.Add(UiFactory.Caption(AppStrings.T("perm.hint")));
+
+        ushort current = host.GrantedPermissions;
+        (ushort Bit, string Key)[] entries =
+        [
+            (KfrStreamNative.PermInput, "perm.input"),
+            (KfrStreamNative.PermAudio, "perm.audio"),
+            (KfrStreamNative.PermClipboard, "perm.clipboard"),
+            (KfrStreamNative.PermFileTransfer, "perm.file_transfer"),
+            (KfrStreamNative.PermPortForward, "perm.port_forward"),
+            (KfrStreamNative.PermPrivacyMode, "perm.privacy_mode"),
+        ];
+
+        foreach ((ushort bit, string key) in entries)
+        {
+            bool granted = (current & bit) != 0;
+            body.Children.Add(ToggleRow(AppStrings.T(key), granted, isOn =>
+            {
+                ushort updated = isOn ? (ushort)(current | bit) : (ushort)(current & ~bit);
+                current = updated;
+                host.SetPermissions(updated);
+            }));
+        }
+
+        if (!string.IsNullOrWhiteSpace(host.AudioError))
+            body.Children.Add(UiFactory.Caption(AppStrings.F("host.audio_error", host.AudioError), UiFactory.Brush(0xFB, 0xBF, 0x24)));
+        return body;
+    }
+
+    private static Grid ToggleRow(string label, bool isOn, Action<bool> onChanged)
+    {
+        var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = 12.5,
+            Foreground = UiFactory.SubtleText,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        var toggle = new ToggleSwitch { IsOn = isOn, OnContent = "", OffContent = "", MinWidth = 0, VerticalAlignment = VerticalAlignment.Center };
+        toggle.Toggled += (_, _) => onChanged(toggle.IsOn);
+        Grid.SetColumn(toggle, 1);
+        row.Children.Add(toggle);
+        return row;
+    }
+
+    private static UIElement BuildStreamTab(KfrAppStateDto state, HostLiveState host, Action<KfrPreferencesDto> onSave)
     {
         var body = new StackPanel { Spacing = 14 };
         body.Children.Add(UiFactory.Title(AppStrings.IsEnglish ? "Video Codec, FPS & Bitrate" : "画质与串流参数", 15));
@@ -203,7 +276,34 @@ internal static class SettingsView
         body.Children.Add(slider);
         body.Children.Add(saveBr);
 
+        body.Children.Add(BuildStaticFpsBlock(host));
         return UiFactory.Card(body);
+    }
+
+    /// <summary>静态画面帧率：直接读写正在运行的主机，主机未运行时不渲染滑块。</summary>
+    private static StackPanel BuildStaticFpsBlock(HostLiveState host)
+    {
+        var block = new StackPanel { Spacing = 8, Margin = new Thickness(0, 8, 0, 0) };
+        block.Children.Add(UiFactory.Title(AppStrings.T("settings.static_fps"), 14));
+        block.Children.Add(UiFactory.Caption(AppStrings.T("settings.static_fps_hint")));
+
+        if (!host.Running)
+        {
+            block.Children.Add(UiFactory.Caption(AppStrings.T("settings.static_fps_offline"), UiFactory.Brush(0xFB, 0xBF, 0x24)));
+            return block;
+        }
+
+        int currentFps = Math.Clamp((int)host.StaticFps, 1, 15);
+        var label = UiFactory.Caption(AppStrings.F("settings.static_fps_value", currentFps), UiFactory.SubtleText);
+        var slider = new Slider { Minimum = 1, Maximum = 15, StepFrequency = 1, Value = currentFps };
+        slider.ValueChanged += (_, e) => label.Text = AppStrings.F("settings.static_fps_value", (int)e.NewValue);
+        var save = UiFactory.SecondaryButton(AppStrings.T("action.save"), (_, _) =>
+            host.SetStaticFps((ushort)Math.Clamp((int)slider.Value, 1, 15)));
+
+        block.Children.Add(label);
+        block.Children.Add(slider);
+        block.Children.Add(save);
+        return block;
     }
 
     private static UIElement BuildAccountTab(

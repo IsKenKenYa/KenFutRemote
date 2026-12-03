@@ -22,7 +22,6 @@ param(
 $ErrorActionPreference = "Stop"
 $ServiceName = "KenFutRemoteDaemon"
 $FirewallRuleName = "KenFutRemote LAN Direct UDP 52888"
-$MediaFirewallRuleName = "KenFutRemote Media Stream UDP 52889"
 $InstallDir = Join-Path $env:ProgramFiles "KenFutRemote"
 $DataDir = Join-Path $env:ProgramData "KenFutRemote"
 $IdentityDir = Join-Path $DataDir "identity"
@@ -35,7 +34,6 @@ if ($Uninstall) {
     Unregister-ScheduledTask -TaskName $ServiceName -Confirm:$false -ErrorAction SilentlyContinue
     Stop-Process -Name "kfrd" -Force -ErrorAction SilentlyContinue
     Remove-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue
-    Remove-NetFirewallRule -DisplayName $MediaFirewallRuleName -ErrorAction SilentlyContinue
     if (Test-Path $PasscodeFile) { Remove-Item $PasscodeFile -Force -ErrorAction SilentlyContinue }
     Write-Host "Uninstalled $ServiceName cleanly."
     exit 0
@@ -73,7 +71,8 @@ Start-Sleep -Milliseconds 400
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item -Path $KfrdExePath -Destination $InstalledExe -Force
 
-# 3. Sync existing user TOFU TLS identity into ProgramData so :52888 (kfrd) and :52889 (WinUI) ALWAYS share the exact same SPKI!
+# 3. Sync existing user TOFU TLS identity into ProgramData so the user-mode app and the SYSTEM
+#    task always present the exact same SPKI on the single UDP :52888 listener.
 New-Item -ItemType Directory -Force -Path $IdentityDir | Out-Null
 if (-not [string]::IsNullOrWhiteSpace($SourceIdentityDir)) {
     $srcCert = Join-Path $SourceIdentityDir "lan-direct-cert.pem"

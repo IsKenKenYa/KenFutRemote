@@ -1,24 +1,34 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// Unified in-process Host (`kfr_core_host_*`, single process & single TLS cert for :52888 + :52889)
-// and Remote Media Client (`kfr_media_client_*` + shared `D3D11VideoSurface` + D3D11VA hardware decode).
+// Unified in-process Host (`kfr_core_host_*`, one process & one TLS cert on single-port UDP :52888)
+// and Remote Media Client (`kfr_core_media_client_*` + shared `D3D11VideoSurface` + D3D11VA hardware decode).
 
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using KenFutRemote.WinUI.Bridge;
+using KenFutRemote.WinUI.Diagnostics;
 using KenFutRemote.WinUI.Rendering;
 
 namespace KenFutRemote.WinUI.Media;
 
 /// <summary>
-/// Single-process unified Host: runs BOTH `:52888` auth/pairing (including Ed25519 zero-code unattended)
-/// AND `:52889` E2EE QUIC media inside `kfr_core.dll` using ONE identity cert, with zero-idle DXGI capture
-/// + WMF hardware encode (Intel QSV / NVENC / AMF) + Win32 SendInput injection.
+/// Single-process unified Host: auth/pairing media (`ALPN "kfr-lan-direct-v1"`) and E2EE media
+/// (`ALPN "kfr-media-v1"`) share the same UDP `:52888` endpoint and ONE identity cert inside
+/// `kfr_core.dll`, with DXGI capture + WMF hardware encode + WASAPI loopback audio + Win32 SendInput.
 /// </summary>
 public sealed class WindowsUnifiedHost : IDisposable
 {
     private const int DXGI_ERROR_WAIT_TIMEOUT = unchecked((int)0x887A0027);
     private const int DXGI_ERROR_ACCESS_LOST = unchecked((int)0x887A0026);
+    // 画面连续静止这么久之后转入静态帧率；输入事件或第一帧变化立刻回到实时帧率。
+    private const long StaticEnterMs = 300;
+    // 收到远端输入后保持实时帧率的窗口，避免一次点击后立刻又降频。
+    private const long InputLiveWindowMs = 1000;
+    private const int DefaultStaticFps = 5;
+
+    // IDXGIOutput1 的虚表顺序为 GetDisplayModeList1 / FindClosestMatchingMode1 / GetDisplaySurfaceData1 /
+    // DuplicateOutput，所以 DuplicateOutput 排在 IDXGIOutput 的 19 个槽位之后的第 4 个，即 22。
+    private const int IDXGIOutput1_DuplicateOutput = 22;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct DXGI_OUTDUPL_FRAME_INFO
@@ -72,7 +82,8 @@ public sealed class WindowsUnifiedHost : IDisposable
     private SessionCallbackDelegate? _sessionCbKeepAlive;
     private ControlCallbackDelegate? _controlCbKeepAlive;
     private volatile bool _captureRunning;
-    private volatile int _forceIdrFlag;
+    // 只通过 Interlocked / Volatile 访问，不声明 volatile 是为了能按引用传给编码发送辅助方法。
+    private int _forceIdrFlag;
     private Thread? _captureThread;
     private Thread? _peripheralsThread;
     private byte _curCodec = 2;
@@ -81,9 +92,24 @@ public sealed class WindowsUnifiedHost : IDisposable
     private string _lastSyncedClipboard = "";
     private uint _lastClipboardSeq;
     private ulong _localClipMsgSeq;
+    private WasapiLoopbackAudioCapture? _audioCapture;
+    private long _lastInputTicks;
+    private int _staticFps = DefaultStaticFps;
+    // 会话代次：晚到的音频启动任务发现代次已变就直接放弃，避免给已经结束的会话开采集。
+    private int _audioGeneration;
 
     public bool IsRunning { get { lock (_lock) return _hostHandle != IntPtr.Zero; } }
     public string? LastError { get; private set; }
+
+    /// <summary>最近一次系统声音采集失败的具体原因；成功启动或未启动时为 null。</summary>
+    public string? LastAudioError { get; private set; }
+
+    /// <summary>静态桌面采集帧率（1..15 帧/秒），画面变化或远端输入会立即恢复实时帧率。</summary>
+    public ushort StaticFps
+    {
+        get => (ushort)Volatile.Read(ref _staticFps);
+        set => Volatile.Write(ref _staticFps, Math.Clamp((int)value, 1, 15));
+    }
 
     public WindowsUnifiedHost(Action<string>? onLog = null) => _onLog = onLog;
 
@@ -94,8 +120,10 @@ public sealed class WindowsUnifiedHost : IDisposable
         uint nativeW,
         uint nativeH,
         ushort maxFps = 144,
+        ushort staticFps = 0,
         string bindAddr = "0.0.0.0:52888")
     {
+        string? capabilityLog;
         lock (_lock)
         {
             if (_hostHandle != IntPtr.Zero) return true;
@@ -103,6 +131,10 @@ public sealed class WindowsUnifiedHost : IDisposable
 
             _inputCbKeepAlive = OnNativeInput;
             _sessionCbKeepAlive = OnNativeSession;
+            if (staticFps != 0) StaticFps = staticFps;
+
+            byte codecsMask = ProbeCodecsMask(out string probeDetail);
+            capabilityLog = $"codecs_mask=0x{codecsMask:X2}｜{probeDetail}｜static_fps={StaticFps}";
 
             IntPtr errPtr = IntPtr.Zero;
             IntPtr h = KfrStreamNative.CoreHostStart(
@@ -114,7 +146,9 @@ public sealed class WindowsUnifiedHost : IDisposable
                 Math.Max(640u, nativeW),
                 Math.Max(360u, nativeH),
                 Math.Clamp(maxFps, (ushort)30, (ushort)240),
-                0x03, // HEVC + H.264
+                codecsMask,
+                KfrStreamNative.PermAll,
+                StaticFps,
                 Marshal.GetFunctionPointerForDelegate(_inputCbKeepAlive),
                 Marshal.GetFunctionPointerForDelegate(_sessionCbKeepAlive),
                 IntPtr.Zero,
@@ -136,9 +170,67 @@ public sealed class WindowsUnifiedHost : IDisposable
             _controlCbKeepAlive = OnNativeControl;
             KfrStreamNative.CoreHostSetControlCallback(h, Marshal.GetFunctionPointerForDelegate(_controlCbKeepAlive), IntPtr.Zero);
             LastError = null;
+
+            // 记录核心实际协商出的媒体能力，排查「为什么只有 H.264」时不用猜。
+            try
+            {
+                IntPtr capsPtr = KfrStreamNative.CoreHostCapabilitiesJson(h);
+                if (capsPtr != IntPtr.Zero)
+                {
+                    string? capsJson = Marshal.PtrToStringUTF8(capsPtr);
+                    KfrStreamNative.StringFree(capsPtr);
+                    if (!string.IsNullOrWhiteSpace(capsJson)) capabilityLog += $"｜核心能力：{capsJson}";
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+                // 旧版 kfr_core.dll 没有能力查询导出：主机已启动，只是少一条诊断，不影响推流。
+                capabilityLog += "｜kfr_core.dll 缺少能力查询导出（旧版 DLL）";
+            }
         }
-        _onLog?.Invoke($"统一单端口主机已就绪 ({bindAddr}，单证书零分裂)");
+        _onLog?.Invoke(capabilityLog ?? "codecs_mask 探测结果为空");
+        _onLog?.Invoke($"统一单端口主机已就绪 ({bindAddr}，认证与媒体共用同一监听端口与证书)");
         return true;
+    }
+
+    /// <summary>主机当前授予远端会话的权限位图；主机未运行时返回 0。</summary>
+    public ushort GrantedPermissions()
+    {
+        IntPtr h;
+        lock (_lock) h = _hostHandle;
+        return h == IntPtr.Zero ? (ushort)0 : KfrStreamNative.CoreHostGrantedPermissions(h);
+    }
+
+    /// <summary>
+    /// 整张替换权限位图并立刻生效，返回本次新撤销的位。声音权限被撤销时同步停掉环回采集；
+    /// 重新放开时如果正在串流就立刻恢复采集。
+    /// </summary>
+    public ushort SetPermissions(ushort permissions)
+    {
+        IntPtr h;
+        lock (_lock) h = _hostHandle;
+        if (h == IntPtr.Zero)
+        {
+            string hostNotRunning = "主机未运行，权限开关暂时无法生效";
+            LastError = hostNotRunning;
+            _onLog?.Invoke(hostNotRunning);
+            return 0;
+        }
+
+        ushort revoked = KfrStreamNative.CoreHostSetPermissions(h, permissions);
+        if ((revoked & KfrStreamNative.PermAudio) != 0)
+        {
+            StopAudioCapture();
+            string audioRevoked = "已关闭「允许声音」，系统声音采集已停止。";
+            LastAudioError = audioRevoked;
+            _onLog?.Invoke(audioRevoked);
+        }
+        else if ((permissions & KfrStreamNative.PermAudio) != 0 && _captureRunning && _audioCapture is null)
+        {
+            StartAudioCaptureIfPermitted(h, Volatile.Read(ref _audioGeneration));
+        }
+        if (revoked != 0) _onLog?.Invoke($"远端会话权限已更新，本次撤销位 0x{revoked:X2}");
+        return revoked;
     }
 
     public bool UpdateAssistConfig(bool allowAssist, bool allowUnattended, byte policyCode, string? tempCode, string? customCode)
@@ -153,6 +245,8 @@ public sealed class WindowsUnifiedHost : IDisposable
 
     public void Stop()
     {
+        Interlocked.Increment(ref _audioGeneration);
+        StopAudioCapture();
         StopCaptureThread();
         IntPtr h;
         lock (_lock) { h = _hostHandle; _hostHandle = IntPtr.Zero; }
@@ -168,6 +262,8 @@ public sealed class WindowsUnifiedHost : IDisposable
 
     private void OnNativeInput(IntPtr ctx, byte type, int a, int b, int c, int d)
     {
+        // 任何远端输入到达都视为「用户在用」，静态画面节流必须立刻解除。
+        MarkInputActivity();
         switch (type)
         {
             case 0x01: WindowsInputInjector.InjectMouseAbs((ushort)Math.Clamp(a, 0, 65535), (ushort)Math.Clamp(b, 0, 65535)); break;
@@ -185,10 +281,22 @@ public sealed class WindowsUnifiedHost : IDisposable
             _curCodec = codec; _curW = w; _curH = h; _curFps = fps; _curBitrateKbps = bitrateKbps;
             _onLog?.Invoke($"远端设备已接入 ({w}×{h} @ {fps} FPS, {bitrateKbps / 1000} Mbps)");
             StartCaptureThread(codec, w, h, fps, bitrateKbps);
+
+            IntPtr hostHandle;
+            lock (_lock) hostHandle = _hostHandle;
+            if (hostHandle == IntPtr.Zero) return;
+            // 音频初始化会阻塞几十毫秒，放到线程池执行，避免拖慢会话回调；代次号防止晚到的任务给已结束的会话开采集。
+            int generation = Interlocked.Increment(ref _audioGeneration);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (generation == Volatile.Read(ref _audioGeneration)) StartAudioCaptureIfPermitted(hostHandle, generation);
+            });
         }
         else if (state == 2)
         {
             _onLog?.Invoke("远端设备已断开，停止采集与硬件编码");
+            Interlocked.Increment(ref _audioGeneration);
+            StopAudioCapture();
             StopCaptureThread();
         }
         else if (state == 3)
@@ -250,6 +358,174 @@ public sealed class WindowsUnifiedHost : IDisposable
         if (t is not null && t.IsAlive && t != Thread.CurrentThread) t.Join(1500);
         var pt = _peripheralsThread; _peripheralsThread = null;
         if (pt is not null && pt.IsAlive && pt != Thread.CurrentThread) pt.Join(500);
+    }
+
+    private void MarkInputActivity() => Interlocked.Exchange(ref _lastInputTicks, Stopwatch.GetTimestamp());
+
+    /// <summary>距离上一次远端输入过去了多少毫秒；从未收到输入时返回最大值。</summary>
+    private long InputActivityAgeMs()
+    {
+        long ticks = Volatile.Read(ref _lastInputTicks);
+        if (ticks == 0) return long.MaxValue;
+        return (long)((Stopwatch.GetTimestamp() - ticks) * 1000.0 / Stopwatch.Frequency);
+    }
+
+    /// <summary>
+    /// 判断当前是否降频到静态帧率：画面连续静止超过阈值、且远端近期没有输入。
+    /// 静态帧率不低于实时帧率时不存在可降空间，直接按实时帧率跑。
+    /// </summary>
+    private bool IsStaticMode(ushort fps, long msSinceChange)
+    {
+        if (StaticFps >= fps) return false;
+        if (InputActivityAgeMs() < InputLiveWindowMs) return false;
+        return msSinceChange >= StaticEnterMs;
+    }
+
+    /// <summary>
+    /// 编码一帧并发送。返回 1 表示已编码并发出，0 表示已递交硬件编码器但本轮没有输出（异步管线正常状态，
+    /// 下一轮会取到），-1 表示编码器失败，-2 表示主机句柄已不可用。
+    /// </summary>
+    private unsafe int EncodeAndSendFrame(
+        IntPtr enc, byte codec, IntPtr srcTex, uint encW, uint encH, ulong ptsUs,
+        byte* outBuf, int outCap, ref ulong frameId, ref int forceIdr)
+    {
+        byte forceIdrNow = (byte)Interlocked.Exchange(ref forceIdr, 0);
+        int encRc = KfrStreamNative.WinEncEncodeTexture(enc, srcTex, ptsUs, forceIdrNow, outBuf, (uint)outCap, out uint outLen, out byte isIdr);
+        if (encRc < 0)
+        {
+            // 编码失败不能把关键帧请求丢掉，否则对端会一直等不到可解码画面。
+            Interlocked.Exchange(ref forceIdr, 1);
+            return -1;
+        }
+        if (encRc != 1 || outLen == 0) return 0;
+
+        IntPtr hostHandle;
+        lock (_lock) hostHandle = _hostHandle;
+        if (hostHandle == IntPtr.Zero) return -2;
+
+        frameId++;
+        int sendRc = KfrStreamNative.CoreHostSendFrame(
+            hostHandle, frameId, ptsUs, codec, isIdr != 0 ? (byte)0x01 : (byte)0x00, (ushort)encW, (ushort)encH, outBuf, outLen);
+        if (sendRc == 1) Interlocked.Exchange(ref forceIdr, 1);
+        return 1;
+    }
+
+    /// <summary>把编码器自己报告的诊断（例如 ICodecAPI 缺失）写进日志，而不是悄悄跳过低延迟设置。</summary>
+    private void LogEncoderDiagnostic(IntPtr enc)
+    {
+        try
+        {
+            IntPtr textPtr = KfrStreamNative.WinEncDiagnostic(enc);
+            string? text = textPtr == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(textPtr);
+            if (!string.IsNullOrWhiteSpace(text)) _onLog?.Invoke($"硬件编码器：{text}");
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _onLog?.Invoke("kfr_core.dll 缺少编码器诊断导出（旧版 DLL），本次无法报告低延迟设置结果");
+        }
+    }
+
+    /// <summary>
+    /// 按硬件探测结果拼 codecs_mask：低三位是真实存在的硬件编码器，0x08 / 0x10 只在
+    /// 「编码器 MFT 宣告 4:4:4」「10-bit 编码格式 + 显示器确实运行在 HDR10」同时成立时才置位。
+    /// 探测失败一律回落到 H.264，不猜测高保真能力。
+    /// </summary>
+    private byte ProbeCodecsMask(out string detail)
+    {
+        byte mask = 0;
+        try
+        {
+            if (KfrStreamNative.WinCodecProbeEncoderCaps(out KfrStreamNative.WinEncoderCaps caps) != 0)
+            {
+                detail = "硬件编码器能力探测返回失败，仅下发 H.264，不下发 4:4:4 / HDR10 能力位";
+                return KfrStreamNative.CodecMaskH264;
+            }
+
+            if (caps.H264 != 0) mask |= KfrStreamNative.CodecMaskH264;
+            if (caps.Hevc != 0) mask |= KfrStreamNative.CodecMaskHevc;
+            if (caps.Av1 != 0) mask |= KfrStreamNative.CodecMaskAv1;
+            if (mask == 0) mask = KfrStreamNative.CodecMaskH264;
+
+            (bool hdrActive, string hdrDetail) = IntelGpuDiagnostics.DetectHdrDisplay();
+            bool tenBitEncoder = caps.HevcMain10 != 0 || caps.Av1TenBit != 0;
+            // 只有编码封装真的能按 4:4:4 / 10-bit 编码时才下发高保真能力位：只凭驱动注册信息就置位，
+            // 会让主机承诺一幅它实际发不出来的画面（编码器仍按 NV12 8-bit 输出）。
+            if (caps.HighFidelityEncodePath != 0)
+            {
+                if (caps.Chroma444 != 0) mask |= KfrStreamNative.CodecMaskAllowChroma444;
+                if (tenBitEncoder && hdrActive) mask |= KfrStreamNative.CodecMaskAllowHdr10;
+            }
+
+            detail = $"编码器 H.264={caps.H264} HEVC={caps.Hevc} AV1={caps.Av1}，" +
+                     $"HEVC Main10={caps.HevcMain10} AV1 10-bit={caps.Av1TenBit} 4:4:4={caps.Chroma444}，" +
+                     $"端到端高保真编码={(caps.HighFidelityEncodePath != 0 ? "支持" : "不支持（当前只输出 NV12 8-bit）")}，" +
+                     $"显示器 HDR={hdrDetail}";
+        }
+        catch (EntryPointNotFoundException)
+        {
+            detail = "kfr_core.dll 缺少硬件编码器能力探测导出（旧版 DLL），仅下发 H.264";
+            return KfrStreamNative.CodecMaskH264;
+        }
+        catch (DllNotFoundException)
+        {
+            detail = "kfr_core.dll 未加载，无法探测硬件编码器，仅下发 H.264";
+            return KfrStreamNative.CodecMaskH264;
+        }
+        return mask;
+    }
+
+    /// <summary>
+    /// 会话建立后按主机权限决定是否启动系统声音采集。没有声音权限只是不发声音，但失败原因必须留给界面。
+    /// </summary>
+    private void StartAudioCaptureIfPermitted(IntPtr host, int generation)
+    {
+        StopAudioCapture();
+        ushort granted = KfrStreamNative.CoreHostGrantedPermissions(host);
+        if ((granted & KfrStreamNative.PermAudio) == 0)
+        {
+            string noPermission = "本次会话没有「允许声音」权限，系统声音不会发送。";
+            LastAudioError = noPermission;
+            _onLog?.Invoke(noPermission);
+            return;
+        }
+
+        var capture = new WasapiLoopbackAudioCapture(host, OnAudioCaptureError);
+        if (!capture.Start())
+        {
+            LastAudioError = capture.LastError ?? "系统声音采集启动失败，原因未知";
+            _onLog?.Invoke($"系统声音采集未启动：{LastAudioError}");
+            capture.Dispose();
+            return;
+        }
+
+        bool hostAlive;
+        lock (_lock) hostAlive = _hostHandle != IntPtr.Zero;
+        if (Volatile.Read(ref _audioGeneration) != generation || !hostAlive)
+        {
+            // 采集初始化期间会话或主机已经结束，立刻关掉，避免对着停止的会话继续发送。
+            capture.StopAsync().GetAwaiter().GetResult();
+            capture.Dispose();
+            return;
+        }
+
+        _audioCapture = capture;
+        LastAudioError = null;
+        _onLog?.Invoke("系统声音采集已启动（48 kHz 立体声 → Opus 10 ms 包）");
+    }
+
+    private void OnAudioCaptureError(string message)
+    {
+        LastAudioError = message;
+        _onLog?.Invoke($"系统声音采集异常：{message}");
+    }
+
+    private void StopAudioCapture()
+    {
+        WasapiLoopbackAudioCapture? capture = Interlocked.Exchange(ref _audioCapture, null);
+        if (capture is null) return;
+        // 必须在销毁主机句柄前等采集线程退出，否则它可能把音频写进已释放的主机。
+        capture.StopAsync().GetAwaiter().GetResult();
+        capture.Dispose();
     }
 
     private void PeripheralsLoop()
@@ -349,10 +625,24 @@ public sealed class WindowsUnifiedHost : IDisposable
         finally { CloseClipboard(); }
     }
 
+    /// <summary>静态补帧失败时关闭静帧缓存，避免每个周期重复报同一个错误。</summary>
+    private unsafe bool TryEncodeStill(
+        IntPtr enc, byte codec, ref IntPtr stillTex, uint encW, uint encH, ulong ptsUs,
+        byte* outBuf, int outCap, ref ulong frameId, ref int forceIdr)
+    {
+        if (stillTex == IntPtr.Zero) return false;
+        if (EncodeAndSendFrame(enc, codec, stillTex, encW, encH, ptsUs, outBuf, outCap, ref frameId, ref forceIdr) != -1) return true;
+        Marshal.Release(stillTex);
+        stillTex = IntPtr.Zero;
+        _onLog?.Invoke("静态画面补帧编码失败，已关闭静态补帧（实时画面路径不受影响）");
+        return false;
+    }
+
     private unsafe void CaptureAndEncodeLoop(byte codec, uint reqW, uint reqH, ushort fps, uint bitrateKbps)
     {
         IntPtr factory2 = IntPtr.Zero, adapter = IntPtr.Zero, output1 = IntPtr.Zero;
         IntPtr device = IntPtr.Zero, context = IntPtr.Zero, dupl = IntPtr.Zero, enc = IntPtr.Zero;
+        IntPtr stillTex = IntPtr.Zero;
         try
         {
             if (!D3D11VideoSurface.TryFindPrimaryHardwareOutput(out factory2, out adapter, out output1, out _, out int deskW, out int deskH))
@@ -364,7 +654,10 @@ public sealed class WindowsUnifiedHost : IDisposable
             if (D3D11VideoSurface.D3D11CreateDevice(adapter, D3D11VideoSurface.D3D_DRIVER_TYPE_UNKNOWN, IntPtr.Zero,
                     D3D11VideoSurface.D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11VideoSurface.D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                     levels, 2, D3D11VideoSurface.D3D11_SDK_VERSION, out device, out _, out context) < 0 || device == IntPtr.Zero)
+            {
+                _onLog?.Invoke("推流失败：无法在显卡适配器上创建支持 D3D11 视频的硬件设备");
                 return;
+            }
 
             uint encW = Math.Min((uint)Math.Max(640, deskW), Math.Max(640u, reqW)) & ~1u;
             uint encH = Math.Min((uint)Math.Max(360, deskH), Math.Max(360u, reqH)) & ~1u;
@@ -374,13 +667,23 @@ public sealed class WindowsUnifiedHost : IDisposable
                 codec = 1;
                 enc = KfrStreamNative.WinEncCreate(device, codec, encW, encH, fps, bitrateKbps);
             }
-            if (enc == IntPtr.Zero) return;
+            if (enc == IntPtr.Zero)
+            {
+                _onLog?.Invoke($"硬件编码器创建失败（codec={codec}，{encW}×{encH} @ {fps} FPS），请更新显卡驱动后重试");
+                return;
+            }
+            LogEncoderDiagnostic(enc);
 
-            var outVtbl = *(IntPtr**)output1;
-            var dupOutput = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, int>)outVtbl[22];
+            var dupOutput = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, int>)(*(IntPtr**)output1)[IDXGIOutput1_DuplicateOutput];
             byte[] outBuf = new byte[4 * 1024 * 1024];
             var sw = Stopwatch.StartNew();
             ulong frameId = 0;
+            ulong lastPresentTime = 0;
+            bool hasBaseline = false;
+            long lastChangeMs = sw.ElapsedMilliseconds;
+            long nextStaticMs = 0;
+            bool stillDirty = true;
+            bool stillCacheUnavailable = false;
 
             fixed (byte* pOut = outBuf)
             {
@@ -389,42 +692,100 @@ public sealed class WindowsUnifiedHost : IDisposable
                     if (dupl == IntPtr.Zero)
                     {
                         IntPtr d = IntPtr.Zero;
-                        if (dupOutput(output1, device, &d) < 0 || d == IntPtr.Zero) { Thread.Sleep(100); continue; }
+                        int dupHr = dupOutput(output1, device, &d);
+                        if (dupHr < 0 || d == IntPtr.Zero)
+                        {
+                            _onLog?.Invoke($"桌面复制初始化失败（HRESULT 0x{dupHr:X8}），1 秒后重试");
+                            Thread.Sleep(1000);
+                            continue;
+                        }
                         dupl = d;
+                        hasBaseline = false;
                     }
+
+                    long nowMs = sw.ElapsedMilliseconds;
+                    bool staticMode = IsStaticMode(fps, nowMs - lastChangeMs);
+                    // 静态模式把取帧等待拉长到静态周期：DWM 一提交新画面 AcquireNextFrame 立刻返回，
+                    // 首个变化帧没有任何额外延迟；画面不变时不再按实时帧率空转。
+                    uint waitMs = staticMode
+                        ? (uint)Math.Clamp(1000 / Math.Max(1, (int)StaticFps), 2, 200)
+                        : (uint)Math.Clamp(1000 / Math.Max(30, (int)fps), 2, 16);
+                    ulong ptsUs = (ulong)(sw.Elapsed.TotalMilliseconds * 1000.0);
+                    long staticPeriodMs = Math.Max(1, 1000 / Math.Max(1, (int)StaticFps));
+
                     var dVtbl = *(IntPtr**)dupl;
                     var acquire = (delegate* unmanaged[Stdcall]<IntPtr, uint, DXGI_OUTDUPL_FRAME_INFO*, IntPtr*, int>)dVtbl[8];
                     var releaseFrame = (delegate* unmanaged[Stdcall]<IntPtr, int>)dVtbl[14];
-                    uint waitMs = (uint)Math.Clamp(1000 / Math.Max(30, (int)fps), 2, 16);
                     DXGI_OUTDUPL_FRAME_INFO info = default;
                     IntPtr res = IntPtr.Zero;
                     int hr = acquire(dupl, waitMs, &info, &res);
 
-                    if (hr == DXGI_ERROR_ACCESS_LOST) { Marshal.Release(dupl); dupl = IntPtr.Zero; Thread.Sleep(80); continue; }
-                    if (hr == DXGI_ERROR_WAIT_TIMEOUT || hr < 0 || res == IntPtr.Zero) continue;
+                    if (hr == DXGI_ERROR_ACCESS_LOST)
+                    {
+                        Marshal.Release(dupl);
+                        dupl = IntPtr.Zero;
+                        Thread.Sleep(80);
+                        continue;
+                    }
+                    if (hr == DXGI_ERROR_WAIT_TIMEOUT || hr < 0 || res == IntPtr.Zero)
+                    {
+                        // 失败但仍拿到纹理指针时先释放引用，避免每次失败泄漏一个桌面资源。
+                        if (res != IntPtr.Zero) Marshal.Release(res);
+                        // 完全没有新帧：按协商的 static_fps 重发静帧，保持对端画面新鲜并响应强制关键帧。
+                        if (staticMode && (nowMs >= nextStaticMs || Volatile.Read(ref _forceIdrFlag) != 0))
+                        {
+                            nextStaticMs = nowMs + staticPeriodMs;
+                            TryEncodeStill(enc, codec, ref stillTex, encW, encH, ptsUs, pOut, outBuf.Length, ref frameId, ref _forceIdrFlag);
+                        }
+                        continue;
+                    }
 
                     try
                     {
-                        if (Marshal.QueryInterface(res, in D3D11VideoSurface.IID_ID3D11Texture2D, out IntPtr srcTex) == 0 && srcTex != IntPtr.Zero)
+                        if (Marshal.QueryInterface(res, in D3D11VideoSurface.IID_ID3D11Texture2D, out IntPtr srcTex) != 0 || srcTex == IntPtr.Zero) continue;
+                        try
                         {
-                            try
+                            // 用 DXGI 的 AccumulatedFrames / LastPresentTime 判断画面是否真的变了，不逐帧比较纹理内容。
+                            ulong presentTime = (ulong)info.LastPresentTime;
+                            bool changed = !hasBaseline || info.AccumulatedFrames > 0 || presentTime != lastPresentTime;
+                            lastPresentTime = presentTime;
+                            hasBaseline = true;
+                            if (changed)
                             {
-                                ulong ptsUs = (ulong)(sw.Elapsed.TotalMilliseconds * 1000.0);
-                                byte forceIdr = (byte)Interlocked.Exchange(ref _forceIdrFlag, 0);
-                                if (KfrStreamNative.WinEncEncodeTexture(enc, srcTex, ptsUs, forceIdr, pOut, (uint)outBuf.Length, out uint outLen, out byte isIdr) == 1 && outLen > 0)
+                                lastChangeMs = nowMs;
+                                nextStaticMs = nowMs + staticPeriodMs;
+                                stillDirty = true;
+                            }
+                            else if (stillDirty && !stillCacheUnavailable)
+                            {
+                                // 变化刚结束：把当前画面存一份离屏 BGRA 副本，供静态补帧与强制关键帧使用。
+                                if (stillTex == IntPtr.Zero && !D3D11VideoSurface.TryCreateCopyTarget(device, srcTex, out stillTex))
                                 {
-                                    frameId++;
-                                    IntPtr hostH;
-                                    lock (_lock) hostH = _hostHandle;
-                                    if (hostH != IntPtr.Zero)
-                                    {
-                                        int sendRc = KfrStreamNative.CoreHostSendFrame(hostH, frameId, ptsUs, codec, isIdr != 0 ? (byte)0x01 : (byte)0x00, (ushort)encW, (ushort)encH, pOut, outLen);
-                                        if (sendRc == 1) Interlocked.Exchange(ref _forceIdrFlag, 1);
-                                    }
+                                    stillCacheUnavailable = true;
+                                    _onLog?.Invoke("静态画面缓存创建失败，静态模式下不再补帧（仅影响静止画面的刷新频率）");
+                                }
+                                if (stillTex != IntPtr.Zero)
+                                {
+                                    D3D11VideoSurface.CopyTextureResource(context, stillTex, srcTex);
+                                    stillDirty = false;
                                 }
                             }
-                            finally { Marshal.Release(srcTex); }
+
+                            bool forceIdrPending = Volatile.Read(ref _forceIdrFlag) != 0;
+                            if (changed || !staticMode)
+                            {
+                                if (EncodeAndSendFrame(enc, codec, srcTex, encW, encH, ptsUs, pOut, outBuf.Length, ref frameId, ref _forceIdrFlag) == -1)
+                                {
+                                    _onLog?.Invoke("硬件编码失败，下一轮重新请求关键帧");
+                                }
+                            }
+                            else if (stillTex != IntPtr.Zero && (nowMs >= nextStaticMs || forceIdrPending))
+                            {
+                                nextStaticMs = nowMs + staticPeriodMs;
+                                TryEncodeStill(enc, codec, ref stillTex, encW, encH, ptsUs, pOut, outBuf.Length, ref frameId, ref _forceIdrFlag);
+                            }
                         }
+                        finally { Marshal.Release(srcTex); }
                     }
                     finally { Marshal.Release(res); releaseFrame(dupl); }
                 }
@@ -433,6 +794,7 @@ public sealed class WindowsUnifiedHost : IDisposable
         catch (Exception ex) { _onLog?.Invoke($"推流异常：{ex.Message}"); }
         finally
         {
+            if (stillTex != IntPtr.Zero) Marshal.Release(stillTex);
             if (enc != IntPtr.Zero) KfrStreamNative.WinEncDestroy(enc);
             if (dupl != IntPtr.Zero) Marshal.Release(dupl);
             if (context != IntPtr.Zero) Marshal.Release(context);
@@ -487,7 +849,7 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
         Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
         uint initialW, uint initialH, float scaleX, float scaleY,
         string endpointAddr, string spkiPinHex, string sessionId,
-        uint prefW, uint prefH, ushort prefFps, uint bitrateKbps)
+        uint prefW, uint prefH, ushort prefFps, uint bitrateKbps, ushort staticFps)
     {
         Disconnect();
 
@@ -495,12 +857,18 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
         surface.InitializeForSwapChainPanel(panel, initialW, initialH, scaleX, scaleY, bindPrimaryOutput: false, videoSupport: true);
         lock (_renderLock) _surface = surface;
 
-        byte codecsMask = KfrStreamNative.WinCodecProbeDecoder(2) == 1 ? (byte)0x03 : (byte)0x01;
+        // 按本机 D3D11VA 硬件解码器实际具备的能力申报：H.264 恒定可用，HEVC / AV1 需探测到解码器。
+        // 4:4:4 与 HDR10 需要独立的 4:4:4 / 10-bit 解码证据，本机尚未探测，因此一律不申报（宁可保守）。
+        byte codecsMask = KfrStreamNative.CodecMaskH264;
+        if (KfrStreamNative.WinCodecProbeDecoder(2) == 1) codecsMask |= KfrStreamNative.CodecMaskHevc;
+        if (KfrStreamNative.WinCodecProbeDecoder(3) == 1) codecsMask |= KfrStreamNative.CodecMaskAv1;
         _frameCbKeepAlive = OnNativeFrame;
         _stateCbKeepAlive = OnNativeState;
 
         IntPtr h = KfrStreamNative.MediaClientConnect(
-            endpointAddr, spkiPinHex, sessionId, prefW, prefH, prefFps, bitrateKbps, codecsMask, 1,
+            endpointAddr, spkiPinHex, sessionId, prefW, prefH, prefFps, bitrateKbps, codecsMask,
+            allowChroma444: 0, allowHdr10: 0,
+            staticFps: (ushort)Math.Clamp((int)staticFps, 1, 15), enableE2ee: 1,
             Marshal.GetFunctionPointerForDelegate(_frameCbKeepAlive),
             Marshal.GetFunctionPointerForDelegate(_stateCbKeepAlive), IntPtr.Zero);
 

@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -186,6 +187,26 @@ static bool IsAnnexBKeyframe(const uint8_t* data, size_t len, uint8_t codec) {
     return false;
 }
 
+// 按「输入像素格式 + 输出编码格式」查询是否存在硬件编码器 MFT。
+// 注册表里没有登记这对格式，就说明驱动没有宣告该能力，此时一律按不支持处理，绝不猜测。
+static bool HasHardwareEncoder(const GUID& in_subtype, const GUID& out_subtype) {
+    MFT_REGISTER_TYPE_INFO in_info{MFMediaType_Video, in_subtype};
+    MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, out_subtype};
+    IMFActivate** acts = nullptr;
+    UINT32 count = 0;
+    HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
+                           MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                           &in_info, &out_info, &acts, &count);
+    bool found = SUCCEEDED(hr) && count > 0;
+    if (acts) {
+        for (UINT32 i = 0; i < count; ++i) {
+            acts[i]->Release();
+        }
+        CoTaskMemFree(acts);
+    }
+    return found;
+}
+
 }  // namespace
 
 struct KfrWinEncoder {
@@ -203,6 +224,8 @@ struct KfrWinEncoder {
     uint64_t frame_index = 0;
     int pending_need_input = 0;
     size_t ring_index = 0;
+    // 中文诊断：低延迟设置结果，或 ICodecAPI 缺失的原因。由 kfr_win_enc_diagnostic 借出给界面。
+    std::string diagnostic;
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -214,6 +237,20 @@ struct KfrWinEncoder {
     ComPtr<ID3D11VideoProcessorOutputView> nv12_out_views[kNv12RingSize];
     D3D11ColorConverter converter;
     std::mutex mu;
+};
+
+// 硬件编码器能力探测结果，字段顺序与 C# `KfrStreamNative.WinEncoderCaps` 逐字节一致。
+struct KfrWinEncoderCaps {
+    uint8_t h264;
+    uint8_t hevc;
+    uint8_t av1;
+    uint8_t hevc_main10;
+    uint8_t av1_ten_bit;
+    uint8_t chroma_444;
+    // 端到端是否真的能按 4:4:4 / 10-bit 编码：本文件的 kfr_win_enc_create 只接受 NV12 8-bit 输入，
+    // 暂不支持 AYUV / P010，所以即使驱动宣告了这些格式，这里也必须报 0，避免主机承诺发不出的画面。
+    uint8_t high_fidelity_encode_path;
+    uint8_t reserved1;
 };
 
 struct KfrWinDecoder {
@@ -338,6 +375,41 @@ __declspec(dllexport) int32_t kfr_win_codec_probe_decoder(uint8_t codec) {
     return supported;
 }
 
+// 探测本机硬件编码器真实具备的编码能力，供 Windows 外壳拼 codecs_mask。
+// 只有驱动在 Media Foundation 里登记了对应「输入像素格式 + 输出编码格式」才置位，
+// 探不到的位一律保持 0，让主机协商回 4:2:0 SDR 而不是凭空宣告高保真能力。
+// 返回 0 表示探测完成；out_caps 为空指针时返回 -1。
+__declspec(dllexport) int32_t kfr_win_codec_probe_encoder_caps(KfrWinEncoderCaps* out_caps) {
+    if (!out_caps) return -1;
+    std::memset(out_caps, 0, sizeof(*out_caps));
+
+    EnsureMfStarted();
+    // NV12 输入是这台机器能否提供该编码器的基础能力。
+    out_caps->h264 = HasHardwareEncoder(MFVideoFormat_NV12, MFVideoFormat_H264) ? 1 : 0;
+    out_caps->hevc = HasHardwareEncoder(MFVideoFormat_NV12, MFVideoFormat_HEVC) ? 1 : 0;
+    out_caps->av1 = HasHardwareEncoder(MFVideoFormat_NV12, MFVideoFormat_AV1) ? 1 : 0;
+    // Main10 / 10-bit 需要 P010（10-bit 4:2:0）输入格式，驱动没登记就按不支持处理。
+    out_caps->hevc_main10 = HasHardwareEncoder(MFVideoFormat_P010, MFVideoFormat_HEVC) ? 1 : 0;
+    out_caps->av1_ten_bit = HasHardwareEncoder(MFVideoFormat_P010, MFVideoFormat_AV1) ? 1 : 0;
+    // 4:4:4 需要编码器登记 AYUV（4:4:4 打包 8-bit）输入。
+    out_caps->chroma_444 = (HasHardwareEncoder(MFVideoFormat_AYUV, MFVideoFormat_H264) ||
+                            HasHardwareEncoder(MFVideoFormat_AYUV, MFVideoFormat_HEVC) ||
+                            HasHardwareEncoder(MFVideoFormat_AYUV, MFVideoFormat_AV1))
+                               ? 1
+                               : 0;
+    // kfr_win_enc_create 只把 BGRA 转成 NV12（8-bit 4:2:0）再喂给编码器，没有 AYUV / P010 输入路径，
+    // 因此端到端高保真编码能力恒为 0；扩展编码封装后在这里返回 1，外壳才会下发 4:4:4 / HDR10 能力位。
+    out_caps->high_fidelity_encode_path = 0;
+    ReleaseMfRef();
+    return 0;
+}
+
+// 借出编码器自己的诊断文本（UTF-8），生命周期到 kfr_win_enc_destroy 为止，调用方不得释放。
+__declspec(dllexport) const char* kfr_win_enc_diagnostic(KfrWinEncoder* enc) {
+    if (!enc) return "";
+    return enc->diagnostic.c_str();
+}
+
 __declspec(dllexport) KfrWinEncoder* kfr_win_enc_create(
     void* d3d11_device_ptr,
     uint8_t codec,
@@ -416,12 +488,51 @@ __declspec(dllexport) KfrWinEncoder* kfr_win_enc_create(
 
         ComPtr<ICodecAPI> api;
         if (SUCCEEDED(mft.As(&api)) && api) {
-            SetCodecUint(api.Get(), CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
-            SetCodecUint(api.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate_kbps * 1000u);
-            SetCodecBool(api.Get(), CODECAPI_AVLowLatencyMode, true);
-            SetCodecUint(api.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 15);
-            SetCodecUint(api.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-            SetCodecUint(api.Get(), CODECAPI_AVEncMPVGOPSize, static_cast<ULONG>(fps) * 2);
+            const ULONG bitrate_bps = bitrate_kbps * 1000u;
+            // 单帧 VBV 缓冲：目标码率 ÷ 帧率 = 一帧的字节预算，并夹在 [一帧, 两帧] 之间。
+            // 缓冲过大码控动作滞后、缓冲过小会持续欠码，单帧是低延迟场景的稳定取值。
+            const uint64_t one_frame_bytes =
+                std::max<uint64_t>(1, static_cast<uint64_t>(bitrate_bps) / (8ULL * std::max<uint16_t>(1, fps)));
+            const uint64_t two_frames_bytes = one_frame_bytes * 2;
+            const uint64_t vbv_bytes = std::clamp<uint64_t>(one_frame_bytes, one_frame_bytes, two_frames_bytes);
+
+            struct CodecApiSetting {
+                const GUID* key;
+                bool is_bool;
+                bool bool_value;
+                ULONG uint_value;
+                const char* label;
+            };
+            const CodecApiSetting settings[] = {
+                {&CODECAPI_AVLowLatencyMode, true, true, 0, "低延迟模式"},
+                {&CODECAPI_AVEncCommonRealTime, true, true, 0, "实时编码模式"},
+                {&CODECAPI_AVEncCommonRateControlMode, false, false,
+                 static_cast<ULONG>(eAVEncCommonRateControlMode_CBR), "CBR 码率控制"},
+                {&CODECAPI_AVEncCommonMeanBitRate, false, false, bitrate_bps, "平均码率"},
+                {&CODECAPI_AVEncCommonBufferSize, false, false,
+                 static_cast<ULONG>(std::min<uint64_t>(vbv_bytes, 0xFFFFFFFFULL)), "单帧 VBV 缓冲"},
+                {&CODECAPI_AVEncCommonQualityVsSpeed, false, false, 15, "质量/速度档"},
+                {&CODECAPI_AVEncMPVDefaultBPictureCount, false, false, 0, "关闭 B 帧"},
+                {&CODECAPI_AVEncMPVGOPSize, false, false, static_cast<ULONG>(fps) * 2, "GOP 长度"},
+            };
+            std::string rejected;
+            for (const CodecApiSetting& setting : settings) {
+                HRESULT set_hr = setting.is_bool ? SetCodecBool(api.Get(), *setting.key, setting.bool_value)
+                                                 : SetCodecUint(api.Get(), *setting.key, setting.uint_value);
+                if (FAILED(set_hr)) {
+                    if (!rejected.empty()) rejected += "、";
+                    rejected += setting.label;
+                }
+            }
+            if (rejected.empty()) {
+                enc->diagnostic = "已启用低延迟 + 实时 CBR 码控，单帧 VBV 缓冲 " + std::to_string(vbv_bytes) + " 字节";
+            } else {
+                enc->diagnostic = "编码器拒绝了部分低延迟设置：" + rejected + "（其余设置已生效，零拷贝 D3D11 编码路径不变）";
+            }
+        } else {
+            // 部分第三方 MFT 不实现 ICodecAPI；此时不能整体失败，但必须留下可读诊断而不是静默降级。
+            enc->diagnostic =
+                "编码器 MFT 未提供 ICodecAPI：低延迟模式、实时模式与单帧 VBV 缓冲都未能设置（零拷贝 D3D11 编码路径照常工作）";
         }
 
         ComPtr<IMFMediaType> out_type;
@@ -435,6 +546,7 @@ __declspec(dllexport) KfrWinEncoder* kfr_win_enc_create(
         MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         if (codec == 1) out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
         if (codec == 2) out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
+        // AV1（codec == 3）不写 profile：由编码器自行选择 Main Profile，硬塞 profile 会被部分驱动拒绝。
 
         if (FAILED(mft->SetOutputType(out_id, out_type.Get(), 0))) continue;
 
@@ -539,7 +651,11 @@ __declspec(dllexport) int32_t kfr_win_enc_encode_texture(
     if (FAILED(hr)) return -2;
 
     if ((force_idr != 0 || enc->frame_index == 0) && enc->codec_api) {
-        SetCodecUint(enc->codec_api.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
+        // 强制关键帧失败必须留下诊断：对端断流后将要不到可解码画面，靠 GOP 周期兜底。
+        if (FAILED(SetCodecUint(enc->codec_api.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1)) &&
+            enc->diagnostic.find("强制关键帧") == std::string::npos) {
+            enc->diagnostic += "；当前编码器拒绝 CODECAPI_AVEncVideoForceKeyFrame，关键帧只能靠 GOP 周期产生";
+        }
     }
 
     ComPtr<IMFMediaBuffer> dxgi_buf;

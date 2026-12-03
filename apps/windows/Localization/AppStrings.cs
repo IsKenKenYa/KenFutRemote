@@ -109,6 +109,21 @@ public static class AppStrings
         ["settings.tab_network"] = "账户与网络",
         ["settings.tab_diagnostics"] = "诊断与日志",
         ["settings.language"] = "界面语言 / Language",
+        ["settings.static_fps"] = "静态画面帧率",
+        ["settings.static_fps_hint"] = "桌面连续静止时降低采集与编码频率，省带宽也省电；画面一变或收到远端键鼠输入会立刻恢复实时帧率。",
+        ["settings.static_fps_value"] = "当前生效：{0} 帧/秒（1–15）",
+        ["settings.static_fps_offline"] = "主机服务未运行，静态画面帧率暂时无法调整。",
+
+        // Host Permission Bitmap
+        ["perm.title"] = "远端会话权限",
+        ["perm.hint"] = "关闭某一项后，正在进行的远端会话会立刻失去该能力，对端会收到撤销通知。",
+        ["perm.input"] = "允许键鼠控制",
+        ["perm.audio"] = "允许声音",
+        ["perm.clipboard"] = "允许剪贴板",
+        ["perm.file_transfer"] = "允许文件传输",
+        ["perm.port_forward"] = "允许端口映射",
+        ["perm.privacy_mode"] = "允许隐私屏",
+        ["host.audio_error"] = "系统声音采集异常：{0}",
 
         // Firewall Banner
         ["fw.banner_title"] = "需要放行局域网防火墙，其他设备才能连接本机",
@@ -216,6 +231,21 @@ public static class AppStrings
         ["settings.tab_network"] = "Account & Network",
         ["settings.tab_diagnostics"] = "Diagnostics & Logs",
         ["settings.language"] = "Language / 界面语言",
+        ["settings.static_fps"] = "Static Desktop Frame Rate",
+        ["settings.static_fps_hint"] = "Lowers capture and encode rate while the desktop is static to save bandwidth and power. The first changed frame or any remote keyboard/mouse input instantly restores the live frame rate.",
+        ["settings.static_fps_value"] = "Active: {0} fps (1–15)",
+        ["settings.static_fps_offline"] = "The host service is not running, so the static frame rate cannot be changed right now.",
+
+        // Host Permission Bitmap
+        ["perm.title"] = "Remote Session Permissions",
+        ["perm.hint"] = "Switching an item off revokes it from the live remote session immediately and notifies the remote side.",
+        ["perm.input"] = "Allow Keyboard & Mouse Control",
+        ["perm.audio"] = "Allow System Audio",
+        ["perm.clipboard"] = "Allow Clipboard Sync",
+        ["perm.file_transfer"] = "Allow File Transfer",
+        ["perm.port_forward"] = "Allow Port Forwarding",
+        ["perm.privacy_mode"] = "Allow Privacy Screen",
+        ["host.audio_error"] = "System audio capture failed: {0}",
 
         // Firewall Banner
         ["fw.banner_title"] = "Allow Windows Firewall so other LAN devices can reach this PC",
