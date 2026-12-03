@@ -84,6 +84,7 @@ public sealed class WindowsUnifiedHost : IDisposable
     private volatile bool _captureRunning;
     // 只通过 Interlocked / Volatile 访问，不声明 volatile 是为了能按引用传给编码发送辅助方法。
     private int _forceIdrFlag;
+    private readonly object _captureLock = new();
     private Thread? _captureThread;
     private Thread? _peripheralsThread;
     private byte _curCodec = 2;
@@ -92,11 +93,13 @@ public sealed class WindowsUnifiedHost : IDisposable
     private string _lastSyncedClipboard = "";
     private uint _lastClipboardSeq;
     private ulong _localClipMsgSeq;
+    private readonly object _audioLock = new();
     private WasapiLoopbackAudioCapture? _audioCapture;
     private long _lastInputTicks;
     private int _staticFps = DefaultStaticFps;
-    // 会话代次：晚到的音频启动任务发现代次已变就直接放弃，避免给已经结束的会话开采集。
+    // _audioLock 保护采集对象、代次号及音频 FFI 对主机句柄的使用。
     private int _audioGeneration;
+    private bool _audioSessionActive;
 
     public bool IsRunning { get { lock (_lock) return _hostHandle != IntPtr.Zero; } }
     public string? LastError { get; private set; }
@@ -207,30 +210,34 @@ public sealed class WindowsUnifiedHost : IDisposable
     /// </summary>
     public ushort SetPermissions(ushort permissions)
     {
-        IntPtr h;
-        lock (_lock) h = _hostHandle;
-        if (h == IntPtr.Zero)
+        lock (_audioLock)
         {
-            string hostNotRunning = "主机未运行，权限开关暂时无法生效";
-            LastError = hostNotRunning;
-            _onLog?.Invoke(hostNotRunning);
-            return 0;
-        }
+            IntPtr h;
+            lock (_lock) h = _hostHandle;
+            if (h == IntPtr.Zero)
+            {
+                string hostNotRunning = "主机未运行，权限开关暂时无法生效";
+                LastError = hostNotRunning;
+                _onLog?.Invoke(hostNotRunning);
+                return 0;
+            }
 
-        ushort revoked = KfrStreamNative.CoreHostSetPermissions(h, permissions);
-        if ((revoked & KfrStreamNative.PermAudio) != 0)
-        {
-            StopAudioCapture();
-            string audioRevoked = "已关闭「允许声音」，系统声音采集已停止。";
-            LastAudioError = audioRevoked;
-            _onLog?.Invoke(audioRevoked);
+            ushort revoked = KfrStreamNative.CoreHostSetPermissions(h, permissions);
+            if ((revoked & KfrStreamNative.PermAudio) != 0)
+            {
+                ++_audioGeneration;
+                StopAudioCaptureLocked();
+                string audioRevoked = "已关闭「允许声音」，系统声音采集已停止。";
+                LastAudioError = audioRevoked;
+                _onLog?.Invoke(audioRevoked);
+            }
+            else if ((permissions & KfrStreamNative.PermAudio) != 0 && _audioSessionActive && _audioCapture is null)
+            {
+                QueueAudioCaptureLocked(h);
+            }
+            if (revoked != 0) _onLog?.Invoke($"远端会话权限已更新，本次撤销位 0x{revoked:X2}");
+            return revoked;
         }
-        else if ((permissions & KfrStreamNative.PermAudio) != 0 && _captureRunning && _audioCapture is null)
-        {
-            StartAudioCaptureIfPermitted(h, Volatile.Read(ref _audioGeneration));
-        }
-        if (revoked != 0) _onLog?.Invoke($"远端会话权限已更新，本次撤销位 0x{revoked:X2}");
-        return revoked;
     }
 
     public bool UpdateAssistConfig(bool allowAssist, bool allowUnattended, byte policyCode, string? tempCode, string? customCode)
@@ -245,11 +252,15 @@ public sealed class WindowsUnifiedHost : IDisposable
 
     public void Stop()
     {
-        Interlocked.Increment(ref _audioGeneration);
-        StopAudioCapture();
-        StopCaptureThread();
         IntPtr h;
-        lock (_lock) { h = _hostHandle; _hostHandle = IntPtr.Zero; }
+        lock (_audioLock)
+        {
+            _audioSessionActive = false;
+            ++_audioGeneration;
+            StopAudioCaptureLocked();
+            lock (_lock) { h = _hostHandle; _hostHandle = IntPtr.Zero; }
+        }
+        StopCaptureThread();
         if (h != IntPtr.Zero)
         {
             KfrStreamNative.CoreHostSetControlCallback(h, IntPtr.Zero, IntPtr.Zero);
@@ -282,21 +293,26 @@ public sealed class WindowsUnifiedHost : IDisposable
             _onLog?.Invoke($"远端设备已接入 ({w}×{h} @ {fps} FPS, {bitrateKbps / 1000} Mbps)");
             StartCaptureThread(codec, w, h, fps, bitrateKbps);
 
-            IntPtr hostHandle;
-            lock (_lock) hostHandle = _hostHandle;
-            if (hostHandle == IntPtr.Zero) return;
-            // 音频初始化会阻塞几十毫秒，放到线程池执行，避免拖慢会话回调；代次号防止晚到的任务给已结束的会话开采集。
-            int generation = Interlocked.Increment(ref _audioGeneration);
-            ThreadPool.QueueUserWorkItem(_ =>
+            lock (_audioLock)
             {
-                if (generation == Volatile.Read(ref _audioGeneration)) StartAudioCaptureIfPermitted(hostHandle, generation);
-            });
+                IntPtr hostHandle;
+                lock (_lock) hostHandle = _hostHandle;
+                if (hostHandle == IntPtr.Zero) return;
+                _audioSessionActive = true;
+                ++_audioGeneration;
+                StopAudioCaptureLocked();
+                QueueAudioCaptureLocked(hostHandle);
+            }
         }
         else if (state == 2)
         {
             _onLog?.Invoke("远端设备已断开，停止采集与硬件编码");
-            Interlocked.Increment(ref _audioGeneration);
-            StopAudioCapture();
+            lock (_audioLock)
+            {
+                _audioSessionActive = false;
+                ++_audioGeneration;
+                StopAudioCaptureLocked();
+            }
             StopCaptureThread();
         }
         else if (state == 3)
@@ -336,28 +352,41 @@ public sealed class WindowsUnifiedHost : IDisposable
 
     private void StartCaptureThread(byte codec, uint targetW, uint targetH, ushort fps, uint bitrateKbps)
     {
-        StopCaptureThread();
-        _captureRunning = true;
-        Interlocked.Exchange(ref _forceIdrFlag, 1);
-        _captureThread = new Thread(() => CaptureAndEncodeLoop(codec, targetW, targetH, fps, bitrateKbps))
+        lock (_captureLock)
         {
-            IsBackground = true, Name = "KenFutRemote.HostEncoder", Priority = ThreadPriority.Highest,
-        };
-        _captureThread.Start();
-        _peripheralsThread = new Thread(PeripheralsLoop)
-        {
-            IsBackground = true, Name = "KenFutRemote.HostPeripherals",
-        };
-        _peripheralsThread.Start();
+            lock (_lock)
+            {
+                if (_hostHandle == IntPtr.Zero) return;
+            }
+            StopCaptureThread();
+            _captureRunning = true;
+            Interlocked.Exchange(ref _forceIdrFlag, 1);
+            _captureThread = new Thread(() => CaptureAndEncodeLoop(codec, targetW, targetH, fps, bitrateKbps))
+            {
+                IsBackground = true, Name = "KenFutRemote.HostEncoder", Priority = ThreadPriority.Highest,
+            };
+            _captureThread.Start();
+            _peripheralsThread = new Thread(PeripheralsLoop)
+            {
+                IsBackground = true, Name = "KenFutRemote.HostPeripherals",
+            };
+            _peripheralsThread.Start();
+        }
     }
 
     private void StopCaptureThread()
     {
-        _captureRunning = false;
-        var t = _captureThread; _captureThread = null;
-        if (t is not null && t.IsAlive && t != Thread.CurrentThread) t.Join(1500);
-        var pt = _peripheralsThread; _peripheralsThread = null;
-        if (pt is not null && pt.IsAlive && pt != Thread.CurrentThread) pt.Join(500);
+        lock (_captureLock)
+        {
+            _captureRunning = false;
+            // 编码和外设线程也会使用同一个 Rust 主机句柄，不能在 Join 超时后继续释放它。
+            var t = _captureThread;
+            if (t is not null && t.IsAlive && t != Thread.CurrentThread) t.Join();
+            _captureThread = null;
+            var pt = _peripheralsThread;
+            if (pt is not null && pt.IsAlive && pt != Thread.CurrentThread) pt.Join();
+            _peripheralsThread = null;
+        }
     }
 
     private void MarkInputActivity() => Interlocked.Exchange(ref _lastInputTicks, Stopwatch.GetTimestamp());
@@ -474,43 +503,53 @@ public sealed class WindowsUnifiedHost : IDisposable
         return mask;
     }
 
+    private void QueueAudioCaptureLocked(IntPtr host)
+    {
+        int generation = _audioGeneration;
+        ThreadPool.QueueUserWorkItem(_ => StartAudioCaptureIfPermitted(host, generation));
+    }
+
     /// <summary>
     /// 会话建立后按主机权限决定是否启动系统声音采集。没有声音权限只是不发声音，但失败原因必须留给界面。
     /// </summary>
     private void StartAudioCaptureIfPermitted(IntPtr host, int generation)
     {
-        StopAudioCapture();
-        ushort granted = KfrStreamNative.CoreHostGrantedPermissions(host);
-        if ((granted & KfrStreamNative.PermAudio) == 0)
+        WasapiLoopbackAudioCapture capture;
+        lock (_audioLock)
         {
-            string noPermission = "本次会话没有「允许声音」权限，系统声音不会发送。";
-            LastAudioError = noPermission;
-            _onLog?.Invoke(noPermission);
-            return;
+            if (!_audioSessionActive || generation != _audioGeneration || _audioCapture is not null) return;
+            lock (_lock)
+            {
+                if (_hostHandle != host) return;
+            }
+            ushort granted = KfrStreamNative.CoreHostGrantedPermissions(host);
+            if ((granted & KfrStreamNative.PermAudio) == 0)
+            {
+                string noPermission = "本次会话没有「允许声音」权限，系统声音不会发送。";
+                LastAudioError = noPermission;
+                _onLog?.Invoke(noPermission);
+                return;
+            }
+
+            // 初始化之前登记；停止方即使在 Start 之前到达，也能取消同一个对象。
+            capture = new WasapiLoopbackAudioCapture(host, OnAudioCaptureError);
+            _audioCapture = capture;
         }
 
-        var capture = new WasapiLoopbackAudioCapture(host, OnAudioCaptureError);
-        if (!capture.Start())
+        bool started = capture.Start();
+        lock (_audioLock)
         {
-            LastAudioError = capture.LastError ?? "系统声音采集启动失败，原因未知";
-            _onLog?.Invoke($"系统声音采集未启动：{LastAudioError}");
-            capture.Dispose();
-            return;
+            if (!ReferenceEquals(_audioCapture, capture)) return;
+            if (!started)
+            {
+                LastAudioError = capture.LastError ?? "系统声音采集启动失败，原因未知";
+                _onLog?.Invoke($"系统声音采集未启动：{LastAudioError}");
+                StopAudioCaptureLocked();
+                return;
+            }
+            LastAudioError = capture.LastError;
+            if (LastAudioError is null) _onLog?.Invoke("系统声音采集已启动（48 kHz 立体声 → Opus 10 ms 包）");
         }
-
-        bool hostAlive;
-        lock (_lock) hostAlive = _hostHandle != IntPtr.Zero;
-        if (Volatile.Read(ref _audioGeneration) != generation || !hostAlive)
-        {
-            // 采集初始化期间会话或主机已经结束，立刻关掉，避免对着停止的会话继续发送。
-            capture.StopAsync().GetAwaiter().GetResult();
-            capture.Dispose();
-            return;
-        }
-
-        _audioCapture = capture;
-        LastAudioError = null;
-        _onLog?.Invoke("系统声音采集已启动（48 kHz 立体声 → Opus 10 ms 包）");
     }
 
     private void OnAudioCaptureError(string message)
@@ -519,13 +558,11 @@ public sealed class WindowsUnifiedHost : IDisposable
         _onLog?.Invoke($"系统声音采集异常：{message}");
     }
 
-    private void StopAudioCapture()
+    private void StopAudioCaptureLocked()
     {
-        WasapiLoopbackAudioCapture? capture = Interlocked.Exchange(ref _audioCapture, null);
-        if (capture is null) return;
-        // 必须在销毁主机句柄前等采集线程退出，否则它可能把音频写进已释放的主机。
-        capture.StopAsync().GetAwaiter().GetResult();
-        capture.Dispose();
+        // 只有线程 Join 完成后才清空登记对象，避免另一条停止路径提前释放主机句柄。
+        _audioCapture?.Dispose();
+        _audioCapture = null;
     }
 
     private void PeripheralsLoop()
@@ -817,6 +854,9 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void StateCallbackDelegate(IntPtr ctx, byte state, IntPtr detailUtf8);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void AudioCallbackDelegate(IntPtr ctx, uint seq, ulong timestampUs, IntPtr pcm16, uint sampleCount);
+
     private readonly object _renderLock = new();
     private readonly object _handleLock = new();
     private readonly Action<byte, string> _onStateChange;
@@ -825,6 +865,8 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
     private IntPtr _clientHandle;
     private FrameCallbackDelegate? _frameCbKeepAlive;
     private StateCallbackDelegate? _stateCbKeepAlive;
+    private AudioCallbackDelegate? _audioCbKeepAlive;
+    private WasapiAudioPlayback? _audioPlayback;
 
     private D3D11VideoSurface? _surface;
     private IntPtr _decoder, _decodedTex, _decodedSrv;
@@ -862,8 +904,14 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
         byte codecsMask = KfrStreamNative.CodecMaskH264;
         if (KfrStreamNative.WinCodecProbeDecoder(2) == 1) codecsMask |= KfrStreamNative.CodecMaskHevc;
         if (KfrStreamNative.WinCodecProbeDecoder(3) == 1) codecsMask |= KfrStreamNative.CodecMaskAv1;
+        var playback = new WasapiAudioPlayback(message => Trace.TraceError(message));
         _frameCbKeepAlive = OnNativeFrame;
-        _stateCbKeepAlive = OnNativeState;
+        _stateCbKeepAlive = (ctx, state, detail) =>
+        {
+            // Rust 的断开状态回调不能等待自己的工作任务退出。
+            if (state is 3 or 4) StopRemoteAudio(playback);
+            OnNativeState(ctx, state, detail);
+        };
 
         IntPtr h = KfrStreamNative.MediaClientConnect(
             endpointAddr, spkiPinHex, sessionId, prefW, prefH, prefFps, bitrateKbps, codecsMask,
@@ -878,7 +926,28 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
             Disconnect();
             return false;
         }
-        lock (_handleLock) _clientHandle = h;
+        int audioRc = 0;
+        lock (_handleLock)
+        {
+            _clientHandle = h;
+            _audioPlayback = playback;
+            if (!playback.IsStopRequested)
+            {
+                AudioCallbackDelegate audioCallback = (_, _, _, pcm16, sampleCount) => playback.Enqueue(pcm16, sampleCount);
+                audioRc = KfrStreamNative.MediaClientSetAudioCallback(h, Marshal.GetFunctionPointerForDelegate(audioCallback), IntPtr.Zero);
+                if (audioRc == 0)
+                {
+                    _audioCbKeepAlive = audioCallback;
+                    playback.Start();
+                }
+            }
+        }
+        if (audioRc != 0)
+        {
+            _onStateChange(4, $"注册远端声音回调失败（返回码 {audioRc}），请检查核心组件版本后重试。");
+            Disconnect();
+            return false;
+        }
         return true;
     }
 
@@ -903,8 +972,39 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
     public void Disconnect()
     {
         IntPtr h;
-        lock (_handleLock) { h = _clientHandle; _clientHandle = IntPtr.Zero; }
-        if (h != IntPtr.Zero) KfrStreamNative.MediaClientDisconnect(h);
+        WasapiAudioPlayback? playback;
+        AudioCallbackDelegate? audioCallback;
+        lock (_handleLock)
+        {
+            h = _clientHandle;
+            _clientHandle = IntPtr.Zero;
+            playback = _audioPlayback;
+            _audioPlayback = null;
+            audioCallback = _audioCbKeepAlive;
+            _audioCbKeepAlive = null;
+        }
+        playback?.RequestStop();
+        try
+        {
+            if (h != IntPtr.Zero)
+            {
+                try
+                {
+                    if (audioCallback is not null)
+                    {
+                        int rc = KfrStreamNative.MediaClientSetAudioCallback(h, IntPtr.Zero, IntPtr.Zero);
+                        if (rc != 0) Trace.TraceError($"注销远端声音回调失败（返回码 {rc}）");
+                    }
+                }
+                finally { KfrStreamNative.MediaClientDisconnect(h); }
+            }
+        }
+        finally
+        {
+            // 注销并等待 Rust 工作任务退出后才能释放委托及播放器。
+            GC.KeepAlive(audioCallback);
+            playback?.Dispose();
+        }
 
         lock (_renderLock)
         {
@@ -919,6 +1019,19 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
     }
 
     public void Dispose() => Disconnect();
+
+    private void StopRemoteAudio(WasapiAudioPlayback playback)
+    {
+        playback.RequestStop();
+        lock (_handleLock)
+        {
+            if (!ReferenceEquals(_audioPlayback, playback) || _clientHandle == IntPtr.Zero || _audioCbKeepAlive is null) return;
+            // Rust 的音频回调与注销使用同一个 Mutex；注销返回后没有正在读取委托的 PCM 回调。
+            int rc = KfrStreamNative.MediaClientSetAudioCallback(_clientHandle, IntPtr.Zero, IntPtr.Zero);
+            if (rc == 0) _audioCbKeepAlive = null;
+            else Trace.TraceError($"注销远端声音回调失败（返回码 {rc}）");
+        }
+    }
 
     private void OnNativeState(IntPtr ctx, byte state, IntPtr detailUtf8) =>
         _onStateChange(state, detailUtf8 != IntPtr.Zero ? (Marshal.PtrToStringUTF8(detailUtf8) ?? "") : "");

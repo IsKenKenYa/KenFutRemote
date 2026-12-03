@@ -46,7 +46,6 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
     private static readonly Guid SubTypeIeeeFloat = new("00000003-0000-0010-8000-00aa00389b71");
 
     [DllImport("kernel32.dll")] private static extern IntPtr CreateEventW(IntPtr attributes, bool manualReset, bool initialState, string? name);
-    [DllImport("kernel32.dll")] private static extern bool SetEvent(IntPtr handle);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
     [DllImport("kernel32.dll")] private static extern bool QueryPerformanceCounter(out long counter);
@@ -56,10 +55,10 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
 
     // 默认播放设备枚举器（CLSID_MMDeviceEnumerator）。
     [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-    private class MmDeviceEnumeratorComObject { }
+    internal class MmDeviceEnumeratorComObject { }
 
     [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDeviceEnumerator
+    internal interface IMMDeviceEnumerator
     {
         [PreserveSig] int EnumAudioEndpoints(int dataFlow, uint stateMask, out IntPtr devices);
         [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice? endpoint);
@@ -69,7 +68,7 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
     }
 
     [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDevice
+    internal interface IMMDevice
     {
         [PreserveSig] int Activate(ref Guid iid, uint clsCtx, IntPtr activationParams, out IntPtr instance);
         [PreserveSig] int OpenPropertyStore(uint access, out IntPtr propertyStore);
@@ -77,9 +76,9 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
         [PreserveSig] int GetState(out uint state);
     }
 
-    // 方法顺序必须与 audioclient.h 的虚表一致，否则调用会落到错误槽位。
+    // 方法顺序必须与 audioclient.h 的 COM vtable 一致。
     [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioClient
+    internal interface IAudioClient
     {
         [PreserveSig] int Initialize(int shareMode, uint streamFlags, long bufferDuration, long periodicity, IntPtr format, IntPtr sessionGuid);
         [PreserveSig] int GetBufferSize(out uint frameCount);
@@ -95,10 +94,30 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
         [PreserveSig] int GetService(ref Guid iid, out IntPtr service);
     }
 
-    // IAudioClient3 在 IAudioClient 之后追加三个方法，用共享模式引擎周期把缓冲压到最小。
+    // Windows SDK audioclient.h：IUnknown 由运行期提供（0..2），其余 18 项按槽位完整声明。
+    // 3 Initialize, 4 GetBufferSize, 5 GetStreamLatency, 6 GetCurrentPadding,
+    // 7 IsFormatSupported, 8 GetMixFormat, 9 GetDevicePeriod, 10 Start, 11 Stop,
+    // 12 Reset, 13 SetEventHandle, 14 GetService, 15 IsOffloadCapable,
+    // 16 SetClientProperties, 17 GetBufferSizeLimits, 18 GetSharedModeEnginePeriod,
+    // 19 GetCurrentSharedModeEnginePeriod, 20 InitializeSharedAudioStream。
     [ComImport, Guid("7ED4EE07-8E67-4CD4-8C1A-2B7A5987AD42"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioClient3 : IAudioClient
+    private interface IAudioClient3
     {
+        [PreserveSig] int Initialize(int shareMode, uint streamFlags, long bufferDuration, long periodicity, IntPtr format, IntPtr sessionGuid);
+        [PreserveSig] int GetBufferSize(out uint frameCount);
+        [PreserveSig] int GetStreamLatency(out long latency);
+        [PreserveSig] int GetCurrentPadding(out uint framePadding);
+        [PreserveSig] int IsFormatSupported(int shareMode, IntPtr format, out IntPtr closestMatch);
+        [PreserveSig] int GetMixFormat(out IntPtr format);
+        [PreserveSig] int GetDevicePeriod(out long defaultPeriod, out long minimumPeriod);
+        [PreserveSig] int Start();
+        [PreserveSig] int Stop();
+        [PreserveSig] int Reset();
+        [PreserveSig] int SetEventHandle(IntPtr eventHandle);
+        [PreserveSig] int GetService(ref Guid iid, out IntPtr service);
+        [PreserveSig] int IsOffloadCapable(int category, out int offloadCapable);
+        [PreserveSig] int SetClientProperties(IntPtr properties);
+        [PreserveSig] int GetBufferSizeLimits(IntPtr format, int eventDriven, out long minBufferDuration, out long maxBufferDuration);
         [PreserveSig] int GetSharedModeEnginePeriod(IntPtr format, out uint defaultPeriod, out uint fundamentalPeriod, out uint minPeriod, out uint maxPeriod);
         [PreserveSig] int GetCurrentSharedModeEnginePeriod(out IntPtr format, out uint currentPeriod);
         [PreserveSig] int InitializeSharedAudioStream(uint streamFlags, uint periodInFrames, IntPtr format, IntPtr sessionGuid);
@@ -113,7 +132,7 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct WAVEFORMATEX
+    internal struct WAVEFORMATEX
     {
         public ushort wFormatTag;
         public ushort nChannels;
@@ -136,13 +155,14 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
     private readonly IntPtr _hostHandle;
     private readonly Action<string>? _onError;
     private readonly ManualResetEventSlim _ready = new(false);
+    private readonly object _lifecycleLock = new();
 
     private short[] _pcm16 = new short[TargetChannels * 512];
     private Thread? _thread;
     private volatile bool _stopRequested;
     private volatile bool _faulted;
-    private volatile bool _threadExited;
-    private long _captureEventBits;
+    private bool _startWaiting;
+    private bool _disposed;
     private bool _mixFloat;
     private int _mixChannelStride = TargetChannels;
     private double _qpcFrequency;
@@ -160,78 +180,84 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
     /// <summary>启动采集线程并等待音频客户端就绪；失败返回 false 且 LastError 说明原因。</summary>
     public bool Start()
     {
-        if (_thread is not null) return !_faulted;
-        if (_hostHandle == IntPtr.Zero)
+        lock (_lifecycleLock)
         {
-            LastError = "主机句柄为空，无法启动系统声音采集";
-            return false;
+            if (_disposed) return false;
+            if (_thread is not null) return !_faulted && !_stopRequested;
+            if (_hostHandle == IntPtr.Zero)
+            {
+                LastError = "主机句柄为空，无法启动系统声音采集";
+                return false;
+            }
+            if (!QueryPerformanceFrequency(out long qpcHz) || qpcHz <= 0)
+            {
+                LastError = "QueryPerformanceFrequency 调用失败，无法为系统声音生成单调时间戳";
+                return false;
+            }
+            _qpcFrequency = qpcHz;
+
+            try
+            {
+                _thread = new Thread(CaptureThreadMain)
+                {
+                    IsBackground = true,
+                    Name = "KenFutRemote.WasapiLoopback",
+                    Priority = ThreadPriority.AboveNormal,
+                };
+                _thread.Start();
+            }
+            catch (Exception ex)
+            {
+                _thread = null;
+                LastError = $"无法创建系统声音采集线程：{ex.Message}";
+                return false;
+            }
+            _startWaiting = true;
         }
-        if (!QueryPerformanceFrequency(out long qpcHz) || qpcHz <= 0)
+
+        try
         {
-            LastError = "QueryPerformanceFrequency 调用失败，无法为系统声音生成单调时间戳";
-            return false;
+            if (!_ready.Wait(TimeSpan.FromSeconds(5)))
+            {
+                _stopRequested = true;
+                LastError = "系统声音采集线程 5 秒内未就绪（音频驱动无响应）";
+                return false;
+            }
+            return !_stopRequested && LastError is null;
         }
-        _qpcFrequency = qpcHz;
-
-        LastError = null;
-        _faulted = false;
-        _threadExited = false;
-        _stopRequested = false;
-        _consecutiveSendFailures = 0;
-        _ready.Reset();
-
-        _thread = new Thread(CaptureThreadMain)
+        finally
         {
-            IsBackground = true,
-            Name = "KenFutRemote.WasapiLoopback",
-            Priority = ThreadPriority.AboveNormal,
-        };
-        _thread.Start();
-
-        if (!_ready.Wait(TimeSpan.FromSeconds(5)))
-        {
-            _stopRequested = true;
-            LastError = "系统声音采集线程 5 秒内未就绪（音频驱动无响应）";
-            return false;
-        }
-        return LastError is null;
-    }
-
-    /// <summary>
-    /// 停止采集并等待线程退出。主机句柄销毁前必须调用，否则采集线程可能向已释放的主机发送音频。
-    /// </summary>
-    private void Stop()
-    {
-        _stopRequested = true;
-        IntPtr ev = ReadCaptureEvent();
-        if (ev != IntPtr.Zero) SetEvent(ev);
-
-        Thread? thread = _thread;
-        _thread = null;
-        if (thread is not null && thread.IsAlive && thread != Thread.CurrentThread
-            && !thread.Join(TimeSpan.FromSeconds(2)))
-        {
-            string timeoutMessage = "系统声音采集线程 2 秒内未退出（可能阻塞在音频驱动调用中）";
-            LastError = timeoutMessage;
-            _onError?.Invoke(timeoutMessage);
+            lock (_lifecycleLock)
+            {
+                _startWaiting = false;
+                Monitor.PulseAll(_lifecycleLock);
+            }
         }
     }
 
-    /// <summary>停止采集的异步入口：等待采集线程退出期间不占用调用线程。</summary>
-    public Task StopAsync() => Task.Run(Stop);
-
+    /// <summary>取消采集并等待线程退出；主机句柄在此方法返回前不得释放。</summary>
     public void Dispose()
     {
-        Stop();
-        // 线程未按时退出时保留事件对象，避免后台线程访问已释放实例。
-        if (_threadExited) _ready.Dispose();
+        lock (_lifecycleLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _stopRequested = true;
+            // 音频事件只由采集线程操作，避免停止方触碰已关闭的 Win32 HANDLE。
+            // 驱动调用即使超时也必须等待 Join，不能继续释放 Rust 主机句柄。
+            _thread?.Join();
+            while (_startWaiting) Monitor.Wait(_lifecycleLock);
+            _ready.Dispose();
+            _thread = null;
+        }
     }
 
     private void CaptureThreadMain()
     {
-        int hr = CoInitializeEx(IntPtr.Zero, CoInitMultithreaded);
+        bool comInitialized = false;
         try
         {
+            int hr = CoInitializeEx(IntPtr.Zero, CoInitMultithreaded);
             if (hr < 0)
             {
                 ReportFailure(hr == RpcEChangedMode
@@ -239,7 +265,8 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
                     : $"系统声音采集线程初始化 COM 失败：HRESULT 0x{hr:X8}");
                 return;
             }
-            RunCapture();
+            comInitialized = true;
+            if (!_stopRequested) RunCapture();
         }
         catch (Exception ex)
         {
@@ -247,8 +274,7 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
         }
         finally
         {
-            if (hr >= 0) CoUninitialize();
-            _threadExited = true;
+            if (comInitialized) CoUninitialize();
             _ready.Set();
         }
     }
@@ -272,13 +298,13 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
                 return;
             }
 
-            if (!PrepareAudioStream(device, out client, out capture, out formatPtr, out eventHandle, out streaming)) return;
+            if (_stopRequested || !PrepareAudioStream(device, out client, out capture, out formatPtr, out eventHandle, out streaming)) return;
+            _ready.Set();
 
             ulong lastTsUs = 0;
             while (!_stopRequested && !_faulted)
             {
-                IntPtr ev = ReadCaptureEvent();
-                uint waited = ev == IntPtr.Zero ? WaitTimeout : WaitForSingleObject(ev, 200);
+                uint waited = WaitForSingleObject(eventHandle, 200);
                 if (_stopRequested) break;
                 if (waited == WaitTimeout) continue;
                 if (waited != WaitObject0)
@@ -288,8 +314,12 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
                         : $"等待音频事件返回未知状态 0x{waited:X8}");
                     break;
                 }
-                PumpPackets(capture, ref lastTsUs);
+                PumpPackets(capture!, ref lastTsUs);
             }
+        }
+        catch (Exception ex)
+        {
+            ReportFailure($"系统声音采集异常终止：{ex.Message}");
         }
         finally
         {
@@ -299,11 +329,10 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
                 // 退出路径上停止失败只补一条诊断，不掩盖之前记录的真实错误。
                 if (stopHr < 0) _onError?.Invoke($"停止 WASAPI 采集返回 HRESULT 0x{stopHr:X8}");
             }
-            WriteCaptureEvent(IntPtr.Zero);
-            if (eventHandle != IntPtr.Zero) CloseHandle(eventHandle);
-            if (formatPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(formatPtr);
             ReleaseCom(capture);
             ReleaseCom(client);
+            if (eventHandle != IntPtr.Zero) CloseHandle(eventHandle);
+            if (formatPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(formatPtr);
             ReleaseCom(device);
             ReleaseCom(enumerator);
         }
@@ -369,7 +398,8 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
         _mixChannelStride = Math.Max(1, (int)mix.nChannels);
 
         uint streamFlags = StreamFlagsLoopback | StreamFlagsEventCallback;
-        if (!InitializeStream(client!, formatPtr, streamFlags, out string? initFailure))
+        // 显式 PCM 重试已调用 Initialize，不能对同一个 IAudioClient 再次初始化。
+        if (convertible && !InitializeStream(client!, formatPtr, streamFlags, out string? initFailure))
         {
             ReportFailure($"初始化环回音频流失败：{initFailure}");
             return false;
@@ -415,6 +445,7 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
             _pcm16 = new short[checked((int)frameCount * TargetChannels)];
         }
 
+        if (_stopRequested) return false;
         hr = client.Start();
         if (hr < 0)
         {
@@ -422,7 +453,6 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
             return false;
         }
         streaming = true;
-        WriteCaptureEvent(eventHandle);
         return true;
     }
 
@@ -682,15 +712,11 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
         if (_faulted) return;
         _faulted = true;
         LastError = message;
-        _onError?.Invoke(message);
         _ready.Set();
+        _onError?.Invoke(message);
     }
 
-    private IntPtr ReadCaptureEvent() => new(Interlocked.CompareExchange(ref _captureEventBits, 0, 0));
-
-    private void WriteCaptureEvent(IntPtr handle) => Interlocked.Exchange(ref _captureEventBits, handle.ToInt64());
-
-    private static void ReleaseCom(object? comObject)
+    internal static void ReleaseCom(object? comObject)
     {
         if (comObject is null) return;
         try
