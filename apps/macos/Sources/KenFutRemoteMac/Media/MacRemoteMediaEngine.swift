@@ -1017,7 +1017,7 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
             preferredFps: preferredFps,
             bitrateKbps: bitrateKbps,
             codecsMask: decoderMask,
-            onFrame: { rawCtx, frameId, ptsUs, codecCode, flags, _, _, ptr, len in
+            onFrame: { rawCtx, frameId, ptsUs, codecCode, flags, width, height, ptr, len in
                 guard let rawCtx, let ptr, len > 0 else { return }
                 let client = Unmanaged<MacRemoteMediaClient>.fromOpaque(rawCtx).takeUnretainedValue()
                 let decodeStartUs = client.rustCore.mediaTimingNowUs()
@@ -1030,7 +1030,9 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
                     ptsUs: ptsUs,
                     frameId: frameId,
                     decodeStartUs: decodeStartUs,
-                    timingNowUs: { client.rustCore.mediaTimingNowUs() }
+                    timingNowUs: { client.rustCore.mediaTimingNowUs() },
+                    frameWidth: UInt32(width),
+                    frameHeight: UInt32(height)
                 )
             },
             onState: { rawCtx, state, detailPtr in

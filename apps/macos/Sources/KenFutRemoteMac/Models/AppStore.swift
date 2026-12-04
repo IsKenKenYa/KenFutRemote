@@ -538,8 +538,16 @@ final class AppStore {
                               let relayAddr = ev.relay_addr,
                               let relayPin = ev.relay_spki_pin_hex
                         else { continue }
-                        let maxPerms: UInt16 =
-                            (ev.access?.effective_permission == "view_only") ? 0x0001 : 0x01FF
+                        let maxPerms: UInt16? = {
+                            if ev.access?.is_owner == true { return 0x01FF }
+                            switch ev.access?.effective_permission {
+                            case "view_only": return 0x0001
+                            case "control": return 0x004F // VIEW|INPUT|CLIPBOARD|AUDIO|PRIVACY_MODE（不含文件传输与端口映射）
+                            case "admin": return 0x01FF
+                            default: return nil
+                            }
+                        }()
+                        guard let maxPerms else { continue }
                         let hostRef = await MainActor.run { self?.remoteMediaHost }
                         Task.detached(priority: .userInitiated) {
                             _ = await hostRef?.authorizeAndAttachRelay(

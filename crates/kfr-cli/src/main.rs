@@ -209,6 +209,11 @@ fn execute_term(
         }));
     };
 
+    let args = if cfg!(windows) {
+        vec!["/C".to_owned(), command_line.to_owned()]
+    } else {
+        vec!["-c".to_owned(), command_line.to_owned()]
+    };
     let cfg = PtySpawnConfig {
         request: TerminalOpenRequest {
             session_id: format!("cli-{}", unix_timestamp()),
@@ -217,15 +222,13 @@ fn execute_term(
             allow_nested: allow_nested || in_mux != Some(OsStr::new("1")),
         },
         program: Some(shell.clone()),
-        args: Vec::new(),
+        args,
         inherited_mux_env: in_mux.and_then(|v| v.to_str()).map(str::to_owned),
     };
     let mut session = PtySession::spawn(cfg).map_err(|_| CommandError {
         code: "pty_spawn_failed",
         message: "Failed to spawn local PTY session.",
     })?;
-    let payload = format!("{command_line}\nexit $?\n");
-    let _ = session.write_input(payload.as_bytes());
     let mut output = Vec::new();
     let mut exit_code: Option<i32> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

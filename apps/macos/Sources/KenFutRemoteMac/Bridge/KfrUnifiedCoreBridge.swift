@@ -646,7 +646,10 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
                             hostHandle, sidPtr, cidPtr, pubPtr, maxPermissions
                         )
                     }
-                    guard let fnHostAuthorizeRelaySession else { return -99 }
+                    // 旧版动态库缺少带权限上限的导出符号：受限会话必须拒绝接入，禁止降级放行完整权限。
+                    guard maxPermissions == 0x01FF, let fnHostAuthorizeRelaySession else {
+                        return -11
+                    }
                     return fnHostAuthorizeRelaySession(hostHandle, sidPtr, cidPtr, pubPtr)
                 }
             }

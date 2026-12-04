@@ -154,7 +154,7 @@ struct PortForwardPanelView: View {
                 bytesRx: 0
             )
         )
-        validationMessage = "规则已通过安全策略校验并保存为待启用状态（将在远端端口转发会话连通后激活）。"
+        validationMessage = "规则已通过安全策略校验并暂存于当前面板（关闭面板后清空，需在远端端口转发通道建立后激活）。"
         newRuleId = ""
     }
 }

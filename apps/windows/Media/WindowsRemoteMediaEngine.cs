@@ -312,8 +312,8 @@ public sealed class WindowsUnifiedHost : IDisposable
     public void Stop()
     {
         lock (_lock) { _stoppingHost = true; }
-        // 等待所有进行中的中转接入调用返回，避免释放 _hostHandle 后发生悬空指针访问。
-        _relayAttachIdle.Wait(TimeSpan.FromSeconds(12));
+        // 必须等到所有活跃中转调用彻底返回（Rust 内部已有 10 秒超时上限），才能释放 _hostHandle。
+        _relayAttachIdle.Wait();
         IntPtr h;
         lock (_audioLock)
         {

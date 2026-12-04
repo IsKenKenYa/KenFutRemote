@@ -273,9 +273,16 @@ internal sealed class AppShellController : IDisposable
                             string.IsNullOrWhiteSpace(ev.PeerPublicKeyEd25519) ||
                             string.IsNullOrWhiteSpace(ev.RelayAddr) ||
                             string.IsNullOrWhiteSpace(ev.RelaySpkiPinHex)) continue;
-                        ushort maxPerms = string.Equals(ev.Access?.EffectivePermission, "view_only", StringComparison.OrdinalIgnoreCase)
-                            ? (ushort)0x0001
-                            : (ushort)0x01FF;
+                        ushort? maxPerms = ev.Access?.IsOwner == true
+                            ? (ushort)0x01FF
+                            : ev.Access?.EffectivePermission?.ToLowerInvariant() switch
+                            {
+                                "view_only" => (ushort)0x0001,
+                                "control" => (ushort)0x004F,
+                                "admin" => (ushort)0x01FF,
+                                _ => null,
+                            };
+                        if (maxPerms is null || !AccountAuth.IsSignedIn || cts.Token.IsCancellationRequested) continue;
                         _ = UnifiedHost.AuthorizeAndAttachRelayAsync(
                             ev.Message.SessionId,
                             ev.Message.ClientDeviceId,
@@ -283,7 +290,7 @@ internal sealed class AppShellController : IDisposable
                             ev.RelayAddr,
                             ev.Message.TicketId,
                             ev.RelaySpkiPinHex,
-                            maxPerms);
+                            maxPerms.Value);
                     }
                 }
                 catch (OperationCanceledException) { break; }

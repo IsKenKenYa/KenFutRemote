@@ -42,11 +42,13 @@ pub(super) async fn stream_session(
     session_cap: SessionPermissions,
     e2ee_cipher: Option<Arc<E2eeSessionCipher>>,
 ) {
+    host.gate.set_session_cap(session_cap);
     let (tx, mut rx) = mpsc::channel::<OutgoingFrame>(HOST_FRAME_QUEUE_CAPACITY);
     if let Ok(mut guard) = host.sender.lock() {
         *host.timing.lock().expect("host timing lock poisoned") = SessionTiming::default();
         *guard = Some(tx);
     }
+    host.gate.set_session_cap(SessionPermissions::ALL);
     if let Some(link) = &host.link
         && let Ok(mut guard) = link.lock()
     {
@@ -145,6 +147,7 @@ pub(super) async fn stream_session(
     ctrl_task.abort();
     let _ = input_task.await;
     let _ = ctrl_task.await;
+    host.gate.set_session_cap(SessionPermissions::ALL);
     if let Some(link) = &host.link
         && let Ok(mut guard) = link.lock()
     {

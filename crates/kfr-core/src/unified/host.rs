@@ -435,7 +435,7 @@ impl KfrCoreHostHandle {
             &self.audio,
             timestamp_us,
             pcm16,
-            self.permissions.snapshot(),
+            self.permissions.effective(),
         );
         if rc == -9 {
             self.permissions.record_denial(DenialKind::Audio);
@@ -465,7 +465,7 @@ impl KfrCoreHostHandle {
             && let Ok(rt) = media_runtime()
         {
             if let Ok(json) = serde_json::to_string(&SessionControlMsg::SessionPermissions {
-                permissions: self.permissions.snapshot(),
+                permissions: self.permissions.effective(),
             }) {
                 let _ = send_control_json_async(rt, &self.active_link, &json);
             }

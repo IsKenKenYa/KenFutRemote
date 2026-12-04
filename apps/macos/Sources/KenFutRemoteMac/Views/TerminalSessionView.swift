@@ -7,6 +7,7 @@ import SwiftUI
 
 struct TerminalSessionView: View {
     let device: DeviceItem
+    let isLocalDevice: Bool
     let onClose: () -> Void
 
     @State private var outputLog: String = ""
@@ -14,8 +15,6 @@ struct TerminalSessionView: View {
     @State private var isRunningCommand: Bool = false
     @State private var workingDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     @State private var shellPath: String = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-
-    private var isLocalDevice: Bool { device.id == "local-this-mac" }
 
     var body: some View {
         VStack(spacing: 0) {

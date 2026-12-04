@@ -29,6 +29,7 @@ struct FileTransferTaskItem: Identifiable {
 
 struct FileTransferSplitView: View {
     let device: DeviceItem
+    let isLocalDevice: Bool
     let onClose: () -> Void
 
     @State private var localPath: String = FileManager.default.homeDirectoryForCurrentUser.path
@@ -40,8 +41,6 @@ struct FileTransferSplitView: View {
     @State private var selectedRemotePath: String?
     @State private var transfers: [FileTransferTaskItem] = []
     @State private var statusMessage: String = "支持 CRC32 校验与分块断点续传"
-
-    private var isLocalDevice: Bool { device.id == "local-this-mac" }
 
     var body: some View {
         VStack(spacing: 0) {

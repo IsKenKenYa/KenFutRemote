@@ -126,6 +126,7 @@ unsafe impl Sync for SendCtx {}
 /// counters surface through `kfr_core_host_status_json` for diagnostics without spamming a log.
 pub(crate) struct HostPermissionGate {
     bits: AtomicU16,
+    session_cap: AtomicU16,
     denied_input: std::sync::atomic::AtomicU64,
     denied_control: std::sync::atomic::AtomicU64,
     denied_audio: std::sync::atomic::AtomicU64,
@@ -135,6 +136,7 @@ impl HostPermissionGate {
     pub(crate) fn new(permissions: SessionPermissions) -> Self {
         Self {
             bits: AtomicU16::new(permissions.0 & SessionPermissions::ALL.0),
+            session_cap: AtomicU16::new(SessionPermissions::ALL.0),
             denied_input: std::sync::atomic::AtomicU64::new(0),
             denied_control: std::sync::atomic::AtomicU64::new(0),
             denied_audio: std::sync::atomic::AtomicU64::new(0),
@@ -143,6 +145,17 @@ impl HostPermissionGate {
 
     pub(crate) fn snapshot(&self) -> SessionPermissions {
         SessionPermissions(self.bits.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_session_cap(&self, cap: SessionPermissions) {
+        self.session_cap
+            .store(cap.0 & SessionPermissions::ALL.0, Ordering::Release);
+    }
+
+    pub(crate) fn effective(&self) -> SessionPermissions {
+        let host = self.bits.load(Ordering::Acquire);
+        let cap = self.session_cap.load(Ordering::Acquire);
+        SessionPermissions(host & cap)
     }
 
     /// Replaces the bitmap and returns `(previous, newly_revoked)`.
@@ -156,7 +169,7 @@ impl HostPermissionGate {
     }
 
     pub(crate) fn allows(&self, permission: SessionPermissions) -> bool {
-        let current = self.bits.load(Ordering::Acquire);
+        let current = self.effective().0;
         (current & permission.0) == permission.0
     }
 

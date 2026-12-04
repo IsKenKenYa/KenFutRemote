@@ -346,7 +346,23 @@ mod imp {
                     };
                     // Windows 要求 BlockInput(1) 与 BlockInput(0) 必须由同一线程调用。
                     let input_blocked = if block_local_input {
-                        unsafe { BlockInput(1) != 0 }
+                        if unsafe { BlockInput(1) != 0 } {
+                            true
+                        } else {
+                            if hotkey_ok {
+                                unsafe {
+                                    let _ = UnregisterHotKey(null_mut(), EMERGENCY_HOTKEY_ID);
+                                }
+                            }
+                            for hwnd in windows {
+                                unsafe {
+                                    let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                                    let _ = DestroyWindow(hwnd);
+                                }
+                            }
+                            let _ = tx.send(Err("BlockInput(1) 被系统拒绝（需管理员或 SYSTEM 权限）".to_owned()));
+                            return;
+                        }
                     } else {
                         false
                     };

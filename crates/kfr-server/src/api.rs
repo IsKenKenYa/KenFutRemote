@@ -618,12 +618,18 @@ async fn list_devices(
     State(state): State<ApiState>,
     Query(query): Query<UserQuery>,
 ) -> Result<Json<Vec<DeviceRecord>>> {
-    Ok(Json(
-        state
-            .storage
-            .list_accessible_devices(&query.user_id)
-            .await?,
-    ))
+    let mut devices = state
+        .storage
+        .list_accessible_devices(&query.user_id)
+        .await?;
+    let now = unix_now();
+    let online_ids = state.signal.online_device_ids(now).await;
+    for device in &mut devices {
+        if online_ids.contains(&device.id) && device.last_seen_unix < now {
+            device.last_seen_unix = now;
+        }
+    }
+    Ok(Json(devices))
 }
 
 async fn upsert_share(

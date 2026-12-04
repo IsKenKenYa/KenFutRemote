@@ -51,12 +51,18 @@ struct MainSidebarView: View {
             openWindow(id: "settings")
         }
         .sheet(item: $activeFileTransferDevice) { device in
-            FileTransferSplitView(device: device) {
+            let trustedLocal = device.id == "local-this-mac"
+                && device.ownerUsername == nil
+                && device.observedAddress == nil
+            FileTransferSplitView(device: device, isLocalDevice: trustedLocal) {
                 activeFileTransferDevice = nil
             }
         }
         .sheet(item: $activeTerminalDevice) { device in
-            TerminalSessionView(device: device) {
+            let trustedLocal = device.id == "local-this-mac"
+                && device.ownerUsername == nil
+                && device.observedAddress == nil
+            TerminalSessionView(device: device, isLocalDevice: trustedLocal) {
                 activeTerminalDevice = nil
             }
         }
