@@ -11,7 +11,8 @@ use crate::store::{KfrPreferences, KfrStateStore, SavedDirectHost, encode_hex};
 
 pub use super::client_c_api::{kfr_core_direct_connect_json, kfr_core_probe_host_json};
 pub use super::host_c_api::{
-    kfr_core_host_authorize_relay_session, kfr_core_host_capabilities_json,
+    kfr_core_host_authorize_relay_session, kfr_core_host_authorize_relay_session_scoped,
+    kfr_core_host_capabilities_json,
     kfr_core_host_granted_permissions, kfr_core_host_send_audio_pcm16,
     kfr_core_host_send_control_json, kfr_core_host_send_frame, kfr_core_host_send_frame_timed,
     kfr_core_host_set_assist_config, kfr_core_host_set_audio_bitrate,

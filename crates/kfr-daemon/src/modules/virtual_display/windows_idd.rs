@@ -275,7 +275,11 @@ mod imp {
                 )));
             }
             self.plugged_indices.insert(id);
-            self.update_mode(id, mode)?;
+            if let Err(err) = self.update_mode(id, mode) {
+                // 模式配置失败时立即撤销挂载，防止残留不可达的虚拟显示器或后续编号冲突。
+                let _ = self.detach(id);
+                return Err(err);
+            }
             let name = enumerate_idd_adapters()
                 .into_iter()
                 .find(|(_, attached)| *attached)

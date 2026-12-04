@@ -208,6 +208,27 @@ pub unsafe extern "C" fn kfr_core_host_authorize_relay_session(
     client_device_id: *const c_char,
     client_ed25519_pub_hex: *const c_char,
 ) -> i32 {
+    unsafe {
+        kfr_core_host_authorize_relay_session_scoped(
+            host,
+            session_id,
+            client_device_id,
+            client_ed25519_pub_hex,
+            SessionPermissions::ALL.0,
+        )
+    }
+}
+
+/// # Safety
+/// `host` must be live; string pointers must be valid NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_host_authorize_relay_session_scoped(
+    host: *mut KfrCoreHostHandle,
+    session_id: *const c_char,
+    client_device_id: *const c_char,
+    client_ed25519_pub_hex: *const c_char,
+    max_permissions: u16,
+) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(h) = (unsafe { host.as_ref() }) else {
             return -1;
@@ -219,7 +240,12 @@ pub unsafe extern "C" fn kfr_core_host_authorize_relay_session(
         ) else {
             return -6;
         };
-        h.authorize_relay_session(sid, cid, pub_hex)
+        h.authorize_relay_session_with_permissions(
+            sid,
+            cid,
+            pub_hex,
+            SessionPermissions(max_permissions),
+        )
     }))
     .unwrap_or(-99)
 }

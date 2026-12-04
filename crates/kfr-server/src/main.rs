@@ -79,11 +79,21 @@ fn relay_config(args: &Args) -> Result<(quinn::ServerConfig, RelayEndpointInfo)>
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let relay_addr = args
+    let relay_addr_raw = args
         .relay_public_addr
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| args.relay_bind.to_string());
+    let parsed_relay_addr: SocketAddr = relay_addr_raw.parse().with_context(|| {
+        format!(
+            "invalid --relay-public-addr '{relay_addr_raw}': must be an explicit IP:port socket address"
+        )
+    })?;
+    ensure!(
+        !parsed_relay_addr.ip().is_unspecified() && parsed_relay_addr.port() != 0,
+        "relay public address '{parsed_relay_addr}' must not be an unspecified wildcard address; pass --relay-public-addr <IP:PORT>"
+    );
+    let relay_addr = parsed_relay_addr.to_string();
     let key = PrivateKeyDer::from_pem_file(key).context("reading relay private key")?;
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),

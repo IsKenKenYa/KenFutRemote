@@ -9,7 +9,7 @@ use kfr_auth::{hash_password, verify_password};
 use kfr_protocol::auth::DevicePlatform;
 use kfr_protocol::extensions::{
     lan_direct::{LanBootstrapRequest, LanBootstrapResponse, unattended_auth_transcript},
-    media::MediaRejectReason,
+    media::{MediaRejectReason, SessionPermissions},
 };
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -234,6 +234,7 @@ pub struct AuthorizedSession {
     pub client_device_id: String,
     pub client_ed25519_pub_hex: Option<String>,
     pub paired: bool,
+    pub max_permissions: SessionPermissions,
     pub expires: Instant,
 }
 
@@ -389,6 +390,7 @@ pub fn issue_media_session(
             },
             client_ed25519_pub_hex,
             paired,
+            max_permissions: SessionPermissions::ALL,
             expires: now + SESSION_TOKEN_TTL,
         },
     );

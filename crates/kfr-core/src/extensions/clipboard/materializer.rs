@@ -147,7 +147,8 @@ impl ClipboardFileMaterializer {
         Ok(requests)
     }
 
-    /// 将远端拉取完成的临时文件原子物化到目标目录，永不覆盖已有同名文件（冲突时自动追加 ` (1)`）。
+    /// 将远端拉取完成的临时文件原子物化到目标目录，先校验拉取状态与元数据再创建目录写盘，
+    /// 写入临时文件落盘后以不覆盖方式发布，永不留下残缺文件或覆盖已有同名文件。
     pub fn materialize_file(
         &mut self,
         pull: &FilePullRequest,
@@ -155,6 +156,18 @@ impl ClipboardFileMaterializer {
         relative_path: &str,
         bytes: &[u8],
     ) -> Result<PathBuf, MaterializeError> {
+        // 先校验当前 pull 是否仍处于本会话最新版本的 Pulling 态且路径与大小匹配，防止迟到请求污染目录。
+        let offered = self.clipboard.offered_file(pull)?;
+        if offered.relative_path != relative_path {
+            return Err(MaterializeError::Clipboard(ClipboardError::InvalidOffer));
+        }
+        let desc = kfr_protocol::extensions::sidecar::FileTransferDescriptor {
+            pull: pull.clone(),
+            size_bytes: bytes.len() as u64,
+            chunk_size: bytes.len().clamp(1, 65_536) as u32,
+        };
+        self.clipboard.validate_transfer(&desc)?;
+
         let safe_rel = sanitize_relative_path(relative_path)?;
         let final_parent = match safe_rel.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => destination_dir.join(parent),
@@ -184,12 +197,26 @@ impl Drop for ClipboardFileMaterializer {
     }
 }
 
-/// 原子写入目标文件，冲突时按 `stem (1).ext` 顺序保留唯一文件名，绝不覆盖已有文件。
+/// 先写入同目录隐藏临时文件并刷盘，再用不覆盖的硬链接发布到唯一文件名，最后清理临时文件。
 pub fn write_unique_atomic(
     destination_dir: &Path,
     file_name: &str,
     bytes: &[u8],
 ) -> io::Result<PathBuf> {
+    let tmp_name = format!(".kfr-staging-{}.tmp", generate_unguessable_token());
+    let tmp_path = destination_dir.join(tmp_name);
+    {
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    }
+
     let path = Path::new(file_name);
     let stem = path
         .file_stem()
@@ -208,20 +235,19 @@ pub fn write_unique_atomic(
             format!("{stem} ({attempt}){ext}")
         };
         let candidate = destination_dir.join(&candidate_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut file) => {
-                file.write_all(bytes)?;
-                file.flush()?;
+        match fs::hard_link(&tmp_path, &candidate) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp_path);
                 return Ok(candidate);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
         }
     }
+    let _ = fs::remove_file(&tmp_path);
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
         "unable to reserve a unique filename after 10000 attempts",

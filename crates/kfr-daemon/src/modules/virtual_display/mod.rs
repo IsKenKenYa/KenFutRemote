@@ -18,6 +18,7 @@ pub struct DisplayMode {
     pub width: NonZeroU32,
     pub height: NonZeroU32,
     pub refresh_millihertz: NonZeroU32,
+    pub hidpi: bool,
 }
 
 impl DisplayMode {
@@ -26,11 +27,14 @@ impl DisplayMode {
             width: NonZeroU32::new(width)?,
             height: NonZeroU32::new(height)?,
             refresh_millihertz: NonZeroU32::new(refresh_millihertz)?,
+            hidpi: false,
         })
     }
 
     pub fn from_spec(spec: VirtualDisplaySpec) -> Option<Self> {
-        Self::new(spec.width, spec.height, spec.refresh_millihertz())
+        let mut mode = Self::new(spec.width, spec.height, spec.refresh_millihertz())?;
+        mode.hidpi = spec.hidpi;
+        Some(mode)
     }
 }
 

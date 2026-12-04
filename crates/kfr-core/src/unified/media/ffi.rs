@@ -111,6 +111,7 @@ pub unsafe extern "C" fn kfr_core_media_host_authorize_session(
                 client_device_id: "unknown".into(),
                 client_ed25519_pub_hex: None,
                 paired: false,
+                max_permissions: SessionPermissions::ALL,
                 expires: now + SESSION_TOKEN_TTL,
             },
         );

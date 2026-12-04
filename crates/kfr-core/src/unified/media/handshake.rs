@@ -139,7 +139,7 @@ pub(crate) async fn serve_relay_connection(
         .await;
         return;
     };
-    let effective = SessionPermissions::ALL.clamp_to(host.gate.snapshot());
+    let effective = authorized.max_permissions.clamp_to(host.gate.snapshot());
     if !effective.allows_view() {
         reject(
             &conn,
@@ -245,5 +245,14 @@ pub(crate) async fn serve_relay_connection(
         return;
     }
     drop(permit);
-    stream_session(conn, relay_tag, host, &claim.cancel, accept, e2ee_cipher).await;
+    stream_session(
+        conn,
+        relay_tag,
+        host,
+        &claim.cancel,
+        accept,
+        authorized.max_permissions,
+        e2ee_cipher,
+    )
+    .await;
 }

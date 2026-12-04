@@ -344,6 +344,12 @@ mod imp {
                             VK_F12,
                         ) != 0
                     };
+                    // Windows 要求 BlockInput(1) 与 BlockInput(0) 必须由同一线程调用。
+                    let input_blocked = if block_local_input {
+                        unsafe { BlockInput(1) != 0 }
+                    } else {
+                        false
+                    };
                     let _ = tx.send(Ok(tid));
                     let mut msg = Msg {
                         hwnd: null_mut(),
@@ -357,6 +363,11 @@ mod imp {
                     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
                         if msg.message == WM_HOTKEY && msg.w_param == EMERGENCY_HOTKEY_ID as usize {
                             break;
+                        }
+                    }
+                    if input_blocked {
+                        unsafe {
+                            let _ = BlockInput(0);
                         }
                     }
                     if hotkey_ok {
@@ -377,12 +388,7 @@ mod imp {
                 Ok(Ok(tid)) => {
                     self.worker_tid = Some(tid);
                     self.worker = Some(handle);
-                    if block_local_input {
-                        unsafe {
-                            let _ = BlockInput(1);
-                        }
-                        self.blocked_input = true;
-                    }
+                    self.blocked_input = block_local_input;
                     Ok(monitor_count)
                 }
                 Ok(Err(msg)) => {
@@ -397,12 +403,7 @@ mod imp {
         }
 
         fn disable(&mut self) -> Result<(), PrivacyBackendError> {
-            if self.blocked_input {
-                unsafe {
-                    let _ = BlockInput(0);
-                }
-                self.blocked_input = false;
-            }
+            self.blocked_input = false;
             if let Some(tid) = self.worker_tid.take() {
                 unsafe {
                     let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);

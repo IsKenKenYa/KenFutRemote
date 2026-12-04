@@ -219,7 +219,7 @@ mod imp {
                 }
             }
             unsafe {
-                msg1_bool(settings, sel(c"setHiDPI:"), 0);
+                msg1_bool(settings, sel(c"setHiDPI:"), i8::from(mode.hidpi));
                 let _ = msg1_ptr(settings, sel(c"setModes:"), modes);
                 CFRelease(modes);
             }

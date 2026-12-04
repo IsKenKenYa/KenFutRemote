@@ -196,6 +196,22 @@ impl KfrCoreHostHandle {
         client_device_id: &str,
         client_ed25519_pub_hex: &str,
     ) -> i32 {
+        self.authorize_relay_session_with_permissions(
+            session_id,
+            client_device_id,
+            client_ed25519_pub_hex,
+            SessionPermissions::ALL,
+        )
+    }
+
+    /// 登记中转会话并强制记录该会话允许的权限上限（例如 `ViewOnly` 共享锁定为 `SessionPermissions::VIEW`）。
+    pub fn authorize_relay_session_with_permissions(
+        &self,
+        session_id: &str,
+        client_device_id: &str,
+        client_ed25519_pub_hex: &str,
+        max_permissions: SessionPermissions,
+    ) -> i32 {
         if session_id.is_empty()
             || session_id.len() > 128
             || client_device_id.is_empty()
@@ -223,6 +239,7 @@ impl KfrCoreHostHandle {
                 client_device_id: client_device_id.to_owned(),
                 client_ed25519_pub_hex: Some(client_ed25519_pub_hex.to_ascii_lowercase()),
                 paired: true,
+                max_permissions: SessionPermissions(max_permissions.0 & SessionPermissions::ALL.0),
                 expires: now + Duration::from_secs(60),
             },
         );

@@ -312,7 +312,20 @@ async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> R
 async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, state: Arc<DaemonIpcState>) {
     let response = match read_frame(&mut stream).await {
         Ok(bytes) => match serde_json::from_slice::<DaemonIpcRequest>(&bytes) {
-            Ok(req) => state.handle(req),
+            Ok(req) => {
+                // 虚拟显示器退场等待与 Windows 隐私屏线程同步可能阻塞，移至 blocking 线程池避免阻塞 Tokio 工作线程。
+                let state_for_blocking = Arc::clone(&state);
+                match tokio::task::spawn_blocking(move || state_for_blocking.handle(req)).await {
+                    Ok(resp) => resp,
+                    Err(err) => DaemonIpcResponse {
+                        ok: false,
+                        status: None,
+                        error: Some(format!("IPC worker task failed: {err}")),
+                        authorized_sessions: Vec::new(),
+                        payload: None,
+                    },
+                }
+            }
             Err(err) => DaemonIpcResponse {
                 ok: false,
                 status: None,

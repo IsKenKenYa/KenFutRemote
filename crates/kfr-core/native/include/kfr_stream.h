@@ -245,6 +245,10 @@ KfrCoreHostHandle *kfr_core_host_start(
 int32_t kfr_core_host_authorize_relay_session(
     KfrCoreHostHandle *host, const char *session_id,
     const char *client_device_id, const char *client_ed25519_pub_hex);
+int32_t kfr_core_host_authorize_relay_session_scoped(
+    KfrCoreHostHandle *host, const char *session_id,
+    const char *client_device_id, const char *client_ed25519_pub_hex,
+    uint16_t max_permissions);
 /* Call concurrently with client connect; relay pairing waits up to 10 seconds.
  * Returns 0 on success, -10 (relay_timeout) on timeout, -8 on attach failure. */
 int32_t kfr_core_host_attach_relay(KfrCoreHostHandle *host, const char *relay_addr,

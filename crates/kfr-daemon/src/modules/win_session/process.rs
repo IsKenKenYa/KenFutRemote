@@ -11,6 +11,9 @@ mod imp {
     use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
+    use std::sync::Mutex;
+
+    static SAS_POLICY_LOCK: Mutex<()> = Mutex::new(());
 
     use super::{
         HelperLaunchSpec, SasDispatchResult, Session0Error,
@@ -336,6 +339,9 @@ mod imp {
 
     /// 触发安全注意序列（Ctrl+Alt+Del）；若策略键禁止服务触发则临时置 1，发送完毕后还原原值。
     pub fn send_sas() -> Result<SasDispatchResult, Session0Error> {
+        let _guard = SAS_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dll_wide = to_wide_nul("sas.dll");
         let module = unsafe { LoadLibraryW(dll_wide.as_ptr()) };
         if module.is_null() {
@@ -397,22 +403,24 @@ mod imp {
 
         unsafe { send_sas_fn(0) };
 
+        let mut restore_err: Option<i32> = None;
         if !hkey.is_null() {
             if let Some(prev) = restore {
-                match prev {
+                let rc = match prev {
                     Some(v) => unsafe {
-                        let _ = RegSetValueExW(
+                        RegSetValueExW(
                             hkey,
                             value_name.as_ptr(),
                             0,
                             REG_DWORD,
                             (&v as *const u32).cast(),
                             std::mem::size_of::<u32>() as u32,
-                        );
+                        )
                     },
-                    None => unsafe {
-                        let _ = RegDeleteValueW(hkey, value_name.as_ptr());
-                    },
+                    None => unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) },
+                };
+                if rc != ERROR_SUCCESS {
+                    restore_err = Some(rc);
                 }
             }
             unsafe {
@@ -421,6 +429,12 @@ mod imp {
         }
         unsafe {
             let _ = FreeLibrary(module);
+        }
+        if let Some(rc) = restore_err {
+            return Err(Session0Error::Win32 {
+                api: "RegSetValueExW/RegDeleteValueW(restore SoftwareSASGeneration)",
+                code: rc as u32,
+            });
         }
 
         Ok(SasDispatchResult {

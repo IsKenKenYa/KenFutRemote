@@ -39,6 +39,7 @@ pub(super) async fn stream_session(
     host: &MediaHostContext,
     cancel: &Notify,
     accept: MediaAccept,
+    session_cap: SessionPermissions,
     e2ee_cipher: Option<Arc<E2eeSessionCipher>>,
 ) {
     let (tx, mut rx) = mpsc::channel::<OutgoingFrame>(HOST_FRAME_QUEUE_CAPACITY);
@@ -77,6 +78,7 @@ pub(super) async fn stream_session(
     let dgram_conn = conn.clone();
     let dgram_cipher = e2ee_cipher.clone();
     let dgram_gate = host.gate.clone();
+    let dgram_cap = session_cap;
     let input_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -93,7 +95,10 @@ pub(super) async fn stream_session(
                         payload.to_vec()
                     };
                     let Some(pkt) = DatagramPacket::decode(&plain) else { continue };
-                    if pkt.requires_input_permission() && !dgram_gate.allows(SessionPermissions::INPUT) {
+                    if pkt.requires_input_permission()
+                        && (!dgram_cap.grants(SessionPermissions::INPUT)
+                            || !dgram_gate.allows(SessionPermissions::INPUT))
+                    {
                         dgram_gate.record_denial(DenialKind::Input);
                         continue;
                     }
@@ -106,6 +111,7 @@ pub(super) async fn stream_session(
     let ctrl_cipher = e2ee_cipher.clone();
     let ctrl_slot = host.control.clone();
     let ctrl_gate = host.gate.clone();
+    let ctrl_cap = session_cap;
     let ctrl_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -113,7 +119,9 @@ pub(super) async fn stream_session(
                 incoming_bi = ctrl_conn.accept_bi() => {
                     let Ok((_send, recv)) = incoming_bi else { break };
                     if let Some((text, parsed)) = read_control_stream_json(recv, ctrl_cipher.as_deref()).await {
-                        if let Some(required) = parsed.required_permission() && !ctrl_gate.allows(required) {
+                        if let Some(required) = parsed.required_permission()
+                            && (!ctrl_cap.grants(required) || !ctrl_gate.allows(required))
+                        {
                             ctrl_gate.record_denial(DenialKind::Control);
                             continue;
                         }

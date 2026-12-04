@@ -224,26 +224,39 @@ fn execute_term(
         code: "pty_spawn_failed",
         message: "Failed to spawn local PTY session.",
     })?;
-    let payload = format!("{command_line}\nexit\n");
+    let payload = format!("{command_line}\nexit $?\n");
     let _ = session.write_input(payload.as_bytes());
     let mut output = Vec::new();
+    let mut exit_code: Option<i32> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         let chunk = session.read_output_timeout(std::time::Duration::from_millis(80));
         output.extend_from_slice(&chunk);
-        if matches!(session.poll_exit(), Ok(Some(_))) {
+        if let Ok(Some(exit)) = session.poll_exit() {
+            exit_code = Some(exit.code);
             output.extend_from_slice(&session.drain_output());
             break;
         }
     }
     let _ = session.close();
-    Ok(json!({
-        "pty_ready": true,
-        "shell": shell,
-        "cols": cols,
-        "rows": rows,
-        "output": String::from_utf8_lossy(&output),
-    }))
+    match exit_code {
+        Some(0) => Ok(json!({
+            "pty_ready": true,
+            "shell": shell,
+            "cols": cols,
+            "rows": rows,
+            "exit_code": 0,
+            "output": String::from_utf8_lossy(&output),
+        })),
+        Some(_) => Err(CommandError {
+            code: "command_failed",
+            message: "PTY command exited with a non-zero status code.",
+        }),
+        None => Err(CommandError {
+            code: "command_timeout",
+            message: "PTY command timed out before exiting.",
+        }),
+    }
 }
 
 fn unix_timestamp() -> u64 {
@@ -397,11 +410,14 @@ mod tests {
     fn term_executes_command_in_real_pty_and_returns_output() {
         let env = dispatch(&["term", "--cmd", "echo KFR_CLI_PTY_OK"], None);
         assert!(env.success);
-        let output = env.data.unwrap()["output"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let data = env.data.unwrap();
+        assert_eq!(data["exit_code"], 0);
+        let output = data["output"].as_str().unwrap_or_default().to_owned();
         assert!(output.contains("KFR_CLI_PTY_OK"), "got output: {output:?}");
+
+        let failed = dispatch(&["term", "--cmd", "exit 7"], None);
+        assert!(!failed.success);
+        assert_eq!(failed.error.unwrap().code, "command_failed");
     }
 
     #[test]
