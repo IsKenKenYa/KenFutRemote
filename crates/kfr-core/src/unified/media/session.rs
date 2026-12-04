@@ -6,8 +6,8 @@ use std::{
 use kfr_protocol::{
     extensions::media::{
         DatagramPacket, FRAME_FLAG_CHROMA_444, FRAME_FLAG_ENCRYPTED, FRAME_FLAG_HDR10,
-        FRAME_FLAG_IDR, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, MAX_VIDEO_FRAME_BYTES,
-        MediaAccept, MediaRejectReason, SessionControlMsg, SessionPermissions,
+        FRAME_FLAG_IDR, MAX_VIDEO_FRAME_BYTES, MediaAccept, MediaRejectReason, SessionControlMsg,
+        SessionPermissions,
     },
     stream::ChromaFormat,
 };
@@ -48,7 +48,6 @@ pub(super) async fn stream_session(
         *host.timing.lock().expect("host timing lock poisoned") = SessionTiming::default();
         *guard = Some(tx);
     }
-    host.gate.set_session_cap(SessionPermissions::ALL);
     if let Some(link) = &host.link
         && let Ok(mut guard) = link.lock()
     {
@@ -125,9 +124,6 @@ pub(super) async fn stream_session(
                             && (!ctrl_cap.grants(required) || !ctrl_gate.allows(required))
                         {
                             ctrl_gate.record_denial(DenialKind::Control);
-                            continue;
-                        }
-                        if !control_message_within_bounds(&parsed) {
                             continue;
                         }
                         if matches!(parsed, SessionControlMsg::RequestKeyframe { .. }) && let Some(cb) = on_session {
@@ -357,52 +353,6 @@ async fn write_video_frame(
 
 fn record_dropped(timing: &Mutex<SessionTiming>, count: u32) {
     timing.lock().expect("host timing lock poisoned").record_dropped(count);
-}
-
-fn control_message_within_bounds(msg: &SessionControlMsg) -> bool {
-    match msg {
-        SessionControlMsg::ClipboardText { text, .. } => text.len() <= MAX_CLIPBOARD_TEXT_BYTES,
-        SessionControlMsg::ClipboardImage {
-            data_base64, mime, ..
-        } => {
-            mime.starts_with("image/")
-                && data_base64.len() <= MAX_CLIPBOARD_IMAGE_BYTES.div_ceil(3) * 4
-        }
-        SessionControlMsg::ReconfigureStream {
-            width,
-            height,
-            fps,
-            bitrate_kbps,
-            ..
-        } => {
-            *width <= 16_384
-                && *height <= 16_384
-                && *width >= 320
-                && *height >= 200
-                && *fps >= 1
-                && *fps <= 240
-                && *bitrate_kbps <= 1_000_000
-        }
-        SessionControlMsg::VirtualDisplayToggle {
-            enabled,
-            width,
-            height,
-            refresh_hz,
-        } => {
-            if !*enabled {
-                return true;
-            }
-            *width >= 640
-                && *width <= 7680
-                && *height >= 360
-                && *height <= 4320
-                && *width % 2 == 0
-                && *height % 2 == 0
-                && *refresh_hz >= 24
-                && *refresh_hz <= 240
-        }
-        _ => true,
-    }
 }
 
 fn dispatch_input_cb(cb: Option<KfrMediaInputCb>, ctx: SendCtx, pkt: DatagramPacket) {

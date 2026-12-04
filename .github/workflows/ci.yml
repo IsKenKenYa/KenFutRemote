@@ -33,3 +33,11 @@ jobs:
       - name: Run macOS Swift tests
         if: runner.os == 'macOS'
         run: KFR_CORE_DYLIB_PATH="${{ github.workspace }}/target/debug/libkfr_core.dylib" swift test --package-path apps/macos
+      - name: Setup .NET 10 on Windows
+        if: runner.os == 'Windows'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Build Windows WinUI 3 shell
+        if: runner.os == 'Windows'
+        run: dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Debug

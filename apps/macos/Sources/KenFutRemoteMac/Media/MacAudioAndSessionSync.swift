@@ -99,7 +99,7 @@ public enum SessionControlPayload {
         case .permissionRevoked(let permission, let reason):
             obj = ["type": "permission_revoked", "permission": Int(permission), "reason": reason]
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]),
               let str = String(data: data, encoding: .utf8)
         else { return nil }
         return str

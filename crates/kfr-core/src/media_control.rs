@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use kfr_protocol::extensions::media::{
-    DatagramPacket, MAX_CONTROL_MSG_BYTES, SessionControlMsg, SessionPermissions,
+    DatagramPacket, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, MAX_CONTROL_MSG_BYTES,
+    SessionControlMsg, SessionPermissions,
 };
 use quinn::Connection;
 
@@ -237,6 +238,53 @@ pub(crate) fn send_control_json_async(
     0
 }
 
+/// 对解析后的控制消息按类型分别校验上限，防止放宽总帧上限后被超大文本或非法参数绕过。
+pub(crate) fn control_message_within_bounds(msg: &SessionControlMsg) -> bool {
+    match msg {
+        SessionControlMsg::ClipboardText { text, .. } => text.len() <= MAX_CLIPBOARD_TEXT_BYTES,
+        SessionControlMsg::ClipboardImage {
+            data_base64, mime, ..
+        } => {
+            mime.starts_with("image/")
+                && data_base64.len() <= MAX_CLIPBOARD_IMAGE_BYTES.div_ceil(3) * 4
+        }
+        SessionControlMsg::ReconfigureStream {
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            ..
+        } => {
+            *width <= 16_384
+                && *height <= 16_384
+                && *width >= 320
+                && *height >= 200
+                && *fps >= 1
+                && *fps <= 240
+                && *bitrate_kbps <= 1_000_000
+        }
+        SessionControlMsg::VirtualDisplayToggle {
+            enabled,
+            width,
+            height,
+            refresh_hz,
+        } => {
+            if !*enabled {
+                return true;
+            }
+            *width >= 640
+                && *width <= 7680
+                && *height >= 360
+                && *height <= 4320
+                && *width % 2 == 0
+                && *height % 2 == 0
+                && *refresh_hz >= 24
+                && *refresh_hz <= 240
+        }
+        _ => true,
+    }
+}
+
 /// Reads and decrypts one incoming `SessionControlMsg` JSON frame from an accepted control bi-stream.
 pub(crate) async fn read_control_stream_json(
     mut recv: quinn::RecvStream,
@@ -247,8 +295,14 @@ pub(crate) async fn read_control_stream_json(
         Some(cipher) => cipher.open(E2EE_CONTROL_AAD, &raw).ok()?,
         None => raw,
     };
+    if plain.len() > MAX_CONTROL_MSG_BYTES {
+        return None;
+    }
     let text = String::from_utf8(plain).ok()?;
     let parsed: SessionControlMsg = serde_json::from_str(&text).ok()?;
+    if !control_message_within_bounds(&parsed) {
+        return None;
+    }
     Some((text, parsed))
 }
 

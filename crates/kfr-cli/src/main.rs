@@ -365,6 +365,15 @@ fn main() -> Result<ExitCode> {
     if cli.json {
         write_json(&envelope)?;
     } else if let Some(error) = &envelope.error {
+        if let Some(output) = envelope
+            .data
+            .as_ref()
+            .and_then(|d| d.get("output"))
+            .and_then(|v| v.as_str())
+            && !output.is_empty()
+        {
+            print!("{output}");
+        }
         eprintln!("{}: {}", error.code, error.message);
     } else if let Some(data) = &envelope.data {
         match cli.command {
@@ -379,6 +388,14 @@ fn main() -> Result<ExitCode> {
     }
     Ok(if envelope.success {
         ExitCode::SUCCESS
+    } else if let Some(code) = envelope
+        .data
+        .as_ref()
+        .and_then(|d| d.get("exit_code"))
+        .and_then(|v| v.as_i64())
+        .filter(|&c| (1..=255).contains(&c))
+    {
+        ExitCode::from(code as u8)
     } else {
         ExitCode::FAILURE
     })

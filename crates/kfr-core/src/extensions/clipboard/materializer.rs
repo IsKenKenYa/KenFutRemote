@@ -235,25 +235,9 @@ pub fn write_unique_atomic(
             format!("{stem} ({attempt}){ext}")
         };
         let candidate = destination_dir.join(&candidate_name);
-        match fs::hard_link(&tmp_path, &candidate) {
-            Ok(()) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Ok(candidate);
-            }
+        match publish_exclusive_atomic(&tmp_path, &candidate) {
+            Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                // exFAT 等不支持硬链接的卷：仅在目标不存在时原子重命名发布。
-                if candidate.exists() {
-                    continue;
-                }
-                match fs::rename(&tmp_path, &candidate) {
-                    Ok(()) => return Ok(candidate),
-                    Err(rename_err) => {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(rename_err);
-                    }
-                }
-            }
             Err(err) => {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(err);
@@ -265,6 +249,69 @@ pub fn write_unique_atomic(
         io::ErrorKind::AlreadyExists,
         "unable to reserve a unique filename after 10000 attempts",
     ))
+}
+
+/// 平台级排他原子发布（绝不覆盖已有文件，支持 APFS/NTFS/exFAT）：
+/// - macOS：`renamex_np(..., RENAME_EXCL)`
+/// - Windows：`MoveFileExW(..., 0)`（不带 `MOVEFILE_REPLACE_EXISTING`）
+/// - 其他 Unix：`fs::hard_link` + `remove_file`
+fn publish_exclusive_atomic(tmp_path: &Path, candidate: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const RENAME_EXCL: std::ffi::c_uint = 0x0000_0004;
+        unsafe extern "C" {
+            fn renamex_np(
+                from: *const std::ffi::c_char,
+                to: *const std::ffi::c_char,
+                flags: std::ffi::c_uint,
+            ) -> std::ffi::c_int;
+        }
+        let from = CString::new(tmp_path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+        let to = CString::new(candidate.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+        let rc = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let from: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let to: Vec<u16> = candidate
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        fs::hard_link(tmp_path, candidate)?;
+        let _ = fs::remove_file(tmp_path);
+        Ok(())
+    }
 }
 
 fn sanitize_relative_path(relative: &str) -> Result<PathBuf, MaterializeError> {
