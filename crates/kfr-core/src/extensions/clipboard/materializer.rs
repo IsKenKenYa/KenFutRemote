@@ -251,9 +251,10 @@ pub fn write_unique_atomic(
     ))
 }
 
-/// 平台级排他原子发布（绝不覆盖已有文件，支持 APFS/NTFS/exFAT）：
-/// - macOS：`renamex_np(..., RENAME_EXCL)`
-/// - Windows：`MoveFileExW(..., 0)`（不带 `MOVEFILE_REPLACE_EXISTING`）
+/// 平台级排他原子发布（绝不覆盖已有文件，支持 APFS/NTFS/exFAT/NFS）：
+/// - macOS：`renamex_np(..., RENAME_EXCL)`；卷不支持排他重命名（`ENOTSUP`）时退回 `hard_link` + `remove_file`
+/// - Windows：经扩展长度路径（`\\?\` / `\\?\UNC\`）调用 `MoveFileExW(..., 0)`（不带 `MOVEFILE_REPLACE_EXISTING`）
+/// - Linux：`fs::hard_link` + `remove_file`；卷不支持硬链接（`EOPNOTSUPP`）时使用 `renameat2(..., RENAME_NOREPLACE)`
 /// - 其他 Unix：`fs::hard_link` + `remove_file`
 fn publish_exclusive_atomic(tmp_path: &Path, candidate: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -274,10 +275,15 @@ fn publish_exclusive_atomic(tmp_path: &Path, candidate: &Path) -> io::Result<()>
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
         let rc = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) };
         if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
+            return Ok(());
         }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Unsupported {
+            fs::hard_link(tmp_path, candidate)?;
+            let _ = fs::remove_file(tmp_path);
+            return Ok(());
+        }
+        Err(err)
     }
     #[cfg(windows)]
     {
@@ -290,23 +296,80 @@ fn publish_exclusive_atomic(tmp_path: &Path, candidate: &Path) -> io::Result<()>
                 dw_flags: u32,
             ) -> i32;
         }
-        let from: Vec<u16> = tmp_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let to: Vec<u16> = candidate
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        fn to_extended_wide(path: &Path) -> io::Result<Vec<u16>> {
+            let abs = std::path::absolute(path)?;
+            let raw: Vec<u16> = abs.as_os_str().encode_wide().collect();
+            let bs = b'\\' as u16;
+            let qm = b'?' as u16;
+            let dot = b'.' as u16;
+            let mut out = if raw.starts_with(&[bs, bs, qm, bs])
+                || raw.starts_with(&[bs, bs, dot, bs])
+            {
+                raw
+            } else if let Some(rest) = raw.strip_prefix(&[bs, bs]) {
+                let mut unc: Vec<u16> = "\\\\?\\UNC\\".encode_utf16().collect();
+                unc.extend_from_slice(rest);
+                unc
+            } else {
+                let mut ext: Vec<u16> = "\\\\?\\".encode_utf16().collect();
+                ext.extend_from_slice(&raw);
+                ext
+            };
+            out.push(0);
+            Ok(out)
+        }
+        let from = to_extended_wide(tmp_path)?;
+        let to = to_extended_wide(candidate)?;
         if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
         }
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const AT_FDCWD: std::ffi::c_int = -100;
+        const RENAME_NOREPLACE: std::ffi::c_uint = 1;
+        unsafe extern "C" {
+            fn renameat2(
+                olddirfd: std::ffi::c_int,
+                oldpath: *const std::ffi::c_char,
+                newdirfd: std::ffi::c_int,
+                newpath: *const std::ffi::c_char,
+                flags: std::ffi::c_uint,
+            ) -> std::ffi::c_int;
+        }
+        match fs::hard_link(tmp_path, candidate) {
+            Ok(()) => {
+                let _ = fs::remove_file(tmp_path);
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                let from = CString::new(tmp_path.as_os_str().as_bytes())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+                let to = CString::new(candidate.as_os_str().as_bytes())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+                if unsafe {
+                    renameat2(
+                        AT_FDCWD,
+                        from.as_ptr(),
+                        AT_FDCWD,
+                        to.as_ptr(),
+                        RENAME_NOREPLACE,
+                    )
+                } == 0
+                {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         fs::hard_link(tmp_path, candidate)?;
         let _ = fs::remove_file(tmp_path);
