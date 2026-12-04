@@ -389,8 +389,8 @@ public final class MacClipboardSyncController {
             onLocalTextChanged?(localSeq, text)
             return
         }
-        // Rust 控制通道单条 JSON 上限为 256 KiB，Base64 膨胀 4/3 后对应约 180 KiB PNG 原始字节。
-        let maxInlineImageBytes = 180 * 1024
+        // 与 Rust `MAX_CLIPBOARD_IMAGE_BYTES`（8 MiB PNG）及 `MAX_CONTROL_MSG_BYTES`（12 MiB JSON）保持一致。
+        let maxInlineImageBytes = 8 * 1024 * 1024
         guard let onLocalImageChanged else { return }
         if let pngData = extractPngData(from: pb),
            pngData.count <= maxInlineImageBytes {

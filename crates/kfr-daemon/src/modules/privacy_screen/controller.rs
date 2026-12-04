@@ -97,19 +97,12 @@ pub fn evaluate_windows_privacy_support(
             reason: "支持 WDA_EXCLUDEFROMCAPTURE 零拷贝防窥遮罩（Windows 10 2004+）".to_owned(),
         };
     }
-    if magnifier_available {
-        return PrivacyCapabilities {
-            supported: true,
-            method: WindowsPrivacyMethod::MagnifierFallback,
-            can_block_local_input: true,
-            reason: "当前系统版本低于 Build 19041，降级为 Magnification API 防窥模式".to_owned(),
-        };
-    }
+    let _ = magnifier_available;
     PrivacyCapabilities {
         supported: false,
         method: WindowsPrivacyMethod::Unsupported,
         can_block_local_input: false,
-        reason: "需要 Windows 10 2004（Build 19041）及以上版本或可用的 Magnification.dll".to_owned(),
+        reason: "需要 Windows 10 2004（Build 19041）及以上版本以支持 WDA_EXCLUDEFROMCAPTURE 防窥遮罩".to_owned(),
     }
 }
 
@@ -307,8 +300,8 @@ mod tests {
         assert_eq!(modern.method, WindowsPrivacyMethod::ExcludeFromCapture);
 
         let older = evaluate_windows_privacy_support(10, 18_362, true, false, true);
-        assert!(older.supported);
-        assert_eq!(older.method, WindowsPrivacyMethod::MagnifierFallback);
+        assert!(!older.supported);
+        assert_eq!(older.method, WindowsPrivacyMethod::Unsupported);
 
         let rdp = evaluate_windows_privacy_support(10, 22_621, true, true, true);
         assert!(!rdp.supported);

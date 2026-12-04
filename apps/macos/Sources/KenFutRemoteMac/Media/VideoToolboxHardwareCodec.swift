@@ -402,6 +402,8 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
     private var session: VTDecompressionSession?
     private var formatDesc: CMVideoFormatDescription?
     private var activeCodecCode: UInt8 = 0
+    private var activeAv1Width: Int32 = 0
+    private var activeAv1Height: Int32 = 0
     private var vps: Data?
     private var sps: Data?
     private var pps: Data?
@@ -623,9 +625,14 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
         let width = Int32(frameWidth > 0 ? frameWidth : 1920)
         let height = Int32(frameHeight > 0 ? frameHeight : 1080)
         lock.lock()
-        if activeCodecCode != KfrStreamCodecCode.av1 {
+        if activeCodecCode != KfrStreamCodecCode.av1
+            || activeAv1Width != width
+            || activeAv1Height != height
+        {
             resetSessionLocked()
             activeCodecCode = KfrStreamCodecCode.av1
+            activeAv1Width = width
+            activeAv1Height = height
         }
         if formatDesc == nil {
             var descOpt: CMVideoFormatDescription?

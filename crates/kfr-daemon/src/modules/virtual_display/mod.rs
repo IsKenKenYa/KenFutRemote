@@ -148,8 +148,9 @@ impl HostVirtualDisplayManager {
         let mode = DisplayMode::from_spec(negotiated)
             .ok_or(VirtualDisplayError::InvalidSpec("协商出的显示模式无效"))?;
         let id = self.next_id;
-        let system_display_name = self.driver.attach(id, mode)?;
+        // 无论挂载成败都推进编号，防止后端回滚失败残留占用时下次挂载复用同一编号。
         self.next_id = self.next_id.saturating_add(1);
+        let system_display_name = self.driver.attach(id, mode)?;
         let record = CoreVirtualDisplay {
             id,
             backend: cap.backend,

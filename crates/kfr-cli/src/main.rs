@@ -85,18 +85,39 @@ struct CommandError {
     message: &'static str,
 }
 
+enum CommandOutcome {
+    Ok(Value),
+    Err(CommandError),
+    ErrWithData(CommandError, Value),
+}
+
+impl From<Result<Value, CommandError>> for CommandOutcome {
+    fn from(res: Result<Value, CommandError>) -> Self {
+        match res {
+            Ok(v) => Self::Ok(v),
+            Err(e) => Self::Err(e),
+        }
+    }
+}
+
 impl Envelope {
-    fn new(result: Result<Value, CommandError>, timestamp: u64) -> Self {
-        match result {
-            Ok(data) => Self {
+    fn from_outcome(outcome: CommandOutcome, timestamp: u64) -> Self {
+        match outcome {
+            CommandOutcome::Ok(data) => Self {
                 success: true,
                 data: Some(data),
                 error: None,
                 timestamp,
             },
-            Err(error) => Self {
+            CommandOutcome::Err(error) => Self {
                 success: false,
                 data: None,
+                error: Some(error),
+                timestamp,
+            },
+            CommandOutcome::ErrWithData(error, data) => Self {
+                success: false,
+                data: Some(data),
                 error: Some(error),
                 timestamp,
             },
@@ -104,7 +125,7 @@ impl Envelope {
     }
 }
 
-fn execute(cli: &Cli, in_mux: Option<&OsStr>, input: impl Read) -> Result<Value, CommandError> {
+fn execute(cli: &Cli, in_mux: Option<&OsStr>, input: impl Read) -> CommandOutcome {
     let opens_session = matches!(
         cli.command,
         Command::Term { .. }
@@ -113,11 +134,22 @@ fn execute(cli: &Cli, in_mux: Option<&OsStr>, input: impl Read) -> Result<Value,
             }
     );
     if opens_session && !cli.allow_nested && in_mux == Some(OsStr::new("1")) {
-        return Err(CommandError {
+        return CommandOutcome::Err(CommandError {
             code: "nested_session",
             message: "Nested remote sessions are disabled; use --allow-nested to override.",
         });
     }
+    match cli.command {
+        Command::Term {
+            ref cmd,
+            cols,
+            rows,
+        } => execute_term(cmd.as_deref(), cols, rows, cli.allow_nested, in_mux),
+        _ => execute_simple(cli, input).into(),
+    }
+}
+
+fn execute_simple(cli: &Cli, input: impl Read) -> Result<Value, CommandError> {
     match cli.command {
         Command::Status => {
             Ok(json!({"protocol_version": PROTOCOL_VERSION, "ipc_available": false}))
@@ -174,11 +206,6 @@ fn execute(cli: &Cli, in_mux: Option<&OsStr>, input: impl Read) -> Result<Value,
             "allowed": validate_port(port).is_ok(),
             "forbidden_admin_port": FORBIDDEN_ADMIN_PORT,
         })),
-        Command::Term {
-            ref cmd,
-            cols,
-            rows,
-        } => execute_term(cmd.as_deref(), cols, rows, cli.allow_nested, in_mux),
         _ => Err(CommandError {
             code: "not_implemented",
             message: "This command requires local IPC, which is not wired up yet.",
@@ -192,16 +219,16 @@ fn execute_term(
     rows: u16,
     allow_nested: bool,
     in_mux: Option<&OsStr>,
-) -> Result<Value, CommandError> {
+) -> CommandOutcome {
     if !(1..=512).contains(&cols) || !(1..=512).contains(&rows) {
-        return Err(CommandError {
+        return CommandOutcome::Err(CommandError {
             code: "invalid_dimensions",
             message: "Terminal cols and rows must be in 1..=512.",
         });
     }
     let shell = default_shell();
     let Some(command_line) = cmd else {
-        return Ok(json!({
+        return CommandOutcome::Ok(json!({
             "pty_ready": true,
             "shell": shell,
             "cols": cols,
@@ -225,10 +252,15 @@ fn execute_term(
         args,
         inherited_mux_env: in_mux.and_then(|v| v.to_str()).map(str::to_owned),
     };
-    let mut session = PtySession::spawn(cfg).map_err(|_| CommandError {
-        code: "pty_spawn_failed",
-        message: "Failed to spawn local PTY session.",
-    })?;
+    let mut session = match PtySession::spawn(cfg) {
+        Ok(s) => s,
+        Err(_) => {
+            return CommandOutcome::Err(CommandError {
+                code: "pty_spawn_failed",
+                message: "Failed to spawn local PTY session.",
+            });
+        }
+    };
     let mut output = Vec::new();
     let mut exit_code: Option<i32> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -243,22 +275,43 @@ fn execute_term(
     }
     let _ = session.close();
     match exit_code {
-        Some(0) => Ok(json!({
+        Some(0) => CommandOutcome::Ok(json!({
             "pty_ready": true,
             "shell": shell,
             "cols": cols,
             "rows": rows,
             "exit_code": 0,
+            "timed_out": false,
             "output": String::from_utf8_lossy(&output),
         })),
-        Some(_) => Err(CommandError {
-            code: "command_failed",
-            message: "PTY command exited with a non-zero status code.",
-        }),
-        None => Err(CommandError {
-            code: "command_timeout",
-            message: "PTY command timed out before exiting.",
-        }),
+        Some(code) => CommandOutcome::ErrWithData(
+            CommandError {
+                code: "command_failed",
+                message: "PTY command exited with a non-zero status code.",
+            },
+            json!({
+                "shell": shell,
+                "cols": cols,
+                "rows": rows,
+                "exit_code": code,
+                "timed_out": false,
+                "output": String::from_utf8_lossy(&output),
+            }),
+        ),
+        None => CommandOutcome::ErrWithData(
+            CommandError {
+                code: "command_timeout",
+                message: "PTY command timed out before exiting.",
+            },
+            json!({
+                "shell": shell,
+                "cols": cols,
+                "rows": rows,
+                "exit_code": Value::Null,
+                "timed_out": true,
+                "output": String::from_utf8_lossy(&output),
+            }),
+        ),
     }
 }
 
@@ -291,8 +344,8 @@ fn main() -> Result<ExitCode> {
                     ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
                 )
             {
-                write_json(&Envelope::new(
-                    Err(CommandError {
+                write_json(&Envelope::from_outcome(
+                    CommandOutcome::Err(CommandError {
                         code: "invalid_arguments",
                         message: "Invalid command arguments. See --help for usage.",
                     }),
@@ -305,7 +358,7 @@ fn main() -> Result<ExitCode> {
         }
     };
     let in_mux = env::var_os("KFR_IN_MUX");
-    let envelope = Envelope::new(
+    let envelope = Envelope::from_outcome(
         execute(&cli, in_mux.as_deref(), io::stdin().lock()),
         unix_timestamp(),
     );
@@ -342,7 +395,7 @@ mod tests {
     fn dispatch_with_input(args: &[&str], in_mux: Option<&str>, input: &str) -> Envelope {
         let cli =
             Cli::try_parse_from(std::iter::once("kfr-cli").chain(args.iter().copied())).unwrap();
-        Envelope::new(execute(&cli, in_mux.map(OsStr::new), input.as_bytes()), 42)
+        Envelope::from_outcome(execute(&cli, in_mux.map(OsStr::new), input.as_bytes()), 42)
     }
 
     #[test]
@@ -418,9 +471,18 @@ mod tests {
         let output = data["output"].as_str().unwrap_or_default().to_owned();
         assert!(output.contains("KFR_CLI_PTY_OK"), "got output: {output:?}");
 
-        let failed = dispatch(&["term", "--cmd", "exit 7"], None);
+        let failed = dispatch(&["term", "--cmd", "echo KFR_ERR_OUT && false"], None);
         assert!(!failed.success);
-        assert_eq!(failed.error.unwrap().code, "command_failed");
+        let err = failed.error.unwrap();
+        assert_eq!(err.code, "command_failed");
+        let details = failed.data.unwrap();
+        assert_eq!(details["exit_code"], 1);
+        assert!(
+            details["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("KFR_ERR_OUT")
+        );
     }
 
     #[test]

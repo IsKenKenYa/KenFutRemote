@@ -364,10 +364,11 @@ mod imp {
         if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ | KEY_WRITE, &mut hkey) }
             == ERROR_SUCCESS
         {
+            const ERROR_FILE_NOT_FOUND: i32 = 2;
             let mut val: u32 = 0;
             let mut ty: u32 = 0;
             let mut len: u32 = std::mem::size_of::<u32>() as u32;
-            let current = if unsafe {
+            let query_rc = unsafe {
                 RegQueryValueExW(
                     hkey,
                     value_name.as_ptr(),
@@ -376,14 +377,19 @@ mod imp {
                     (&mut val as *mut u32).cast(),
                     &mut len,
                 )
-            } == ERROR_SUCCESS
-                && ty == REG_DWORD
-            {
-                Some(val)
+            };
+            // 仅在明确读到 REG_DWORD 原值或确认键原本不存在（ERROR_FILE_NOT_FOUND）时才允许临时覆盖，
+            // 防止查询失败或非 DWORD 类型时误删原有系统策略。
+            let safe_current: Option<Option<u32>> = if query_rc == ERROR_SUCCESS && ty == REG_DWORD {
+                Some(Some(val))
+            } else if query_rc == ERROR_FILE_NOT_FOUND {
+                Some(None)
             } else {
                 None
             };
-            if sas_policy_needs_override(current) {
+            if let Some(current) = safe_current
+                && sas_policy_needs_override(current)
+            {
                 let enable_services: u32 = 1;
                 if unsafe {
                     RegSetValueExW(

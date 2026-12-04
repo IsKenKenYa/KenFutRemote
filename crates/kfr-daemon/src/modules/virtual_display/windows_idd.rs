@@ -275,10 +275,14 @@ mod imp {
                 )));
             }
             self.plugged_indices.insert(id);
-            if let Err(err) = self.update_mode(id, mode) {
-                // 模式配置失败时立即撤销挂载，防止残留不可达的虚拟显示器或后续编号冲突。
-                let _ = self.detach(id);
-                return Err(err);
+            if let Err(mode_err) = self.update_mode(id, mode) {
+                // 模式配置失败时立即撤销挂载；若撤销也失败，同时报告两个错误，由上层推进编号避免复用。
+                if let Err(detach_err) = self.detach(id) {
+                    return Err(VirtualDisplayError::OsError(format!(
+                        "配置模式失败（{mode_err}），且撤销虚拟显示器 #{id} 也失败（{detach_err}）"
+                    )));
+                }
+                return Err(mode_err);
             }
             let name = enumerate_idd_adapters()
                 .into_iter()

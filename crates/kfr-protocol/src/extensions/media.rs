@@ -22,7 +22,8 @@ pub const CODEC_MASK_ALLOW_CHROMA_444: u8 = 0x08;
 pub const CODEC_MASK_ALLOW_HDR10: u8 = 0x10;
 pub const MAX_VIDEO_FRAME_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard bound per frame
 pub const MAX_OPUS_DATAGRAM_BYTES: usize = 1200;
-pub const MAX_CONTROL_MSG_BYTES: usize = 256 * 1024; // 256 KiB bound for clipboard/control JSON
+/// Upper bound for a single E2EE control-stream JSON frame (covers 8 MiB PNG base64 + envelope).
+pub const MAX_CONTROL_MSG_BYTES: usize = 12 * 1024 * 1024;
 /// Clipboard images travel as base64 PNG inside one control stream message; bound the decoded PNG.
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Longest accepted clipboard text payload, matching the Windows and macOS clipboard adapters.

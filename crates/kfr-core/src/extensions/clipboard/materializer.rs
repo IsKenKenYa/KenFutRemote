@@ -241,6 +241,19 @@ pub fn write_unique_atomic(
                 return Ok(candidate);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                // exFAT 等不支持硬链接的卷：仅在目标不存在时原子重命名发布。
+                if candidate.exists() {
+                    continue;
+                }
+                match fs::rename(&tmp_path, &candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(rename_err) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(rename_err);
+                    }
+                }
+            }
             Err(err) => {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(err);
