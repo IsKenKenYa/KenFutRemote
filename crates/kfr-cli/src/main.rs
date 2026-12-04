@@ -9,7 +9,9 @@ use clap::{Parser, Subcommand, error::ErrorKind};
 use kfr_core::diagnostics::redact_secrets;
 use kfr_core::extensions::p2p::{PeerCandidate, rank_candidates};
 use kfr_core::extensions::port_forward::{FORBIDDEN_ADMIN_PORT, validate_port};
+use kfr_core::extensions::terminal::pty::{PtySession, PtySpawnConfig, default_shell};
 use kfr_protocol::PROTOCOL_VERSION;
+use kfr_protocol::extensions::sidecar::TerminalOpenRequest;
 
 mod probe;
 use serde::Serialize;
@@ -35,7 +37,15 @@ enum Command {
         #[command(subcommand)]
         command: DeviceCommand,
     },
-    Term,
+    /// 启动或探测本地真实 PTY 终端会话。
+    Term {
+        #[arg(long)]
+        cmd: Option<String>,
+        #[arg(long, default_value_t = 120)]
+        cols: u16,
+        #[arg(long, default_value_t = 36)]
+        rows: u16,
+    },
     McpObserve,
     /// Redact secrets from diagnostic text read on stdin.
     DiagRedact,
@@ -97,7 +107,7 @@ impl Envelope {
 fn execute(cli: &Cli, in_mux: Option<&OsStr>, input: impl Read) -> Result<Value, CommandError> {
     let opens_session = matches!(
         cli.command,
-        Command::Term
+        Command::Term { .. }
             | Command::Device {
                 command: DeviceCommand::Connect { .. },
             }
@@ -164,11 +174,76 @@ fn execute(cli: &Cli, in_mux: Option<&OsStr>, input: impl Read) -> Result<Value,
             "allowed": validate_port(port).is_ok(),
             "forbidden_admin_port": FORBIDDEN_ADMIN_PORT,
         })),
+        Command::Term {
+            ref cmd,
+            cols,
+            rows,
+        } => execute_term(cmd.as_deref(), cols, rows, cli.allow_nested, in_mux),
         _ => Err(CommandError {
             code: "not_implemented",
             message: "This command requires local IPC, which is not wired up yet.",
         }),
     }
+}
+
+fn execute_term(
+    cmd: Option<&str>,
+    cols: u16,
+    rows: u16,
+    allow_nested: bool,
+    in_mux: Option<&OsStr>,
+) -> Result<Value, CommandError> {
+    if !(1..=512).contains(&cols) || !(1..=512).contains(&rows) {
+        return Err(CommandError {
+            code: "invalid_dimensions",
+            message: "Terminal cols and rows must be in 1..=512.",
+        });
+    }
+    let shell = default_shell();
+    let Some(command_line) = cmd else {
+        return Ok(json!({
+            "pty_ready": true,
+            "shell": shell,
+            "cols": cols,
+            "rows": rows,
+        }));
+    };
+
+    let cfg = PtySpawnConfig {
+        request: TerminalOpenRequest {
+            session_id: format!("cli-{}", unix_timestamp()),
+            cols,
+            rows,
+            allow_nested: allow_nested || in_mux != Some(OsStr::new("1")),
+        },
+        program: Some(shell.clone()),
+        args: Vec::new(),
+        inherited_mux_env: in_mux.and_then(|v| v.to_str()).map(str::to_owned),
+    };
+    let mut session = PtySession::spawn(cfg).map_err(|_| CommandError {
+        code: "pty_spawn_failed",
+        message: "Failed to spawn local PTY session.",
+    })?;
+    let payload = format!("{command_line}\nexit\n");
+    let _ = session.write_input(payload.as_bytes());
+    let mut output = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        let chunk = session.read_output_timeout(std::time::Duration::from_millis(80));
+        output.extend_from_slice(&chunk);
+        if matches!(session.poll_exit(), Ok(Some(_))) {
+            output.extend_from_slice(&session.drain_output());
+            break;
+        }
+    }
+    let _ = session.close();
+    Ok(json!({
+        "pty_ready": true,
+        "shell": shell,
+        "cols": cols,
+        "rows": rows,
+        "output": String::from_utf8_lossy(&output),
+    }))
 }
 
 fn unix_timestamp() -> u64 {
@@ -283,21 +358,27 @@ mod tests {
 
     #[test]
     fn only_session_entry_is_blocked_and_the_override_is_explicit() {
-        for command in [&["term"][..], &["device", "connect", "host"]] {
-            assert_eq!(
-                dispatch(command, Some("1")).error.unwrap().code,
-                "nested_session"
-            );
-            assert_eq!(
-                dispatch(command, Some("0")).error.unwrap().code,
-                "not_implemented"
-            );
-            let args = [command, &["--allow-nested"]].concat();
-            assert_eq!(
-                dispatch(&args, Some("1")).error.unwrap().code,
-                "not_implemented"
-            );
-        }
+        assert_eq!(
+            dispatch(&["term"], Some("1")).error.unwrap().code,
+            "nested_session"
+        );
+        assert!(dispatch(&["term"], Some("0")).success);
+        assert!(dispatch(&["term", "--allow-nested"], Some("1")).success);
+
+        let connect = &["device", "connect", "host"][..];
+        assert_eq!(
+            dispatch(connect, Some("1")).error.unwrap().code,
+            "nested_session"
+        );
+        assert_eq!(
+            dispatch(connect, Some("0")).error.unwrap().code,
+            "not_implemented"
+        );
+        let args = [connect, &["--allow-nested"]].concat();
+        assert_eq!(
+            dispatch(&args, Some("1")).error.unwrap().code,
+            "not_implemented"
+        );
         assert!(dispatch(&["status"], Some("1")).success);
         for command in [
             &["device", "list"][..],
@@ -309,6 +390,18 @@ mod tests {
                 "not_implemented"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn term_executes_command_in_real_pty_and_returns_output() {
+        let env = dispatch(&["term", "--cmd", "echo KFR_CLI_PTY_OK"], None);
+        assert!(env.success);
+        let output = env.data.unwrap()["output"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(output.contains("KFR_CLI_PTY_OK"), "got output: {output:?}");
     }
 
     #[test]

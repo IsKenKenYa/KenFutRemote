@@ -356,6 +356,10 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
             Task { @MainActor [weak self] in
                 self?.hostClipboardSync?.applyRemoteText(text)
             }
+        case .clipboardImage(_, _, _, _, let dataBase64):
+            Task { @MainActor [weak self] in
+                self?.hostClipboardSync?.applyRemoteImage(dataBase64: dataBase64)
+            }
         case .requestKeyframe:
             lock.lock()
             encoder?.requestKeyframe()
@@ -498,9 +502,15 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
         installLocalInputMonitor()
 
         let clip = MacClipboardSyncController()
-        clip.start(enabled: true) { [weak self] seq, text in
-            self?.sendControl(.clipboardText(seq: seq, text: text))
-        }
+        clip.start(
+            enabled: true,
+            onLocalTextChanged: { [weak self] seq, text in
+                self?.sendControl(.clipboardText(seq: seq, text: text))
+            },
+            onLocalImageChanged: { [weak self] seq, mime, width, height, dataBase64 in
+                self?.sendControl(.clipboardImage(seq: seq, mime: mime, width: width, height: height, dataBase64: dataBase64))
+            }
+        )
         hostClipboardSync = clip
 
         lastSentCursorShape = ""

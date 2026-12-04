@@ -25,6 +25,7 @@ public struct RemoteDisplayDescriptor: Codable, Sendable, Equatable, Identifiabl
 
 public enum SessionControlPayload {
     case clipboardText(seq: UInt64, text: String)
+    case clipboardImage(seq: UInt64, mime: String, width: UInt32, height: UInt32, dataBase64: String)
     case requestKeyframe(reason: String)
     case reconfigureStream(width: UInt32, height: UInt32, fps: UInt16, bitrateKbps: UInt32, displayIndex: UInt32?)
     case displayList(displays: [RemoteDisplayDescriptor], activeIndex: UInt32)
@@ -43,6 +44,15 @@ public enum SessionControlPayload {
         switch self {
         case .clipboardText(let seq, let text):
             obj = ["type": "clipboard_text", "seq": seq, "text": text]
+        case .clipboardImage(let seq, let mime, let width, let height, let dataBase64):
+            obj = [
+                "type": "clipboard_image",
+                "seq": seq,
+                "mime": mime,
+                "width": width,
+                "height": height,
+                "data_base64": dataBase64,
+            ]
         case .requestKeyframe(let reason):
             obj = ["type": "request_keyframe", "reason": reason]
         case .reconfigureStream(let width, let height, let fps, let bitrateKbps, let displayIndex):
@@ -106,6 +116,13 @@ public enum SessionControlPayload {
             let seq = (obj["seq"] as? NSNumber)?.uint64Value ?? 0
             let text = obj["text"] as? String ?? ""
             return .clipboardText(seq: seq, text: text)
+        case "clipboard_image":
+            let seq = (obj["seq"] as? NSNumber)?.uint64Value ?? 0
+            let mime = obj["mime"] as? String ?? "image/png"
+            let width = (obj["width"] as? NSNumber)?.uint32Value ?? 0
+            let height = (obj["height"] as? NSNumber)?.uint32Value ?? 0
+            let dataBase64 = obj["data_base64"] as? String ?? ""
+            return .clipboardImage(seq: seq, mime: mime, width: width, height: height, dataBase64: dataBase64)
         case "request_keyframe":
             return .requestKeyframe(reason: obj["reason"] as? String ?? "client_pli")
         case "reconfigure_stream":
@@ -292,16 +309,24 @@ public final class MacClipboardSyncController {
     private var timer: Timer?
     private var lastObservedChangeCount: Int = NSPasteboard.general.changeCount
     private var lastSyncedText: String = ""
+    private var lastSyncedImageByteCount: Int = 0
+    private var lastSyncedImagePrefix: Data = Data()
     private var localSeq: UInt64 = 0
     private var isEnabled: Bool = true
     private var onLocalTextChanged: ((UInt64, String) -> Void)?
+    private var onLocalImageChanged: ((UInt64, String, UInt32, UInt32, String) -> Void)?
 
     public init() {}
 
-    public func start(enabled: Bool = true, onLocalTextChanged: @escaping (UInt64, String) -> Void) {
+    public func start(
+        enabled: Bool = true,
+        onLocalTextChanged: @escaping (UInt64, String) -> Void,
+        onLocalImageChanged: ((UInt64, String, UInt32, UInt32, String) -> Void)? = nil
+    ) {
         stop()
         self.isEnabled = enabled
         self.onLocalTextChanged = onLocalTextChanged
+        self.onLocalImageChanged = onLocalImageChanged
         self.lastObservedChangeCount = NSPasteboard.general.changeCount
         self.lastSyncedText = NSPasteboard.general.string(forType: .string) ?? ""
 
@@ -321,6 +346,7 @@ public final class MacClipboardSyncController {
         timer?.invalidate()
         timer = nil
         onLocalTextChanged = nil
+        onLocalImageChanged = nil
     }
 
     public func applyRemoteText(_ text: String) {
@@ -332,20 +358,64 @@ public final class MacClipboardSyncController {
         lastObservedChangeCount = pb.changeCount
     }
 
+    public func applyRemoteImage(dataBase64: String) {
+        guard isEnabled, !dataBase64.isEmpty,
+              let pngData = Data(base64Encoded: dataBase64),
+              pngData.count <= 8 * 1024 * 1024
+        else { return }
+        let prefix = pngData.prefix(64)
+        if pngData.count == lastSyncedImageByteCount && prefix == lastSyncedImagePrefix {
+            return
+        }
+        lastSyncedImageByteCount = pngData.count
+        lastSyncedImagePrefix = prefix
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setData(pngData, forType: .png)
+        lastObservedChangeCount = pb.changeCount
+    }
+
     private func pollLocalPasteboard() {
         guard isEnabled else { return }
         let pb = NSPasteboard.general
         let currentCount = pb.changeCount
         guard currentCount != lastObservedChangeCount else { return }
         lastObservedChangeCount = currentCount
-        guard let text = pb.string(forType: .string), !text.isEmpty, text != lastSyncedText else {
+        if let text = pb.string(forType: .string), !text.isEmpty, text != lastSyncedText {
+            // Cap automatic clipboard text sync at 128 KiB to keep control stream snappy.
+            guard text.utf8.count <= 128 * 1024 else { return }
+            lastSyncedText = text
+            localSeq += 1
+            onLocalTextChanged?(localSeq, text)
             return
         }
-        // Cap automatic clipboard text sync at 128 KiB to keep control stream snappy.
-        guard text.utf8.count <= 128 * 1024 else { return }
-        lastSyncedText = text
-        localSeq += 1
-        onLocalTextChanged?(localSeq, text)
+        guard let onLocalImageChanged else { return }
+        if let pngData = extractPngData(from: pb),
+           pngData.count <= 8 * 1024 * 1024 {
+            let prefix = pngData.prefix(64)
+            guard pngData.count != lastSyncedImageByteCount || prefix != lastSyncedImagePrefix else {
+                return
+            }
+            lastSyncedImageByteCount = pngData.count
+            lastSyncedImagePrefix = prefix
+            let rep = NSBitmapImageRep(data: pngData)
+            let width = UInt32(max(0, rep?.pixelsWide ?? 0))
+            let height = UInt32(max(0, rep?.pixelsHigh ?? 0))
+            localSeq += 1
+            onLocalImageChanged(localSeq, "image/png", width, height, pngData.base64EncodedString())
+        }
+    }
+
+    private func extractPngData(from pb: NSPasteboard) -> Data? {
+        if let png = pb.data(forType: .png), !png.isEmpty {
+            return png
+        }
+        if let tiff = pb.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        return nil
     }
 }
 

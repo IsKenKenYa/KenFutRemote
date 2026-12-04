@@ -23,6 +23,9 @@ struct MainSidebarView: View {
     @State private var sharedExpanded = true
     @State private var assistExpanded = true
     @State private var showQuickParamsPopover = false
+    @State private var activeFileTransferDevice: DeviceItem?
+    @State private var activeTerminalDevice: DeviceItem?
+    @State private var activePortForwardDevice: DeviceItem?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -46,6 +49,21 @@ struct MainSidebarView: View {
         }
         .onChange(of: store.settingsOpenRequestToken) { _, _ in
             openWindow(id: "settings")
+        }
+        .sheet(item: $activeFileTransferDevice) { device in
+            FileTransferSplitView(device: device) {
+                activeFileTransferDevice = nil
+            }
+        }
+        .sheet(item: $activeTerminalDevice) { device in
+            TerminalSessionView(device: device) {
+                activeTerminalDevice = nil
+            }
+        }
+        .sheet(item: $activePortForwardDevice) { device in
+            PortForwardPanelView(device: device, rustCore: store.rustCore) {
+                activePortForwardDevice = nil
+            }
         }
         .alert(
             "提示",
@@ -663,14 +681,13 @@ struct MainSidebarView: View {
                     store.alertMessage = "双向剪贴板同步已集成在单端口 :52888 远控会话中，进入远控后自动双向同步。"
                 }
                 capabilityButton(icon: "folder", title: "文件传输", enabled: device.isOnline) {
-                    store.alertMessage = "QUIC Sidecar（kfr-sidecar-v1）CRC32 断点续传核心已在 kfr-core / kfr-daemon 就绪，桌面面板将在 P1 接入。"
+                    activeFileTransferDevice = device
                 }
                 capabilityButton(icon: "terminal", title: "远程终端", enabled: device.isOnline) {
-                    store.alertMessage = "远程终端核心已在 kfr-cli 就绪，可在命令行运行 `kfr-cli term --json` 联调。"
+                    activeTerminalDevice = device
                 }
                 capabilityButton(icon: "point.3.connected.trianglepath.dotted", title: "端口映射", enabled: device.isOnline) {
-                    let blocked = store.rustCore?.validatePortForward(remotePort: 47_990) == -2
-                    store.alertMessage = "QUIC 可靠流 TCP 端口映射（kfr-portfwd-v1）已在 kfr-daemon 就绪\(blocked ? "（已启用 :47990 禁转护栏）" : "")。"
+                    activePortForwardDevice = device
                 }
                 Spacer()
             }

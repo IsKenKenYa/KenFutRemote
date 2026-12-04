@@ -80,6 +80,7 @@ public sealed class WindowsUnifiedHost : IDisposable
     public event Action<bool>? PrivacyModeRequested;
     public event Action? SendSasRequested;
     public event Action<bool, uint, uint, ushort>? VirtualDisplayToggleRequested;
+    public event Action<byte[]>? ClipboardImageReceived;
     private IntPtr _hostHandle;
     private InputCallbackDelegate? _inputCbKeepAlive;
     private SessionCallbackDelegate? _sessionCbKeepAlive;
@@ -370,6 +371,19 @@ public sealed class WindowsUnifiedHost : IDisposable
             {
                 string text = txtProp.GetString() ?? "";
                 ApplyRemoteClipboardText(text);
+            }
+            else if (type == "clipboard_image" && doc.RootElement.TryGetProperty("data_base64", out var imgProp))
+            {
+                string b64 = imgProp.GetString() ?? "";
+                if (!string.IsNullOrEmpty(b64) && b64.Length <= 12 * 1024 * 1024)
+                {
+                    try
+                    {
+                        byte[] pngBytes = Convert.FromBase64String(b64);
+                        ClipboardImageReceived?.Invoke(pngBytes);
+                    }
+                    catch { /* ignore malformed base64 clipboard image */ }
+                }
             }
             else if (type == "reconfigure_stream")
             {

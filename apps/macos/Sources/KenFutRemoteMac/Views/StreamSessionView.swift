@@ -830,6 +830,8 @@ struct StreamSessionView: View {
                     switch msg {
                     case .clipboardText(_, let text):
                         clipboardSync.applyRemoteText(text)
+                    case .clipboardImage(_, _, _, _, let dataBase64):
+                        clipboardSync.applyRemoteImage(dataBase64: dataBase64)
                     case .displayList(let displays, let activeIndex):
                         remoteDisplays = displays
                         activeDisplayIndex = activeIndex
@@ -872,9 +874,15 @@ struct StreamSessionView: View {
             client.setAudioMuted(localAudioMuted)
             remoteClient = client
             installRemoteKeyboardMonitor(client: client)
-            clipboardSync.start(enabled: clipboardSyncEnabled) { seq, text in
-                client.sendControl(.clipboardText(seq: seq, text: text))
-            }
+            clipboardSync.start(
+                enabled: clipboardSyncEnabled,
+                onLocalTextChanged: { seq, text in
+                    client.sendControl(.clipboardText(seq: seq, text: text))
+                },
+                onLocalImageChanged: { seq, mime, width, height, dataBase64 in
+                    client.sendControl(.clipboardImage(seq: seq, mime: mime, width: width, height: height, dataBase64: dataBase64))
+                }
+            )
             startTimingPolling(client: client)
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(4))

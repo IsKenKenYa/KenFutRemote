@@ -1,5 +1,7 @@
 //! Session-scoped clipboard metadata and lazy pull lifecycle.
 
+pub mod materializer;
+
 use std::collections::{BTreeMap, HashSet};
 
 pub use kfr_protocol::extensions::sidecar::{

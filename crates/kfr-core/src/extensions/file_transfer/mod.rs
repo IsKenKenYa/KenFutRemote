@@ -1,4 +1,6 @@
-//! CRC32 verification and resumable writes for Sidecar file transfers.
+//! CRC32 verification, directory traversal, and resumable writes for Sidecar file transfers.
+
+pub mod browser;
 
 use std::io::{self, Seek, SeekFrom, Write};
 

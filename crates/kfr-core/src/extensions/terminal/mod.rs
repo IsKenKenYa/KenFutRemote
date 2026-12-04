@@ -1,4 +1,6 @@
-//! Session state for an authorized Sidecar terminal.
+//! Session state and cross-platform real PTY for an authorized Sidecar terminal.
+
+pub mod pty;
 
 use std::collections::BTreeMap;
 
