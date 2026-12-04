@@ -58,6 +58,9 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     private let unifiedCore: KfrUnifiedCoreBridge
     private let inputInjector = MacInputInjector()
     private let lock = NSLock()
+    private let relayAttachCondition = NSCondition()
+    private var activeRelayAttaches: Int = 0
+    private var isStoppingHost: Bool = false
 
     private var hostHandle: UnsafeMutableRawPointer?
     private var captureSource: LocalScreenCaptureSource?
@@ -294,22 +297,44 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
         return unifiedCore.hostTimingSnapshot(hostHandle: handle)
     }
 
+    private func acquireRelayAttachHandle() -> UnsafeMutableRawPointer? {
+        relayAttachCondition.lock()
+        defer { relayAttachCondition.unlock() }
+        let handle = lock.withLock { hostHandle }
+        guard !isStoppingHost, let handle else { return nil }
+        activeRelayAttaches += 1
+        return handle
+    }
+
+    private func releaseRelayAttachHandle() {
+        relayAttachCondition.lock()
+        activeRelayAttaches = max(0, activeRelayAttaches - 1)
+        if activeRelayAttaches == 0 {
+            relayAttachCondition.broadcast()
+        }
+        relayAttachCondition.unlock()
+    }
+
     /// 收到信令服务器下发的 RelayTicket 后，先授权该中转会话，再在后台线程并发接入中转。
+    /// 通过 `relayAttachCondition` 持有活跃计数，保证 `stop()` 在后台接入彻底返回前绝不释放 `hostHandle`。
     public func authorizeAndAttachRelay(
         sessionId: String,
         clientDeviceId: String,
         clientEd25519PubHex: String,
         relayAddr: String,
         ticketIdHex: String,
-        relaySpkiPinHex: String
+        relaySpkiPinHex: String,
+        maxPermissions: UInt16 = 0x01FF
     ) async -> Int32 {
-        let handle = lock.withLock { hostHandle }
-        guard let handle else { return -1 }
+        guard let handle = acquireRelayAttachHandle() else { return -1 }
+        defer { releaseRelayAttachHandle() }
+
         let authRc = unifiedCore.authorizeHostRelaySession(
             hostHandle: handle,
             sessionId: sessionId,
             clientDeviceId: clientDeviceId,
-            clientEd25519PubHex: clientEd25519PubHex
+            clientEd25519PubHex: clientEd25519PubHex,
+            maxPermissions: maxPermissions
         )
         guard authRc == 0 else { return authRc }
         let core = unifiedCore
@@ -326,6 +351,13 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     }
 
     public func stop() {
+        relayAttachCondition.lock()
+        isStoppingHost = true
+        while activeRelayAttaches > 0 {
+            relayAttachCondition.wait()
+        }
+        relayAttachCondition.unlock()
+
         stopActiveCaptureAndEncoder()
         lock.lock()
         let handle = hostHandle
@@ -339,6 +371,10 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
             unifiedCore.stopHost(hostHandle: handle)
         }
         retained?.release()
+
+        relayAttachCondition.lock()
+        isStoppingHost = false
+        relayAttachCondition.unlock()
     }
 
     private func sendControl(_ payload: SessionControlPayload) {
@@ -797,6 +833,9 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
     private let onControlMessage: @Sendable (String) -> Void
     private let onGrantedPermissionsChange: @Sendable (UInt16) -> Void
     private let lock = NSLock()
+    private let relayAttachCondition = NSCondition()
+    private var activeRelayAttaches: Int = 0
+    private var isStoppingHost: Bool = false
 
     private var decoder: VideoToolboxAnnexBDecoder!
     private var clientHandle: UnsafeMutableRawPointer?
@@ -910,7 +949,7 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
             // 0 表示按 Rust 客户端默认的静止画面帧率请求，宿主会再 clamp 到自己的 1..15。
             staticFps: 0,
             enableE2ee: enableE2ee,
-            onFrame: { rawCtx, frameId, ptsUs, codecCode, flags, _, _, ptr, len in
+            onFrame: { rawCtx, frameId, ptsUs, codecCode, flags, width, height, ptr, len in
                 guard let rawCtx, let ptr, len > 0 else { return }
                 let client = Unmanaged<MacRemoteMediaClient>.fromOpaque(rawCtx).takeUnretainedValue()
                 let decodeStartUs = client.rustCore.mediaTimingNowUs()
@@ -924,7 +963,9 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
                     ptsUs: ptsUs,
                     frameId: frameId,
                     decodeStartUs: decodeStartUs,
-                    timingNowUs: { client.rustCore.mediaTimingNowUs() }
+                    timingNowUs: { client.rustCore.mediaTimingNowUs() },
+                    frameWidth: UInt32(width),
+                    frameHeight: UInt32(height)
                 )
             },
             onState: { rawCtx, state, detailPtr in

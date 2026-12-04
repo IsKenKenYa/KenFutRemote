@@ -177,6 +177,10 @@ public static partial class KfrStreamNative
     public static partial int CoreHostAuthorizeRelaySession(
         IntPtr hostHandle, string sessionId, string clientDeviceId, string clientEd25519PubHex);
 
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_authorize_relay_session_scoped", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int CoreHostAuthorizeRelaySessionScoped(
+        IntPtr hostHandle, string sessionId, string clientDeviceId, string clientEd25519PubHex, ushort maxPermissions);
+
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_host_attach_relay", StringMarshalling = StringMarshalling.Utf8)]
     public static partial int CoreHostAttachRelay(
         IntPtr hostHandle, string relayAddr, string ticketIdHex, string relaySpkiPinHex);

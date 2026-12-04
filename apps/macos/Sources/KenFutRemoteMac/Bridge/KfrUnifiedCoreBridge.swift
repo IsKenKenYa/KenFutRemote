@@ -247,6 +247,9 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
     private typealias FnHostAuthorizeRelaySession = @convention(c) (
         UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?
     ) -> Int32
+    private typealias FnHostAuthorizeRelaySessionScoped = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UInt16
+    ) -> Int32
     private typealias FnHostAttachRelay = @convention(c) (
         UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?
     ) -> Int32
@@ -297,6 +300,7 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
     private let fnHostSendFrameTimed: FnHostSendFrameTimed?
     private let fnHostTimingJson: FnHostTimingJson?
     private let fnHostAuthorizeRelaySession: FnHostAuthorizeRelaySession?
+    private let fnHostAuthorizeRelaySessionScoped: FnHostAuthorizeRelaySessionScoped?
     private let fnHostAttachRelay: FnHostAttachRelay?
     private let fnStoreSignChallengeHex: FnStoreSignChallengeHex?
     private let fnPrepareRelayIdentity: FnPrepareRelayIdentity?
@@ -334,6 +338,7 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
             self.fnHostSendFrameTimed = nil
             self.fnHostTimingJson = nil
             self.fnHostAuthorizeRelaySession = nil
+            self.fnHostAuthorizeRelaySessionScoped = nil
             self.fnHostAttachRelay = nil
             self.fnStoreSignChallengeHex = nil
             self.fnPrepareRelayIdentity = nil
@@ -374,6 +379,7 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         self.fnHostSendFrameTimed = sym("kfr_core_host_send_frame_timed", as: FnHostSendFrameTimed.self)
         self.fnHostTimingJson = sym("kfr_core_host_timing_json", as: FnHostTimingJson.self)
         self.fnHostAuthorizeRelaySession = sym("kfr_core_host_authorize_relay_session", as: FnHostAuthorizeRelaySession.self)
+        self.fnHostAuthorizeRelaySessionScoped = sym("kfr_core_host_authorize_relay_session_scoped", as: FnHostAuthorizeRelaySessionScoped.self)
         self.fnHostAttachRelay = sym("kfr_core_host_attach_relay", as: FnHostAttachRelay.self)
         self.fnStoreSignChallengeHex = sym("kfr_core_store_sign_signal_challenge_hex", as: FnStoreSignChallengeHex.self)
         self.fnPrepareRelayIdentity = sym("kfr_core_prepare_relay_identity", as: FnPrepareRelayIdentity.self)
@@ -629,13 +635,19 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         hostHandle: UnsafeMutableRawPointer,
         sessionId: String,
         clientDeviceId: String,
-        clientEd25519PubHex: String
+        clientEd25519PubHex: String,
+        maxPermissions: UInt16 = 0x01FF
     ) -> Int32 {
-        guard let fnHostAuthorizeRelaySession else { return -99 }
         return sessionId.withCString { sidPtr in
             clientDeviceId.withCString { cidPtr in
                 clientEd25519PubHex.withCString { pubPtr in
-                    fnHostAuthorizeRelaySession(hostHandle, sidPtr, cidPtr, pubPtr)
+                    if let fnHostAuthorizeRelaySessionScoped {
+                        return fnHostAuthorizeRelaySessionScoped(
+                            hostHandle, sidPtr, cidPtr, pubPtr, maxPermissions
+                        )
+                    }
+                    guard let fnHostAuthorizeRelaySession else { return -99 }
+                    return fnHostAuthorizeRelaySession(hostHandle, sidPtr, cidPtr, pubPtr)
                 }
             }
         }

@@ -446,11 +446,11 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
         ptsUs: UInt64,
         frameId: UInt64 = 0,
         decodeStartUs: UInt64 = 0,
-        timingNowUs: (@Sendable () -> UInt64)? = nil
+        timingNowUs: (@Sendable () -> UInt64)? = nil,
+        frameWidth: UInt32 = 0,
+        frameHeight: UInt32 = 0
     ) {
-        let nalus = Self.splitAnnexBNalus(annexB)
-        guard !nalus.isEmpty else { return }
-
+        // AV1 传输原始 OBU 流，不包含 H.264/HEVC 的 Annex-B 起始码，必须在 splitAnnexBNalus 之前分流。
         if codecCode == KfrStreamCodecCode.av1 {
             guard VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) else {
                 lock.lock()
@@ -468,10 +468,15 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
                 ptsUs: ptsUs,
                 frameId: frameId,
                 decodeStartUs: decodeStartUs,
-                timingNowUs: timingNowUs
+                timingNowUs: timingNowUs,
+                frameWidth: frameWidth,
+                frameHeight: frameHeight
             )
             return
         }
+
+        let nalus = Self.splitAnnexBNalus(annexB)
+        guard !nalus.isEmpty else { return }
 
         lock.lock()
         if activeCodecCode != codecCode {
@@ -610,9 +615,13 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
         ptsUs: UInt64,
         frameId: UInt64,
         decodeStartUs: UInt64,
-        timingNowUs: (@Sendable () -> UInt64)?
+        timingNowUs: (@Sendable () -> UInt64)?,
+        frameWidth: UInt32,
+        frameHeight: UInt32
     ) {
         guard let baseAddress = annexB.baseAddress, annexB.count > 0 else { return }
+        let width = Int32(frameWidth > 0 ? frameWidth : 1920)
+        let height = Int32(frameHeight > 0 ? frameHeight : 1080)
         lock.lock()
         if activeCodecCode != KfrStreamCodecCode.av1 {
             resetSessionLocked()
@@ -629,8 +638,8 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
             let st = CMVideoFormatDescriptionCreate(
                 allocator: kCFAllocatorDefault,
                 codecType: kCMVideoCodecType_AV1,
-                width: 1920,
-                height: 1080,
+                width: width,
+                height: height,
                 extensions: ext as CFDictionary,
                 formatDescriptionOut: &descOpt
             )

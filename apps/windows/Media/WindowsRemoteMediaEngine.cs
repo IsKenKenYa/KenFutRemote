@@ -76,6 +76,9 @@ public sealed class WindowsUnifiedHost : IDisposable
     [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(IntPtr hMem);
 
     private readonly object _lock = new();
+    private readonly ManualResetEventSlim _relayAttachIdle = new(true);
+    private int _activeRelayAttaches;
+    private bool _stoppingHost;
     private readonly Action<string>? _onLog;
     public event Action<bool>? PrivacyModeRequested;
     public event Action? SendSasRequested;
@@ -275,19 +278,42 @@ public sealed class WindowsUnifiedHost : IDisposable
         string clientEd25519PubHex,
         string relayAddr,
         string ticketIdHex,
-        string relaySpkiPinHex) =>
+        string relaySpkiPinHex,
+        ushort maxPermissions = 0x01FF) =>
         Task.Run(() =>
         {
             IntPtr h;
-            lock (_lock) h = _hostHandle;
-            if (h == IntPtr.Zero) return -1;
-            int authRc = KfrStreamNative.CoreHostAuthorizeRelaySession(h, sessionId, clientDeviceId, clientEd25519PubHex);
-            if (authRc != 0) return authRc;
-            return KfrStreamNative.CoreHostAttachRelay(h, relayAddr, ticketIdHex, relaySpkiPinHex);
+            lock (_lock)
+            {
+                if (_stoppingHost || _hostHandle == IntPtr.Zero) return -1;
+                h = _hostHandle;
+                if (++_activeRelayAttaches == 1) _relayAttachIdle.Reset();
+            }
+            try
+            {
+                int authRc = KfrStreamNative.CoreHostAuthorizeRelaySessionScoped(
+                    h, sessionId, clientDeviceId, clientEd25519PubHex, maxPermissions);
+                if (authRc != 0) return authRc;
+                return KfrStreamNative.CoreHostAttachRelay(h, relayAddr, ticketIdHex, relaySpkiPinHex);
+            }
+            finally
+            {
+                lock (_lock)
+                {
+                    if (--_activeRelayAttaches <= 0)
+                    {
+                        _activeRelayAttaches = 0;
+                        _relayAttachIdle.Set();
+                    }
+                }
+            }
         });
 
     public void Stop()
     {
+        lock (_lock) { _stoppingHost = true; }
+        // 等待所有进行中的中转接入调用返回，避免释放 _hostHandle 后发生悬空指针访问。
+        _relayAttachIdle.Wait(TimeSpan.FromSeconds(12));
         IntPtr h;
         lock (_audioLock)
         {
@@ -302,7 +328,13 @@ public sealed class WindowsUnifiedHost : IDisposable
             KfrStreamNative.CoreHostSetControlCallback(h, IntPtr.Zero, IntPtr.Zero);
             KfrStreamNative.CoreHostStop(h);
         }
-        lock (_lock) { _inputCbKeepAlive = null; _sessionCbKeepAlive = null; _controlCbKeepAlive = null; }
+        lock (_lock)
+        {
+            _inputCbKeepAlive = null;
+            _sessionCbKeepAlive = null;
+            _controlCbKeepAlive = null;
+            _stoppingHost = false;
+        }
     }
 
     public void Dispose() => Stop();

@@ -225,11 +225,16 @@ internal sealed class AppShellController : IDisposable
         SharedDevices.Clear(); SharedDevices.AddRange(shared);
     }
 
-    public void StartSignalRelayPollerIfSignedIn()
+    public void StopSignalRelayPoller()
     {
         _signalPollerCts?.Cancel();
         _signalPollerCts?.Dispose();
         _signalPollerCts = null;
+    }
+
+    public void StartSignalRelayPollerIfSignedIn()
+    {
+        StopSignalRelayPoller();
         if (!AccountAuth.IsSignedIn || !Store.IsOpen || string.IsNullOrWhiteSpace(Store.Info.Ed25519PubHex)) return;
 
         var cts = new CancellationTokenSource();
@@ -245,7 +250,7 @@ internal sealed class AppShellController : IDisposable
             }
             catch (Exception ex) { Diagnostics.Log("WARN", "signal", $"注册设备失败：{ex.Message}", RustCore); }
 
-            while (!cts.Token.IsCancellationRequested)
+            while (!cts.Token.IsCancellationRequested && AccountAuth.IsSignedIn)
             {
                 try
                 {
@@ -268,13 +273,17 @@ internal sealed class AppShellController : IDisposable
                             string.IsNullOrWhiteSpace(ev.PeerPublicKeyEd25519) ||
                             string.IsNullOrWhiteSpace(ev.RelayAddr) ||
                             string.IsNullOrWhiteSpace(ev.RelaySpkiPinHex)) continue;
+                        ushort maxPerms = string.Equals(ev.Access?.EffectivePermission, "view_only", StringComparison.OrdinalIgnoreCase)
+                            ? (ushort)0x0001
+                            : (ushort)0x01FF;
                         _ = UnifiedHost.AuthorizeAndAttachRelayAsync(
                             ev.Message.SessionId,
                             ev.Message.ClientDeviceId,
                             ev.PeerPublicKeyEd25519,
                             ev.RelayAddr,
                             ev.Message.TicketId,
-                            ev.RelaySpkiPinHex);
+                            ev.RelaySpkiPinHex,
+                            maxPerms);
                     }
                 }
                 catch (OperationCanceledException) { break; }

@@ -76,9 +76,17 @@ public sealed class SignalEventMessageDto
     [JsonPropertyName("client_device_id")] public string? ClientDeviceId { get; set; }
 }
 
+public sealed class SignalAccessDecisionDto
+{
+    [JsonPropertyName("allowed")] public bool Allowed { get; set; }
+    [JsonPropertyName("effective_permission")] public string? EffectivePermission { get; set; }
+    [JsonPropertyName("is_owner")] public bool IsOwner { get; set; }
+}
+
 public sealed class SignalEventDto
 {
     [JsonPropertyName("message")] public SignalEventMessageDto Message { get; set; } = new();
+    [JsonPropertyName("access")] public SignalAccessDecisionDto? Access { get; set; }
     [JsonPropertyName("peer_public_key_ed25519")] public string? PeerPublicKeyEd25519 { get; set; }
     [JsonPropertyName("relay_addr")] public string? RelayAddr { get; set; }
     [JsonPropertyName("relay_spki_pin_hex")] public string? RelaySpkiPinHex { get; set; }

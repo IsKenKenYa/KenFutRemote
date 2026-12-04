@@ -20,9 +20,22 @@ internal static class MainWindowDialogs
     {
         if (device.Id == AppShellController.LocalSelfId) { openStream(device, permission); return; }
         string endpoint = device.ObservedAddress ?? "";
-        if (string.IsNullOrWhiteSpace(endpoint))
+        bool forceRelay = ctrl.State.Preferences.ForceRelay;
+        // 强制走中转或账号同步设备尚无直连地址时，跳过局域网配对框，直接交由串流窗口调度中转取票。
+        if (forceRelay || string.IsNullOrWhiteSpace(endpoint))
         {
-            await UiFactory.ShowMessageAsync(xamlRoot, "无法连接", "该设备缺少直连地址。", AppStrings.T("action.ok"));
+            if (ctrl.AccountAuth.IsSignedIn)
+            {
+                openStream(device, permission);
+                return;
+            }
+            await UiFactory.ShowMessageAsync(
+                xamlRoot,
+                "无法连接",
+                forceRelay
+                    ? "已开启「强制走中转调试」，请先在「设置 → 账户与网络」登录 kfr-server。"
+                    : "该设备缺少直连地址且尚未登录 kfr-server，无法建立连接。",
+                AppStrings.T("action.ok"));
             return;
         }
 

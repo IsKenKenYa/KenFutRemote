@@ -488,10 +488,14 @@ final class AppStore {
         )
     }
 
-    /// 登录 kfr-server 后自动注册本机并维持信令在线态，收到 RelayTicketIssued 立即触发宿主并发接入中转。
-    func startSignalRelayPollerIfSignedIn() {
+    func stopSignalRelayPoller() {
         signalRelayPollerTask?.cancel()
         signalRelayPollerTask = nil
+    }
+
+    /// 登录 kfr-server 后自动注册本机并维持信令在线态，收到 RelayTicketIssued 立即触发宿主并发接入中转。
+    func startSignalRelayPollerIfSignedIn() {
+        stopSignalRelayPoller()
         guard signedInUser != nil,
               let unified = unifiedCore,
               let info = unified.info
@@ -534,6 +538,8 @@ final class AppStore {
                               let relayAddr = ev.relay_addr,
                               let relayPin = ev.relay_spki_pin_hex
                         else { continue }
+                        let maxPerms: UInt16 =
+                            (ev.access?.effective_permission == "view_only") ? 0x0001 : 0x01FF
                         let hostRef = await MainActor.run { self?.remoteMediaHost }
                         Task.detached(priority: .userInitiated) {
                             _ = await hostRef?.authorizeAndAttachRelay(
@@ -542,7 +548,8 @@ final class AppStore {
                                 clientEd25519PubHex: peerPub,
                                 relayAddr: relayAddr,
                                 ticketIdHex: ticketId,
-                                relaySpkiPinHex: relayPin
+                                relaySpkiPinHex: relayPin,
+                                maxPermissions: maxPerms
                             )
                         }
                     }

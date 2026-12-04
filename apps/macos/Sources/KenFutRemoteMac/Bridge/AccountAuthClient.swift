@@ -69,8 +69,15 @@ public struct SignalEventMessageDTO: Decodable, Sendable {
     public let client_device_id: String?
 }
 
+public struct SignalAccessDecisionDTO: Decodable, Sendable {
+    public let allowed: Bool?
+    public let effective_permission: String?
+    public let is_owner: Bool?
+}
+
 public struct SignalEventDTO: Decodable, Sendable {
     public let message: SignalEventMessageDTO
+    public let access: SignalAccessDecisionDTO?
     public let peer_public_key_ed25519: String?
     public let relay_addr: String?
     public let relay_spki_pin_hex: String?

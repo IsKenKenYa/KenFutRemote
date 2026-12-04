@@ -555,12 +555,18 @@ async fn list_my_devices(
     headers: HeaderMap,
 ) -> Result<Json<Vec<DeviceRecord>>> {
     let claims = require_user_claims(&state, &headers)?;
-    Ok(Json(
-        state
-            .storage
-            .list_accessible_devices(&claims.user_id)
-            .await?,
-    ))
+    let mut devices = state
+        .storage
+        .list_accessible_devices(&claims.user_id)
+        .await?;
+    let now = unix_now();
+    let online_ids = state.signal.online_device_ids(now).await;
+    for device in &mut devices {
+        if online_ids.contains(&device.id) && device.last_seen_unix < now {
+            device.last_seen_unix = now;
+        }
+    }
+    Ok(Json(devices))
 }
 
 async fn register_my_device(

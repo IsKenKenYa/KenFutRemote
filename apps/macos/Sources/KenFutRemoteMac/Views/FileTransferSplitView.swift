@@ -41,6 +41,8 @@ struct FileTransferSplitView: View {
     @State private var transfers: [FileTransferTaskItem] = []
     @State private var statusMessage: String = "支持 CRC32 校验与分块断点续传"
 
+    private var isLocalDevice: Bool { device.id == "local-this-mac" }
+
     var body: some View {
         VStack(spacing: 0) {
             headerBar
@@ -76,7 +78,12 @@ struct FileTransferSplitView: View {
         .frame(minWidth: 920, minHeight: 580)
         .onAppear {
             reloadLocal()
-            reloadRemote()
+            if isLocalDevice {
+                reloadRemote()
+            } else {
+                remoteItems = []
+                statusMessage = "远端 Sidecar 文件通道尚未连接，右侧远端目录与传输按钮已禁用，避免误操作本机目录。"
+            }
         }
     }
 
@@ -99,7 +106,7 @@ struct FileTransferSplitView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(selectedLocalPath == nil)
+            .disabled(!isLocalDevice || selectedLocalPath == nil)
 
             Button {
                 transferSelected(upload: false)
@@ -108,7 +115,7 @@ struct FileTransferSplitView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(selectedRemotePath == nil)
+            .disabled(!isLocalDevice || selectedRemotePath == nil)
 
             Button("关闭") {
                 onClose()
@@ -222,10 +229,15 @@ struct FileTransferSplitView: View {
     }
 
     private func reloadRemote() {
+        guard isLocalDevice else {
+            remoteItems = []
+            return
+        }
         remoteItems = Self.enumerateDirectory(at: remotePath)
     }
 
     private func transferSelected(upload: Bool) {
+        guard isLocalDevice else { return }
         let sourcePath = upload ? selectedLocalPath : selectedRemotePath
         let destDir = upload ? remotePath : localPath
         guard let sourcePath else { return }

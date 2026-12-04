@@ -595,6 +595,7 @@ struct SettingsSheetView: View {
                             Button("退出登录", role: .destructive) {
                                 Task {
                                     authBusy = true
+                                    store.stopSignalRelayPoller()
                                     await store.accountAuth.logout()
                                     store.signedInUser = nil
                                     store.accountAuthStatus = "已退出并吊销刷新令牌"

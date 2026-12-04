@@ -1,7 +1,7 @@
 //! Device-authenticated HTTP signaling: lease-based presence, P2P candidates, and relay grants.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
@@ -197,6 +197,13 @@ impl SignalService {
 
     pub fn revoke_tickets_for_grantee(&self, device_id: &str, grantee_user_id: &str) {
         self.tickets.revoke_for_grantee(device_id, grantee_user_id);
+    }
+
+    /// 返回当前信令在线租约仍有效的设备 ID 集合，供设备列表接口刷新在线态。
+    pub async fn online_device_ids(&self, now: i64) -> HashSet<String> {
+        let mut state = self.state.lock().expect("signal state lock poisoned");
+        state.prune(now);
+        state.online.keys().cloned().collect()
     }
 
     pub async fn request_challenge(

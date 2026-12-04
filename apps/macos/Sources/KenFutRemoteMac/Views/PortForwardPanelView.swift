@@ -67,6 +67,8 @@ struct PortForwardPanelView: View {
                         Toggle("启用", isOn: $rule.active)
                             .labelsHidden()
                             .toggleStyle(.switch)
+                            .disabled(true)
+                            .help("需在已连接的远端 QUIC 端口转发会话中启用")
                         Button(role: .destructive) {
                             rules.removeAll { $0.id == rule.id }
                         } label: {
@@ -147,11 +149,12 @@ struct PortForwardPanelView: View {
                 localBind: newLocalBind.trimmingCharacters(in: .whitespacesAndNewlines),
                 remoteHost: newRemoteHost.trimmingCharacters(in: .whitespacesAndNewlines),
                 remotePort: port,
-                active: true,
+                active: false,
                 bytesTx: 0,
                 bytesRx: 0
             )
         )
+        validationMessage = "规则已通过安全策略校验并保存为待启用状态（将在远端端口转发会话连通后激活）。"
         newRuleId = ""
     }
 }

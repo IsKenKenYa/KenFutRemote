@@ -15,6 +15,8 @@ struct TerminalSessionView: View {
     @State private var workingDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     @State private var shellPath: String = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
 
+    private var isLocalDevice: Bool { device.id == "local-this-mac" }
+
     var body: some View {
         VStack(spacing: 0) {
             headerBar
@@ -40,7 +42,11 @@ struct TerminalSessionView: View {
         .frame(minWidth: 760, minHeight: 500)
         .onAppear {
             if outputLog.isEmpty {
-                outputLog = "[\(device.displayName)] PTY 会话已建立 · 工作目录: \(workingDirectory)\n"
+                if isLocalDevice {
+                    outputLog = "[本机 PTY] 会话已建立 · 工作目录: \(workingDirectory)\n"
+                } else {
+                    outputLog = "[\(device.displayName)] 远端 Sidecar PTY 通道尚未建立，已禁止在本机代执行命令以防误操作本机。\n"
+                }
             }
         }
     }
@@ -96,7 +102,7 @@ struct TerminalSessionView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .disabled(isRunningCommand || commandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(!isLocalDevice || isRunningCommand || commandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -104,6 +110,7 @@ struct TerminalSessionView: View {
     }
 
     private func runCurrentCommand() {
+        guard isLocalDevice else { return }
         let cmd = commandInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cmd.isEmpty, !isRunningCommand else { return }
         commandInput = ""
