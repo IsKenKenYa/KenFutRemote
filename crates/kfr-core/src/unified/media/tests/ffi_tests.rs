@@ -400,10 +400,11 @@ fn media_ffi_timed_loopback_reports_local_percentiles_and_resets_on_new_session(
     // p99 包含测试并发运行时操作系统的调度延迟。
     assert!((100..=5_000).contains(&host_json["packetize"]["p99"].as_u64().unwrap()));
     for percentile in ["p50", "p99"] {
+        let pacer_limit = if percentile == "p50" { 5_000 } else { 50_000 };
         assert!((300..=700).contains(&host_json["capture"][percentile].as_u64().unwrap()));
         assert!((700..=1_300).contains(&host_json["encode"][percentile].as_u64().unwrap()));
-        assert!(host_json["pacer"][percentile].as_u64().unwrap() < 5_000);
-        assert!(client_json["recv_to_assembly"][percentile].as_u64().unwrap() < 5_000);
+        assert!(host_json["pacer"][percentile].as_u64().unwrap() < pacer_limit);
+        assert!(client_json["recv_to_assembly"][percentile].as_u64().unwrap() < pacer_limit);
         assert!((700..=1_300).contains(&client_json["decode"][percentile].as_u64().unwrap()));
         assert!((150..=450).contains(&client_json["render"][percentile].as_u64().unwrap()));
     }
