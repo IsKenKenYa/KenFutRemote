@@ -2,8 +2,10 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::net::UdpSocket;
 
 pub const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const BINDING_REQUEST: u16 = 0x0001;
@@ -184,6 +186,226 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
             | [198, 18..=19, ..])
 }
 
+// ---- STUN NAT type discovery & concurrent UDP hole punching (adapted from EasyTier / RustDesk) ----
+
+/// NAT 映射分类：用于决定是否执行直连打洞或快速回退至中转。
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NatType {
+    OpenInternet,
+    Cone,
+    Symmetric,
+    UdpBlocked,
+    Unknown,
+}
+
+/// 单次双 STUN 服务器探测返回的 NAT 类型与 `srflx` 候选地址列表。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StunProbeOutcome {
+    pub nat_type: NatType,
+    pub mapped_addresses: Vec<SocketAddr>,
+    pub candidates: Vec<PeerCandidate>,
+}
+
+/// UDP 并发打洞成功结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UdpPunchOutcome {
+    pub peer_addr: SocketAddr,
+    pub rtt_ms: u64,
+    pub attempts: u32,
+}
+
+const PUNCH_MAGIC_PING: &[u8; 8] = b"KFRPNG01";
+const PUNCH_MAGIC_PONG: &[u8; 8] = b"KFRPON01";
+
+/// 构造 RFC 5389 Binding Success 报文（用于内置 STUN 响应器与回环测试）。
+pub fn encode_binding_response(transaction_id: [u8; 12], mapped: SocketAddr) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40);
+    out.extend_from_slice(&BINDING_SUCCESS.to_be_bytes());
+    let attr_len: u16 = match mapped.ip() {
+        IpAddr::V4(_) => 8,
+        IpAddr::V6(_) => 20,
+    };
+    let total_attr_len = 4 + attr_len;
+    out.extend_from_slice(&total_attr_len.to_be_bytes());
+    out.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    out.extend_from_slice(&transaction_id);
+
+    out.extend_from_slice(&XOR_MAPPED_ADDRESS.to_be_bytes());
+    out.extend_from_slice(&attr_len.to_be_bytes());
+    let xor_mask = &out[4..20].to_vec();
+    let xport = mapped.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+    match mapped.ip() {
+        IpAddr::V4(ip) => {
+            out.push(0);
+            out.push(1);
+            out.extend_from_slice(&xport.to_be_bytes());
+            let octets = ip.octets();
+            for i in 0..4 {
+                out.push(octets[i] ^ xor_mask[i]);
+            }
+        }
+        IpAddr::V6(ip) => {
+            out.push(0);
+            out.push(2);
+            out.extend_from_slice(&xport.to_be_bytes());
+            let octets = ip.octets();
+            for i in 0..16 {
+                out.push(octets[i] ^ xor_mask[i]);
+            }
+        }
+    }
+    out
+}
+
+/// 复用同一本地 UDP 套接字向多个 STUN 服务器发起探测，识别 NAT 类型并收集 `srflx` 候选。
+pub async fn discover_srflx_and_nat_type(
+    socket: &UdpSocket,
+    stun_servers: &[SocketAddr],
+    per_server_timeout: Duration,
+) -> StunProbeOutcome {
+    let local_addr = socket.local_addr().ok();
+    let mut mapped = Vec::new();
+    let mut buf = [0u8; 512];
+
+    for (idx, &server) in stun_servers.iter().take(4).enumerate() {
+        let mut tx = [0u8; 12];
+        let seed = (idx as u64 + 1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (std::process::id() as u64);
+        tx[..8].copy_from_slice(&seed.to_be_bytes());
+        tx[8..12].copy_from_slice(&(idx as u32 + 0x5288).to_be_bytes());
+
+        let req = encode_binding_request(tx);
+        if socket.send_to(&req, server).await.is_err() {
+            continue;
+        }
+        let deadline = Instant::now() + per_server_timeout;
+        while Instant::now() < deadline {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remain, socket.recv_from(&mut buf)).await {
+                Ok(Ok((n, _src))) => {
+                    if let Ok(addr) = parse_binding_response(&buf[..n], tx) {
+                        mapped.push(addr);
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    let nat_type = match mapped.as_slice() {
+        [] => NatType::UdpBlocked,
+        [single] => {
+            if local_addr.is_some_and(|l| l == *single) {
+                NatType::OpenInternet
+            } else {
+                NatType::Cone
+            }
+        }
+        [first, second, ..] => {
+            if first == second {
+                if local_addr.is_some_and(|l| l == *first) {
+                    NatType::OpenInternet
+                } else {
+                    NatType::Cone
+                }
+            } else {
+                NatType::Symmetric
+            }
+        }
+    };
+
+    let mut candidates: Vec<PeerCandidate> = mapped
+        .iter()
+        .copied()
+        .map(|address| PeerCandidate {
+            address,
+            kind: CandidateKind::ServerReflexive,
+        })
+        .collect();
+    candidates.dedup_by_key(|c| c.address);
+    rank_candidates(&mut candidates);
+
+    StunProbeOutcome {
+        nat_type,
+        mapped_addresses: mapped,
+        candidates,
+    }
+}
+
+/// 对称 NAT 场景下基于基础端口扩展邻近预测端口（步长 ±1..=delta），提升锥形↔对称打洞命中率。
+pub fn expand_symmetric_candidates(base: SocketAddr, port_window: u16) -> Vec<SocketAddr> {
+    let mut targets = Vec::with_capacity(usize::from(port_window) * 2 + 1);
+    targets.push(base);
+    for delta in 1..=port_window {
+        if let Some(up) = base.port().checked_add(delta)
+            && up > 0
+        {
+            targets.push(SocketAddr::new(base.ip(), up));
+        }
+        if let Some(down) = base.port().checked_sub(delta)
+            && down > 0
+        {
+            targets.push(SocketAddr::new(base.ip(), down));
+        }
+    }
+    targets
+}
+
+/// 并发 UDP 打洞循环：周期性向对端候选列表发送 `KFRPNG01` 探针，收到对端探针立即回 `KFRPON01`，
+/// 收到任意有效 `KFRPON01` 即确认打洞双向连通并返回对端地址。
+pub async fn run_udp_hole_punch(
+    socket: &UdpSocket,
+    peer_candidates: &[SocketAddr],
+    session_token: [u8; 8],
+    timeout: Duration,
+    interval: Duration,
+) -> Option<UdpPunchOutcome> {
+    if peer_candidates.is_empty() {
+        return None;
+    }
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let mut ping = [0u8; 16];
+    ping[..8].copy_from_slice(PUNCH_MAGIC_PING);
+    ping[8..16].copy_from_slice(&session_token);
+
+    let mut pong = [0u8; 16];
+    pong[..8].copy_from_slice(PUNCH_MAGIC_PONG);
+    pong[8..16].copy_from_slice(&session_token);
+
+    let mut attempts: u32 = 0;
+    let mut buf = [0u8; 128];
+
+    while Instant::now() < deadline {
+        attempts = attempts.saturating_add(1);
+        for &target in peer_candidates {
+            let _ = socket.send_to(&ping, target).await;
+        }
+        let round_end = (Instant::now() + interval).min(deadline);
+        while Instant::now() < round_end {
+            let remain = round_end.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remain, socket.recv_from(&mut buf)).await {
+                Ok(Ok((n, src))) if n >= 16 && buf[8..16] == session_token => {
+                    if &buf[..8] == PUNCH_MAGIC_PING {
+                        let _ = socket.send_to(&pong, src).await;
+                    } else if &buf[..8] == PUNCH_MAGIC_PONG {
+                        return Some(UdpPunchOutcome {
+                            peer_addr: src,
+                            rtt_ms: start.elapsed().as_millis() as u64,
+                            attempts,
+                        });
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +534,119 @@ mod tests {
             [6, 7, 9, 14, 15, 2, 5, 8, 17, 3, 4, 1, 0, 10, 11, 12, 13, 16]
                 .map(|index| paths[index])
         );
+    }
+
+    #[tokio::test]
+    async fn stun_discovery_classifies_cone_and_symmetric_nat_types() {
+        let srv1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv1_addr = srv1.local_addr().unwrap();
+        let srv2_addr = srv2.local_addr().unwrap();
+
+        // 模拟锥形 NAT：两个 STUN 服务器返回同一个公网映射地址。
+        let cone_mapped: SocketAddr = "203.0.113.10:52888".parse().unwrap();
+        let h1 = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            if let Ok((n, src)) = srv1.recv_from(&mut buf).await
+                && n >= STUN_HEADER_LEN
+            {
+                let mut tx = [0u8; 12];
+                tx.copy_from_slice(&buf[8..20]);
+                let resp = encode_binding_response(tx, cone_mapped);
+                let _ = srv1.send_to(&resp, src).await;
+            }
+        });
+        let h2 = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            if let Ok((n, src)) = srv2.recv_from(&mut buf).await
+                && n >= STUN_HEADER_LEN
+            {
+                let mut tx = [0u8; 12];
+                tx.copy_from_slice(&buf[8..20]);
+                let resp = encode_binding_response(tx, cone_mapped);
+                let _ = srv2.send_to(&resp, src).await;
+            }
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let outcome = discover_srflx_and_nat_type(
+            &client,
+            &[srv1_addr, srv2_addr],
+            Duration::from_millis(500),
+        )
+        .await;
+        let _ = tokio::join!(h1, h2);
+        assert_eq!(outcome.nat_type, NatType::Cone);
+        assert_eq!(outcome.candidates.len(), 1);
+        assert_eq!(outcome.candidates[0].address, cone_mapped);
+
+        // 模拟对称 NAT：两个 STUN 服务器返回不同端口。
+        let sym1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sym2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sym1_addr = sym1.local_addr().unwrap();
+        let sym2_addr = sym2.local_addr().unwrap();
+        let mapped_a: SocketAddr = "203.0.113.10:53001".parse().unwrap();
+        let mapped_b: SocketAddr = "203.0.113.10:53002".parse().unwrap();
+        let s1 = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            if let Ok((n, src)) = sym1.recv_from(&mut buf).await
+                && n >= STUN_HEADER_LEN
+            {
+                let mut tx = [0u8; 12];
+                tx.copy_from_slice(&buf[8..20]);
+                let _ = sym1.send_to(&encode_binding_response(tx, mapped_a), src).await;
+            }
+        });
+        let s2 = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            if let Ok((n, src)) = sym2.recv_from(&mut buf).await
+                && n >= STUN_HEADER_LEN
+            {
+                let mut tx = [0u8; 12];
+                tx.copy_from_slice(&buf[8..20]);
+                let _ = sym2.send_to(&encode_binding_response(tx, mapped_b), src).await;
+            }
+        });
+        let sym_outcome = discover_srflx_and_nat_type(
+            &client,
+            &[sym1_addr, sym2_addr],
+            Duration::from_millis(500),
+        )
+        .await;
+        let _ = tokio::join!(s1, s2);
+        assert_eq!(sym_outcome.nat_type, NatType::Symmetric);
+        assert_eq!(expand_symmetric_candidates(mapped_b, 2).len(), 5);
+    }
+
+    #[tokio::test]
+    async fn concurrent_udp_hole_punch_succeeds_between_two_peers() {
+        let peer_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = peer_a.local_addr().unwrap();
+        let addr_b = peer_b.local_addr().unwrap();
+        let token = *b"KFRTOK42";
+        let targets_for_a = [addr_b];
+        let targets_for_b = [addr_a];
+
+        let (res_a, res_b) = tokio::join!(
+            run_udp_hole_punch(
+                &peer_a,
+                &targets_for_a,
+                token,
+                Duration::from_secs(2),
+                Duration::from_millis(25),
+            ),
+            run_udp_hole_punch(
+                &peer_b,
+                &targets_for_b,
+                token,
+                Duration::from_secs(2),
+                Duration::from_millis(25),
+            )
+        );
+        let out_a = res_a.expect("peer A punch should succeed");
+        let out_b = res_b.expect("peer B punch should succeed");
+        assert_eq!(out_a.peer_addr, addr_b);
+        assert_eq!(out_b.peer_addr, addr_a);
     }
 }

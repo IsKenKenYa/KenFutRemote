@@ -346,8 +346,8 @@ pub unsafe extern "C" fn kfr_core_media_client_connect_relay(
             bitrate_kbps,
             codecs_mask,
             static_fps: 5,
-            allow_chroma_444: false,
-            allow_hdr10: false,
+            allow_chroma_444: (codecs_mask & 0x08) != 0,
+            allow_hdr10: (codecs_mask & 0x10) != 0,
         };
         let RelayTrust::PinnedSpki(pin) = relay.trust else { return null_mut() };
         match KfrMediaClientHandle::connect(

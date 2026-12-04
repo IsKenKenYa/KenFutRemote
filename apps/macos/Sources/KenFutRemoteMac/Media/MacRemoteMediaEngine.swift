@@ -892,9 +892,9 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
         grantedPermissions = 0
         lock.unlock()
 
-        // 只声明真正有硬件解码与渲染通路的格式：AV1 解码尚未接入，4:4:4 在 Apple Silicon 上没有硬件通路。
-        // HDR10 由 HEVC 硬件解码器的 Main10 支持与渲染器 10-bit P010 通道共同保证。
-        let allowHdr10 = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+        // 基于硬件探测动态上报解码能力掩码：H.264 + HEVC + 硬件 AV1（如支持）+ HDR10。
+        let decoderMask = Self.provenDecoderCodecsMask()
+        let allowHdr10 = (decoderMask & 0x10) != 0
         let ctx = Unmanaged.passRetained(self)
         let handle = rustCore.connectMediaClient(
             endpointAddr: endpointAddr,
@@ -904,7 +904,7 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
             preferredHeight: preferredHeight,
             preferredFps: preferredFps,
             bitrateKbps: bitrateKbps,
-            codecsMask: 0x03, // H.264 + HEVC（AV1 解码未接入）
+            codecsMask: decoderMask,
             allowChroma444: false,
             allowHdr10: allowHdr10,
             // 0 表示按 Rust 客户端默认的静止画面帧率请求，宿主会再 clamp 到自己的 1..15。
@@ -964,6 +964,7 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
         grantedPermissions = 0
         lock.unlock()
 
+        let decoderMask = Self.provenDecoderCodecsMask()
         let ctx = Unmanaged.passRetained(self)
         let handle = rustCore.connectMediaClientRelay(
             relayAddr: relayAddr,
@@ -974,7 +975,7 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
             preferredHeight: preferredHeight,
             preferredFps: preferredFps,
             bitrateKbps: bitrateKbps,
-            codecsMask: 0x03,
+            codecsMask: decoderMask,
             onFrame: { rawCtx, frameId, ptsUs, codecCode, flags, _, _, ptr, len in
                 guard let rawCtx, let ptr, len > 0 else { return }
                 let client = Unmanaged<MacRemoteMediaClient>.fromOpaque(rawCtx).takeUnretainedValue()
@@ -1096,6 +1097,18 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
         lock.unlock()
         guard let handle, let json = payload.encodeJson() else { return }
         _ = rustCore.sendMediaClientControlJson(handle: handle, json: json)
+    }
+
+    /// 依据本机 VideoToolbox 硬件能力构造客户端解码掩码（bit0=H.264, bit1=HEVC, bit2=AV1, bit4=HDR10）。
+    public static func provenDecoderCodecsMask() -> UInt8 {
+        var mask: UInt8 = 0x01
+        if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) {
+            mask |= 0x02 | 0x10
+        }
+        if VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) {
+            mask |= 0x04
+        }
+        return mask
     }
 
     public func sendMouseAbs(normX: Double, normY: Double) {

@@ -30,22 +30,28 @@ public sealed class MediaTimingSnapshotDto
     public static string FormatUsAsMs(ulong us) => (us / 1000.0).ToString("F2");
 }
 
-public sealed record RouteDecision(bool UseRelay, RelayTicketPairResponseDto? RelayTicket, string? ErrorMessage);
+public sealed record RouteDecision(
+    bool UseRelay,
+    RelayTicketPairResponseDto? RelayTicket,
+    string? ErrorMessage,
+    string? StunDirectEndpoint = null);
 
 public static class WindowsRelayFallbackScheduler
 {
     public const uint DirectProbeTimeoutMs = 2_500;
 
     /// <summary>
-    /// 路由调度器：ForceRelay 开启时直接申请 RelayTicket；否则先执行 2.5s 直连探测，
-    /// 探测超时且已登录 kfr-server 时自动申请配对票据并切换加密中转。
+    /// 三段路由调度器（LAN 直连 → STUN UDP 打洞直连 → kfr-server Relay 兜底）：
+    /// ForceRelay 开启时直接申请 RelayTicket；否则先执行 2.5s 直连探测，
+    /// 超时后优先尝试 STUN 打洞，均失败且已登录 kfr-server 时自动申请配对票据并切换加密中转。
     /// </summary>
     public static async Task<RouteDecision> DecideRouteAsync(
         bool forceRelay,
         bool hasDirectEndpoint,
         bool hasRelayAccount,
         Func<uint, Task<bool>> probeDirectAsync,
-        Func<Task<RelayTicketPairResponseDto>> requestRelayTicketAsync)
+        Func<Task<RelayTicketPairResponseDto>> requestRelayTicketAsync,
+        Func<Task<string?>>? attemptStunPunchAsync = null)
     {
         if (forceRelay)
         {
@@ -66,6 +72,12 @@ public static class WindowsRelayFallbackScheduler
         {
             bool reachable = await probeDirectAsync(DirectProbeTimeoutMs);
             if (reachable) return new RouteDecision(false, null, null);
+            if (attemptStunPunchAsync is not null)
+            {
+                string? punched = await attemptStunPunchAsync();
+                if (!string.IsNullOrWhiteSpace(punched))
+                    return new RouteDecision(false, null, null, punched);
+            }
             if (hasRelayAccount)
             {
                 try
@@ -75,10 +87,17 @@ public static class WindowsRelayFallbackScheduler
                 }
                 catch (Exception ex)
                 {
-                    return new RouteDecision(false, null, $"直连探测（2.5s）超时且自动切换中转失败：{ex.Message}");
+                    return new RouteDecision(false, null, $"直连与 STUN 打洞均超时，且自动切换中转失败：{ex.Message}");
                 }
             }
             return new RouteDecision(false, null, null);
+        }
+
+        if (attemptStunPunchAsync is not null)
+        {
+            string? punched = await attemptStunPunchAsync();
+            if (!string.IsNullOrWhiteSpace(punched))
+                return new RouteDecision(false, null, null, punched);
         }
 
         if (!hasRelayAccount)

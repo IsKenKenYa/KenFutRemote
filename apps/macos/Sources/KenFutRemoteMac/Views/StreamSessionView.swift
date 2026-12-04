@@ -788,6 +788,25 @@ struct StreamSessionView: View {
                         enableE2ee: false
                     )
                 }
+            case .stunDirect(let punchedEndpoint):
+                guard let spkiPin, let lanSessionId else {
+                    captureError = "STUN 打洞成功但缺少会话凭证与 SPKI 指纹，无法建立加密媒体流。"
+                    return
+                }
+                activeRoute = .l1DirectUdp
+                statusText = "STUN 打洞成功，正在直连 \(punchedEndpoint)…"
+                launchRemoteMediaClient(rustCore: rustCore) { client in
+                    client.connect(
+                        endpointAddr: punchedEndpoint,
+                        spkiPinHex: spkiPin,
+                        sessionId: lanSessionId,
+                        preferredWidth: 0,
+                        preferredHeight: 0,
+                        preferredFps: UInt16(activeTargetFps),
+                        bitrateKbps: activeBitrateKbps,
+                        enableE2ee: true
+                    )
+                }
             case .relay(let granted):
                 activeRoute = .l2QuicRelay
                 statusText = "正在通过加密中转（\(granted.relay_addr)）接入远端（强制内层 E2EE）…"

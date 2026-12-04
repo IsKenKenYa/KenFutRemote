@@ -108,6 +108,25 @@ final class MacRelayAndTelemetryTests: XCTestCase {
             XCTFail("Expected failure when Force Relay is enabled without account")
         }
     }
+
+    func testSchedulerPrefersStunPunchBeforeRelayFallback() async {
+        let expected = sampleRelayResponse()
+        let recorder = ProbeRecorder()
+        let plan = await MacRelayFallbackScheduler.decideRoute(
+            forceRelay: false,
+            hasDirectEndpoint: true,
+            hasRelayAccount: true,
+            probeDirect: { _ in false },
+            attemptStunPunch: { "203.0.113.10:52888" },
+            requestRelayTicket: {
+                await recorder.recordRelayRequest()
+                return expected
+            }
+        )
+        let requestedRelay = await recorder.didRequestRelay
+        XCTAssertFalse(requestedRelay)
+        XCTAssertEqual(plan, .stunDirect("203.0.113.10:52888"))
+    }
 }
 
 private actor ProbeRecorder {

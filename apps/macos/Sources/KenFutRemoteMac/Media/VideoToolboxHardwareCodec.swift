@@ -187,6 +187,14 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
         )
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
+        // 零延迟单帧 VBV 码率平滑：限制任意 1 秒窗口不超过目标字节率，抑制大关键帧突发冲击 UDP 缓冲。
+        let bytesPerSec = max(125_000, bps / 8)
+        let dataRateLimits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1.0)]
+        VTSessionSetProperty(
+            sess,
+            key: kVTCompressionPropertyKey_DataRateLimits,
+            value: dataRateLimits as CFArray
+        )
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
 
@@ -444,14 +452,24 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
         guard !nalus.isEmpty else { return }
 
         if codecCode == KfrStreamCodecCode.av1 {
-            lock.lock()
-            let firstReport = !didReportUnsupportedAV1
-            didReportUnsupportedAV1 = true
-            let report = onSetupError
-            lock.unlock()
-            if firstReport {
-                report?("收到的 AV1 码流无法在当前 macOS 客户端解码：AV1 解码尚未接入 VideoToolbox 格式描述。请在对端把视频编码格式改为 H.264 或 HEVC 后重新连接。")
+            guard VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) else {
+                lock.lock()
+                let firstReport = !didReportUnsupportedAV1
+                didReportUnsupportedAV1 = true
+                let report = onSetupError
+                lock.unlock()
+                if firstReport {
+                    report?("当前 Mac 硬件不支持 AV1 硬解（需要 Apple M3/M4 或支持 AV1 的芯片），请在对端切换为 HEVC 或 H.264。")
+                }
+                return
             }
+            decodeAV1Sample(
+                annexB: annexB,
+                ptsUs: ptsUs,
+                frameId: frameId,
+                decodeStartUs: decodeStartUs,
+                timingNowUs: timingNowUs
+            )
             return
         }
 
@@ -554,6 +572,130 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
             decodeTimeStamp: .invalid
         )
         var sampleSize = avcc.count
+        let sampleSt = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuf,
+            formatDescription: fmt,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleOpt
+        )
+        guard sampleSt == noErr, let sample = sampleOpt else { return }
+
+        let cb = onDecoded
+        let errCb = onDecodeError
+        let submitStatus = VTDecompressionSessionDecodeFrame(
+            sess,
+            sampleBuffer: sample,
+            flags: [._EnableAsynchronousDecompression],
+            infoFlagsOut: nil
+        ) { status, _, imageBuffer, _, _ in
+            guard status == noErr, let imageBuffer else {
+                errCb?()
+                return
+            }
+            let decodeDoneUs = timingNowUs?() ?? 0
+            cb(imageBuffer, ptsUs, frameId, decodeStartUs, decodeDoneUs)
+        }
+        if submitStatus != noErr {
+            errCb?()
+        }
+    }
+
+    private func decodeAV1Sample(
+        annexB: UnsafeBufferPointer<UInt8>,
+        ptsUs: UInt64,
+        frameId: UInt64,
+        decodeStartUs: UInt64,
+        timingNowUs: (@Sendable () -> UInt64)?
+    ) {
+        guard let baseAddress = annexB.baseAddress, annexB.count > 0 else { return }
+        lock.lock()
+        if activeCodecCode != KfrStreamCodecCode.av1 {
+            resetSessionLocked()
+            activeCodecCode = KfrStreamCodecCode.av1
+        }
+        if formatDesc == nil {
+            var descOpt: CMVideoFormatDescription?
+            let av1cBytes = Data([0x81, 0x04, 0x0C, 0x00])
+            let ext: [String: Any] = [
+                kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as String: [
+                    "av1C": av1cBytes,
+                ],
+            ]
+            let st = CMVideoFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                codecType: kCMVideoCodecType_AV1,
+                width: 1920,
+                height: 1080,
+                extensions: ext as CFDictionary,
+                formatDescriptionOut: &descOpt
+            )
+            if st == noErr, let desc = descOpt {
+                formatDesc = desc
+                let pixelFormat = hdr10Output
+                    ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                    : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                let attrs: [String: Any] = [
+                    kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+                    kCVPixelBufferMetalCompatibilityKey as String: true,
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+                ]
+                let decoderSpec: [String: Any] = [
+                    kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: true,
+                    kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder as String: true,
+                ]
+                var sessOpt: VTDecompressionSession?
+                let sst = VTDecompressionSessionCreate(
+                    allocator: kCFAllocatorDefault,
+                    formatDescription: desc,
+                    decoderSpecification: decoderSpec as CFDictionary,
+                    imageBufferAttributes: attrs as CFDictionary,
+                    outputCallback: nil,
+                    decompressionSessionOut: &sessOpt
+                )
+                if sst == noErr, let sess = sessOpt {
+                    session = sess
+                }
+            }
+        }
+        guard let fmt = formatDesc, let sess = session else {
+            lock.unlock()
+            onDecodeError?()
+            return
+        }
+        lock.unlock()
+
+        var blockBufOpt: CMBlockBuffer?
+        let createSt = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: annexB.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: annexB.count,
+            flags: 0,
+            blockBufferOut: &blockBufOpt
+        )
+        guard createSt == noErr, let blockBuf = blockBufOpt else { return }
+        CMBlockBufferReplaceDataBytes(
+            with: baseAddress,
+            blockBuffer: blockBuf,
+            offsetIntoDestination: 0,
+            dataLength: annexB.count
+        )
+
+        var sampleOpt: CMSampleBuffer?
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: CMTime(value: CMTimeValue(ptsUs), timescale: 1_000_000),
+            decodeTimeStamp: .invalid
+        )
+        var sampleSize = annexB.count
         let sampleSt = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: blockBuf,
