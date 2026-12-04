@@ -66,6 +66,7 @@ struct StreamSessionView: View {
     @State private var activeDisplayIndex: UInt32 = 0
     @State private var activeBitrateKbps: UInt32
     @State private var remotePrivacyEnabled: Bool = false
+    @State private var remoteVirtualDisplayEnabled: Bool = false
 
     init(
         session: ActiveStreamSession,
@@ -469,13 +470,37 @@ struct StreamSessionView: View {
                 }
             }
 
-            // 安全
+            // 安全与系统控制
             Menu("安全") {
                 Button {
                     remotePrivacyEnabled.toggle()
                     remoteClient?.sendControl(.privacyMode(enabled: remotePrivacyEnabled))
                 } label: {
                     Label(remotePrivacyEnabled ? "关闭被控端隐私遮罩" : "开启被控端隐私遮罩", systemImage: "eye.slash")
+                }
+                Button {
+                    remoteVirtualDisplayEnabled.toggle()
+                    let targetW = UInt32(max(1280, captureWidth > 0 ? captureWidth : 1920))
+                    let targetH = UInt32(max(720, captureHeight > 0 ? captureHeight : 1080))
+                    remoteClient?.sendControl(
+                        .virtualDisplayToggle(
+                            enabled: remoteVirtualDisplayEnabled,
+                            width: targetW - (targetW % 2),
+                            height: targetH - (targetH % 2),
+                            refreshHz: UInt16(max(30, min(120, activeTargetFps)))
+                        )
+                    )
+                } label: {
+                    Label(
+                        remoteVirtualDisplayEnabled ? "卸载远端虚拟显示器" : "挂载远端虚拟显示器",
+                        systemImage: remoteVirtualDisplayEnabled ? "display.trianglebadge.exclamationmark" : "plus.rectangle.on.rectangle"
+                    )
+                }
+                Divider()
+                Button {
+                    remoteClient?.sendControl(.sendSas)
+                } label: {
+                    Label("发送 Ctrl+Alt+Del (SAS)", systemImage: "lock.shield")
                 }
             }
 

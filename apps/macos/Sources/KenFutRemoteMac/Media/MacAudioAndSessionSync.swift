@@ -31,6 +31,8 @@ public enum SessionControlPayload {
     case cursorShape(shape: String)
     case audioConfig(enabled: Bool)
     case privacyMode(enabled: Bool)
+    case sendSas
+    case virtualDisplayToggle(enabled: Bool, width: UInt32, height: UInt32, refreshHz: UInt16)
     /// 被控端推送的权威权限位（`SessionControlMsg::SessionPermissions`）。
     case sessionPermissions(permissions: UInt16)
     /// 被控端逐项撤销权限时推送（`SessionControlMsg::PermissionRevoked`），用于向用户解释哪项能力被切断。
@@ -72,6 +74,16 @@ public enum SessionControlPayload {
             obj = ["type": "audio_config", "enabled": enabled]
         case .privacyMode(let enabled):
             obj = ["type": "privacy_mode", "enabled": enabled]
+        case .sendSas:
+            obj = ["type": "send_sas"]
+        case .virtualDisplayToggle(let enabled, let width, let height, let refreshHz):
+            obj = [
+                "type": "virtual_display_toggle",
+                "enabled": enabled,
+                "width": width,
+                "height": height,
+                "refresh_hz": refreshHz,
+            ]
         case .sessionPermissions(let permissions):
             obj = ["type": "session_permissions", "permissions": Int(permissions)]
         case .permissionRevoked(let permission, let reason):
@@ -125,6 +137,19 @@ public enum SessionControlPayload {
             return .audioConfig(enabled: obj["enabled"] as? Bool ?? true)
         case "privacy_mode":
             return .privacyMode(enabled: obj["enabled"] as? Bool ?? false)
+        case "send_sas":
+            return .sendSas
+        case "virtual_display_toggle":
+            let enabled = obj["enabled"] as? Bool ?? false
+            let width = (obj["width"] as? NSNumber)?.uint32Value ?? 1920
+            let height = (obj["height"] as? NSNumber)?.uint32Value ?? 1080
+            let refreshHz = (obj["refresh_hz"] as? NSNumber)?.uint16Value ?? 60
+            return .virtualDisplayToggle(
+                enabled: enabled,
+                width: width,
+                height: height,
+                refreshHz: refreshHz
+            )
         case "session_permissions":
             let permissions = (obj["permissions"] as? NSNumber)?.uint16Value ?? 0
             return .sessionPermissions(permissions: permissions)

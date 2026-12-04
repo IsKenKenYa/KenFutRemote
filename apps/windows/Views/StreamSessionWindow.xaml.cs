@@ -48,6 +48,8 @@ public sealed partial class StreamSessionWindow : Window
     private MediaTimingSnapshotDto? _lastTimingSnapshot;
     private bool _excludeSelfFromCapture = true;
     private bool _showTelemetryOsd;
+    private bool _remotePrivacyEnabled;
+    private bool _remoteVirtualDisplayEnabled;
     private bool _disconnectNotified;
     private bool _started;
 
@@ -354,6 +356,31 @@ public sealed partial class StreamSessionWindow : Window
     private void OnVideoPointerWheelChanged(object sender, PointerRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null) _inputRouter.OnPointerWheelChanged(_remoteClient, e); }
     private void OnVideoKeyDown(object sender, KeyRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null) _inputRouter.OnKey(_remoteClient, e, true); }
     private void OnVideoKeyUp(object sender, KeyRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null) _inputRouter.OnKey(_remoteClient, e, false); }
+
+    private void OnTogglePrivacyClick(object sender, RoutedEventArgs e)
+    {
+        _remotePrivacyEnabled = !_remotePrivacyEnabled;
+        PrivacyToggleButton.Content = _remotePrivacyEnabled ? "隐私屏: 开" : "隐私屏";
+        _remoteClient?.SendControlJson($"{{\"type\":\"privacy_mode\",\"enabled\":{(_remotePrivacyEnabled ? "true" : "false")}}}");
+    }
+
+    private void OnToggleVirtualDisplayClick(object sender, RoutedEventArgs e)
+    {
+        _remoteVirtualDisplayEnabled = !_remoteVirtualDisplayEnabled;
+        VirtualDisplayButton.Content = _remoteVirtualDisplayEnabled ? "虚拟屏: 开" : "虚拟屏";
+        uint w = _inputRouter.RemoteVideoWidth > 0 ? (uint)_inputRouter.RemoteVideoWidth : 1920u;
+        uint h = _inputRouter.RemoteVideoHeight > 0 ? (uint)_inputRouter.RemoteVideoHeight : 1080u;
+        w -= w % 2;
+        h -= h % 2;
+        ushort hz = (ushort)Math.Clamp(_displayRefreshHz, 30, 120);
+        _remoteClient?.SendControlJson(
+            $"{{\"type\":\"virtual_display_toggle\",\"enabled\":{(_remoteVirtualDisplayEnabled ? "true" : "false")},\"width\":{w},\"height\":{h},\"refresh_hz\":{hz}}}");
+    }
+
+    private void OnSendSasClick(object sender, RoutedEventArgs e)
+    {
+        _remoteClient?.SendControlJson("{\"type\":\"send_sas\"}");
+    }
 
     private void OnToggleOsdClick(object sender, RoutedEventArgs e)
     {

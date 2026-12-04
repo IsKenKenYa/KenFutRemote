@@ -28,6 +28,9 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
                 <TextBlock
@@ -61,8 +64,50 @@
                     TextTrimming="CharacterEllipsis" />
 
                 <Button
-                    x:Name="OsdToggleButton"
+                    x:Name="PrivacyToggleButton"
                     Grid.Column="3"
+                    Click="OnTogglePrivacyClick"
+                    Content="隐私屏"
+                    ToolTipService.ToolTip="开启/关闭被控端防窥隐私屏遮罩"
+                    FontSize="12"
+                    Background="#26FFFFFF"
+                    Foreground="#E4E4E7"
+                    BorderThickness="0"
+                    CornerRadius="8"
+                    Padding="10,4"
+                    VerticalAlignment="Center" />
+
+                <Button
+                    x:Name="VirtualDisplayButton"
+                    Grid.Column="4"
+                    Click="OnToggleVirtualDisplayClick"
+                    Content="虚拟屏"
+                    ToolTipService.ToolTip="挂载/卸载被控端虚拟显示器"
+                    FontSize="12"
+                    Background="#26FFFFFF"
+                    Foreground="#E4E4E7"
+                    BorderThickness="0"
+                    CornerRadius="8"
+                    Padding="10,4"
+                    VerticalAlignment="Center" />
+
+                <Button
+                    x:Name="SendSasButton"
+                    Grid.Column="5"
+                    Click="OnSendSasClick"
+                    Content="Ctrl+Alt+Del"
+                    ToolTipService.ToolTip="向被控端发送安全注意序列 (SAS)"
+                    FontSize="12"
+                    Background="#26FFFFFF"
+                    Foreground="#E4E4E7"
+                    BorderThickness="0"
+                    CornerRadius="8"
+                    Padding="10,4"
+                    VerticalAlignment="Center" />
+
+                <Button
+                    x:Name="OsdToggleButton"
+                    Grid.Column="6"
                     Click="OnToggleOsdClick"
                     Content="性能 OSD"
                     ToolTipService.ToolTip="展开/收起 6 段性能归因面板（默认收起以保持无遮挡硬件直出）"
@@ -76,7 +121,7 @@
 
                 <Button
                     x:Name="ExcludeSelfButton"
-                    Grid.Column="4"
+                    Grid.Column="7"
                     Click="OnToggleExcludeSelfClick"
                     Content="防套娃: 开"
                     FontSize="12"
@@ -89,7 +134,7 @@
 
                 <Button
                     x:Name="DirectFlipButton"
-                    Grid.Column="5"
+                    Grid.Column="8"
                     Click="OnOpenDirectFlipHwndClick"
                     Content="独立 DirectFlip 窗"
                     ToolTipService.ToolTip="启动纯 Win32 HWND + FLIP_DISCARD + Allow Tearing 独立串流窗口（绕过 XAML 合成；按 O 切换标题栏归因，F11 全屏）"
@@ -103,7 +148,7 @@
                     VerticalAlignment="Center" />
 
                 <Button
-                    Grid.Column="6"
+                    Grid.Column="9"
                     Click="OnDisconnectClick"
                     Content="断开"
                     FontSize="12"

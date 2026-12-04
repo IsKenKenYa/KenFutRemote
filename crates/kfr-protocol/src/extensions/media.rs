@@ -181,6 +181,15 @@ pub enum SessionControlMsg {
     AudioConfig { enabled: bool },
     /// Client -> Host: toggle remote privacy mask overlay.
     PrivacyMode { enabled: bool },
+    /// Client -> Host: inject Windows Secure Attention Sequence (Ctrl+Alt+Del) via service host.
+    SendSas,
+    /// Client -> Host: attach or detach a virtual display on the remote host.
+    VirtualDisplayToggle {
+        enabled: bool,
+        width: u32,
+        height: u32,
+        refresh_hz: u16,
+    },
 }
 
 impl SessionControlMsg {
@@ -191,10 +200,11 @@ impl SessionControlMsg {
                 Some(SessionPermissions::CLIPBOARD)
             }
             Self::PrivacyMode { .. } => Some(SessionPermissions::PRIVACY_MODE),
+            Self::SendSas => Some(SessionPermissions::INPUT),
             Self::AudioConfig { .. } => Some(SessionPermissions::AUDIO),
-            Self::RequestKeyframe { .. } | Self::ReconfigureStream { .. } => {
-                Some(SessionPermissions::VIEW)
-            }
+            Self::RequestKeyframe { .. }
+            | Self::ReconfigureStream { .. }
+            | Self::VirtualDisplayToggle { .. } => Some(SessionPermissions::VIEW),
             Self::SessionPermissions { .. }
             | Self::PermissionRevoked { .. }
             | Self::DisplayList { .. }
@@ -1020,7 +1030,28 @@ mod tests {
             },
             SessionControlMsg::AudioConfig { enabled: true },
             SessionControlMsg::PrivacyMode { enabled: false },
+            SessionControlMsg::SendSas,
+            SessionControlMsg::VirtualDisplayToggle {
+                enabled: true,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+            },
         ];
+        assert_eq!(
+            SessionControlMsg::SendSas.required_permission(),
+            Some(SessionPermissions::INPUT)
+        );
+        assert_eq!(
+            SessionControlMsg::VirtualDisplayToggle {
+                enabled: true,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+            }
+            .required_permission(),
+            Some(SessionPermissions::VIEW)
+        );
         for msg in msgs {
             let json = serde_json::to_vec(&msg).expect("serialize control msg");
             let back: SessionControlMsg = serde_json::from_slice(&json).expect("deserialize");

@@ -4,9 +4,9 @@
 
 //! Windows 原生隐私屏遮罩实现（`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` + 紧急热键 + `BlockInput`）。
 
-use super::controller::{
-    PrivacyBackendError, PrivacyCapabilities, PrivacyPlatformOps, WindowsPrivacyMethod,
-};
+use super::controller::PrivacyPlatformOps;
+#[cfg(not(windows))]
+use super::controller::{PrivacyBackendError, PrivacyCapabilities, WindowsPrivacyMethod};
 
 pub(super) fn create_platform_privacy_ops() -> Box<dyn PrivacyPlatformOps> {
     #[cfg(windows)]

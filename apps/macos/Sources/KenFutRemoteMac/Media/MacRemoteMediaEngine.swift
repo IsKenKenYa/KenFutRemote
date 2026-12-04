@@ -66,6 +66,8 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     private var onLog: (@Sendable (String) -> Void)?
     private var onStreamError: (@Sendable (String) -> Void)?
     private var onPrivacyModeRequest: (@Sendable (Bool) -> Void)?
+    private var onSendSasRequest: (@Sendable () -> Void)?
+    private var onVirtualDisplayToggleRequest: (@Sendable (Bool, UInt32, UInt32, UInt16) -> Void)?
 
     // Live session parameters & congestion-adaptive bitrate state
     private var activeCodec: VideoCodec = .hevc
@@ -93,11 +95,15 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     public init(
         unifiedCore: KfrUnifiedCoreBridge,
         onPrivacyModeRequest: (@Sendable (Bool) -> Void)? = nil,
+        onSendSasRequest: (@Sendable () -> Void)? = nil,
+        onVirtualDisplayToggleRequest: (@Sendable (Bool, UInt32, UInt32, UInt16) -> Void)? = nil,
         onStreamError: (@Sendable (String) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
     ) {
         self.unifiedCore = unifiedCore
         self.onPrivacyModeRequest = onPrivacyModeRequest
+        self.onSendSasRequest = onSendSasRequest
+        self.onVirtualDisplayToggleRequest = onVirtualDisplayToggleRequest
         self.onStreamError = onStreamError
         self.onLog = onLog
     }
@@ -412,6 +418,13 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
             }
         case .privacyMode(let enabled):
             onPrivacyModeRequest?(enabled)
+        case .sendSas:
+            onSendSasRequest?()
+        case .virtualDisplayToggle(let enabled, let width, let height, let refreshHz):
+            onVirtualDisplayToggleRequest?(enabled, width, height, refreshHz)
+            Task { [weak self] in
+                await self?.publishDisplayList()
+            }
         case .displayList, .cursorShape, .sessionPermissions, .permissionRevoked:
             // 这些消息由被控端发往主控端，被控端自身收到时无需处理。
             break

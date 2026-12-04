@@ -301,6 +301,20 @@ final class AppStore {
                         }
                     }
                 },
+                onSendSasRequest: {
+                    Task { @MainActor in
+                        diag.log(level: "INFO", category: "unified-host", "收到远端 Ctrl+Alt+Del (SAS) 请求（macOS 本机无需 SAS 序列）")
+                    }
+                },
+                onVirtualDisplayToggleRequest: { enabled, width, height, refreshHz in
+                    Task { @MainActor in
+                        diag.log(
+                            level: "INFO",
+                            category: "unified-host",
+                            "收到远端虚拟显示器控制：\(enabled ? "开启" : "关闭") \(width)×\(height)@\(refreshHz)Hz"
+                        )
+                    }
+                },
                 onStreamError: { [weak self] message in
                     Task { @MainActor in
                         guard let self else { return }

@@ -372,6 +372,24 @@ fn control_message_within_bounds(msg: &SessionControlMsg) -> bool {
                 && *fps <= 240
                 && *bitrate_kbps <= 1_000_000
         }
+        SessionControlMsg::VirtualDisplayToggle {
+            enabled,
+            width,
+            height,
+            refresh_hz,
+        } => {
+            if !*enabled {
+                return true;
+            }
+            *width >= 640
+                && *width <= 7680
+                && *height >= 360
+                && *height <= 4320
+                && *width % 2 == 0
+                && *height % 2 == 0
+                && *refresh_hz >= 24
+                && *refresh_hz <= 240
+        }
         _ => true,
     }
 }

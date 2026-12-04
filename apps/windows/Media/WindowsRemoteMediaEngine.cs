@@ -77,6 +77,9 @@ public sealed class WindowsUnifiedHost : IDisposable
 
     private readonly object _lock = new();
     private readonly Action<string>? _onLog;
+    public event Action<bool>? PrivacyModeRequested;
+    public event Action? SendSasRequested;
+    public event Action<bool, uint, uint, ushort>? VirtualDisplayToggleRequested;
     private IntPtr _hostHandle;
     private InputCallbackDelegate? _inputCbKeepAlive;
     private SessionCallbackDelegate? _sessionCbKeepAlive;
@@ -377,6 +380,26 @@ public sealed class WindowsUnifiedHost : IDisposable
                 _curW = w; _curH = h; _curFps = fps; _curBitrateKbps = br;
                 _onLog?.Invoke($"远端动态调整流参数：{w}×{h} @ {fps} FPS, {br / 1000} Mbps");
                 ThreadPool.QueueUserWorkItem(_ => StartCaptureThread(_curCodec, _curW, _curH, _curFps, _curBitrateKbps));
+            }
+            else if (type == "privacy_mode")
+            {
+                bool enabled = doc.RootElement.TryGetProperty("enabled", out var ep) && ep.GetBoolean();
+                _onLog?.Invoke($"收到远端隐私屏切换请求：{(enabled ? "开启" : "关闭")}");
+                PrivacyModeRequested?.Invoke(enabled);
+            }
+            else if (type == "send_sas")
+            {
+                _onLog?.Invoke("收到远端 Ctrl+Alt+Del (SAS) 注入请求");
+                SendSasRequested?.Invoke();
+            }
+            else if (type == "virtual_display_toggle")
+            {
+                bool enabled = doc.RootElement.TryGetProperty("enabled", out var ep) && ep.GetBoolean();
+                uint w = doc.RootElement.TryGetProperty("width", out var wp) ? wp.GetUInt32() : 1920u;
+                uint h = doc.RootElement.TryGetProperty("height", out var hp) ? hp.GetUInt32() : 1080u;
+                ushort hz = doc.RootElement.TryGetProperty("refresh_hz", out var rzp) ? rzp.GetUInt16() : (ushort)60;
+                _onLog?.Invoke($"收到远端虚拟显示器切换请求：{(enabled ? "开启" : "关闭")} {w}×{h}@{hz}Hz");
+                VirtualDisplayToggleRequested?.Invoke(enabled, w, h, hz);
             }
         }
         catch { /* ignore malformed control JSON */ }
@@ -1188,9 +1211,14 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
         double now = _statsSw.Elapsed.TotalSeconds;
         if (now - _lastPliSec < 0.5) return;
         _lastPliSec = now;
+        SendControlJson($"{{\"type\":\"request_keyframe\",\"reason\":\"{reason}\"}}");
+    }
+
+    public void SendControlJson(string json)
+    {
         IntPtr h;
         lock (_handleLock) h = _clientHandle;
         if (h != IntPtr.Zero)
-            KfrStreamNative.MediaClientSendControlJson(h, $"{{\"type\":\"request_keyframe\",\"reason\":\"{reason}\"}}");
+            KfrStreamNative.MediaClientSendControlJson(h, json);
     }
 }
