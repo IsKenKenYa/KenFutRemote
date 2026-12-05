@@ -242,6 +242,15 @@ async fn serve_stream(
             )
             .await?;
         }
+        SidecarRequest::FsListRoots { .. }
+        | SidecarRequest::FsListDir { .. }
+        | SidecarRequest::FsReadChunk { .. }
+        | SidecarRequest::FsWriteChunk { .. }
+        | SidecarRequest::ClipboardStage { .. }
+        | SidecarRequest::ClipboardMaterialize { .. }
+        | SidecarRequest::TerminalOpen { .. } => {
+            anyhow::bail!("unified sidecar request must be sent to :52888 unified endpoint");
+        }
     }
     send.finish()?;
     Ok(())

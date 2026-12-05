@@ -21,22 +21,10 @@ pub use host_controls::DaemonHostControls;
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
 
 #[cfg(windows)]
-pub const DEFAULT_IPC_ENDPOINT: &str = r"\\.\pipe\kfr-daemon";
+pub const DEFAULT_IPC_ENDPOINT: &str = kfr_core::local_ipc_client::DEFAULT_IPC_ENDPOINT;
 
-#[cfg(unix)]
 pub fn default_ipc_endpoint() -> String {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
-        && !dir.trim().is_empty()
-    {
-        return format!("{}/kfr-daemon.sock", dir.trim_end_matches('/'));
-    }
-    let tmp = std::env::temp_dir();
-    tmp.join("kfr-daemon.sock").to_string_lossy().into_owned()
-}
-
-#[cfg(windows)]
-pub fn default_ipc_endpoint() -> String {
-    DEFAULT_IPC_ENDPOINT.to_owned()
+    kfr_core::local_ipc_client::default_ipc_endpoint()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -423,12 +411,28 @@ pub async fn serve_local_ipc(endpoint: String, state: Arc<DaemonIpcState>) -> Re
                 server = create_secured_pipe(&endpoint, false)?;
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
+                    if !verify_windows_pipe_client(&connected) {
+                        tracing::warn!("rejected unauthorized Windows Named Pipe IPC client");
+                        return;
+                    }
                     handle_stream(connected, st).await;
                 });
             }
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn verify_windows_pipe_client(server: &tokio::net::windows::named_pipe::NamedPipeServer) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetNamedPipeClientProcessId(pipe: *mut std::ffi::c_void, client_pid: *mut u32) -> i32;
+    }
+    let mut pid: u32 = 0;
+    let ok = unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut pid) };
+    ok != 0 && pid != 0
 }
 
 /// Serves OS-native local IPC requests over a Unix Domain Socket until `state.shutdown` is notified.
@@ -450,7 +454,12 @@ pub async fn serve_local_ipc(endpoint: String, state: Arc<DaemonIpcState>) -> Re
     }
     let listener = UnixListener::bind(path)
         .with_context(|| format!("binding Unix Domain Socket {endpoint}"))?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    // macOS 共享路径允许控制台交互用户连接，再由连接级 `LOCAL_PEERCRED` 严格校验 UID。
+    #[cfg(target_os = "macos")]
+    let mode = 0o666;
+    #[cfg(not(target_os = "macos"))]
+    let mode = 0o600;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
 
     tracing::info!(socket = %endpoint, "local IPC Unix Domain Socket listening");
     let shutdown = Arc::clone(&state.shutdown);
@@ -461,6 +470,10 @@ pub async fn serve_local_ipc(endpoint: String, state: Arc<DaemonIpcState>) -> Re
             res = listener.accept() => {
                 match res {
                     Ok((stream, _)) => {
+                        if !verify_unix_peer_uid(&stream) {
+                            tracing::warn!("rejected unauthorized Unix IPC peer");
+                            continue;
+                        }
                         let st = Arc::clone(&state);
                         tokio::spawn(async move {
                             handle_stream(stream, st).await;
@@ -475,6 +488,33 @@ pub async fn serve_local_ipc(endpoint: String, state: Arc<DaemonIpcState>) -> Re
     }
     let _ = std::fs::remove_file(path);
     Ok(())
+}
+
+#[cfg(unix)]
+fn verify_unix_peer_uid(stream: &tokio::net::UnixStream) -> bool {
+    let Ok(cred) = stream.peer_cred() else {
+        return false;
+    };
+    let peer_uid = cred.uid();
+    let self_uid = unsafe {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        geteuid()
+    };
+    if peer_uid == 0 || peer_uid == self_uid {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata("/dev/console")
+            && peer_uid == meta.uid()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Sends a single length-prefixed JSON-RPC request to the local `kfrd` IPC endpoint.

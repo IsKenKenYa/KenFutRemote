@@ -119,6 +119,11 @@ public static class KfrSidecarClient
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void kfr_core_portfwd_stop(IntPtr handle);
 
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr kfr_core_local_ipc_call(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? endpoint,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
+
     private static string? TakeString(IntPtr ptr)
     {
         if (ptr == IntPtr.Zero) return null;
@@ -215,5 +220,11 @@ public static class KfrSidecarClient
     public static void StopPortForward(IntPtr handle)
     {
         if (handle != IntPtr.Zero) kfr_core_portfwd_stop(handle);
+    }
+
+    public static string CallLocalIpc(string requestJson, string? endpoint = null)
+    {
+        return TakeString(kfr_core_local_ipc_call(endpoint, requestJson))
+            ?? "{\"ok\":false,\"error\":\"null ipc response\"}";
     }
 }

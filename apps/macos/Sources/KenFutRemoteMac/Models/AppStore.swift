@@ -306,12 +306,21 @@ final class AppStore {
                         diag.log(level: "INFO", category: "unified-host", "收到远端 Ctrl+Alt+Del (SAS) 请求（macOS 本机无需 SAS 序列）")
                     }
                 },
-                onVirtualDisplayToggleRequest: { enabled, width, height, refreshHz in
+                onVirtualDisplayToggleRequest: { [weak self] enabled, width, height, refreshHz in
                     Task { @MainActor in
+                        let bridge = SidecarClientBridge(rustCore: self?.rustCore)
+                        let result = await Task.detached {
+                            bridge.toggleMacVirtualDisplay(
+                                enabled: enabled,
+                                width: width,
+                                height: height,
+                                refreshHz: refreshHz
+                            )
+                        }.value
                         diag.log(
                             level: "INFO",
                             category: "unified-host",
-                            "收到远端虚拟显示器控制：\(enabled ? "开启" : "关闭") \(width)×\(height)@\(refreshHz)Hz"
+                            "远端虚拟显示器控制(\(enabled ? "开启" : "关闭") \(width)×\(height)@\(refreshHz)Hz) -> \(result)"
                         )
                     }
                 },

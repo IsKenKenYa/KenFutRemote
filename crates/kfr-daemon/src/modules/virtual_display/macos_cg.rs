@@ -68,6 +68,39 @@ mod imp {
         fn CFRelease(cf: *const c_void);
     }
 
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+        fn pthread_main_np() -> i32;
+    }
+
+    extern "C" fn release_cf_on_main_queue(ptr: *mut c_void) {
+        if !ptr.is_null() {
+            unsafe { CFRelease(ptr) };
+        }
+    }
+
+    fn release_display_on_main_queue(ptr: *mut c_void) {
+        if ptr.is_null() {
+            return;
+        }
+        if unsafe { pthread_main_np() } != 0 {
+            unsafe { CFRelease(ptr) };
+        } else {
+            unsafe {
+                dispatch_async_f(
+                    std::ptr::addr_of!(_dispatch_main_q),
+                    ptr,
+                    release_cf_on_main_queue,
+                );
+            }
+        }
+    }
+
     unsafe fn sel(name: &CStr) -> *mut c_void {
         unsafe { sel_registerName(name.as_ptr()) }
     }
@@ -329,7 +362,7 @@ mod imp {
                 );
                 std::thread::sleep(wait);
             }
-            unsafe { CFRelease(entry.objc_display) };
+            release_display_on_main_queue(entry.objc_display);
             Ok(())
         }
     }
@@ -339,7 +372,7 @@ mod imp {
             let ids: Vec<u32> = self.attached.keys().copied().collect();
             for id in ids {
                 if let Some(entry) = self.attached.remove(&id) {
-                    unsafe { CFRelease(entry.objc_display) };
+                    release_display_on_main_queue(entry.objc_display);
                 }
             }
         }

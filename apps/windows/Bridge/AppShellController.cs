@@ -56,10 +56,64 @@ internal sealed class AppShellController : IDisposable
 
         TempAssistCode = GenerateSixDigitCode();
         UnifiedHost = new WindowsUnifiedHost(msg => Diagnostics.Log("INFO", "host", msg, RustCore));
+        WireHostControlEvents();
         // 静态画面帧率跟随偏好设置，越界值按 1..15 夹紧，避免把非法参数交给核心。
         UnifiedHost.StaticFps = (ushort)Math.Clamp((int)State.Preferences.StaticFps, 1, 15);
         StartHostIfStopped();
         StartSignalRelayPollerIfSignedIn();
+    }
+
+    private uint _activeVirtualDisplayId;
+
+    private void WireHostControlEvents()
+    {
+        UnifiedHost.SendSasRequested += () =>
+        {
+            _ = Task.Run(() =>
+            {
+                string resp = KfrSidecarClient.CallLocalIpc("{\"op\":\"send_sas\"}");
+                Diagnostics.Log("INFO", "host-ipc", $"SendSas -> kfrd: {resp}", RustCore);
+            });
+        };
+        UnifiedHost.PrivacyModeRequested += enabled =>
+        {
+            _ = Task.Run(() =>
+            {
+                string req = $"{{\"op\":\"set_privacy_screen\",\"enabled\":{(enabled ? "true" : "false")},\"block_local_input\":{(enabled ? "true" : "false")}}}";
+                string resp = KfrSidecarClient.CallLocalIpc(req);
+                Diagnostics.Log("INFO", "host-ipc", $"PrivacyMode({enabled}) -> kfrd: {resp}", RustCore);
+            });
+        };
+        UnifiedHost.VirtualDisplayToggleRequested += (enabled, width, height, refreshHz) =>
+        {
+            _ = Task.Run(() =>
+            {
+                if (enabled)
+                {
+                    string req = $"{{\"op\":\"attach_virtual_display\",\"width\":{width},\"height\":{height},\"refresh_hz\":{refreshHz},\"hidpi\":false}}";
+                    string resp = KfrSidecarClient.CallLocalIpc(req);
+                    try
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(resp);
+                        if (doc.RootElement.TryGetProperty("payload", out var payload)
+                            && payload.TryGetProperty("id", out var idEl))
+                        {
+                            _activeVirtualDisplayId = idEl.GetUInt32();
+                        }
+                    }
+                    catch { /* response logged below */ }
+                    Diagnostics.Log("INFO", "host-ipc", $"AttachVirtualDisplay({width}x{height}@{refreshHz}) -> kfrd: {resp}", RustCore);
+                }
+                else
+                {
+                    uint id = _activeVirtualDisplayId;
+                    _activeVirtualDisplayId = 0;
+                    if (id == 0) return;
+                    string resp = KfrSidecarClient.CallLocalIpc($"{{\"op\":\"detach_virtual_display\",\"id\":{id}}}");
+                    Diagnostics.Log("INFO", "host-ipc", $"DetachVirtualDisplay({id}) -> kfrd: {resp}", RustCore);
+                }
+            });
+        };
     }
 
     public void RefreshState() => State = Store.GetState();

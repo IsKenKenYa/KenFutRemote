@@ -74,6 +74,12 @@ public final class SidecarClientBridge: @unchecked Sendable {
         UnsafeMutableRawPointer?
     ) -> UnsafeMutablePointer<CChar>?
     private typealias FnPortFwdStop = @convention(c) (UnsafeMutableRawPointer?) -> Void
+    private typealias FnLocalIpcCall = @convention(c) (
+        UnsafePointer<CChar>?, UnsafePointer<CChar>?
+    ) -> UnsafeMutablePointer<CChar>?
+    private typealias FnMacVirtualDisplayToggle = @convention(c) (
+        UInt8, UInt32, UInt32, UInt16
+    ) -> UnsafeMutablePointer<CChar>?
 
     private let fnStringFree: FnStringFree?
     private let fnListRoots: FnListRoots?
@@ -88,6 +94,8 @@ public final class SidecarClientBridge: @unchecked Sendable {
     private let fnPortFwdStart: FnPortFwdStart?
     private let fnPortFwdStatus: FnPortFwdStatus?
     private let fnPortFwdStop: FnPortFwdStop?
+    private let fnLocalIpcCall: FnLocalIpcCall?
+    private let fnMacVirtualDisplayToggle: FnMacVirtualDisplayToggle?
 
     public init(rustCore: RustCoreDynamicClient?) {
         guard let lib = rustCore?.rawDylibHandle else {
@@ -104,6 +112,8 @@ public final class SidecarClientBridge: @unchecked Sendable {
             self.fnPortFwdStart = nil
             self.fnPortFwdStatus = nil
             self.fnPortFwdStop = nil
+            self.fnLocalIpcCall = nil
+            self.fnMacVirtualDisplayToggle = nil
             return
         }
         func sym<T>(_ name: String, as type: T.Type) -> T? {
@@ -123,6 +133,8 @@ public final class SidecarClientBridge: @unchecked Sendable {
         self.fnPortFwdStart = sym("kfr_core_portfwd_start", as: FnPortFwdStart.self)
         self.fnPortFwdStatus = sym("kfr_core_portfwd_status", as: FnPortFwdStatus.self)
         self.fnPortFwdStop = sym("kfr_core_portfwd_stop", as: FnPortFwdStop.self)
+        self.fnLocalIpcCall = sym("kfr_core_local_ipc_call", as: FnLocalIpcCall.self)
+        self.fnMacVirtualDisplayToggle = sym("kfr_core_macos_virtual_display_toggle", as: FnMacVirtualDisplayToggle.self)
     }
 
     private func takeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
@@ -246,5 +258,21 @@ public final class SidecarClientBridge: @unchecked Sendable {
 
     public func stopPortForward(_ handle: UnsafeMutableRawPointer) {
         fnPortFwdStop?(handle)
+    }
+
+    public func callLocalIpc(requestJson: String, endpoint: String? = nil) -> String? {
+        guard let fn = fnLocalIpcCall else { return nil }
+        if let endpoint {
+            return takeString(fn(endpoint, requestJson))
+        }
+        return takeString(fn(nil, requestJson))
+    }
+
+    public func toggleMacVirtualDisplay(enabled: Bool, width: UInt32, height: UInt32, refreshHz: UInt16) -> String {
+        guard let fn = fnMacVirtualDisplayToggle else {
+            return "{\"ok\":false,\"error\":\"kfr_core_macos_virtual_display_toggle unavailable\"}"
+        }
+        return takeString(fn(enabled ? 1 : 0, width, height, refreshHz))
+            ?? "{\"ok\":false,\"error\":\"empty response\"}"
     }
 }

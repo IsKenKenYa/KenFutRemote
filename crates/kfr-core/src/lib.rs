@@ -4,6 +4,7 @@ pub mod c_api;
 pub mod diagnostics;
 pub mod e2ee;
 pub mod extensions;
+pub mod local_ipc_client;
 pub mod ffi;
 pub mod local_bridge;
 pub mod media_control;

@@ -152,7 +152,8 @@ fn execute(cli: &Cli, in_mux: Option<&OsStr>, input: impl Read) -> CommandOutcom
 fn execute_simple(cli: &Cli, input: impl Read) -> Result<Value, CommandError> {
     match cli.command {
         Command::Status => {
-            Ok(json!({"protocol_version": PROTOCOL_VERSION, "ipc_available": false}))
+            let ipc_available = kfr_core::local_ipc_client::probe_local_ipc_available(None);
+            Ok(json!({"protocol_version": PROTOCOL_VERSION, "ipc_available": ipc_available}))
         }
         Command::DiagRedact => {
             const MAX_STDIN_BYTES: u64 = 1024 * 1024;
@@ -378,7 +379,11 @@ fn main() -> Result<ExitCode> {
     } else if let Some(data) = &envelope.data {
         match cli.command {
             Command::Status => {
-                println!("KenFutRemote protocol v{PROTOCOL_VERSION}; local IPC is unavailable.");
+                let ipc_ok = data["ipc_available"].as_bool().unwrap_or(false);
+                println!(
+                    "KenFutRemote protocol v{PROTOCOL_VERSION}; local IPC is {}.",
+                    if ipc_ok { "available" } else { "unavailable" }
+                );
             }
             Command::DiagRedact => {
                 print!("{}", data["redacted"].as_str().expect("redacted text"));
