@@ -155,4 +155,33 @@ struct UpstreamPortedSubsystemTests {
         // Second trigger within 1s is debounced cleanly
         #expect(!encoder.resetSessionIfNeeded(for: kVTVideoEncoderMalfunctionErr))
     }
+
+    @Test("MacPermissionsManager evaluates host TCC readiness accurately")
+    @MainActor
+    func hostTccReadinessDecision() {
+        #expect(
+            MacPermissionsManager.evaluateHostReadiness(
+                screenCaptureGranted: false,
+                accessibilityGranted: false
+            ) == .missingScreenCapture
+        )
+        #expect(
+            MacPermissionsManager.evaluateHostReadiness(
+                screenCaptureGranted: false,
+                accessibilityGranted: true
+            ) == .missingScreenCapture
+        )
+        #expect(
+            MacPermissionsManager.evaluateHostReadiness(
+                screenCaptureGranted: true,
+                accessibilityGranted: false
+            ) == .missingAccessibility
+        )
+        #expect(
+            MacPermissionsManager.evaluateHostReadiness(
+                screenCaptureGranted: true,
+                accessibilityGranted: true
+            ) == .ready
+        )
+    }
 }

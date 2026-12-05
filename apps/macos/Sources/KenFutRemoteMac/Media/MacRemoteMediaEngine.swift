@@ -504,6 +504,11 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
             congestionWindowStart = CFAbsoluteTimeGetCurrent()
             lock.unlock()
             onLog?("远端客户端已接入媒体会话 (\(width)×\(height) @ \(fps) FPS, \(bitrateKbps / 1000) Mbps)")
+            if !AXIsProcessTrusted() {
+                let hint = "远端已接入画面，但本机尚未授予「辅助功能」权限，远端键鼠暂不可用；请前往 系统设置 → 隐私与安全性 → 辅助功能 勾选 KenFutRemote。"
+                onLog?(hint)
+                onStreamError?(hint)
+            }
             Task { [weak self] in
                 await self?.startCaptureAndEncoder(
                     codec: codec,
