@@ -72,9 +72,10 @@ public final class MacPrivacyScreenController {
             panel.sharingType = .none
             panel.hidesOnDeactivate = false
             panel.ignoresMouseEvents = true
-            panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-            panel.setFrame(screen.frame, display: false)
+            // 使用 screenSaver 层级（1000）覆盖菜单栏、Dock 与悬浮窗，配合 sharingType = .none 避免进入远控采集。
+            panel.level = .screenSaver
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+            panel.setFrame(screen.frame, display: true)
 
             let label = NSTextField(labelWithString: "KenFutRemote 隐私保护已开启 · 本地按 Ctrl+Option+Shift+P 立即退出")
             label.textColor = NSColor.white.withAlphaComponent(0.35)
