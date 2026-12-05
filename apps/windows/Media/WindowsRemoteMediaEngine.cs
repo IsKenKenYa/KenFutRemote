@@ -83,6 +83,7 @@ public sealed class WindowsUnifiedHost : IDisposable
     public event Action<bool>? PrivacyModeRequested;
     public event Action? SendSasRequested;
     public event Action<bool, uint, uint, ushort>? VirtualDisplayToggleRequested;
+    public event Action? SessionDisconnected;
     public event Action<byte[]>? ClipboardImageReceived;
     private IntPtr _hostHandle;
     private InputCallbackDelegate? _inputCbKeepAlive;
@@ -382,6 +383,7 @@ public sealed class WindowsUnifiedHost : IDisposable
                 StopAudioCaptureLocked();
             }
             StopCaptureThread();
+            SessionDisconnected?.Invoke();
         }
         else if (state == 3)
         {

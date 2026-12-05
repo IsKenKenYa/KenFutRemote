@@ -105,6 +105,15 @@ struct Args {
     /// Optional JSON file path to persist and verify TOFU SPKI pins automatically across CLI runs.
     #[arg(long, value_name = "JSON", requires = "lan_direct_connect", conflicts_with = "lan_direct_pin")]
     lan_direct_pin_store: Option<PathBuf>,
+    /// Internal interactive-session helper launched from Windows Session 0 to host the privacy overlay.
+    #[arg(long)]
+    privacy_helper: bool,
+    /// Block local keyboard/mouse input while running `--privacy-helper`.
+    #[arg(long, requires = "privacy_helper")]
+    block_input: bool,
+    /// Overlay-only mode for `--privacy-helper` (no local input blocking).
+    #[arg(long, requires = "privacy_helper")]
+    overlay_only: bool,
 }
 
 fn lan_direct_addr(value: &str) -> Result<SocketAddr, String> {
@@ -246,6 +255,17 @@ async fn serve_bootstrap(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if args.privacy_helper {
+        let mut ctrl = kfr_daemon::modules::privacy_screen::PrivacyScreenController::platform_default();
+        let block = args.block_input && !args.overlay_only;
+        ctrl.enable(block)
+            .map_err(|e| anyhow::anyhow!("privacy helper enable failed: {e}"))?;
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = ctrl.recover(
+            kfr_daemon::modules::privacy_screen::PrivacyRecoveryTrigger::DaemonShutdown,
+        );
+        return Ok(());
+    }
     if args.attach || args.dry_run || args.relay_addr.is_some() {
         bail!("legacy attach removed");
     }

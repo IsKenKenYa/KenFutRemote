@@ -151,14 +151,42 @@ pub fn direct_connect(
     client_platform: DevicePlatform,
     timeout_ms: u32,
 ) -> DirectConnectResultDto {
+    direct_connect_inner(
+        store,
+        endpoint_raw,
+        passcode,
+        pair_permanently,
+        client_display_name,
+        client_platform,
+        timeout_ms,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn direct_connect_inner(
+    store: &KfrStateStore,
+    endpoint_raw: &str,
+    passcode: Option<&str>,
+    pair_permanently: bool,
+    client_display_name: &str,
+    client_platform: DevicePlatform,
+    timeout_ms: u32,
+    prebound_socket: Option<std::net::UdpSocket>,
+    pin_override: Option<[u8; 32]>,
+) -> DirectConnectResultDto {
     let endpoint = match normalize_endpoint(endpoint_raw) {
         Ok(ep) => ep,
         Err(err) => return err_result(endpoint_raw, format!("invalid_endpoint: {err}")),
     };
     let endpoint_str = endpoint.to_string();
-    let stored_pin = match store.resolve_stored_pin(&endpoint_str) {
-        Ok(pin) => pin,
-        Err(err) => return err_result(&endpoint_str, format!("invalid_saved_pin: {err}")),
+    let stored_pin = match pin_override {
+        Some(pin) => Some(pin),
+        None => match store.resolve_stored_pin(&endpoint_str) {
+            Ok(pin) => pin,
+            Err(err) => return err_result(&endpoint_str, format!("invalid_saved_pin: {err}")),
+        },
     };
     let snap = match store.snapshot() {
         Ok(s) => s,
@@ -189,11 +217,21 @@ pub fn direct_connect(
         tls.resumption = Resumption::disabled();
         tls.alpn_protocols = vec![LAN_DIRECT_ALPN.to_vec()];
         let quic = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-        let local_bind = match endpoint {
-            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        let mut client_ep = match prebound_socket {
+            Some(std_sock) => Endpoint::new(
+                quinn::EndpointConfig::default(),
+                None,
+                std_sock,
+                Arc::new(quinn::TokioRuntime),
+            )?,
+            None => {
+                let local_bind = match endpoint {
+                    SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                    SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+                };
+                Endpoint::client(local_bind)?
+            }
         };
-        let mut client_ep = Endpoint::client(local_bind)?;
         client_ep.set_default_client_config(quic);
 
         let res = timeout(deadline, async {
@@ -377,19 +415,23 @@ pub fn err_result(endpoint: &str, err: String) -> DirectConnectResultDto {
 }
 
 /// Direct connect with automatic STUN UDP hole-punch fallback when LAN direct fails
-/// and peer STUN candidates are available from signaling.
+/// due to network timeout/unreachable and signaling provides peer STUN candidates + shared token.
 #[allow(clippy::too_many_arguments)]
 pub fn direct_connect_with_stun_fallback(
     store: &KfrStateStore,
     endpoint_addr: &str,
     stun_candidates: &[SocketAddr],
+    session_token: [u8; 8],
     passcode: Option<&str>,
     pair_permanently: bool,
     client_display_name: &str,
     client_platform: DevicePlatform,
     timeout_ms: u32,
 ) -> DirectConnectResultDto {
-    let lan_res = direct_connect(
+    let original_pin = normalize_endpoint(endpoint_addr)
+        .ok()
+        .and_then(|ep| store.resolve_stored_pin(&ep.to_string()).ok().flatten());
+    let lan_res = direct_connect_inner(
         store,
         endpoint_addr,
         passcode,
@@ -397,8 +439,16 @@ pub fn direct_connect_with_stun_fallback(
         client_display_name,
         client_platform,
         timeout_ms,
+        None,
+        original_pin,
     );
     if lan_res.accepted || lan_res.needs_passcode || stun_candidates.is_empty() {
+        return lan_res;
+    }
+    // 绝不对身份/指纹不匹配错误执行 STUN 回退，仅在网络超时或不可达时回退打洞。
+    if let Some(ref err) = lan_res.error
+        && (err.contains("spki_mismatch") || err.contains("identity_mismatch"))
+    {
         return lan_res;
     }
 
@@ -406,31 +456,27 @@ pub fn direct_connect_with_stun_fallback(
         return lan_res;
     };
     let punch_budget = Duration::from_millis(u64::from(timeout_ms.clamp(600, 4_000)));
-    let punch_outcome = rt.block_on(async {
+    let punch_result = rt.block_on(async {
         let bind_addr = match stun_candidates[0] {
             SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
         };
         let socket = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
-        let mut token = [0u8; 8];
-        if let Ok(hex) = generate_random_hex::<8>()
-            && let Ok(bytes) = decode_hex_fixed::<8>(&hex)
-        {
-            token = bytes;
-        }
-        crate::extensions::p2p::run_udp_hole_punch(
+        let outcome = crate::extensions::p2p::run_udp_hole_punch(
             &socket,
             stun_candidates,
-            token,
+            session_token,
             punch_budget,
             Duration::from_millis(80),
         )
-        .await
+        .await?;
+        let std_sock = socket.into_std().ok()?;
+        Some((outcome, std_sock))
     });
 
-    if let Some(outcome) = punch_outcome {
+    if let Some((outcome, std_sock)) = punch_result {
         let punched_ep = outcome.peer_addr.to_string();
-        return direct_connect(
+        return direct_connect_inner(
             store,
             &punched_ep,
             passcode,
@@ -438,6 +484,8 @@ pub fn direct_connect_with_stun_fallback(
             client_display_name,
             client_platform,
             timeout_ms,
+            Some(std_sock),
+            original_pin,
         );
     }
     lan_res
@@ -448,7 +496,7 @@ mod stun_fallback_tests {
     use super::*;
 
     #[test]
-    fn direct_connect_with_stun_fallback_invokes_udp_hole_punch_on_lan_timeout() {
+    fn direct_connect_with_stun_fallback_uses_shared_token_and_punches_with_peer() {
         let root = std::env::temp_dir().join(format!(
             "kfr-stun-fallback-{}-{}",
             std::process::id(),
@@ -456,8 +504,9 @@ mod stun_fallback_tests {
         ));
         let store = KfrStateStore::open(Some(&root)).unwrap();
         let rt = media_runtime().unwrap();
-        // Start a responder UDP socket that replies KFRPON01 to any KFRPNG01 ping.
-        let (peer_addr, responder) = rt.block_on(async {
+        let shared_token: [u8; 8] = *b"KFRTOK01";
+        // 启动真实对端打洞节点，双方使用同一共享 session_token。
+        let (peer_addr, peer_task) = rt.block_on(async {
             let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let addr = sock.local_addr().unwrap();
             let task = tokio::spawn(async move {
@@ -466,10 +515,11 @@ mod stun_fallback_tests {
                     tokio::time::timeout(Duration::from_secs(10), sock.recv_from(&mut buf)).await
                     && n >= 16
                     && &buf[..8] == b"KFRPNG01"
+                    && buf[8..16] == shared_token
                 {
                     let mut pong = [0u8; 16];
                     pong[..8].copy_from_slice(b"KFRPON01");
-                    pong[8..16].copy_from_slice(&buf[8..16]);
+                    pong[8..16].copy_from_slice(&shared_token);
                     let _ = sock.send_to(&pong, src).await;
                     return true;
                 }
@@ -486,14 +536,15 @@ mod stun_fallback_tests {
             &store,
             &dead_addr,
             &[peer_addr],
+            shared_token,
             None,
             false,
             "stun-test-client",
             DevicePlatform::Macos,
             600,
         );
-        let punched = rt.block_on(responder).unwrap();
-        assert!(punched, "expected run_udp_hole_punch to probe STUN candidate");
+        let punched = rt.block_on(peer_task).unwrap();
+        assert!(punched, "expected run_udp_hole_punch to verify shared session_token");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

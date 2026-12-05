@@ -1,6 +1,7 @@
 //! Single-port (`:52888`) Sidecar (`kfr-sidecar-v1`) & PortForward (`kfr-portfwd-v1`)
 //! host dispatchers and SPKI-pinned QUIC client dialers.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -26,7 +27,7 @@ use rustls::{CertificateError, DigitallySignedStruct, Error as TlsError, Signatu
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{self, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::timeout;
 
 use crate::extensions::clipboard::materializer;
@@ -41,17 +42,23 @@ const MAX_SIDECAR_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_READ_CHUNK_BYTES: u32 = 256 * 1024;
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Per-host mutable state for Sidecar clipboard materialization.
+/// Per-host mutable state for Sidecar clipboard materialization (isolated per session).
 pub(crate) struct SidecarHostState {
-    materializer: Mutex<Option<materializer::ClipboardFileMaterializer>>,
+    materializers: Mutex<HashMap<String, materializer::ClipboardFileMaterializer>>,
     staging_root: PathBuf,
 }
 
 impl SidecarHostState {
     pub(crate) fn new(staging_root: PathBuf) -> Self {
         Self {
-            materializer: Mutex::new(None),
+            materializers: Mutex::new(HashMap::new()),
             staging_root,
+        }
+    }
+
+    pub(crate) fn remove_session(&self, session_id: &str) {
+        if let Ok(mut map) = self.materializers.lock() {
+            map.remove(session_id);
         }
     }
 }
@@ -65,20 +72,11 @@ fn authorize_sidecar_session(
         return Err(("unauthorized", "missing session_id"));
     }
     let now = Instant::now();
-    let cap = media
-        .sidecar_sessions
-        .lock()
-        .ok()
-        .and_then(|mut map| {
-            map.retain(|_, s| s.expires > now);
-            map.get(session_id).map(|s| s.max_permissions)
-        })
-        .or_else(|| {
-            media.authorized.lock().ok().and_then(|mut map| {
-                map.retain(|_, s| s.expires > now);
-                map.get(session_id).map(|s| s.max_permissions)
-            })
-        });
+    // 仅信任已完成身份认证的 sidecar_sessions，禁止回退到尚未完成验签的 media.authorized。
+    let cap = media.sidecar_sessions.lock().ok().and_then(|mut map| {
+        map.retain(|_, s| s.expires > now);
+        map.get(session_id).map(|s| s.max_permissions)
+    });
     let Some(max_perms) = cap else {
         return Err(("unauthorized", "session_id not authorized or expired"));
     };
@@ -295,14 +293,15 @@ async fn handle_sidecar_stream(
                 return send_error_and_finish(&mut send, code, msg).await;
             }
             let state = Arc::clone(&media.sidecar_state);
+            let sid = session_id.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let mut guard = state
-                    .materializer
+                    .materializers
                     .lock()
                     .map_err(|_| anyhow!("materializer lock poisoned"))?;
-                let mat = guard.get_or_insert_with(|| {
+                let mat = guard.entry(sid.clone()).or_insert_with(|| {
                     materializer::ClipboardFileMaterializer::new(
-                        session_id.clone(),
+                        sid,
                         state.staging_root.clone(),
                     )
                 });
@@ -357,26 +356,30 @@ async fn handle_sidecar_stream(
                 return send_error_and_finish(&mut send, code, msg).await;
             }
             let state = Arc::clone(&media.sidecar_state);
+            let sid = session_id.clone();
+            let _ignored_remote_dir = target_dir;
             let res = tokio::task::spawn_blocking(move || {
                 let mut guard = state
-                    .materializer
+                    .materializers
                     .lock()
                     .map_err(|_| anyhow!("materializer lock poisoned"))?;
                 let mat = guard
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("no active clipboard offer staged"))?;
+                    .get_mut(&sid)
+                    .ok_or_else(|| anyhow!("no active clipboard offer staged for session"))?;
                 let relative_path = mat
                     .active_marker()
                     .and_then(|m| m.files.iter().find(|f| f.file_id == pull.file_id))
                     .map(|f| f.relative_path.clone())
                     .ok_or_else(|| anyhow!("file_id not found in active clipboard offer"))?;
+                // 严禁信任远端传入的任意写入目录，统一落入被控端受控的会话暂存子目录。
+                let safe_dest = state.staging_root.join(format!("received-{sid}"));
                 let active_pull = match mat.clipboard_mut().request_file(pull.file_id)? {
                     Some(req) => req,
                     None => pull,
                 };
                 let final_path = mat.materialize_file(
                     &active_pull,
-                    Path::new(&target_dir),
+                    &safe_dest,
                     &relative_path,
                     &data,
                 )?;
@@ -416,7 +419,7 @@ async fn handle_sidecar_stream(
             {
                 return send_error_and_finish(&mut send, code, msg).await;
             }
-            serve_remote_pty(conn, send, reader, request).await?;
+            serve_remote_pty(conn, send, reader, request, media, &session_id).await?;
         }
         SidecarRequest::Offer(_) | SidecarRequest::Pull(_) | SidecarRequest::Resume(_) => {
             send_error_and_finish(
@@ -435,6 +438,8 @@ async fn serve_remote_pty(
     mut send: SendStream,
     mut reader: BufReader<RecvStream>,
     request: TerminalOpenRequest,
+    media: &MediaHostContext,
+    auth_session_id: &str,
 ) -> Result<()> {
     let cols = request.cols;
     let rows = request.rows;
@@ -529,9 +534,22 @@ async fn serve_remote_pty(
         }
     });
 
+    let mut perm_tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
             _ = conn.closed() => break,
+            _ = perm_tick.tick() => {
+                if authorize_sidecar_session(media, auth_session_id, SessionPermissions::INPUT).is_err() {
+                    let _ = write_json_line(
+                        &mut send,
+                        &TerminalStreamFrame::Error {
+                            message: "permission_revoked".to_owned(),
+                        },
+                    )
+                    .await;
+                    break;
+                }
+            }
             maybe = out_rx.recv() => {
                 let Some(frame) = maybe else { break };
                 let is_exit = matches!(frame, TerminalStreamFrame::Exit(_));
@@ -626,9 +644,19 @@ async fn handle_port_forward_stream(
     write_json_line(&mut send, &status).await?;
 
     let mut tunnel = io::join(reader, send);
+    let mut perm_tick = tokio::time::interval(Duration::from_millis(100));
+    let session_id = open.session_id;
     tokio::select! {
         res = io::copy_bidirectional(&mut tunnel, &mut tcp) => { let _ = res; }
         _ = conn.closed() => {}
+        _ = async {
+            loop {
+                perm_tick.tick().await;
+                if authorize_sidecar_session(media, &session_id, SessionPermissions::PORT_FORWARD).is_err() {
+                    break;
+                }
+            }
+        } => {}
     }
     Ok(())
 }
@@ -827,56 +855,77 @@ pub fn sidecar_download_file(
         {
             std::fs::create_dir_all(parent)?;
         }
+        // 先写入同目录临时文件，全部数据块成功后再原子替换目标，避免远端报错时清空已有文件。
+        static DL_SEQ: AtomicU64 = AtomicU64::new(1);
+        let tmp_name = format!(
+            ".kfr-dl-{}-{}.tmp",
+            std::process::id(),
+            DL_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp_path = local_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(tmp_name);
         let mut out = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
-            .open(local_path)?;
+            .open(&tmp_path)?;
         let mut offset = 0u64;
-        loop {
-            let (mut send, recv) = conn.open_bi().await?;
-            write_json_line(
-                &mut send,
-                &SidecarRequest::FsReadChunk {
-                    session_id: session_id.to_owned(),
-                    path: remote_path.to_owned(),
-                    offset,
-                    length: MAX_READ_CHUNK_BYTES,
-                },
-            )
-            .await?;
-            let _ = send.finish();
-            let mut reader = BufReader::new(recv);
-            let resp: SidecarResponse = timeout(
-                STREAM_IO_TIMEOUT,
-                read_json_line(&mut reader, MAX_SIDECAR_LINE_BYTES),
-            )
-            .await
-            .context("file download chunk timed out")??;
-            match resp {
-                SidecarResponse::FileChunk { chunk, eof, .. } => {
-                    out.write_all(&chunk.data)?;
-                    offset = offset.saturating_add(chunk.data.len() as u64);
-                    if eof {
-                        break;
+        let transfer_res: Result<u64> = async {
+            loop {
+                let (mut send, recv) = conn.open_bi().await?;
+                write_json_line(
+                    &mut send,
+                    &SidecarRequest::FsReadChunk {
+                        session_id: session_id.to_owned(),
+                        path: remote_path.to_owned(),
+                        offset,
+                        length: MAX_READ_CHUNK_BYTES,
+                    },
+                )
+                .await?;
+                let _ = send.finish();
+                let mut reader = BufReader::new(recv);
+                let resp: SidecarResponse = timeout(
+                    STREAM_IO_TIMEOUT,
+                    read_json_line(&mut reader, MAX_SIDECAR_LINE_BYTES),
+                )
+                .await
+                .context("file download chunk timed out")??;
+                match resp {
+                    SidecarResponse::FileChunk { chunk, eof, .. } => {
+                        out.write_all(&chunk.data)?;
+                        offset = offset.saturating_add(chunk.data.len() as u64);
+                        if eof {
+                            break;
+                        }
+                    }
+                    SidecarResponse::Error { code, message } => {
+                        bail!("{code}: {message}");
+                    }
+                    other => {
+                        bail!("unexpected response: {other:?}");
                     }
                 }
-                SidecarResponse::Error { code, message } => {
-                    conn.close(1u8.into(), b"err");
-                    ep.wait_idle().await;
-                    bail!("{code}: {message}");
-                }
-                other => {
-                    conn.close(1u8.into(), b"unexpected");
-                    ep.wait_idle().await;
-                    bail!("unexpected response: {other:?}");
-                }
             }
+            out.flush()?;
+            out.sync_all()?;
+            Ok(offset)
         }
-        out.flush()?;
+        .await;
+        drop(out);
         conn.close(0u8.into(), b"done");
         ep.wait_idle().await;
-        Ok(offset)
+        match transfer_res {
+            Ok(total) => {
+                std::fs::rename(&tmp_path, local_path)?;
+                Ok(total)
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(err)
+            }
+        }
     })
 }
 
@@ -1126,7 +1175,7 @@ pub struct RemotePortForwardClient {
     bytes_tx: Arc<AtomicU64>,
     bytes_rx: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
-    shutdown: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -1152,19 +1201,25 @@ impl RemotePortForwardClient {
         let bytes_tx = Arc::new(AtomicU64::new(0));
         let bytes_rx = Arc::new(AtomicU64::new(0));
         let last_error = Arc::new(Mutex::new(None));
-        let shutdown = Arc::new(Notify::new());
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let active_c = Arc::clone(&active);
         let tx_c = Arc::clone(&bytes_tx);
         let rx_c = Arc::clone(&bytes_rx);
         let err_c = Arc::clone(&last_error);
-        let shut_c = Arc::clone(&shutdown);
         let session_owned = session_id.to_owned();
 
         let worker = rt.spawn(async move {
             loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 tokio::select! {
-                    _ = shut_c.notified() => break,
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
                     _ = conn.closed() => break,
                     accepted = listener.accept() => {
                         let Ok((mut tcp, _)) = accepted else { break };
@@ -1218,7 +1273,7 @@ impl RemotePortForwardClient {
             bytes_tx,
             bytes_rx,
             last_error,
-            shutdown,
+            shutdown_tx,
             worker: Mutex::new(Some(worker)),
         })
     }
@@ -1234,7 +1289,7 @@ impl RemotePortForwardClient {
     }
 
     pub fn stop(self) {
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown_tx.send(true);
         if let Ok(rt) = media_runtime()
             && let Ok(mut g) = self.worker.lock()
             && let Some(h) = g.take()
@@ -1392,8 +1447,12 @@ mod tests {
                 },
             ))
             .unwrap();
-        assert!(matches!(materialized, SidecarResponse::ClipboardMaterialized { .. }));
-        assert_eq!(std::fs::read(clip_out.join("clip.txt")).unwrap(), b"clip-data");
+        let SidecarResponse::ClipboardMaterialized { final_path } = materialized else {
+            panic!("expected ClipboardMaterialized, got {materialized:?}");
+        };
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"clip-data");
+        // 确认文件被写入宿主受控暂存目录，而非远端任意指定的 clip_out。
+        assert!(!clip_out.join("clip.txt").exists());
 
         // 4) Remote PTY via kfr-sidecar-v1
         let pty = RemotePtyClient::open(&addr, &spki, &sid, 100, 30).unwrap();

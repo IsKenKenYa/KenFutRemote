@@ -17,8 +17,13 @@ public sealed class TerminalSessionView : Grid, IDisposable
     private readonly TextBox _outputBox;
     private readonly TextBox _inputBox;
     private readonly Button _runButton;
+    private readonly object _handleLock = new();
+    private readonly ManualResetEventSlim _opsIdle = new(true);
+    private int _activeOps;
+    private bool _disposed;
     private IntPtr _ptyHandle = IntPtr.Zero;
     private CancellationTokenSource? _pollCts;
+    private Task? _pollTask;
 
     public TerminalSessionView(string deviceName, SidecarSessionContext? remoteCtx)
     {
@@ -80,16 +85,28 @@ public sealed class TerminalSessionView : Grid, IDisposable
             _outputBox.Text += "[错误] 远端拒绝或无法启动 PTY（请检查控制权限与连接状态）。\r\n";
             return;
         }
-        _ptyHandle = handle;
+        lock (_handleLock)
+        {
+            if (_disposed)
+            {
+                KfrSidecarClient.ClosePty(handle);
+                return;
+            }
+            _ptyHandle = handle;
+        }
         _runButton.IsEnabled = true;
         _outputBox.Text += $"[远端 PTY] 已连接 {_remoteCtx.Endpoint}\r\n";
         _pollCts = new CancellationTokenSource();
         var token = _pollCts.Token;
-        _ = Task.Run(() =>
+        _pollTask = Task.Run(() =>
         {
             while (!token.IsCancellationRequested)
             {
-                var poll = KfrSidecarClient.PollPty(handle, 120);
+                IntPtr h = AcquireHandle();
+                if (h == IntPtr.Zero) break;
+                SidecarPtyPollDto? poll;
+                try { poll = KfrSidecarClient.PollPty(h, 120); }
+                finally { ReleaseHandle(); }
                 if (poll is null || !poll.Ok) break;
                 if (!string.IsNullOrEmpty(poll.Output))
                 {
@@ -110,24 +127,65 @@ public sealed class TerminalSessionView : Grid, IDisposable
         }, token);
     }
 
+    private IntPtr AcquireHandle()
+    {
+        lock (_handleLock)
+        {
+            if (_disposed || _ptyHandle == IntPtr.Zero) return IntPtr.Zero;
+            if (++_activeOps == 1) _opsIdle.Reset();
+            return _ptyHandle;
+        }
+    }
+
+    private void ReleaseHandle()
+    {
+        lock (_handleLock)
+        {
+            if (_activeOps > 0 && --_activeOps == 0) _opsIdle.Set();
+        }
+    }
+
     private void OnSendClick(object sender, RoutedEventArgs e)
     {
         string cmd = _inputBox.Text;
-        if (string.IsNullOrWhiteSpace(cmd) || _ptyHandle == IntPtr.Zero) return;
+        if (string.IsNullOrWhiteSpace(cmd)) return;
         _inputBox.Text = "";
-        IntPtr h = _ptyHandle;
-        _ = Task.Run(() => KfrSidecarClient.WritePty(h, cmd + "\n"));
+        _ = Task.Run(() =>
+        {
+            IntPtr h = AcquireHandle();
+            if (h == IntPtr.Zero) return;
+            try { KfrSidecarClient.WritePty(h, cmd + "\n"); }
+            finally { ReleaseHandle(); }
+        });
     }
 
     public void Dispose()
     {
-        _pollCts?.Cancel();
-        _pollCts?.Dispose();
-        _pollCts = null;
-        IntPtr h = Interlocked.Exchange(ref _ptyHandle, IntPtr.Zero);
-        if (h != IntPtr.Zero)
+        IntPtr toClose;
+        lock (_handleLock)
         {
-            _ = Task.Run(() => KfrSidecarClient.ClosePty(h));
+            if (_disposed) return;
+            _disposed = true;
+            toClose = _ptyHandle;
+            _ptyHandle = IntPtr.Zero;
+        }
+        _pollCts?.Cancel();
+        var pollTask = _pollTask;
+        _pollTask = null;
+        if (toClose != IntPtr.Zero)
+        {
+            _ = Task.Run(async () =>
+            {
+                if (pollTask is not null)
+                {
+                    try { await pollTask; } catch { /* ignore cancellation */ }
+                }
+                _opsIdle.Wait();
+                KfrSidecarClient.ClosePty(toClose);
+                _opsIdle.Dispose();
+                _pollCts?.Dispose();
+                _pollCts = null;
+            });
         }
     }
 }

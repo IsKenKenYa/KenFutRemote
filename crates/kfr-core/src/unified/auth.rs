@@ -428,7 +428,11 @@ pub(crate) async fn handle_auth_stream(
         let now = Instant::now();
         sc_map.retain(|_, s| s.expires > now);
         let mut active = sess.clone();
-        active.expires = now + Duration::from_secs(24 * 3600);
+        active.expires = now + if active.paired {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_secs(600)
+        };
         sc_map.insert(sid.clone(), active);
     }
     let resp = LanBootstrapResponse {

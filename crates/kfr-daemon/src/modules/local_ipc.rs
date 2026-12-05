@@ -441,10 +441,20 @@ fn verify_windows_pipe_client(server: &tokio::net::windows::named_pipe::NamedPip
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetNamedPipeClientProcessId(pipe: *mut std::ffi::c_void, client_pid: *mut u32) -> i32;
+        fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+        fn WTSGetActiveConsoleSessionId() -> u32;
     }
     let mut pid: u32 = 0;
-    let ok = unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut pid) };
-    ok != 0 && pid != 0
+    if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut pid) } == 0 || pid == 0 {
+        return false;
+    }
+    let mut client_session: u32 = u32::MAX;
+    if unsafe { ProcessIdToSessionId(pid, &mut client_session) } == 0 {
+        return false;
+    }
+    let console_session = unsafe { WTSGetActiveConsoleSessionId() };
+    // 仅允许当前物理控制台交互会话或 Session 0 系统服务进程调用本地 IPC，拦截其他多用户/RDP 会话。
+    client_session == 0 || (console_session != u32::MAX && client_session == console_session)
 }
 
 /// Serves OS-native local IPC requests over a Unix Domain Socket until `state.shutdown` is notified.

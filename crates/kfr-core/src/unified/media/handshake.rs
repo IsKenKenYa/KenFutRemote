@@ -110,14 +110,6 @@ pub(crate) async fn serve_relay_connection(
         map.retain(|_, session| session.expires > now);
         map.remove(&hello.session_id)
     });
-    if let Some(ref session) = authorized
-        && let Ok(mut sidecar_map) = host.sidecar_sessions.lock()
-    {
-        sidecar_map.retain(|_, s| s.expires > now);
-        let mut active = session.clone();
-        active.expires = now + Duration::from_secs(24 * 3600);
-        sidecar_map.insert(hello.session_id.clone(), active);
-    }
     let Some(authorized) = authorized else {
         reject(
             &conn,
@@ -166,6 +158,17 @@ pub(crate) async fn serve_relay_connection(
     {
         reject(&conn, send, &host.caps, host.native_w, host.native_h, MediaRejectReason::IdentityMismatch).await;
         return;
+    }
+    // 仅在控制端身份验签通过后，才向 Sidecar / PortForward 授予同等级权限上限。
+    if let Ok(mut sidecar_map) = host.sidecar_sessions.lock() {
+        sidecar_map.retain(|_, s| s.expires > now);
+        let mut active = authorized.clone();
+        active.expires = now + if active.paired {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_secs(600)
+        };
+        sidecar_map.insert(hello.session_id.clone(), active);
     }
     let e2ee = hello
         .e2ee_x25519_pub_hex
@@ -256,6 +259,7 @@ pub(crate) async fn serve_relay_connection(
     stream_session(
         conn,
         relay_tag,
+        &hello.session_id,
         host,
         &claim.cancel,
         accept,

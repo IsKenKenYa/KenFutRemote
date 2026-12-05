@@ -36,6 +36,7 @@ const VIDEO_WINDOW_TICK: Duration = Duration::from_millis(2);
 pub(super) async fn stream_session(
     conn: Connection,
     relay_tag: Option<u64>,
+    session_id: &str,
     host: &MediaHostContext,
     cancel: &Notify,
     accept: MediaAccept,
@@ -144,6 +145,10 @@ pub(super) async fn stream_session(
     let _ = input_task.await;
     let _ = ctrl_task.await;
     host.gate.set_session_cap(SessionPermissions::ALL);
+    if let Ok(mut sc_map) = host.sidecar_sessions.lock() {
+        sc_map.remove(session_id);
+    }
+    host.sidecar_state.remove_session(session_id);
     if let Some(link) = &host.link
         && let Ok(mut guard) = link.lock()
     {

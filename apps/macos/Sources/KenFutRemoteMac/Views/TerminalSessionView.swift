@@ -19,6 +19,7 @@ struct TerminalSessionView: View {
     @State private var shellPath: String = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
     @State private var remotePtyHandleBits: UInt?
     @State private var pollTask: Task<Void, Never>?
+    @State private var activeWriteCount: Int = 0
     @State private var passcodeInput: String = ""
     @State private var needsPasscode: Bool = false
 
@@ -216,15 +217,23 @@ struct TerminalSessionView: View {
     }
 
     private func closeRemotePty() {
-        pollTask?.cancel()
+        let task = pollTask
         pollTask = nil
+        task?.cancel()
         if let bits = remotePtyHandleBits {
             remotePtyHandleBits = nil
             let bridge = sidecar
-            Task.detached {
-                if let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
-                    bridge.closePty(ptr)
+            Task {
+                // 等待轮询任务彻底退出 FFI 后再释放 PTY 句柄，避免关闭窗口时发生悬空访问。
+                await task?.value
+                while activeWriteCount > 0 {
+                    try? await Task.sleep(nanoseconds: 10_000_000)
                 }
+                await Task.detached {
+                    if let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
+                        bridge.closePty(ptr)
+                    }
+                }.value
             }
         }
     }
@@ -240,10 +249,14 @@ struct TerminalSessionView: View {
 
         if let bits = remotePtyHandleBits {
             let bridge = sidecar
-            Task.detached {
-                if let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
-                    _ = bridge.writePty(ptr, text: cmd + "\n")
-                }
+            activeWriteCount += 1
+            Task {
+                await Task.detached {
+                    if let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
+                        _ = bridge.writePty(ptr, text: cmd + "\n")
+                    }
+                }.value
+                activeWriteCount = max(0, activeWriteCount - 1)
             }
             return
         }
