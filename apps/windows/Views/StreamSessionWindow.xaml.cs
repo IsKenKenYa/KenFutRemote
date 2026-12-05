@@ -40,6 +40,7 @@ public sealed partial class StreamSessionWindow : Window
     private readonly bool _forceRelay;
     private readonly Action<string> _onDisconnected;
     private readonly StreamInputRouter _inputRouter;
+    private readonly WindowsFileClipboardOfferController _fileClipboardOffer = new();
     private readonly DispatcherTimer _timingPollTimer;
 
     private LocalSurfacePreview? _preview;
@@ -118,6 +119,11 @@ public sealed partial class StreamSessionWindow : Window
             ? $"Rust Policy: {clientPolicyVerdict.MatchedRuleId ?? "DefaultProfile"} (max {clientPolicyVerdict.MaxFps} FPS)"
             : "Rust Policy: unavailable";
 
+        Activated += (_, args) =>
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated && _remoteClient is not null)
+                _inputRouter.ReleaseAllInputs(_remoteClient);
+        };
         Closed += OnWindowClosed;
         StreamSwapChainPanel.Loaded += (_, _) =>
         {
@@ -485,9 +491,33 @@ public sealed partial class StreamSessionWindow : Window
     private void OnRetryCaptureClick(object sender, RoutedEventArgs e) { if (IsLocalPreview) StartPreview(); else StartRemoteClient(); }
     private void OnDisconnectClick(object sender, RoutedEventArgs e) => Close();
 
+    /// 将远端发来的文件剪贴板 offer 挂接到 Windows Explorer OLE 延迟剪贴板，用户按下 Ctrl+V 时通过 Sidecar 按需拉取。
+    internal bool OfferRemoteClipboardFiles(string offerId, IReadOnlyList<(string Name, ulong Size, string RemotePath)> entries)
+    {
+        SidecarSessionContext? ctx = CurrentSidecarContext();
+        if (ctx is null || entries.Count == 0) return false;
+        var offerEntries = entries.Select(e => new WindowsClipboardFileEntry(e.Name, e.Size)).ToList();
+        return _fileClipboardOffer.Offer(offerEntries, () => Task.Run<IReadOnlyList<string>>(() =>
+        {
+            string stagingDir = Path.Combine(Path.GetTempPath(), $"kfr-clip-dl-{offerId}");
+            Directory.CreateDirectory(stagingDir);
+            var localPaths = new List<string>(entries.Count);
+            foreach (var entry in entries)
+            {
+                string safeName = WindowsFileClipboardOfferController.SanitizeWindowsFileName(entry.Name);
+                string localPath = Path.Combine(stagingDir, safeName);
+                var (_, err) = KfrSidecarClient.DownloadFile(ctx, entry.RemotePath, localPath);
+                if (!string.IsNullOrEmpty(err)) throw new IOException(err);
+                localPaths.Add(localPath);
+            }
+            return localPaths;
+        }));
+    }
+
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
         _keyboardHook?.Dispose(); _keyboardHook = null;
+        _fileClipboardOffer.Dispose();
         _directFlipWindow?.Close(); _directFlipWindow = null;
         StopPreview(); StopRemoteClient();
         if (!_disconnectNotified) { _disconnectNotified = true; _onDisconnected(_session.Id); }

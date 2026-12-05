@@ -93,10 +93,15 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
 
     // Main-actor host session helpers (clipboard + cursor shape watcher)
     private nonisolated(unsafe) var hostClipboardSync: MacClipboardSyncController?
+    private nonisolated(unsafe) var hostFileClipboardOffer: MacFileClipboardOfferController?
     private nonisolated(unsafe) var cursorPollTimer: Timer?
     private nonisolated(unsafe) var lastSentCursorShape: String = ""
     /// 本机鼠标/键盘监听：本机用户一动就把采集从静止帧率恢复到满帧。
     private nonisolated(unsafe) var localInputMonitor: Any?
+    /// 显示器拓扑变更与休眠唤醒监听：活跃会话期间自动重建 SCStream 与 VideoToolbox。
+    private nonisolated(unsafe) var displayReconfigObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var workspaceWakeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var rebuildDebounceTask: Task<Void, Never>?
 
     public init(
         unifiedCore: KfrUnifiedCoreBridge,
@@ -415,6 +420,22 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
             Task { @MainActor [weak self] in
                 self?.hostClipboardSync?.applyRemoteImage(dataBase64: dataBase64)
             }
+
+        case .clipboardFileOffer(let offerId, let entries):
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let offerEntries = entries.map { MacClipboardFileEntry(name: $0.name, size: $0.size) }
+                let promise = MacClipboardFilePromise(id: offerId, entries: offerEntries) {
+                    entries.compactMap { item in
+                        let url = URL(fileURLWithPath: item.remote_path)
+                        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+                    }
+                }
+                if self.hostFileClipboardOffer == nil {
+                    self.hostFileClipboardOffer = MacFileClipboardOfferController(onLog: self.onLog)
+                }
+                _ = self.hostFileClipboardOffer?.offer(promise)
+            }
         case .requestKeyframe:
             lock.lock()
             encoder?.requestKeyframe()
@@ -519,6 +540,11 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
             congestionWindowStart = CFAbsoluteTimeGetCurrent()
             lock.unlock()
             onLog?("远端客户端已接入媒体会话 (\(width)×\(height) @ \(fps) FPS, \(bitrateKbps / 1000) Mbps)")
+            if !AXIsProcessTrusted() {
+                let hint = "远端已接入画面，但本机尚未授予「辅助功能」权限，远端键鼠暂不可用；请前往 系统设置 → 隐私与安全性 → 辅助功能 勾选 KenFutRemote。"
+                onLog?(hint)
+                onStreamError?(hint)
+            }
             Task { [weak self] in
                 await self?.startCaptureAndEncoder(
                     codec: codec,
@@ -556,6 +582,7 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     private func startHostPeripherals() {
         publishDisplayList()
         installLocalInputMonitor()
+        installDisplayAndWakeObservers()
 
         let clip = MacClipboardSyncController()
         clip.start(
@@ -565,9 +592,15 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
             },
             onLocalImageChanged: { [weak self] seq, mime, width, height, dataBase64 in
                 self?.sendControl(.clipboardImage(seq: seq, mime: mime, width: width, height: height, dataBase64: dataBase64))
+            },
+            onLocalFilesChanged: { [weak self] offerId, entries in
+                self?.sendControl(.clipboardFileOffer(offerId: offerId, entries: entries))
             }
         )
         hostClipboardSync = clip
+        if hostFileClipboardOffer == nil {
+            hostFileClipboardOffer = MacFileClipboardOfferController(onLog: onLog)
+        }
 
         lastSentCursorShape = ""
         cursorPollTimer?.invalidate()
@@ -607,13 +640,86 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     }
 
     @MainActor
+    private func installDisplayAndWakeObservers() {
+        removeDisplayAndWakeObservers()
+        displayReconfigObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleCaptureRebuild(reason: "显示器分辨率/刷新率或拓扑变更")
+            }
+        }
+        workspaceWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleCaptureRebuild(reason: "系统从休眠唤醒")
+            }
+        }
+    }
+
+    @MainActor
+    private func removeDisplayAndWakeObservers() {
+        rebuildDebounceTask?.cancel()
+        rebuildDebounceTask = nil
+        if let obs = displayReconfigObserver {
+            NotificationCenter.default.removeObserver(obs)
+            displayReconfigObserver = nil
+        }
+        if let obs = workspaceWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            workspaceWakeObserver = nil
+        }
+    }
+
+    @MainActor
+    private func scheduleCaptureRebuild(reason: String) {
+        rebuildDebounceTask?.cancel()
+        rebuildDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            let snapshot: (VideoCodec, Int, Int, Int, Int, Int, Bool)? = self.lock.withLock {
+                guard self.captureSource != nil, self.encoder != nil else { return nil }
+                return (
+                    self.activeCodec,
+                    self.activeWidth,
+                    self.activeHeight,
+                    self.activeFps,
+                    self.activeBitrateKbps,
+                    self.activeDisplayIndex,
+                    self.audioEnabled
+                )
+            }
+            guard let (codec, w, h, fps, br, dispIdx, audio) = snapshot else { return }
+            self.onLog?("检测到\(reason)，正在自动重建被控端采集与硬件编码管线")
+            self.publishDisplayList()
+            await self.startCaptureAndEncoder(
+                codec: codec,
+                width: w,
+                height: h,
+                fps: fps,
+                bitrateKbps: br,
+                displayIndex: dispIdx,
+                capturesAudio: audio
+            )
+        }
+    }
+
+    @MainActor
     private func stopHostPeripherals() {
         hostClipboardSync?.stop()
         hostClipboardSync = nil
+        hostFileClipboardOffer?.clear()
+        hostFileClipboardOffer = nil
         cursorPollTimer?.invalidate()
         cursorPollTimer = nil
         lastSentCursorShape = ""
         removeLocalInputMonitor()
+        removeDisplayAndWakeObservers()
     }
 
     private func startCaptureAndEncoder(
@@ -723,6 +829,14 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
                 return self.captureGeneration
             }
             let currentExcluded = lock.withLock { excludedWindowIDs }
+
+            let displays = await MainActor.run { MacCursorShapeHelper.enumerateLocalDisplays() }
+            let clampedIdx = max(0, min(displayIndex, max(0, displays.count - 1)))
+            if displays.indices.contains(clampedIdx) {
+                inputInjector.setActiveDisplayID(CGDirectDisplayID(displays[clampedIdx].id))
+            } else {
+                inputInjector.setActiveDisplayID(CGMainDisplayID())
+            }
 
             try await source.start(
                 targetFps: fps,

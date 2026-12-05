@@ -82,6 +82,12 @@ public struct RuntimeSigningDiagnostics: Sendable, Equatable {
     public let processId: Int32
 }
 
+public enum HostPermissionReadiness: Sendable, Equatable {
+    case ready
+    case missingScreenCapture
+    case missingAccessibility
+}
+
 @MainActor
 @Observable
 public final class MacPermissionsManager {
@@ -158,6 +164,25 @@ public final class MacPermissionsManager {
         [MacPermissionKind.screenCapture, .accessibility]
             .filter { states[$0]?.isEffectivelyGranted != true }
             .count
+    }
+
+    /// 纯决策函数：根据录屏与辅助功能两项 TCC 授权状态返回被控就绪等级。
+    public static func evaluateHostReadiness(
+        screenCaptureGranted: Bool,
+        accessibilityGranted: Bool
+    ) -> HostPermissionReadiness {
+        if !screenCaptureGranted { return .missingScreenCapture }
+        if !accessibilityGranted { return .missingAccessibility }
+        return .ready
+    }
+
+    /// 实时刷新并评估当前进程作为被控端的 TCC 权限就绪状态（无阻塞）。
+    public func liveHostReadiness() -> HostPermissionReadiness {
+        refreshAllNoPrompt()
+        return Self.evaluateHostReadiness(
+            screenCaptureGranted: isScreenCaptureGranted,
+            accessibilityGranted: isAccessibilityGranted
+        )
     }
 
     /// Silent real-time check without triggering any OS prompt.

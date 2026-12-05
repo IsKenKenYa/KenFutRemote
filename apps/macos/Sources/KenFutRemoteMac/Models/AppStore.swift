@@ -422,10 +422,19 @@ final class AppStore {
     }
 
     func setRemoteAssistEnabled(_ enabled: Bool) {
-        if enabled && !permissions.isScreenCaptureGranted {
-            allowRemoteAssist = false
-            alertMessage = "请先在「设置 → 权限与安全」授予「录屏与系统录音」权限，再开启远程协助。"
-            return
+        if enabled {
+            switch permissions.liveHostReadiness() {
+            case .missingScreenCapture:
+                allowRemoteAssist = false
+                alertMessage = "缺少「录屏与系统录音」权限，已为您打开系统设置；授权后完全重启应用即可开启远程协助。"
+                permissions.openSystemSettings(for: .screenCapture)
+                return
+            case .missingAccessibility:
+                alertMessage = "已开启远程协助，但本机尚未授予「辅助功能」权限：远端仅可观看画面，无法控制鼠标键盘。已为您打开系统设置。"
+                permissions.requestOrOpenSettings(for: .accessibility)
+            case .ready:
+                break
+            }
         }
         allowRemoteAssist = enabled
         permissions.allowHostControl = allowRemoteAssist || allowUnattendedPaired
@@ -435,10 +444,19 @@ final class AppStore {
     }
 
     func setUnattendedPairedEnabled(_ enabled: Bool) {
-        if enabled && !permissions.isScreenCaptureGranted {
-            allowUnattendedPaired = false
-            alertMessage = "请先授予「录屏与系统录音」权限以允许已配对设备无人值守连接。"
-            return
+        if enabled {
+            switch permissions.liveHostReadiness() {
+            case .missingScreenCapture:
+                allowUnattendedPaired = false
+                alertMessage = "缺少「录屏与系统录音」权限，已为您打开系统设置；授权后即可允许已配对设备无人值守连接。"
+                permissions.openSystemSettings(for: .screenCapture)
+                return
+            case .missingAccessibility:
+                alertMessage = "已开启无人值守，但本机尚未授予「辅助功能」权限：远端仅可观看画面，无法控制键鼠。已为您打开系统设置。"
+                permissions.requestOrOpenSettings(for: .accessibility)
+            case .ready:
+                break
+            }
         }
         allowUnattendedPaired = enabled
         permissions.allowHostControl = allowRemoteAssist || allowUnattendedPaired

@@ -23,9 +23,22 @@ public struct RemoteDisplayDescriptor: Codable, Sendable, Equatable, Identifiabl
     }
 }
 
+public struct ClipboardFileOfferItem: Codable, Sendable, Equatable {
+    public let name: String
+    public let size: UInt64
+    public let remote_path: String
+
+    public init(name: String, size: UInt64, remotePath: String) {
+        self.name = name
+        self.size = size
+        self.remote_path = remotePath
+    }
+}
+
 public enum SessionControlPayload {
     case clipboardText(seq: UInt64, text: String)
     case clipboardImage(seq: UInt64, mime: String, width: UInt32, height: UInt32, dataBase64: String)
+    case clipboardFileOffer(offerId: String, entries: [ClipboardFileOfferItem])
     case requestKeyframe(reason: String)
     case reconfigureStream(width: UInt32, height: UInt32, fps: UInt16, bitrateKbps: UInt32, displayIndex: UInt32?)
     case displayList(displays: [RemoteDisplayDescriptor], activeIndex: UInt32)
@@ -53,6 +66,15 @@ public enum SessionControlPayload {
                 "height": height,
                 "data_base64": dataBase64,
             ]
+        case .clipboardFileOffer(let offerId, let entries):
+            let arr = entries.map { item -> [String: Any] in
+                [
+                    "name": item.name,
+                    "size": item.size,
+                    "remote_path": item.remote_path,
+                ]
+            }
+            obj = ["type": "clipboard_file_offer", "offer_id": offerId, "entries": arr]
         case .requestKeyframe(let reason):
             obj = ["type": "request_keyframe", "reason": reason]
         case .reconfigureStream(let width, let height, let fps, let bitrateKbps, let displayIndex):
@@ -123,6 +145,20 @@ public enum SessionControlPayload {
             let height = (obj["height"] as? NSNumber)?.uint32Value ?? 0
             let dataBase64 = obj["data_base64"] as? String ?? ""
             return .clipboardImage(seq: seq, mime: mime, width: width, height: height, dataBase64: dataBase64)
+        case "clipboard_file_offer":
+            let offerId = obj["offer_id"] as? String ?? UUID().uuidString
+            var items: [ClipboardFileOfferItem] = []
+            if let arr = obj["entries"] as? [[String: Any]] {
+                for raw in arr {
+                    guard let name = raw["name"] as? String,
+                          let remotePath = raw["remote_path"] as? String,
+                          !name.isEmpty, !remotePath.isEmpty
+                    else { continue }
+                    let size = (raw["size"] as? NSNumber)?.uint64Value ?? 0
+                    items.append(ClipboardFileOfferItem(name: name, size: size, remotePath: remotePath))
+                }
+            }
+            return items.isEmpty ? nil : .clipboardFileOffer(offerId: offerId, entries: items)
         case "request_keyframe":
             return .requestKeyframe(reason: obj["reason"] as? String ?? "client_pli")
         case "reconfigure_stream":
@@ -315,18 +351,21 @@ public final class MacClipboardSyncController {
     private var isEnabled: Bool = true
     private var onLocalTextChanged: ((UInt64, String) -> Void)?
     private var onLocalImageChanged: ((UInt64, String, UInt32, UInt32, String) -> Void)?
+    private var onLocalFilesChanged: ((String, [ClipboardFileOfferItem]) -> Void)?
 
     public init() {}
 
     public func start(
         enabled: Bool = true,
         onLocalTextChanged: @escaping (UInt64, String) -> Void,
-        onLocalImageChanged: ((UInt64, String, UInt32, UInt32, String) -> Void)? = nil
+        onLocalImageChanged: ((UInt64, String, UInt32, UInt32, String) -> Void)? = nil,
+        onLocalFilesChanged: ((String, [ClipboardFileOfferItem]) -> Void)? = nil
     ) {
         stop()
         self.isEnabled = enabled
         self.onLocalTextChanged = onLocalTextChanged
         self.onLocalImageChanged = onLocalImageChanged
+        self.onLocalFilesChanged = onLocalFilesChanged
         self.lastObservedChangeCount = NSPasteboard.general.changeCount
         self.lastSyncedText = NSPasteboard.general.string(forType: .string) ?? ""
 
@@ -347,6 +386,7 @@ public final class MacClipboardSyncController {
         timer = nil
         onLocalTextChanged = nil
         onLocalImageChanged = nil
+        onLocalFilesChanged = nil
     }
 
     public func applyRemoteText(_ text: String) {
@@ -381,6 +421,28 @@ public final class MacClipboardSyncController {
         let currentCount = pb.changeCount
         guard currentCount != lastObservedChangeCount else { return }
         lastObservedChangeCount = currentCount
+        if let onLocalFilesChanged,
+           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty
+        {
+            var items: [ClipboardFileOfferItem] = []
+            for url in urls where url.isFileURL {
+                let name = url.lastPathComponent
+                // 忽略我们自己写入剪贴板的隐藏 marker 文件，防止形成同步环路。
+                if name.hasPrefix(".kfr-paste-") { continue }
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+                    continue
+                }
+                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+                items.append(ClipboardFileOfferItem(name: name, size: size, remotePath: url.path))
+            }
+            if !items.isEmpty {
+                onLocalFilesChanged(UUID().uuidString, items)
+                return
+            }
+        }
         if let text = pb.string(forType: .string), !text.isEmpty, text != lastSyncedText {
             // Cap automatic clipboard text sync at 128 KiB to keep control stream snappy.
             guard text.utf8.count <= 128 * 1024 else { return }

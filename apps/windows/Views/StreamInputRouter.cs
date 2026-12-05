@@ -17,6 +17,7 @@ internal sealed class StreamInputRouter
     private readonly FrameworkElement _surface;
     private readonly DevicePlatform _targetPlatform;
     private bool _leftHeld, _rightHeld, _middleHeld;
+    private readonly Dictionary<ushort, byte> _pressedKeys = new();
 
     public int RemoteVideoWidth { get; set; } = 1920;
     public int RemoteVideoHeight { get; set; } = 1080;
@@ -121,7 +122,21 @@ internal sealed class StreamInputRouter
         if (IsDown(VirtualKey.Menu)) mods |= 0x04;
         if (IsDown(VirtualKey.LeftWindows) || IsDown(VirtualKey.RightWindows)) mods |= 0x08;
         if (_targetPlatform == DevicePlatform.Macos) mods |= 0x10;
+        if (pressed) _pressedKeys[sc] = mods;
+        else _pressedKeys.Remove(sc);
         client.SendKey(sc, pressed, mods);
+    }
+
+    /// 窗口失焦（Alt-Tab / Win 键切走）或会话关闭时主动释放所有已按下键鼠，避免远端修饰键粘住。
+    public void ReleaseAllInputs(WindowsRemoteMediaClient client)
+    {
+        OnPointerCaptureLost(client);
+        if (_pressedKeys.Count == 0) return;
+        foreach (var (sc, mods) in _pressedKeys.ToArray())
+        {
+            client.SendKey(sc, false, mods);
+        }
+        _pressedKeys.Clear();
     }
 
     private static bool IsDown(VirtualKey key) =>
