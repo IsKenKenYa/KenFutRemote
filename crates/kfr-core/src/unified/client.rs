@@ -375,3 +375,125 @@ pub fn err_result(endpoint: &str, err: String) -> DirectConnectResultDto {
         error: Some(err),
     }
 }
+
+/// Direct connect with automatic STUN UDP hole-punch fallback when LAN direct fails
+/// and peer STUN candidates are available from signaling.
+#[allow(clippy::too_many_arguments)]
+pub fn direct_connect_with_stun_fallback(
+    store: &KfrStateStore,
+    endpoint_addr: &str,
+    stun_candidates: &[SocketAddr],
+    passcode: Option<&str>,
+    pair_permanently: bool,
+    client_display_name: &str,
+    client_platform: DevicePlatform,
+    timeout_ms: u32,
+) -> DirectConnectResultDto {
+    let lan_res = direct_connect(
+        store,
+        endpoint_addr,
+        passcode,
+        pair_permanently,
+        client_display_name,
+        client_platform,
+        timeout_ms,
+    );
+    if lan_res.accepted || lan_res.needs_passcode || stun_candidates.is_empty() {
+        return lan_res;
+    }
+
+    let Ok(rt) = media_runtime() else {
+        return lan_res;
+    };
+    let punch_budget = Duration::from_millis(u64::from(timeout_ms.clamp(600, 4_000)));
+    let punch_outcome = rt.block_on(async {
+        let bind_addr = match stun_candidates[0] {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        };
+        let socket = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+        let mut token = [0u8; 8];
+        if let Ok(hex) = generate_random_hex::<8>()
+            && let Ok(bytes) = decode_hex_fixed::<8>(&hex)
+        {
+            token = bytes;
+        }
+        crate::extensions::p2p::run_udp_hole_punch(
+            &socket,
+            stun_candidates,
+            token,
+            punch_budget,
+            Duration::from_millis(80),
+        )
+        .await
+    });
+
+    if let Some(outcome) = punch_outcome {
+        let punched_ep = outcome.peer_addr.to_string();
+        return direct_connect(
+            store,
+            &punched_ep,
+            passcode,
+            pair_permanently,
+            client_display_name,
+            client_platform,
+            timeout_ms,
+        );
+    }
+    lan_res
+}
+
+#[cfg(test)]
+mod stun_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn direct_connect_with_stun_fallback_invokes_udp_hole_punch_on_lan_timeout() {
+        let root = std::env::temp_dir().join(format!(
+            "kfr-stun-fallback-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let store = KfrStateStore::open(Some(&root)).unwrap();
+        let rt = media_runtime().unwrap();
+        // Start a responder UDP socket that replies KFRPON01 to any KFRPNG01 ping.
+        let (peer_addr, responder) = rt.block_on(async {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = sock.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(Ok((n, src))) =
+                    tokio::time::timeout(Duration::from_secs(10), sock.recv_from(&mut buf)).await
+                    && n >= 16
+                    && &buf[..8] == b"KFRPNG01"
+                {
+                    let mut pong = [0u8; 16];
+                    pong[..8].copy_from_slice(b"KFRPON01");
+                    pong[8..16].copy_from_slice(&buf[8..16]);
+                    let _ = sock.send_to(&pong, src).await;
+                    return true;
+                }
+                false
+            });
+            (addr, task)
+        });
+
+        let dead_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap().to_string();
+        drop(dead_sock);
+
+        let _res = direct_connect_with_stun_fallback(
+            &store,
+            &dead_addr,
+            &[peer_addr],
+            None,
+            false,
+            "stun-test-client",
+            DevicePlatform::Macos,
+            600,
+        );
+        let punched = rt.block_on(responder).unwrap();
+        assert!(punched, "expected run_udp_hole_punch to probe STUN candidate");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

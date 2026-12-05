@@ -50,6 +50,9 @@ pub enum DaemonIpcRequest {
         #[serde(default)]
         block_local_input: bool,
     },
+    SessionDisconnected,
+    DesktopLocked,
+    EmergencyHotkey,
     Shutdown,
 }
 
@@ -237,6 +240,15 @@ impl DaemonIpcState {
             } => self.payload_response(
                 self.controls.set_privacy_screen(enabled, block_local_input),
             ),
+            DaemonIpcRequest::SessionDisconnected => {
+                self.payload_response(self.controls.on_session_disconnect())
+            }
+            DaemonIpcRequest::DesktopLocked => {
+                self.payload_response(self.controls.on_desktop_locked())
+            }
+            DaemonIpcRequest::EmergencyHotkey => {
+                self.payload_response(self.controls.on_emergency_hotkey())
+            }
             DaemonIpcRequest::Shutdown => {
                 self.controls.recover_all_on_shutdown();
                 let snap = self.snapshot();

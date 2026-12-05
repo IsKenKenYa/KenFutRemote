@@ -22,6 +22,24 @@ pub async fn serve(args: Args, bind: SocketAddr) -> Result<()> {
     let state = tokio::task::spawn_blocking(move || start(&args, bind)).await??;
     let port_conflict = state.snapshot().port_owned_by_desktop;
     let shutdown = state.shutdown.clone();
+    // 监听安全桌面（锁屏/UAC）切换，自动触发隐私屏恢复，防止锁屏后本地黑屏锁死。
+    let watch_state = state.clone();
+    let watch_shutdown = shutdown.clone();
+    let desktop_watchdog = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                _ = watch_shutdown.notified() => break,
+                _ = interval.tick() => {
+                    if let Ok(snap) = kfr_daemon::modules::win_session::query_input_desktop()
+                        && snap.secure_desktop
+                    {
+                        let _ = watch_state.controls.on_desktop_locked();
+                    }
+                }
+            }
+        }
+    });
     let result = if no_ipc {
         tokio::signal::ctrl_c().await.map_err(Into::into)
     } else {
@@ -38,7 +56,10 @@ pub async fn serve(args: Args, bind: SocketAddr) -> Result<()> {
             }
         }
     };
+    shutdown.notify_waiters();
+    let _ = desktop_watchdog.await;
     tokio::task::spawn_blocking(move || -> Result<()> {
+        let _ = state.controls.on_session_disconnect();
         state.controls.recover_all_on_shutdown();
         if let DaemonHost::Unified(host) = &state.host
             && let Some(host) = host.lock().map_err(|_| anyhow::anyhow!("host lock poisoned"))?.take()

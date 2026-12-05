@@ -232,6 +232,7 @@ mod imp {
         worker_tid: Option<u32>,
         worker: Option<JoinHandle<()>>,
         blocked_input: bool,
+        unblock_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Default for WindowsPrivacyOps {
@@ -246,6 +247,7 @@ mod imp {
                 worker_tid: None,
                 worker: None,
                 blocked_input: false,
+                unblock_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }
         }
     }
@@ -282,6 +284,9 @@ mod imp {
             }
             let monitor_count = rects.len();
             let (tx, rx) = mpsc::sync_channel::<Result<u32, String>>(1);
+            self.unblock_failed
+                .store(false, std::sync::atomic::Ordering::Release);
+            let unblock_failed = std::sync::Arc::clone(&self.unblock_failed);
             let handle = thread::Builder::new()
                 .name("kfr-win-privacy".to_owned())
                 .spawn(move || {
@@ -382,8 +387,10 @@ mod imp {
                         }
                     }
                     if input_blocked {
-                        unsafe {
-                            let _ = BlockInput(0);
+                        let restored = unsafe { BlockInput(0) };
+                        if restored == 0 {
+                            unblock_failed.store(true, std::sync::atomic::Ordering::Release);
+                            tracing::error!("BlockInput(0) 恢复本地输入失败");
                         }
                     }
                     if hotkey_ok {
@@ -427,6 +434,14 @@ mod imp {
             }
             if let Some(handle) = self.worker.take() {
                 let _ = handle.join();
+            }
+            if self
+                .unblock_failed
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Err(PrivacyBackendError::RecoveryFailed(
+                    "BlockInput(0) 返回失败，本地键鼠输入可能仍受限".to_owned(),
+                ));
             }
             Ok(())
         }
