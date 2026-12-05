@@ -184,4 +184,22 @@ struct UpstreamPortedSubsystemTests {
             ) == .ready
         )
     }
+
+    @Test("SessionControlPayload round-trips clipboardFileOffer entries")
+    func clipboardFileOfferControlRoundTrip() throws {
+        let items = [
+            ClipboardFileOfferItem(name: "demo.txt", size: 4096, remotePath: "/Users/test/demo.txt"),
+            ClipboardFileOfferItem(name: "photo.png", size: 102_400, remotePath: "/Users/test/photo.png"),
+        ]
+        let json = try #require(
+            SessionControlPayload.clipboardFileOffer(offerId: "offer-123", entries: items).encodeJson()
+        )
+        let decoded = try #require(SessionControlPayload.decodeJson(json))
+        if case .clipboardFileOffer(let offerId, let decodedItems) = decoded {
+            #expect(offerId == "offer-123")
+            #expect(decodedItems == items)
+        } else {
+            Issue.record("Expected .clipboardFileOffer payload")
+        }
+    }
 }

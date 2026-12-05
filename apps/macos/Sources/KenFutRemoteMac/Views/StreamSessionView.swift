@@ -57,6 +57,7 @@ struct StreamSessionView: View {
 
     // P0 Control Center state (audio, clipboard, cursor shape, multi-display, quality, privacy)
     @State private var clipboardSync = MacClipboardSyncController()
+    @State private var fileClipboardOffer = MacFileClipboardOfferController()
     @State private var clipboardSyncEnabled: Bool = true
     @State private var remoteAudioEnabled: Bool = true
     @State private var localAudioMuted: Bool = false
@@ -851,6 +852,36 @@ struct StreamSessionView: View {
                         clipboardSync.applyRemoteText(text)
                     case .clipboardImage(_, _, _, _, let dataBase64):
                         clipboardSync.applyRemoteImage(dataBase64: dataBase64)
+                    case .clipboardFileOffer(let offerId, let entries):
+                        guard clipboardSyncEnabled,
+                              let endpoint = session.device.observedAddress, !endpoint.isEmpty,
+                              let spki = session.device.lanSpkiPin, !spki.isEmpty
+                        else { break }
+                        let ctx = SidecarSessionContext(
+                            endpoint: endpoint,
+                            spkiSha256Hex: spki,
+                            sessionId: activeLanSessionId ?? session.id
+                        )
+                        let bridge = SidecarClientBridge(rustCore: rustCore)
+                        let offerEntries = entries.map { MacClipboardFileEntry(name: $0.name, size: $0.size) }
+                        let promise = MacClipboardFilePromise(id: offerId, entries: offerEntries) {
+                            let staging = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("kfr-clip-dl-\(offerId)", isDirectory: true)
+                            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+                            var downloaded: [URL] = []
+                            for item in entries {
+                                let safeName = MacFileClipboardOfferController.sanitizeFilename(item.name)
+                                let dest = staging.appendingPathComponent(safeName)
+                                switch bridge.downloadFile(ctx: ctx, remotePath: item.remote_path, localPath: dest.path) {
+                                case .success:
+                                    downloaded.append(dest)
+                                case .failure(let err):
+                                    throw err
+                                }
+                            }
+                            return downloaded
+                        }
+                        _ = fileClipboardOffer.offer(promise)
                     case .displayList(let displays, let activeIndex):
                         remoteDisplays = displays
                         activeDisplayIndex = activeIndex
@@ -900,6 +931,9 @@ struct StreamSessionView: View {
                 },
                 onLocalImageChanged: { seq, mime, width, height, dataBase64 in
                     client.sendControl(.clipboardImage(seq: seq, mime: mime, width: width, height: height, dataBase64: dataBase64))
+                },
+                onLocalFilesChanged: { offerId, entries in
+                    client.sendControl(.clipboardFileOffer(offerId: offerId, entries: entries))
                 }
             )
             startTimingPolling(client: client)
@@ -1068,6 +1102,7 @@ struct StreamSessionView: View {
         liveTiming = nil
         removeRemoteKeyboardMonitor()
         clipboardSync.stop()
+        fileClipboardOffer.clear()
         renderController.clearPendingFrame()
         if let rc = remoteClient {
             remoteClient = nil

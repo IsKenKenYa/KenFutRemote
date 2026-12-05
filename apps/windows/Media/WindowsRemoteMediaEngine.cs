@@ -92,6 +92,10 @@ public sealed class WindowsUnifiedHost : IDisposable
     private volatile bool _captureRunning;
     // 只通过 Interlocked / Volatile 访问，不声明 volatile 是为了能按引用传给编码发送辅助方法。
     private int _forceIdrFlag;
+    private readonly WindowsFileClipboardOfferController _fileClipboardOffer = new();
+
+    /// 可选的远端剪贴板文件按需拉取器（由会话上下文通过 Sidecar 注入）。
+    public Func<IReadOnlyList<(string Name, ulong Size, string RemotePath)>, Task<IReadOnlyList<string>>>? FileOfferMaterializer { get; set; }
     private readonly object _captureLock = new();
     private Thread? _captureThread;
     private Thread? _peripheralsThread;
@@ -338,7 +342,11 @@ public sealed class WindowsUnifiedHost : IDisposable
         }
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        Stop();
+        _fileClipboardOffer.Dispose();
+    }
 
     private void OnNativeInput(IntPtr ctx, byte type, int a, int b, int c, int d)
     {
@@ -377,6 +385,7 @@ public sealed class WindowsUnifiedHost : IDisposable
         {
             _onLog?.Invoke("远端设备已断开，停止采集与硬件编码并释放残余键鼠状态");
             WindowsInputInjector.ReleaseAllInputs();
+            _fileClipboardOffer.Clear();
             lock (_audioLock)
             {
                 _audioSessionActive = false;
@@ -418,6 +427,29 @@ public sealed class WindowsUnifiedHost : IDisposable
                         ClipboardImageReceived?.Invoke(pngBytes);
                     }
                     catch { /* ignore malformed base64 clipboard image */ }
+                }
+            }
+            else if (type == "clipboard_file_offer" && doc.RootElement.TryGetProperty("entries", out var entriesProp) && entriesProp.ValueKind == JsonValueKind.Array)
+            {
+                var items = new List<(string Name, ulong Size, string RemotePath)>();
+                var offerEntries = new List<WindowsClipboardFileEntry>();
+                foreach (var el in entriesProp.EnumerateArray())
+                {
+                    string name = el.TryGetProperty("name", out var np) ? (np.GetString() ?? "") : "";
+                    string remotePath = el.TryGetProperty("remote_path", out var rp) ? (rp.GetString() ?? "") : "";
+                    ulong size = el.TryGetProperty("size", out var sp) && sp.TryGetUInt64(out ulong s) ? s : 0;
+                    if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(remotePath)) continue;
+                    items.Add((name, size, remotePath));
+                    offerEntries.Add(new WindowsClipboardFileEntry(name, size));
+                }
+                if (offerEntries.Count > 0)
+                {
+                    var materializer = FileOfferMaterializer;
+                    _fileClipboardOffer.Offer(offerEntries, async () =>
+                    {
+                        if (materializer is not null) return await materializer(items);
+                        return items.Select(x => x.RemotePath).Where(File.Exists).ToList();
+                    });
                 }
             }
             else if (type == "reconfigure_stream")

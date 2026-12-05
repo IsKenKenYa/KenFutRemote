@@ -90,6 +90,7 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
 
     // Main-actor host session helpers (clipboard + cursor shape watcher)
     private nonisolated(unsafe) var hostClipboardSync: MacClipboardSyncController?
+    private nonisolated(unsafe) var hostFileClipboardOffer: MacFileClipboardOfferController?
     private nonisolated(unsafe) var cursorPollTimer: Timer?
     private nonisolated(unsafe) var lastSentCursorShape: String = ""
     /// 本机鼠标/键盘监听：本机用户一动就把采集从静止帧率恢复到满帧。
@@ -400,6 +401,22 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
             Task { @MainActor [weak self] in
                 self?.hostClipboardSync?.applyRemoteImage(dataBase64: dataBase64)
             }
+
+        case .clipboardFileOffer(let offerId, let entries):
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let offerEntries = entries.map { MacClipboardFileEntry(name: $0.name, size: $0.size) }
+                let promise = MacClipboardFilePromise(id: offerId, entries: offerEntries) {
+                    entries.compactMap { item in
+                        let url = URL(fileURLWithPath: item.remote_path)
+                        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+                    }
+                }
+                if self.hostFileClipboardOffer == nil {
+                    self.hostFileClipboardOffer = MacFileClipboardOfferController(onLog: self.onLog)
+                }
+                _ = self.hostFileClipboardOffer?.offer(promise)
+            }
         case .requestKeyframe:
             lock.lock()
             encoder?.requestKeyframe()
@@ -555,9 +572,15 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
             },
             onLocalImageChanged: { [weak self] seq, mime, width, height, dataBase64 in
                 self?.sendControl(.clipboardImage(seq: seq, mime: mime, width: width, height: height, dataBase64: dataBase64))
+            },
+            onLocalFilesChanged: { [weak self] offerId, entries in
+                self?.sendControl(.clipboardFileOffer(offerId: offerId, entries: entries))
             }
         )
         hostClipboardSync = clip
+        if hostFileClipboardOffer == nil {
+            hostFileClipboardOffer = MacFileClipboardOfferController(onLog: onLog)
+        }
 
         lastSentCursorShape = ""
         cursorPollTimer?.invalidate()
@@ -670,6 +693,8 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     private func stopHostPeripherals() {
         hostClipboardSync?.stop()
         hostClipboardSync = nil
+        hostFileClipboardOffer?.clear()
+        hostFileClipboardOffer = nil
         cursorPollTimer?.invalidate()
         cursorPollTimer = nil
         lastSentCursorShape = ""
