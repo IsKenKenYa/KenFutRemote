@@ -130,7 +130,9 @@ public sealed partial class StreamSessionWindow : Window
 
         HudTelemetryText.Text = _forceRelay
             ? "已启用强制中转模式，正在向服务器申请 RelayTicket…"
-            : "正在探测直连路径（最长 2.5 秒），失败将自动切换中转…";
+            : hasDirect && !hasRelayAccount
+                ? $"正在直连远端 ({endpoint})…"
+                : "正在探测直连路径（最长 2.5 秒），失败将自动切换中转…";
 
         string relaySessionId = "relay-" + Guid.NewGuid().ToString("N");
         var decision = await WindowsRelayFallbackScheduler.DecideRouteAsync(

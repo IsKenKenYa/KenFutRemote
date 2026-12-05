@@ -70,6 +70,9 @@ public static class WindowsRelayFallbackScheduler
 
         if (hasDirectEndpoint)
         {
+            // 没有中转账号也没有 STUN 打洞回调时，直连是唯一路径，跳过多余预检直接进入连接主路径。
+            if (!hasRelayAccount && attemptStunPunchAsync is null)
+                return new RouteDecision(false, null, null);
             bool reachable = await probeDirectAsync(DirectProbeTimeoutMs);
             if (reachable) return new RouteDecision(false, null, null);
             if (attemptStunPunchAsync is not null)

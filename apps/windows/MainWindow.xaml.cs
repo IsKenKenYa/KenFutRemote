@@ -225,5 +225,5 @@ public sealed partial class MainWindow : Window
     private void OnAllDevicesClick(object sender, RoutedEventArgs e) => Navigate(RouteKind.AllDevices);
     private void OnGpuDiagnosticsClick(object sender, RoutedEventArgs e) { _settingsTab = 4; Navigate(RouteKind.Settings); }
     private void OnSettingsClick(object sender, RoutedEventArgs e) => Navigate(RouteKind.Settings);
-    private async void OnSyncClick(object sender, RoutedEventArgs e) { try { await _ctrl.SyncAccountDevicesAsync(); } catch { } _ctrl.SystemSetup.RefreshFast(); _ctrl.StartHostIfStopped(); RefreshAll(); }
+    private async void OnSyncClick(object sender, RoutedEventArgs e) { AppShellController.InvalidateLanIpCache(); try { await _ctrl.SyncAccountDevicesAsync(); } catch { } _ctrl.SystemSetup.RefreshFast(); _ctrl.StartHostIfStopped(); RefreshAll(); }
 }

@@ -7,7 +7,9 @@ using System.Threading.Tasks;
 using KenFutRemote.WinUI.Bridge;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Windows.System;
 
 namespace KenFutRemote.WinUI.Views;
 
@@ -59,6 +61,7 @@ public sealed class TerminalSessionView : Grid, IDisposable
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _inputBox = new TextBox { PlaceholderText = "输入远端命令并回车或点击发送" };
+        _inputBox.KeyDown += OnInputKeyDown;
         _runButton = new Button { Content = "发送", IsEnabled = false };
         _runButton.Click += OnSendClick;
         SetColumn(_inputBox, 0);
@@ -145,6 +148,15 @@ public sealed class TerminalSessionView : Grid, IDisposable
         }
     }
 
+    private void OnInputKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Enter && _runButton.IsEnabled)
+        {
+            e.Handled = true;
+            OnSendClick(sender, e);
+        }
+    }
+
     private void OnSendClick(object sender, RoutedEventArgs e)
     {
         string cmd = _inputBox.Text;
@@ -154,7 +166,8 @@ public sealed class TerminalSessionView : Grid, IDisposable
         {
             IntPtr h = AcquireHandle();
             if (h == IntPtr.Zero) return;
-            try { KfrSidecarClient.WritePty(h, cmd + "\n"); }
+            // 发送 CR（\r）同时兼容 Unix PTY（ICRNL）与 Windows ConPTY。
+            try { KfrSidecarClient.WritePty(h, cmd + "\r"); }
             finally { ReleaseHandle(); }
         });
     }

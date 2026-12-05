@@ -406,8 +406,16 @@ internal sealed class AppShellController : IDisposable
         _ => DevicePlatform.Windows,
     };
 
+    private static string? _cachedLanIp;
+    private static long _cachedLanIpTicks;
+
+    public static void InvalidateLanIpCache() => _cachedLanIpTicks = 0;
+
     public static string DetectLocalLanIp()
     {
+        long now = Environment.TickCount64;
+        if (_cachedLanIp is not null && now - _cachedLanIpTicks < 30_000)
+            return _cachedLanIp;
         try
         {
             foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
@@ -416,12 +424,16 @@ internal sealed class AppShellController : IDisposable
                 foreach (var ua in ni.GetIPProperties().UnicastAddresses)
                 {
                     if (ua.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ua.Address))
-                        return ua.Address.ToString();
+                    {
+                        _cachedLanIp = ua.Address.ToString();
+                        _cachedLanIpTicks = now;
+                        return _cachedLanIp;
+                    }
                 }
             }
         }
         catch { }
-        return "127.0.0.1";
+        return _cachedLanIp ?? "127.0.0.1";
     }
 
     private static string GenerateSixDigitCode() => RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6");

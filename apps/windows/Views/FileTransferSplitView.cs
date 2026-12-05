@@ -44,7 +44,7 @@ public sealed class FileTransferSplitView : Grid
         var pullBtn = new Button { Content = "拉取到左侧" };
         pullBtn.Click += async (_, _) => await TransferSelectedAsync(upload: false);
         var refreshBtn = new Button { Content = "刷新" };
-        refreshBtn.Click += async (_, _) => { ReloadLocal(); await ReloadRemoteAsync(); };
+        refreshBtn.Click += async (_, _) => { await ReloadLocalAsync(); await ReloadRemoteAsync(); };
         header.Children.Add(sendBtn);
         header.Children.Add(pullBtn);
         header.Children.Add(refreshBtn);
@@ -61,8 +61,8 @@ public sealed class FileTransferSplitView : Grid
         _localList = new ListView();
         _remoteList = new ListView();
 
-        var leftPane = BuildPane("本机目录", _localPathBox, _localList, () => ReloadLocal());
-        var rightPane = BuildPane($"远端目录 · {deviceName}", _remotePathBox, _remoteList, async () => await ReloadRemoteAsync());
+        var leftPane = BuildPane("本机目录", _localPathBox, _localList, () => _ = ReloadLocalAsync());
+        var rightPane = BuildPane($"远端目录 · {deviceName}", _remotePathBox, _remoteList, () => _ = ReloadRemoteAsync());
         SetColumn(leftPane, 0);
         SetColumn(rightPane, 1);
         split.Children.Add(leftPane);
@@ -79,7 +79,7 @@ public sealed class FileTransferSplitView : Grid
         SetRow(_statusText, 2);
         Children.Add(_statusText);
 
-        ReloadLocal();
+        _ = ReloadLocalAsync();
         _ = InitRemoteAsync();
     }
 
@@ -108,15 +108,23 @@ public sealed class FileTransferSplitView : Grid
         return g;
     }
 
-    private void ReloadLocal()
+    private async Task ReloadLocalAsync()
     {
-        _localList.Items.Clear();
         string dir = _localPathBox.Text;
-        if (!Directory.Exists(dir)) return;
+        var items = await Task.Run(() => EnumerateLocalEntries(dir));
+        _localList.Items.Clear();
+        foreach (var item in items) _localList.Items.Add(item);
+    }
+
+    private static List<string> EnumerateLocalEntries(string dir)
+    {
+        var items = new List<string>();
+        if (!Directory.Exists(dir)) return items;
         foreach (var d in Directory.GetDirectories(dir).OrderBy(x => x))
-            _localList.Items.Add("[目录] " + Path.GetFileName(d));
+            items.Add("[目录] " + Path.GetFileName(d));
         foreach (var f in Directory.GetFiles(dir).OrderBy(x => x))
-            _localList.Items.Add(Path.GetFileName(f));
+            items.Add(Path.GetFileName(f));
+        return items;
     }
 
     private async Task InitRemoteAsync()
@@ -146,11 +154,8 @@ public sealed class FileTransferSplitView : Grid
         if (_isLocal)
         {
             string dir = _remotePathBox.Text;
-            if (!Directory.Exists(dir)) return;
-            foreach (var d in Directory.GetDirectories(dir).OrderBy(x => x))
-                _remoteList.Items.Add("[目录] " + Path.GetFileName(d));
-            foreach (var f in Directory.GetFiles(dir).OrderBy(x => x))
-                _remoteList.Items.Add(Path.GetFileName(f));
+            var items = await Task.Run(() => EnumerateLocalEntries(dir));
+            foreach (var item in items) _remoteList.Items.Add(item);
             return;
         }
         if (_remoteCtx is null || string.IsNullOrWhiteSpace(_remotePathBox.Text)) return;
@@ -174,9 +179,10 @@ public sealed class FileTransferSplitView : Grid
             if (string.IsNullOrWhiteSpace(name) || name.StartsWith("[目录] ")) return;
             string src = Path.Combine(upload ? _localPathBox.Text : _remotePathBox.Text, name);
             string dst = Path.Combine(upload ? _remotePathBox.Text : _localPathBox.Text, name);
-            File.Copy(src, dst, overwrite: false);
+            _statusText.Text = $"正在复制 {name}…";
+            await Task.Run(() => File.Copy(src, dst, overwrite: false));
             _statusText.Text = $"已复制 {name}";
-            ReloadLocal();
+            await ReloadLocalAsync();
             await ReloadRemoteAsync();
             return;
         }
@@ -203,7 +209,7 @@ public sealed class FileTransferSplitView : Grid
             _statusText.Text = $"正在下载 {entry.Name}…";
             var (bytes, err) = await Task.Run(() => KfrSidecarClient.DownloadFile(_remoteCtx, entry.Path, localFile));
             _statusText.Text = err is null ? $"已下载 {entry.Name}（{bytes} B）" : $"下载失败：{err}";
-            ReloadLocal();
+            await ReloadLocalAsync();
         }
     }
 }

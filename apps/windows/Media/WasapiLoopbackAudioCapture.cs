@@ -18,9 +18,9 @@ internal sealed unsafe class WasapiLoopbackAudioCapture : IDisposable
     private const uint StreamFlagsLoopback = 0x00020000;
     private const uint StreamFlagsEventCallback = 0x00040000;
     private const uint BufferFlagsSilent = 0x00000002;
-    private const short WaveFormatPcm = 1;
-    private const short WaveFormatIeeeFloat = 3;
-    private const short WaveFormatExtensible = unchecked((short)0xFFFE);
+    private const ushort WaveFormatPcm = 1;
+    private const ushort WaveFormatIeeeFloat = 3;
+    private const ushort WaveFormatExtensible = 0xFFFE;
 
     // 设备失效必须停采并报错；AUDCLNT_S_BUFFER_EMPTY 是「暂时没数据」的成功码，不是错误。
     private const int AudClntEDeviceInvalidated = unchecked((int)0x88890004);

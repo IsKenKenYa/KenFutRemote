@@ -95,10 +95,15 @@ public sealed class PortForwardPanelView : Grid, IDisposable
 
     public void Dispose()
     {
-        foreach (var h in _handles.Values)
-        {
-            if (h != IntPtr.Zero) KfrSidecarClient.StopPortForward(h);
-        }
+        if (_handles.Count == 0) return;
+        var toStop = new List<IntPtr>(_handles.Values);
         _handles.Clear();
+        _ = Task.Run(() =>
+        {
+            foreach (var h in toStop)
+            {
+                if (h != IntPtr.Zero) KfrSidecarClient.StopPortForward(h);
+            }
+        });
     }
 }
