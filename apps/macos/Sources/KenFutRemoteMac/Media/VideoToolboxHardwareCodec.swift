@@ -80,10 +80,21 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
     private let codec: VideoCodec
     private let width: Int
     private let height: Int
+    private let targetFps: Int
+    private let bitrateKbps: Int
+    private let chroma444: Bool
+    private let hdr10: Bool
     private var nextFrameId: UInt64 = 1
     private var forceNextKeyframe = true
+    private var lastAutoResetAt: CFAbsoluteTime = 0
     private let onEncoded: EncodedCallback
     private let onEncodeError: (@Sendable (String) -> Void)?
+
+    /// 判断 VideoToolbox 返回的状态码是否意味着硬件编码会话失效（例如休眠唤醒或 WindowServer 重置），
+    /// 命中时需要重建 `VTCompressionSession` 并强制输出 IDR 关键帧。
+    public static func shouldResetEncoderSession(for status: OSStatus) -> Bool {
+        status == kVTVideoEncoderMalfunctionErr || status == kVTInvalidSessionErr
+    }
 
     /// 探测硬件编码器能否真正为 `codec` 建立会话，host 只把探测通过的 codec 写进能力掩码。
     /// 明确要求硬件编码器，避免把软件编码器当成“已证明可用”的能力上报。
@@ -151,28 +162,72 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
         self.codec = codec
         self.width = max(2, (width / 2) * 2)
         self.height = max(2, (height / 2) * 2)
+        self.targetFps = targetFps
+        self.bitrateKbps = bitrateKbps
+        self.chroma444 = chroma444
+        self.hdr10 = hdr10
         self.onEncoded = onEncoded
         self.onEncodeError = onEncodeError
-
-        let cmCodec = Self.cmCodecType(for: codec)
-        var sessOpt: VTCompressionSession?
-        let spec: [String: Any] = [
-            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
-        ]
-        let status = VTCompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            width: Int32(self.width),
-            height: Int32(self.height),
-            codecType: cmCodec,
-            encoderSpecification: spec as CFDictionary,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: nil,
-            refcon: nil,
-            compressionSessionOut: &sessOpt
+        self.session = try Self.createConfiguredSession(
+            codec: codec,
+            width: self.width,
+            height: self.height,
+            targetFps: targetFps,
+            bitrateKbps: bitrateKbps,
+            chroma444: chroma444,
+            hdr10: hdr10
         )
-        guard status == noErr, let sess = sessOpt else {
-            throw VideoToolboxCodecError.encoderUnavailable(codec: codec, osStatus: status)
+    }
+
+    /// 硬件低延迟编码会话创建阶梯（参考 MiniRTC / CrossDesk）：
+    /// 1. 优先硬件加速 + `EnableLowLatencyRateControl`；
+    /// 2. 回退到硬件加速但不强制低延迟码控键（兼容不支持该键的芯片/编解码组合）；
+    /// 3. 兜底允许系统默认编码器，避免初始化阶段硬崩溃。
+    private static func createConfiguredSession(
+        codec: VideoCodec,
+        width: Int,
+        height: Int,
+        targetFps: Int,
+        bitrateKbps: Int,
+        chroma444: Bool,
+        hdr10: Bool
+    ) throws -> VTCompressionSession {
+        let cmCodec = Self.cmCodecType(for: codec)
+        let specs: [[String: Any]] = [
+            [
+                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
+                kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true,
+            ],
+            [
+                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
+            ],
+            [:],
+        ]
+
+        var sessOpt: VTCompressionSession?
+        var lastStatus: OSStatus = noErr
+        for spec in specs {
+            var candidate: VTCompressionSession?
+            let st = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: cmCodec,
+                encoderSpecification: spec.isEmpty ? nil : (spec as CFDictionary),
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: nil,
+                refcon: nil,
+                compressionSessionOut: &candidate
+            )
+            lastStatus = st
+            if st == noErr, let candidate {
+                sessOpt = candidate
+                break
+            }
+        }
+        guard let sess = sessOpt else {
+            throw VideoToolboxCodecError.encoderUnavailable(codec: codec, osStatus: lastStatus)
         }
 
         let fps = max(30, min(240, targetFps))
@@ -215,7 +270,46 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
             VTCompressionSessionInvalidate(sess)
             throw VideoToolboxCodecError.encoderPrepareFailed(codec: codec, osStatus: prepareStatus)
         }
-        self.session = sess
+        return sess
+    }
+
+    /// 硬件编码会话失效后原地重建并强制下一帧发送 IDR 关键帧（1 秒内防抖避免死循环）。
+    @discardableResult
+    public func resetSessionIfNeeded(for status: OSStatus) -> Bool {
+        guard Self.shouldResetEncoderSession(for: status) else { return false }
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        guard session != nil, now - lastAutoResetAt >= 1.0 else {
+            lock.unlock()
+            return false
+        }
+        lastAutoResetAt = now
+        let oldSession = session
+        session = nil
+        lock.unlock()
+
+        if let oldSession {
+            VTCompressionSessionInvalidate(oldSession)
+        }
+        do {
+            let rebuilt = try Self.createConfiguredSession(
+                codec: codec,
+                width: width,
+                height: height,
+                targetFps: targetFps,
+                bitrateKbps: bitrateKbps,
+                chroma444: chroma444,
+                hdr10: hdr10
+            )
+            lock.lock()
+            session = rebuilt
+            forceNextKeyframe = true
+            lock.unlock()
+            return true
+        } catch {
+            onEncodeError?("VideoToolbox 硬件会话自动重建失败：\(error.localizedDescription)")
+            return false
+        }
     }
 
     deinit {
@@ -266,9 +360,13 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
             duration: .invalid,
             frameProperties: props,
             infoFlagsOut: nil
-        ) { status, _, sampleBuffer in
+        ) { [weak self] status, _, sampleBuffer in
             guard status == noErr, let sampleBuffer else {
-                errCb?("VideoToolbox \(codecLocal.displayName) 编码回调失败（OSStatus \(status)），已跳过该帧。")
+                if self?.resetSessionIfNeeded(for: status) == true {
+                    errCb?("VideoToolbox \(codecLocal.displayName) 遇到会话失效（OSStatus \(status)），已自动重建硬件编码器并请求关键帧。")
+                } else {
+                    errCb?("VideoToolbox \(codecLocal.displayName) 编码回调失败（OSStatus \(status)），已跳过该帧。")
+                }
                 return
             }
             guard let (annexB, isIdr) = Self.extractAnnexB(from: sampleBuffer, codec: codecLocal) else {
@@ -282,7 +380,11 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
             )
         }
         if submitStatus != noErr {
-            errCb?("VideoToolbox \(codecLocal.displayName) 提交编码帧失败（OSStatus \(submitStatus)），请在对端降低分辨率或帧率后重试。")
+            if resetSessionIfNeeded(for: submitStatus) {
+                errCb?("VideoToolbox \(codecLocal.displayName) 提交编码帧触发硬件重置（OSStatus \(submitStatus)），已自动重建编码器。")
+            } else {
+                errCb?("VideoToolbox \(codecLocal.displayName) 提交编码帧失败（OSStatus \(submitStatus)），请在对端降低分辨率或帧率后重试。")
+            }
         }
     }
 

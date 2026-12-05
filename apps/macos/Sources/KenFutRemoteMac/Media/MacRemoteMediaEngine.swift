@@ -94,6 +94,10 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     private nonisolated(unsafe) var lastSentCursorShape: String = ""
     /// 本机鼠标/键盘监听：本机用户一动就把采集从静止帧率恢复到满帧。
     private nonisolated(unsafe) var localInputMonitor: Any?
+    /// 显示器拓扑变更与休眠唤醒监听：活跃会话期间自动重建 SCStream 与 VideoToolbox。
+    private nonisolated(unsafe) var displayReconfigObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var workspaceWakeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var rebuildDebounceTask: Task<Void, Never>?
 
     public init(
         unifiedCore: KfrUnifiedCoreBridge,
@@ -536,6 +540,7 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     private func startHostPeripherals() {
         publishDisplayList()
         installLocalInputMonitor()
+        installDisplayAndWakeObservers()
 
         let clip = MacClipboardSyncController()
         clip.start(
@@ -587,6 +592,76 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     }
 
     @MainActor
+    private func installDisplayAndWakeObservers() {
+        removeDisplayAndWakeObservers()
+        displayReconfigObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleCaptureRebuild(reason: "显示器分辨率/刷新率或拓扑变更")
+            }
+        }
+        workspaceWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleCaptureRebuild(reason: "系统从休眠唤醒")
+            }
+        }
+    }
+
+    @MainActor
+    private func removeDisplayAndWakeObservers() {
+        rebuildDebounceTask?.cancel()
+        rebuildDebounceTask = nil
+        if let obs = displayReconfigObserver {
+            NotificationCenter.default.removeObserver(obs)
+            displayReconfigObserver = nil
+        }
+        if let obs = workspaceWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            workspaceWakeObserver = nil
+        }
+    }
+
+    @MainActor
+    private func scheduleCaptureRebuild(reason: String) {
+        rebuildDebounceTask?.cancel()
+        rebuildDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            let snapshot: (VideoCodec, Int, Int, Int, Int, Int, Bool)? = self.lock.withLock {
+                guard self.captureSource != nil, self.encoder != nil else { return nil }
+                return (
+                    self.activeCodec,
+                    self.activeWidth,
+                    self.activeHeight,
+                    self.activeFps,
+                    self.activeBitrateKbps,
+                    self.activeDisplayIndex,
+                    self.audioEnabled
+                )
+            }
+            guard let (codec, w, h, fps, br, dispIdx, audio) = snapshot else { return }
+            self.onLog?("检测到\(reason)，正在自动重建被控端采集与硬件编码管线")
+            self.publishDisplayList()
+            await self.startCaptureAndEncoder(
+                codec: codec,
+                width: w,
+                height: h,
+                fps: fps,
+                bitrateKbps: br,
+                displayIndex: dispIdx,
+                capturesAudio: audio
+            )
+        }
+    }
+
+    @MainActor
     private func stopHostPeripherals() {
         hostClipboardSync?.stop()
         hostClipboardSync = nil
@@ -594,6 +669,7 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
         cursorPollTimer = nil
         lastSentCursorShape = ""
         removeLocalInputMonitor()
+        removeDisplayAndWakeObservers()
     }
 
     private func startCaptureAndEncoder(

@@ -5,6 +5,7 @@
 import CoreGraphics
 import Foundation
 import Testing
+import VideoToolbox
 @testable import KenFutRemoteMac
 
 @Suite("Upstream Ported Subsystems")
@@ -131,5 +132,27 @@ struct UpstreamPortedSubsystemTests {
             sourceInode: st.st_ino
         )
         #expect(matched?.path == pastedURL.path)
+    }
+
+    @Test("VideoToolboxAnnexBEncoder detects malfunction errors and self-heals session")
+    func videoToolboxMalfunctionSelfHealing() throws {
+        #expect(VideoToolboxAnnexBEncoder.shouldResetEncoderSession(for: kVTVideoEncoderMalfunctionErr))
+        #expect(VideoToolboxAnnexBEncoder.shouldResetEncoderSession(for: kVTInvalidSessionErr))
+        #expect(!VideoToolboxAnnexBEncoder.shouldResetEncoderSession(for: noErr))
+
+        let encoder = try VideoToolboxAnnexBEncoder(
+            codec: .h264,
+            width: 640,
+            height: 360,
+            targetFps: 60,
+            bitrateKbps: 4_000,
+            onEncoded: { _, _, _, _, _, _, _, _, _, _, _ in }
+        )
+        defer { encoder.invalidate() }
+
+        // Simulating hardware malfunction triggers an immediate session rebuild
+        #expect(encoder.resetSessionIfNeeded(for: kVTVideoEncoderMalfunctionErr))
+        // Second trigger within 1s is debounced cleanly
+        #expect(!encoder.resetSessionIfNeeded(for: kVTVideoEncoderMalfunctionErr))
     }
 }
