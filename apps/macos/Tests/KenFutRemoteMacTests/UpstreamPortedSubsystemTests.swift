@@ -60,4 +60,76 @@ struct UpstreamPortedSubsystemTests {
         injector.releaseAllInputs()
         #expect(injector.activeHeldInputCount == 0)
     }
+
+    @Test("MacFileClipboardOffer sanitizes filenames and places files atomically without clobbering")
+    func nativeFileClipboardOfferAtomicPlacement() throws {
+        #expect(MacFileClipboardOfferController.sanitizeFilename("../../etc/passwd") == "passwd")
+        #expect(MacFileClipboardOfferController.sanitizeFilename("a:b\\c.txt ") == "a_b_c.txt")
+        #expect(MacFileClipboardOfferController.sanitizeFilename("...") == "received_file")
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("kfr-clip-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let targetDir = root.appendingPathComponent("dest", isDirectory: true)
+        try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+        let existing = targetDir.appendingPathComponent("report.pdf")
+        try Data("original".utf8).write(to: existing)
+
+        let incoming = root.appendingPathComponent("staged.bin")
+        try Data("remote-bytes".utf8).write(to: incoming)
+
+        let placed = try MacFileClipboardOfferController.placeFileAtomically(
+            from: incoming,
+            toDirectory: targetDir,
+            preferredName: "report.pdf"
+        )
+        #expect(placed.lastPathComponent == "report (2).pdf")
+        #expect(try Data(contentsOf: existing) == Data("original".utf8))
+        #expect(try Data(contentsOf: placed) == Data("remote-bytes".utf8))
+    }
+
+    @Test("MacFileClipboardOffer marker matcher ignores source inode and matches pasted copy")
+    func nativeFileClipboardMarkerMatching() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("kfr-marker-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let token = UUID().uuidString
+        let markerName = ".kfr-paste-\(token)"
+        let sourceURL = root.appendingPathComponent(markerName)
+        try Data(token.utf8).write(to: sourceURL)
+
+        var st = stat()
+        #expect(stat(sourceURL.path, &st) == 0)
+
+        // Source marker itself must be ignored
+        #expect(
+            MacFileClipboardOfferController.matchPastedMarker(
+                candidatePath: sourceURL.path,
+                markerName: markerName,
+                token: token,
+                sourceDevice: st.st_dev,
+                sourceInode: st.st_ino
+            ) == nil
+        )
+
+        // Simulated Finder paste into another folder produces a distinct inode with the same token
+        let destDir = root.appendingPathComponent("Desktop", isDirectory: true)
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let pastedURL = destDir.appendingPathComponent(markerName)
+        try Data(token.utf8).write(to: pastedURL)
+
+        let matched = MacFileClipboardOfferController.matchPastedMarker(
+            candidatePath: pastedURL.path,
+            markerName: markerName,
+            token: token,
+            sourceDevice: st.st_dev,
+            sourceInode: st.st_ino
+        )
+        #expect(matched?.path == pastedURL.path)
+    }
 }
