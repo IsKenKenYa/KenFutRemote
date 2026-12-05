@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) RustDesk Authors (AGPL-3.0)
 // Adapted from RustDesk (src/server/terminal_service.rs, commit e78e6ab, AGPL-3.0).
 
 //! 跨平台真实 PTY（Unix `openpty` / Windows `ConPTY`）与持久化会话保活管理。

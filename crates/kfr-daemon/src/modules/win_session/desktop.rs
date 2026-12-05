@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) RustDesk Authors (AGPL-3.0)
+// Copyright (c) CrossDesk Authors (GPL-3.0-only)
 // Adapted from RustDesk (src/platform/windows.cc lines 294-370, commit e78e6ab, AGPL-3.0)
 // and CrossDesk (apps/desktop/src/platform/windows/service/service_host.cpp, commit cc2ca42, GPL-3.0).
 

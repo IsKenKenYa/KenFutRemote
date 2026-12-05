@@ -8,14 +8,14 @@
 ## Highlights
 
 - **Bidirectional Windows + macOS Hosts & Clients**:
-  - **Host (`kfr-core` unified `:52888`)**: In-process capture/encode/transport on both Windows (D3D11 + NVENC/AMF/QSV/WMF, H.264/HEVC/AV1, HDR10 + 4:4:4) and macOS (`ScreenCaptureKit` + `VideoToolbox` + `CGEvent/IOHID`); one QUIC port, one TLS 1.3 certificate, ALPN-multiplexed auth (`kfr-lan-direct-v1`) and E2EE media (`kfr-media-v1`). `kfr-daemon` only provides LAN Direct bootstrap, Sidecar, port mapping and local IPC — the M1 Apollo/Sunshine attach path has been removed.
+  - **Host (`kfr-core` unified `:52888`)**: In-process capture/encode/transport on both Windows (D3D11 + NVENC/AMF/QSV/WMF, H.264/HEVC/AV1, HDR10 + 4:4:4) and macOS (`ScreenCaptureKit` + `VideoToolbox` + `CGEvent/IOHID`, H.264/HEVC/AV1 hardware decode; macOS host currently advertises proven 4:2:0 SDR codecs only); one QUIC port, one TLS 1.3 certificate, ALPN-multiplexed auth (`kfr-lan-direct-v1`), E2EE media (`kfr-media-v1`), Sidecar (`kfr-sidecar-v1`), and TCP port forwarding (`kfr-portfwd-v1`). `kfr-daemon` (`kfrd`) provides service-mode unified `:52888` hosting, Windows Session 0 desktop/SAS/IDD/privacy screen controls, macOS `CGVirtualDisplay` control, and caller-authenticated local IPC.
   - **Shared Rust Core (`kfr-core`) + Authentic Native UI Shells (`apps/macos`, `apps/windows`)**: All networking, pairing, signaling, session state, and streaming FFI live in Rust. macOS uses pure **SwiftUI + AppKit + dedicated `CAMetalLayer`**; Windows uses **WinUI 3** for the main app shell and an independent **Win32 `HWND` + D3D11 `FLIP_DISCARD`** stream window to preserve DirectFlip zero-latency.
 - **Self-Hostable Multi-Tenant & Friend-Sharing Rust Server (`kfr-server`)**:
   - Single Rust binary (`kfrs`) built on **`axum` + `sqlx` (SQLite persistence, PostgreSQL-portable schema) + `quinn` (BBR QUIC `DATAGRAM` relay)**.
   - Native `Tenant → User → Device (Owner) → DeviceShare (Friend ACL & relay bandwidth cap)` isolation from Day 1, with `/admin` reserved for an embedded TypeScript SPA (`web-admin/`).
-- **Lean M1 Backbone, Clean M2+ Extension Seams**:
-  - M1 focuses strictly on the core loop: device registration, friend-sharing ACL, P2P candidate exchange, zero-HOL-blocking QUIC relay, and native host/client streaming.
-  - M2+ capabilities (delayed-materialization file clipboard, resumable file transfer, remote terminal, TCP port mapping, 11-timestamp 6-stage telemetry, GPU fallback policies, WAN obfuscation & port hopping, LAN Direct `:52888`, privacy screen & virtual displays) are pre-organized into clean placeholder directories without premature bloat.
+- **Complete Core + Native Collaborative Extensions**:
+  - Core loop: device registration, friend-sharing ACL, STUN NAT discovery & concurrent UDP hole punching (`run_udp_hole_punch`), zero-HOL-blocking QUIC relay with automatic ticket fallback, and native host/client streaming.
+  - Built-in extensions mounted on `:52888`: delayed-materialization file clipboard (`materializer.rs`), resumable dual-pane file browser (`browser.rs`), cross-platform real PTY terminal (`pty.rs`), authenticated TCP port forwarding (`kfr-portfwd-v1`), 11-timestamp 6-stage telemetry HUD, GPU fallback policies, Windows Session 0 / SAS / privacy screen / IDD & macOS `CGVirtualDisplay` virtual displays.
 
 ## Workspace Layout (Monorepo)
 

@@ -5,12 +5,13 @@ destination=${1:-./references}
 mkdir -p -- "$destination" || exit 1
 
 repositories=(
-    "ClassicOldSong/Apollo@adc5c5a"
-    "ClassicOldSong/moonlight-android@c5cf27f"
-    "moonlight-stream/moonlight-common-c@ff76040"
     "kunkundi/crossdesk@cc2ca42"
+    "kunkundi/crossdesk-server@0212530"
+    "kunkundi/minirtc@eb20825"
     "EasyTier/EasyTier@dbd665d"
     "rustdesk/rustdesk@e78e6ab"
+    "zephyr4123/snug@4547049"
+    "OsmiumRemote/Osmium@9a80da0"
     "games-on-whales/wolf@10f286b"
     "quinn-rs/quinn@7f61297"
 )
@@ -37,8 +38,14 @@ for entry in "${repositories[@]}"; do
         failed=1
         continue
     fi
-    if git -C "$checkout" fetch --depth 1 origin "$commit" 2>/dev/null; then
-        git -C "$checkout" checkout --detach "$commit" 2>/dev/null || true
+    if ! git -C "$checkout" fetch --depth 1 origin "$commit" 2>/dev/null; then
+        printf 'Failed to fetch pinned commit %s for %s\n' "$commit" "$repository" >&2
+        failed=1
+        continue
+    fi
+    if ! git -C "$checkout" checkout --detach "$commit" 2>/dev/null; then
+        printf 'Failed to checkout pinned commit %s for %s\n' "$commit" "$repository" >&2
+        failed=1
     fi
 done
 

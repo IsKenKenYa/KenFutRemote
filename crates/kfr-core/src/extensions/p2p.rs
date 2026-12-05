@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) EasyTier Authors (LGPL-3.0)
+// Adapted from EasyTier (easytier/src/peers/peer_conn.rs & stun, commit dbd665d, LGPL-3.0).
+
 //! STUN address discovery and peer path preference.
 
 use std::fmt;

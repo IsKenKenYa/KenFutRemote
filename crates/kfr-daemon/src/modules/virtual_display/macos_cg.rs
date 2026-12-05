@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) CrossDesk Authors (GPL-3.0-only)
+// Copyright (c) Snug Authors (MIT)
 // Adapted from CrossDesk (apps/desktop/src/platform/macos/virtual_display/headless_display.mm, commit cc2ca42, GPL-3.0),
 // originally adapted from Snug 2.8.0 (MIT).
 

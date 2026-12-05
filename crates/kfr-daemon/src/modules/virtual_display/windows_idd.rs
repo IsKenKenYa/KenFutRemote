@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) RustDesk Authors (AGPL-3.0)
+// Copyright (c) CrossDesk Authors (GPL-3.0-only)
 // Adapted from RustDesk (libs/virtual_display/src/lib.rs, commit e78e6ab, AGPL-3.0)
 // and CrossDesk (apps/desktop/src/platform/windows/virtual_display/usbmmidd_virtual_display.cpp, commit cc2ca42, GPL-3.0).
 

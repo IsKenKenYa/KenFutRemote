@@ -2,7 +2,7 @@
 
 KenFutRemote 采用 **Shared Rust Core + Thin Native UI Shell**：认证、配对、会话状态机、媒体传输与权限仲裁全部在 `crates/kfr-core` 内实现，Windows（WinUI 3 + Win32/D3D11）、macOS（SwiftUI/AppKit + Metal/VideoToolbox）只做视图与平台编解码适配。
 
-当前数据面是 **单一 QUIC 端口 `:52888` + 单一内存 TLS 1.3 证书 + ALPN 复用**，不再依赖 Apollo/Moonlight/GameStream；`kfr-daemon`（`kfrd`）只承担 LAN Direct 引导、Sidecar、端口映射与本地 IPC，不参与媒体。
+当前数据面是 **单一 QUIC 端口 `:52888` + 单一内存 TLS 1.3 证书 + ALPN 复用**，承载认证引导（`kfr-lan-direct-v1`）、加密媒体流（`kfr-media-v1`）、Sidecar 文件/剪贴板/PTY 终端（`kfr-sidecar-v1`）与 TCP 端口映射（`kfr-portfwd-v1`）；`kfr-daemon`（`kfrd`）承担系统服务态 `:52888` 宿主、Session 0 桌面切换/SendSAS、虚拟显示器与防窥隐私屏控制，以及经调用者 UID/PID 校验的本地 IPC。
 
 ## Cargo Workspace 与分层
 
@@ -41,9 +41,11 @@ migrations/
 | `ALPN "kfr-media-v1"` 控制双向流 | JSON `SessionControlMsg` | 能力协商、E2EE 密钥交换、剪贴板（文本/PNG）、光标形状、显示器列表、码率与画质热更新、权限位图 |
 | `ALPN "kfr-media-v1"` 单向流 | 每帧一条 | 26 字节 `VideoFrameHeader` + Annex-B 或 AV1 载荷，帧级不排队阻塞 |
 | `ALPN "kfr-media-v1"` DATAGRAM | 二进制 | 键鼠事件、Opus 48 kHz 立体声 10 ms 帧、时钟同步 |
+| `ALPN "kfr-sidecar-v1"` 双向流 | JSON 行帧 | 远端卷/目录浏览、分块文件上传下载、延迟物化剪贴板、真实 PTY 远程终端 |
+| `ALPN "kfr-portfwd-v1"` 双向流 | JSON 握手 + 原始字节流 | 经会话鉴权与 `:47990` 管理端口护栏的 TCP 端口映射 |
 
 - **媒体端口**：认证响应字段为 `media_port`（旧对端的 `gamestream_port` 由 serde alias 兼容）；单端口架构下它恒等于 `:52888`。
-- **能力与策略**：`HostMediaCapabilities`（编码格式位 + 4:4:4/HDR10 许可）与 `config/kfr-policy.default.json` 的策略结论共同决定编码器选型；4:4:4 与 HDR10 仅在 HEVC/AV1 且双端允许时启用；静态桌面按协商出的 `static_fps`（1–15）降频，首帧或输入立即恢复实时帧率。
+- **能力与策略**：`HostMediaCapabilities`（编码格式位 + 4:4:4/HDR10 许可）与 `config/kfr-policy.default.json` 的策略结论共同决定编码器选型；Windows 端支持 H.264/HEVC/AV1 及 4:4:4/HDR10 协商，macOS 端仅上报经实测通过的 4:2:0 SDR 硬件编解码位（当前暂不上报 4:4:4 与 HDR10）；静态桌面按协商出的 `static_fps`（1–15）降频，首帧或输入立即恢复实时帧率。
 - **权限位图**：`SessionPermissions`（查看/键鼠/声音/剪贴板/文件/端口映射/隐私屏）由被控端唯一持有，握手时裁剪下发；每个入站 DATAGRAM 与控制消息都重新校验，撤销后下一个包即丢弃并向主控端推送 `permission_revoked`；丢弃计数经 `kfr_core_host_status_json` 的 `permission_denials` 暴露，热路径不写日志。
 - **音频**：Opus 48 kHz 立体声、10 ms 一帧、恒定码率、低延迟模式，一帧一个 DATAGRAM；主机侧对任意长度 PCM16 重新切帧并自行分配序号。
 
@@ -104,8 +106,8 @@ migrations/
 
 ## 平台能力与路线
 
-- **Windows**：Session 0 服务 + 用户会话代理（`WTSQueryUserToken`/`CreateProcessAsUser`/`OpenInputDesktop`）、锁屏/安全桌面状态、隐私屏（覆盖窗 / DisplayConfig 断电 / Magnifier+`WDA_EXCLUDEFROMCAPTURE` 三层）、IddCx 虚拟显示器、VHF 虚拟 HID 与 ViGEmBus 手柄——按里程碑落地（参考 `research/UURemote-架构与瓶颈拆解.md` §10）。
-- **macOS**：ScreenCaptureKit/VideoToolbox 采集编码、TCC 权限引导、`CGVirtualDisplay` 虚拟屏、锁屏/安全桌面状态——按里程碑落地（同报告 §3）。
+- **Windows**：Session 0 服务 + 活动控制台会话进程拉起（`WTSQueryUserToken`/`CreateProcessAsUserW`/`OpenInputDesktop`/`SetThreadDesktop`/`SendSAS`）、锁屏/安全桌面检测与自动恢复、Windows `WDA_EXCLUDEFROMCAPTURE` 防窥隐私屏（含 `BlockInput` 同线程成对校验）、IddCx 虚拟显示器动态加载——均已接入 `kfrd` 本地 IPC 与远控会话控制流。
+- **macOS**：ScreenCaptureKit/VideoToolbox 采集编码、TCC 权限引导、`CGVirtualDisplay` 运行期虚拟屏（主队列 `CFRelease`）及通过 `:52888` 远控开关与本地 IPC 调用。
 - **物理主机身份**：Windows `%LOCALAPPDATA%` 与 macOS `~/Library/Application Support` 下唯一状态根，读取失败/损坏即显式报错，不静默回退。
 
 ## 历史遗留（已移除）

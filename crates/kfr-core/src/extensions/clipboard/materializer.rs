@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) CrossDesk Authors (GPL-3.0-only)
 // Adapted from CrossDesk (apps/desktop/src/platform/{macos,windows,linux}/clipboard_file_offer.*, commit cc2ca42, GPL-3.0).
 
 //! 跨平台延迟物化文件剪贴板（复制时仅同步元数据，真正粘贴时再按需拉取并原子写入）。

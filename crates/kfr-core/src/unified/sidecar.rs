@@ -1456,4 +1456,34 @@ mod tests {
         host.stop();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn sidecar_rejects_unauthenticated_session_id() {
+        let root = std::env::temp_dir().join(format!(
+            "kfr-sidecar-unauth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let host_store = Arc::new(KfrStateStore::open(Some(&root)).unwrap());
+        let spki = host_store.info().spki_sha256_hex;
+        let host = KfrCoreHostHandle::start_without_capture(
+            host_store,
+            "127.0.0.1:0".parse().unwrap(),
+            "unauth-host".into(),
+            DevicePlatform::Macos,
+            "123456",
+            true,
+        )
+        .unwrap();
+        let addr = host.local_addr().to_string();
+
+        let err = sidecar_list_roots(&addr, &spki, "forged-session-id").unwrap_err();
+        assert!(err.to_string().contains("unauthorized"), "unexpected err: {err}");
+
+        host.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

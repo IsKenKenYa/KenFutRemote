@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Adapted from RustDesk (src/privacy_mode/{win_exclude_from_capture.rs, win_mag.rs, win_topmost_window.rs}, commit e78e6ab, AGPL-3.0)
+// Copyright (c) RustDesk Authors (AGPL-3.0)
+// Copyright (c) CrossDesk Authors (GPL-3.0-only)
+// Adapted from RustDesk (src/privacy_mode/{win_exclude_from_capture.rs, win_topmost_window.rs}, commit e78e6ab, AGPL-3.0)
 // and CrossDesk (apps/desktop/src/platform/windows/privacy/privacy_backend_win.cpp, commit cc2ca42, GPL-3.0).
 
 //! Windows 原生隐私屏遮罩实现（`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` + 紧急热键 + `BlockInput`）。

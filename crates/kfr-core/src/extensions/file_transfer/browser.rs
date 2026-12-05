@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) RustDesk Authors (AGPL-3.0)
 // Adapted from RustDesk (src/client/file_trait.rs & src/ipc/fs.rs, commit e78e6ab, AGPL-3.0).
 
 //! 跨平台目录树遍历、卷/盘符枚举与分块读取辅助，供双栏文件传输面板与 Sidecar 协议共用。
