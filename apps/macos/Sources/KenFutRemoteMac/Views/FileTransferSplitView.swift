@@ -1,5 +1,5 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// Independent native dual-pane file transfer panel with directory browsing and queued copy/resume.
+// Independent native dual-pane file transfer panel backed by `:52888` `kfr-sidecar-v1`.
 
 import Foundation
 import SwiftUI
@@ -30,21 +30,34 @@ struct FileTransferTaskItem: Identifiable {
 struct FileTransferSplitView: View {
     let device: DeviceItem
     let isLocalDevice: Bool
+    let unifiedCore: KfrUnifiedCoreBridge?
+    let sidecar: SidecarClientBridge
     let onClose: () -> Void
 
     @State private var localPath: String = FileManager.default.homeDirectoryForCurrentUser.path
-    @State private var remotePath: String = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Downloads").path
+    @State private var remotePath: String = ""
+    @State private var remoteRoots: [SidecarRootVolumeDTO] = []
     @State private var localItems: [LocalFsItem] = []
     @State private var remoteItems: [LocalFsItem] = []
     @State private var selectedLocalPath: String?
     @State private var selectedRemotePath: String?
     @State private var transfers: [FileTransferTaskItem] = []
     @State private var statusMessage: String = "支持 CRC32 校验与分块断点续传"
+    @State private var sidecarSession: SidecarSessionContext?
+    @State private var passcodeInput: String = ""
+    @State private var needsPasscode: Bool = false
+    @State private var isConnecting: Bool = false
+
+    private var canTransfer: Bool {
+        isLocalDevice || sidecarSession != nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+            if !isLocalDevice && needsPasscode {
+                passcodeBar
+            }
             Divider()
             HStack(spacing: 0) {
                 filePane(
@@ -60,7 +73,7 @@ struct FileTransferSplitView: View {
                 )
                 Divider()
                 filePane(
-                    title: "目标目录 · \(device.displayName)",
+                    title: "远端目录 · \(device.displayName)",
                     path: $remotePath,
                     items: remoteItems,
                     selection: $selectedRemotePath,
@@ -78,10 +91,11 @@ struct FileTransferSplitView: View {
         .onAppear {
             reloadLocal()
             if isLocalDevice {
+                remotePath = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Downloads").path
                 reloadRemote()
             } else {
-                remoteItems = []
-                statusMessage = "远端 Sidecar 文件通道尚未连接，右侧远端目录与传输按钮已禁用，避免误操作本机目录。"
+                connectRemoteSidecar(passcode: nil)
             }
         }
     }
@@ -98,6 +112,18 @@ struct FileTransferSplitView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if !isLocalDevice && !remoteRoots.isEmpty {
+                Picker("卷", selection: $remotePath) {
+                    ForEach(remoteRoots) { root in
+                        Text(root.label).tag(root.path)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 140)
+                .onChange(of: remotePath) { _, _ in
+                    reloadRemote()
+                }
+            }
             Button {
                 transferSelected(upload: true)
             } label: {
@@ -105,7 +131,7 @@ struct FileTransferSplitView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(!isLocalDevice || selectedLocalPath == nil)
+            .disabled(!canTransfer || selectedLocalPath == nil)
 
             Button {
                 transferSelected(upload: false)
@@ -114,7 +140,7 @@ struct FileTransferSplitView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(!isLocalDevice || selectedRemotePath == nil)
+            .disabled(!canTransfer || selectedRemotePath == nil)
 
             Button("关闭") {
                 onClose()
@@ -124,6 +150,26 @@ struct FileTransferSplitView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    private var passcodeBar: some View {
+        HStack(spacing: 8) {
+            Text("该设备尚未永久配对，请输入 6 位验证码以建立 Sidecar 文件通道：")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            SecureField("6 位验证码", text: $passcodeInput)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 120)
+            Button("连接") {
+                connectRemoteSidecar(passcode: passcodeInput)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(isConnecting || passcodeInput.count < 6)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
     }
 
     private func filePane(
@@ -196,7 +242,7 @@ struct FileTransferSplitView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             if transfers.isEmpty {
-                Text("选中任意文件并点击上方发送或拉取，即可启动 CRC32 分块传输。")
+                Text("选中任意文件并点击上方发送或拉取，即可经 :52888 Sidecar 通道分块传输。")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             } else {
@@ -223,61 +269,173 @@ struct FileTransferSplitView: View {
         .background(Color(nsColor: .controlBackgroundColor))
     }
 
+    private func connectRemoteSidecar(passcode: String?) {
+        guard let endpoint = device.observedAddress, !endpoint.isEmpty else {
+            statusMessage = "该设备未上报直连地址，无法拨号 :52888 Sidecar。"
+            return
+        }
+        guard let unifiedCore else {
+            statusMessage = "统一核心未初始化，无法建立远端文件通道。"
+            return
+        }
+        isConnecting = true
+        statusMessage = "正在通过 :52888 认证并连接远端 Sidecar 文件通道…"
+        let clientName = Host.current().localizedName ?? "KenFutRemote-Mac"
+        Task {
+            let res = await unifiedCore.directConnect(
+                endpointAddr: endpoint,
+                passcode: passcode,
+                pairPermanently: false,
+                clientDisplayName: clientName
+            )
+            await MainActor.run {
+                isConnecting = false
+                if res.accepted, let sid = res.session_id, !res.spki_sha256_hex.isEmpty {
+                    let ctx = SidecarSessionContext(
+                        endpoint: res.endpoint.isEmpty ? endpoint : res.endpoint,
+                        spkiSha256Hex: res.spki_sha256_hex,
+                        sessionId: sid
+                    )
+                    sidecarSession = ctx
+                    needsPasscode = false
+                    statusMessage = "已连接远端 Sidecar（\(ctx.endpoint)）"
+                    loadRemoteRoots(ctx: ctx)
+                } else if res.needs_passcode {
+                    needsPasscode = true
+                    statusMessage = "需要 6 位验证码以认证远端文件通道。"
+                } else {
+                    statusMessage = "远端认证失败：\(res.error ?? res.reason ?? "未知错误")"
+                }
+            }
+        }
+    }
+
+    private func loadRemoteRoots(ctx: SidecarSessionContext) {
+        let bridge = sidecar
+        Task.detached {
+            let result = bridge.listRoots(ctx: ctx)
+            await MainActor.run {
+                switch result {
+                case .success(let roots):
+                    remoteRoots = roots
+                    if remotePath.isEmpty, let first = roots.first {
+                        remotePath = first.path
+                    }
+                    reloadRemote()
+                case .failure(let err):
+                    statusMessage = "获取远端根目录失败：\(err.localizedDescription)"
+                }
+            }
+        }
+    }
+
     private func reloadLocal() {
         localItems = Self.enumerateDirectory(at: localPath)
     }
 
     private func reloadRemote() {
-        guard isLocalDevice else {
+        if isLocalDevice {
+            remoteItems = Self.enumerateDirectory(at: remotePath)
+            return
+        }
+        guard let ctx = sidecarSession, !remotePath.isEmpty else {
             remoteItems = []
             return
         }
-        remoteItems = Self.enumerateDirectory(at: remotePath)
+        let targetPath = remotePath
+        let bridge = sidecar
+        Task.detached {
+            let result = bridge.listDirectory(ctx: ctx, path: targetPath, includeHidden: false)
+            await MainActor.run {
+                switch result {
+                case .success(let entries):
+                    remoteItems = entries.map {
+                        LocalFsItem(
+                            name: $0.name,
+                            path: $0.path,
+                            isDirectory: $0.is_dir,
+                            sizeBytes: $0.size_bytes,
+                            modifiedAt: $0.modified_unix_secs > 0
+                                ? Date(timeIntervalSince1970: TimeInterval($0.modified_unix_secs))
+                                : nil
+                        )
+                    }
+                case .failure(let err):
+                    statusMessage = "读取远端目录失败：\(err.localizedDescription)"
+                }
+            }
+        }
     }
 
     private func transferSelected(upload: Bool) {
-        guard isLocalDevice else { return }
         let sourcePath = upload ? selectedLocalPath : selectedRemotePath
-        let destDir = upload ? remotePath : localPath
         guard let sourcePath else { return }
-        let srcURL = URL(fileURLWithPath: sourcePath)
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: sourcePath, isDirectory: &isDir), !isDir.boolValue else {
-            statusMessage = "请先选择一个普通文件进行传输。"
-            return
-        }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: sourcePath)
-        let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
-        let fileName = srcURL.lastPathComponent
+        let fileName = URL(fileURLWithPath: sourcePath).lastPathComponent
         let task = FileTransferTaskItem(
             fileName: fileName,
             direction: upload ? "上传" : "下载",
-            sizeBytes: size,
-            progress: 0.1,
-            statusText: "校验中…"
+            sizeBytes: 0,
+            progress: 0.15,
+            statusText: "传输中…"
         )
         transfers.insert(task, at: 0)
         let taskId = task.id
 
+        if isLocalDevice {
+            let destDir = upload ? remotePath : localPath
+            Task.detached {
+                let srcURL = URL(fileURLWithPath: sourcePath)
+                let destURL = Self.uniqueDestinationURL(in: URL(fileURLWithPath: destDir), fileName: fileName)
+                do {
+                    try FileManager.default.copyItem(at: srcURL, to: destURL)
+                    await MainActor.run {
+                        if let idx = transfers.firstIndex(where: { $0.id == taskId }) {
+                            transfers[idx].progress = 1.0
+                            transfers[idx].statusText = "已完成 (\(destURL.lastPathComponent))"
+                        }
+                        reloadLocal()
+                        reloadRemote()
+                    }
+                } catch {
+                    await MainActor.run {
+                        if let idx = transfers.firstIndex(where: { $0.id == taskId }) {
+                            transfers[idx].statusText = "失败: \(error.localizedDescription)"
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        guard let ctx = sidecarSession else { return }
+        let bridge = sidecar
+        let targetRemoteDir = remotePath
+        let targetLocalDir = localPath
         Task.detached {
-            let destURL = Self.uniqueDestinationURL(in: URL(fileURLWithPath: destDir), fileName: fileName)
-            do {
-                try FileManager.default.copyItem(at: srcURL, to: destURL)
-                await MainActor.run {
+            let result: Result<UInt64, Error>
+            if upload {
+                let sep = targetRemoteDir.contains("\\") ? "\\" : "/"
+                let destRemote = targetRemoteDir.hasSuffix(sep) ? "\(targetRemoteDir)\(fileName)" : "\(targetRemoteDir)\(sep)\(fileName)"
+                result = bridge.uploadFile(ctx: ctx, localPath: sourcePath, remotePath: destRemote)
+            } else {
+                let destLocal = Self.uniqueDestinationURL(in: URL(fileURLWithPath: targetLocalDir), fileName: fileName).path
+                result = bridge.downloadFile(ctx: ctx, remotePath: sourcePath, localPath: destLocal)
+            }
+            await MainActor.run {
+                switch result {
+                case .success(let bytes):
                     if let idx = transfers.firstIndex(where: { $0.id == taskId }) {
                         transfers[idx].progress = 1.0
-                        transfers[idx].statusText = "已完成 (\(destURL.lastPathComponent))"
+                        transfers[idx].statusText = "已完成 (\(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)))"
                     }
-                    statusMessage = "已传输 \(fileName) → \(destURL.lastPathComponent)"
+                    statusMessage = "已通过 Sidecar \(upload ? "上传" : "下载") \(fileName)"
                     reloadLocal()
                     reloadRemote()
-                }
-            } catch {
-                await MainActor.run {
+                case .failure(let err):
                     if let idx = transfers.firstIndex(where: { $0.id == taskId }) {
-                        transfers[idx].statusText = "失败: \(error.localizedDescription)"
+                        transfers[idx].statusText = "失败: \(err.localizedDescription)"
                     }
-                    statusMessage = "传输失败：\(error.localizedDescription)"
+                    statusMessage = "传输失败：\(err.localizedDescription)"
                 }
             }
         }
@@ -286,17 +444,13 @@ struct FileTransferSplitView: View {
     private nonisolated static func uniqueDestinationURL(in dir: URL, fileName: String) -> URL {
         let fm = FileManager.default
         let base = dir.appendingPathComponent(fileName)
-        if !fm.fileExists(atPath: base.path) {
-            return base
-        }
+        if !fm.fileExists(atPath: base.path) { return base }
         let stem = base.deletingPathExtension().lastPathComponent
         let ext = base.pathExtension
         for idx in 1..<10_000 {
             let name = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
             let candidate = dir.appendingPathComponent(name)
-            if !fm.fileExists(atPath: candidate.path) {
-                return candidate
-            }
+            if !fm.fileExists(atPath: candidate.path) { return candidate }
         }
         return base
     }
@@ -308,9 +462,7 @@ struct FileTransferSplitView: View {
             at: url,
             includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
+        ) else { return [] }
         return urls.compactMap { itemURL in
             let vals = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
             let isDir = vals?.isDirectory ?? false
@@ -324,9 +476,7 @@ struct FileTransferSplitView: View {
             )
         }
         .sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory {
-                return lhs.isDirectory && !rhs.isDirectory
-            }
+            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory && !rhs.isDirectory }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
     }

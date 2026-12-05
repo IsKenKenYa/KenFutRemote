@@ -382,6 +382,46 @@ public sealed partial class StreamSessionWindow : Window
         _remoteClient?.SendControlJson("{\"type\":\"send_sas\"}");
     }
 
+    private SidecarSessionContext? CurrentSidecarContext()
+    {
+        string ep = _session.Device.ObservedAddress ?? "";
+        string spki = _session.Device.LanDirectSpkiPin ?? "";
+        string sid = _session.Device.LanDirectSessionId ?? _session.Id;
+        if (string.IsNullOrWhiteSpace(ep) || string.IsNullOrWhiteSpace(spki)) return null;
+        return new SidecarSessionContext(ep, spki, sid);
+    }
+
+    private static void OpenToolWindow(string title, UIElement content, int width, int height)
+    {
+        var win = new Window { Title = title, Content = content };
+        win.AppWindow.Resize(new SizeInt32(width, height));
+        win.Activate();
+    }
+
+    private void OnOpenFileTransferClick(object sender, RoutedEventArgs e)
+    {
+        OpenToolWindow(
+            $"双栏文件管理 · {_session.Device.DisplayName}",
+            new FileTransferSplitView(_session.Device.DisplayName, CurrentSidecarContext(), IsLocalPreview),
+            960, 620);
+    }
+
+    private void OnOpenTerminalClick(object sender, RoutedEventArgs e)
+    {
+        OpenToolWindow(
+            $"远程终端 · {_session.Device.DisplayName}",
+            new TerminalSessionView(_session.Device.DisplayName, CurrentSidecarContext()),
+            820, 540);
+    }
+
+    private void OnOpenPortForwardClick(object sender, RoutedEventArgs e)
+    {
+        OpenToolWindow(
+            $"TCP 端口映射 · {_session.Device.DisplayName}",
+            new PortForwardPanelView(_session.Device.DisplayName, CurrentSidecarContext()),
+            760, 500);
+    }
+
     private void OnToggleOsdClick(object sender, RoutedEventArgs e)
     {
         _showTelemetryOsd = !_showTelemetryOsd;

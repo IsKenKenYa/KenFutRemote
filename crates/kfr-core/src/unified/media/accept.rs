@@ -6,7 +6,10 @@ use std::{
 
 use kfr_protocol::{
     auth::DevicePlatform,
-    extensions::media::{HostMediaCapabilities, MEDIA_ALPN, MediaRejectReason},
+    extensions::{
+        media::{HostMediaCapabilities, MEDIA_ALPN, MediaRejectReason},
+        sidecar::{PORT_FORWARD_ALPN, SIDECAR_ALPN},
+    },
 };
 use quinn::{Connection, Endpoint, crypto::rustls::HandshakeData};
 use tokio::{
@@ -16,6 +19,9 @@ use tokio::{
 };
 
 use crate::unified::auth::{AuthorizedSession, HostAuthState, handle_auth_stream};
+use crate::unified::sidecar::{
+    SidecarHostState, handle_port_forward_connection, handle_sidecar_connection,
+};
 use crate::{
     media_control::{ActiveMediaLink, ControlCallbackSlot},
     store::{KfrStateStore, PersistentIdentity},
@@ -34,6 +40,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct MediaHostContext {
     pub authorized: Arc<Mutex<HashMap<String, AuthorizedSession>>>,
+    pub sidecar_sessions: Arc<Mutex<HashMap<String, AuthorizedSession>>>,
+    pub sidecar_state: Arc<SidecarHostState>,
     pub identity: Option<Arc<PersistentIdentity>>,
     pub sender: Arc<Mutex<Option<mpsc::Sender<OutgoingFrame>>>>,
     pub timing: Arc<Mutex<super::telemetry::SessionTiming>>,
@@ -84,7 +92,8 @@ pub(crate) async fn accept_connections(
                 let arbitrator = arbitrator.clone();
                 tasks.spawn(async move {
                     let Ok(Ok(conn)) = timeout(HANDSHAKE_TIMEOUT, incoming).await else { return };
-                    if negotiated_alpn(&conn).as_deref() == Some(MEDIA_ALPN) {
+                    let alpn = negotiated_alpn(&conn);
+                    if alpn.as_deref() == Some(MEDIA_ALPN) {
                         let overloaded = auth_slot.is_none();
                         drop(auth_slot);
                         if !overloaded && let Ok(permit) = media_slots.try_acquire_owned() {
@@ -92,9 +101,19 @@ pub(crate) async fn accept_connections(
                         } else {
                             reject_connection(conn, &media.caps, media.native_w, media.native_h, MediaRejectReason::QueueFull).await;
                         }
+                    } else if alpn.as_deref() == Some(SIDECAR_ALPN) {
+                        drop(auth_slot);
+                        handle_sidecar_connection(conn, media).await;
+                    } else if alpn.as_deref() == Some(PORT_FORWARD_ALPN) {
+                        drop(auth_slot);
+                        handle_port_forward_connection(conn, media).await;
                     } else if let Some(bootstrap) = bootstrap {
                         let _ = timeout(HANDSHAKE_TIMEOUT, handle_auth_stream(
-                            conn, &bootstrap, media.authorized.clone(), auth_slot.is_none()
+                            conn,
+                            &bootstrap,
+                            media.authorized.clone(),
+                            media.sidecar_sessions.clone(),
+                            auth_slot.is_none(),
                         )).await;
                     }
                 });

@@ -31,6 +31,9 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
                 <TextBlock
@@ -106,8 +109,50 @@
                     VerticalAlignment="Center" />
 
                 <Button
-                    x:Name="OsdToggleButton"
+                    x:Name="FileTransferButton"
                     Grid.Column="6"
+                    Click="OnOpenFileTransferClick"
+                    Content="文件"
+                    ToolTipService.ToolTip="打开双栏文件管理（kfr-sidecar-v1）"
+                    FontSize="12"
+                    Background="#26FFFFFF"
+                    Foreground="#E4E4E7"
+                    BorderThickness="0"
+                    CornerRadius="8"
+                    Padding="10,4"
+                    VerticalAlignment="Center" />
+
+                <Button
+                    x:Name="TerminalButton"
+                    Grid.Column="7"
+                    Click="OnOpenTerminalClick"
+                    Content="终端"
+                    ToolTipService.ToolTip="打开远程 PTY 终端（kfr-sidecar-v1）"
+                    FontSize="12"
+                    Background="#26FFFFFF"
+                    Foreground="#E4E4E7"
+                    BorderThickness="0"
+                    CornerRadius="8"
+                    Padding="10,4"
+                    VerticalAlignment="Center" />
+
+                <Button
+                    x:Name="PortForwardButton"
+                    Grid.Column="8"
+                    Click="OnOpenPortForwardClick"
+                    Content="端口"
+                    ToolTipService.ToolTip="打开 TCP 端口映射（kfr-portfwd-v1）"
+                    FontSize="12"
+                    Background="#26FFFFFF"
+                    Foreground="#E4E4E7"
+                    BorderThickness="0"
+                    CornerRadius="8"
+                    Padding="10,4"
+                    VerticalAlignment="Center" />
+
+                <Button
+                    x:Name="OsdToggleButton"
+                    Grid.Column="9"
                     Click="OnToggleOsdClick"
                     Content="性能 OSD"
                     ToolTipService.ToolTip="展开/收起 6 段性能归因面板（默认收起以保持无遮挡硬件直出）"
@@ -121,7 +166,7 @@
 
                 <Button
                     x:Name="ExcludeSelfButton"
-                    Grid.Column="7"
+                    Grid.Column="10"
                     Click="OnToggleExcludeSelfClick"
                     Content="防套娃: 开"
                     FontSize="12"
@@ -134,7 +179,7 @@
 
                 <Button
                     x:Name="DirectFlipButton"
-                    Grid.Column="8"
+                    Grid.Column="11"
                     Click="OnOpenDirectFlipHwndClick"
                     Content="独立 DirectFlip 窗"
                     ToolTipService.ToolTip="启动纯 Win32 HWND + FLIP_DISCARD + Allow Tearing 独立串流窗口（绕过 XAML 合成；按 O 切换标题栏归因，F11 全屏）"
@@ -148,7 +193,7 @@
                     VerticalAlignment="Center" />
 
                 <Button
-                    Grid.Column="9"
+                    Grid.Column="12"
                     Click="OnDisconnectClick"
                     Content="断开"
                     FontSize="12"

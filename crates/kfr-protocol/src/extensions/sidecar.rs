@@ -3,14 +3,126 @@
 use serde::{Deserialize, Serialize};
 
 pub const SIDECAR_ALPN: &[u8] = b"kfr-sidecar-v1";
+pub const PORT_FORWARD_ALPN: &[u8] = b"kfr-portfwd-v1";
 
 /// The first frame on each Sidecar bidirectional stream.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum SidecarRequest {
     Offer(FileOfferList),
     Pull(FilePullRequest),
     Resume(FileTransferResume),
+    FsListRoots {
+        session_id: String,
+    },
+    FsListDir {
+        session_id: String,
+        path: String,
+        #[serde(default)]
+        include_hidden: bool,
+    },
+    FsReadChunk {
+        session_id: String,
+        path: String,
+        offset: u64,
+        length: u32,
+    },
+    FsWriteChunk {
+        session_id: String,
+        path: String,
+        offset: u64,
+        data: Vec<u8>,
+        #[serde(default)]
+        truncate: bool,
+    },
+    ClipboardStage {
+        session_id: String,
+        offer: FileOfferList,
+    },
+    ClipboardMaterialize {
+        session_id: String,
+        pull: FilePullRequest,
+        data: Vec<u8>,
+        target_dir: String,
+    },
+    TerminalOpen {
+        session_id: String,
+        request: TerminalOpenRequest,
+    },
+}
+
+/// File or directory entry returned by `FsListDir`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarFsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size_bytes: u64,
+    pub modified_unix_secs: u64,
+}
+
+/// Root volume / drive entry returned by `FsListRoots`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarRootVolume {
+    pub label: String,
+    pub path: String,
+}
+
+/// Response sent on a Sidecar bidirectional stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum SidecarResponse {
+    Roots {
+        volumes: Vec<SidecarRootVolume>,
+    },
+    DirEntries {
+        path: String,
+        entries: Vec<SidecarFsEntry>,
+    },
+    FileChunk {
+        chunk: FileTransferChunk,
+        total_bytes: u64,
+        eof: bool,
+    },
+    WriteAck {
+        bytes_written: u64,
+    },
+    ClipboardStaged {
+        revision: u64,
+        marker_path: Option<String>,
+    },
+    ClipboardMaterialized {
+        final_path: String,
+    },
+    TerminalReady {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+/// Bidirectional framed message on an established remote PTY Sidecar stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum TerminalStreamFrame {
+    Input { data: Vec<u8> },
+    Resize(TerminalResize),
+    Output(TerminalOutput),
+    Exit(TerminalExit),
+    Close,
+    Error { message: String },
+}
+
+/// Authenticated handshake header for `PORT_FORWARD_ALPN` streams on `:52888`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForwardOpen {
+    pub session_id: String,
+    pub rule: PortForwardRule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

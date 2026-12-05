@@ -1,5 +1,5 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// Independent native PTY terminal panel backed by local/remote shell execution.
+// Independent native PTY terminal panel backed by `:52888` `kfr-sidecar-v1` remote PTY or local shell.
 
 import AppKit
 import Foundation
@@ -8,6 +8,8 @@ import SwiftUI
 struct TerminalSessionView: View {
     let device: DeviceItem
     let isLocalDevice: Bool
+    let unifiedCore: KfrUnifiedCoreBridge?
+    let sidecar: SidecarClientBridge
     let onClose: () -> Void
 
     @State private var outputLog: String = ""
@@ -15,14 +17,41 @@ struct TerminalSessionView: View {
     @State private var isRunningCommand: Bool = false
     @State private var workingDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     @State private var shellPath: String = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+    @State private var remotePtyHandleBits: UInt?
+    @State private var pollTask: Task<Void, Never>?
+    @State private var passcodeInput: String = ""
+    @State private var needsPasscode: Bool = false
+
+    private var canExecute: Bool {
+        isLocalDevice || remotePtyHandleBits != nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+            if !isLocalDevice && needsPasscode {
+                HStack(spacing: 8) {
+                    Text("请输入 6 位验证码以启动远端 PTY：")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    SecureField("6 位验证码", text: $passcodeInput)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 120)
+                    Button("连接") {
+                        connectRemotePty(passcode: passcodeInput)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(passcodeInput.count < 6)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {
-                    Text(outputLog.isEmpty ? "已就绪 · \(device.displayName) (\(shellPath))\n输入命令后按回车执行。" : outputLog)
+                    Text(outputLog.isEmpty ? "已就绪 · \(device.displayName)\n输入命令后按回车执行。" : outputLog)
                         .font(.system(size: 12.5, design: .monospaced))
                         .foregroundStyle(Color(red: 0.88, green: 0.94, blue: 0.90))
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -40,13 +69,16 @@ struct TerminalSessionView: View {
         }
         .frame(minWidth: 760, minHeight: 500)
         .onAppear {
-            if outputLog.isEmpty {
-                if isLocalDevice {
+            if isLocalDevice {
+                if outputLog.isEmpty {
                     outputLog = "[本机 PTY] 会话已建立 · 工作目录: \(workingDirectory)\n"
-                } else {
-                    outputLog = "[\(device.displayName)] 远端 Sidecar PTY 通道尚未建立，已禁止在本机代执行命令以防误操作本机。\n"
                 }
+            } else {
+                connectRemotePty(passcode: nil)
             }
+        }
+        .onDisappear {
+            closeRemotePty()
         }
     }
 
@@ -57,7 +89,7 @@ struct TerminalSessionView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("远程终端 · \(device.displayName)")
                     .font(.headline)
-                Text("\(device.observedAddress ?? "本机") · \(shellPath)")
+                Text("\(device.observedAddress ?? "本机") · \(isLocalDevice ? shellPath : "kfr-sidecar-v1 PTY")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -69,6 +101,7 @@ struct TerminalSessionView: View {
             .controlSize(.small)
 
             Button("关闭") {
+                closeRemotePty()
                 onClose()
             }
             .buttonStyle(.borderedProminent)
@@ -101,25 +134,122 @@ struct TerminalSessionView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .disabled(!isLocalDevice || isRunningCommand || commandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(!canExecute || isRunningCommand || commandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(Color(nsColor: .controlBackgroundColor))
     }
 
+    private func connectRemotePty(passcode: String?) {
+        guard let endpoint = device.observedAddress, !endpoint.isEmpty else {
+            outputLog += "[错误] 该设备未上报直连地址，无法拨号 :52888 Sidecar PTY。\n"
+            return
+        }
+        guard let unifiedCore else {
+            outputLog += "[错误] 统一核心未初始化。\n"
+            return
+        }
+        outputLog += "[\(device.displayName)] 正在通过 :52888 建立远端 PTY 会话…\n"
+        let clientName = Host.current().localizedName ?? "KenFutRemote-Mac"
+        let bridge = sidecar
+        Task {
+            let res = await unifiedCore.directConnect(
+                endpointAddr: endpoint,
+                passcode: passcode,
+                pairPermanently: false,
+                clientDisplayName: clientName
+            )
+            guard res.accepted, let sid = res.session_id, !res.spki_sha256_hex.isEmpty else {
+                await MainActor.run {
+                    if res.needs_passcode {
+                        needsPasscode = true
+                        outputLog += "[提示] 需要 6 位验证码以认证远端 PTY。\n"
+                    } else {
+                        outputLog += "[错误] 认证失败：\(res.error ?? res.reason ?? "未知错误")\n"
+                    }
+                }
+                return
+            }
+            let ctx = SidecarSessionContext(
+                endpoint: res.endpoint.isEmpty ? endpoint : res.endpoint,
+                spkiSha256Hex: res.spki_sha256_hex,
+                sessionId: sid
+            )
+            let handleBits: UInt? = await Task.detached {
+                bridge.openPty(ctx: ctx, cols: 120, rows: 36).map { UInt(bitPattern: $0) }
+            }.value
+            await MainActor.run {
+                if let handleBits {
+                    needsPasscode = false
+                    remotePtyHandleBits = handleBits
+                    outputLog += "[远端 PTY] 已连接 \(ctx.endpoint)\n"
+                    startRemotePollLoop(handleBits: handleBits)
+                } else {
+                    outputLog += "[错误] 远端拒绝或无法启动 PTY（请检查远端控制权限）。\n"
+                }
+            }
+        }
+    }
+
+    private func startRemotePollLoop(handleBits: UInt) {
+        pollTask?.cancel()
+        let bridge = sidecar
+        pollTask = Task.detached {
+            while !Task.isCancelled {
+                guard let ptr = UnsafeMutableRawPointer(bitPattern: handleBits) else { break }
+                guard let poll = bridge.pollPty(ptr, timeoutMs: 120) else { break }
+                if let text = poll.output, !text.isEmpty {
+                    await MainActor.run {
+                        outputLog += text
+                    }
+                }
+                if poll.exited == true {
+                    let code = poll.exit_code ?? 0
+                    await MainActor.run {
+                        outputLog += "\n[远端 PTY 已退出，退出码: \(code)]\n"
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    private func closeRemotePty() {
+        pollTask?.cancel()
+        pollTask = nil
+        if let bits = remotePtyHandleBits {
+            remotePtyHandleBits = nil
+            let bridge = sidecar
+            Task.detached {
+                if let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
+                    bridge.closePty(ptr)
+                }
+            }
+        }
+    }
+
     private func runCurrentCommand() {
-        guard isLocalDevice else { return }
         let cmd = commandInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cmd.isEmpty, !isRunningCommand else { return }
         commandInput = ""
-        outputLog += "\n$ \(cmd)\n"
-
         if cmd == "clear" {
             outputLog = ""
             return
         }
 
+        if let bits = remotePtyHandleBits {
+            let bridge = sidecar
+            Task.detached {
+                if let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
+                    _ = bridge.writePty(ptr, text: cmd + "\n")
+                }
+            }
+            return
+        }
+
+        guard isLocalDevice else { return }
+        outputLog += "\n$ \(cmd)\n"
         isRunningCommand = true
         let shell = shellPath
         let cwd = workingDirectory
@@ -128,9 +258,7 @@ struct TerminalSessionView: View {
             await MainActor.run {
                 if !result.output.isEmpty {
                     outputLog += result.output
-                    if !result.output.hasSuffix("\n") {
-                        outputLog += "\n"
-                    }
+                    if !result.output.hasSuffix("\n") { outputLog += "\n" }
                 }
                 if result.exitCode != 0 {
                     outputLog += "[退出码: \(result.exitCode)]\n"
@@ -157,15 +285,13 @@ struct TerminalSessionView: View {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
-
         do {
             try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            let text = String(data: data, encoding: .utf8) ?? ""
-            return (text, process.terminationStatus)
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            return (String(data: data, encoding: .utf8) ?? "", process.terminationStatus)
         } catch {
-            return ("执行失败：\(error.localizedDescription)\n", -1)
+            return (error.localizedDescription, -1)
         }
     }
 }

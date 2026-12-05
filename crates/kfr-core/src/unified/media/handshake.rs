@@ -110,6 +110,14 @@ pub(crate) async fn serve_relay_connection(
         map.retain(|_, session| session.expires > now);
         map.remove(&hello.session_id)
     });
+    if let Some(ref session) = authorized
+        && let Ok(mut sidecar_map) = host.sidecar_sessions.lock()
+    {
+        sidecar_map.retain(|_, s| s.expires > now);
+        let mut active = session.clone();
+        active.expires = now + Duration::from_secs(24 * 3600);
+        sidecar_map.insert(hello.session_id.clone(), active);
+    }
     let Some(authorized) = authorized else {
         reject(
             &conn,

@@ -7,6 +7,8 @@ mod client_c_api;
 pub mod host;
 mod host_c_api;
 pub mod media;
+pub mod sidecar;
+pub mod sidecar_ffi;
 
 #[cfg(test)]
 mod tests;

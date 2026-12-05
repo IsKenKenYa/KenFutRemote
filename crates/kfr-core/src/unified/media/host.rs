@@ -65,6 +65,10 @@ impl KfrMediaHostHandle {
             .with_context(|| format!("binding kfr-media-v1 host at {bind_addr}"))?;
         let local_addr = endpoint.local_addr()?;
         let authorized = Arc::new(Mutex::new(HashMap::new()));
+        let sidecar_sessions = Arc::new(Mutex::new(HashMap::new()));
+        let sidecar_state = Arc::new(crate::unified::sidecar::SidecarHostState::new(
+            std::env::temp_dir().join("kfr-media-clipboard-staging"),
+        ));
         let active_sender = Arc::new(Mutex::new(None));
         let timing = Arc::new(Mutex::new(SessionTiming::default()));
         let shutdown = Arc::new(Notify::new());
@@ -78,6 +82,8 @@ impl KfrMediaHostHandle {
             shutdown.clone(),
             MediaHostContext {
                 authorized: authorized.clone(),
+                sidecar_sessions,
+                sidecar_state,
                 identity: None,
                 sender: active_sender.clone(),
                 timing: timing.clone(),

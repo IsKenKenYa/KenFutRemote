@@ -13,6 +13,7 @@ use kfr_protocol::extensions::media::{
     HostMediaCapabilities, MAX_CONTROL_MSG_BYTES, MAX_VIDEO_FRAME_BYTES, MEDIA_ALPN, SessionControlMsg,
     SessionPermissions, VideoFrameHeader,
 };
+use kfr_protocol::extensions::sidecar::{PORT_FORWARD_ALPN, SIDECAR_ALPN};
 use quinn::{Connection, Endpoint, crypto::rustls::QuicServerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
@@ -117,6 +118,13 @@ impl KfrCoreHostHandle {
         let local_addr = endpoint.local_addr()?;
 
         let authorized = Arc::new(Mutex::new(HashMap::new()));
+        let sidecar_sessions = Arc::new(Mutex::new(HashMap::new()));
+        let staging_root = std::path::PathBuf::from(store.info().state_path)
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("clipboard-staging");
+        let sidecar_state = Arc::new(super::sidecar::SidecarHostState::new(staging_root));
         let active_sender = Arc::new(Mutex::new(None::<mpsc::Sender<OutgoingFrame>>));
         let active_link: ActiveMediaLink = Arc::new(Mutex::new(None));
         let control_cb = ControlCallbackSlot::default();
@@ -141,6 +149,8 @@ impl KfrCoreHostHandle {
             shutdown.clone(),
             MediaHostContext {
                 authorized: authorized.clone(),
+                sidecar_sessions: sidecar_sessions.clone(),
+                sidecar_state,
                 identity: Some(identity.clone()),
                 sender: active_sender.clone(),
                 timing: timing.clone(),
@@ -547,8 +557,13 @@ fn build_unified_server_config(identity: &PersistentIdentity) -> Result<quinn::S
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_no_client_auth()
     .with_single_cert(identity.cert_chain.clone(), identity.clone_private_key())?;
-    // Multiplex BOTH auth/pairing AND E2EE media on ONE port (:52888) and ONE certificate.
-    tls.alpn_protocols = vec![MEDIA_ALPN.to_vec(), LAN_DIRECT_ALPN.to_vec()];
+    // Multiplex auth/pairing, E2EE media, Sidecar, and PortForward on ONE port (:52888) and ONE cert.
+    tls.alpn_protocols = vec![
+        MEDIA_ALPN.to_vec(),
+        LAN_DIRECT_ALPN.to_vec(),
+        SIDECAR_ALPN.to_vec(),
+        PORT_FORWARD_ALPN.to_vec(),
+    ];
     tls.send_tls13_tickets = 0;
 
     let mut quic = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));

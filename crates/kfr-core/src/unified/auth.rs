@@ -230,6 +230,7 @@ fn hash_if_valid(code: &str) -> Result<Option<String>> {
     }
 }
 
+#[derive(Clone)]
 pub struct AuthorizedSession {
     pub client_device_id: String,
     pub client_ed25519_pub_hex: Option<String>,
@@ -401,6 +402,7 @@ pub(crate) async fn handle_auth_stream(
     conn: quinn::Connection,
     bootstrap: &BootstrapContext,
     authorized: Arc<Mutex<HashMap<String, AuthorizedSession>>>,
+    sidecar_sessions: Arc<Mutex<HashMap<String, AuthorizedSession>>>,
     overloaded: bool,
 ) -> Result<()> {
     let (mut send, mut recv) = conn.accept_bi().await?;
@@ -414,10 +416,21 @@ pub(crate) async fn handle_auth_stream(
             bootstrap.store.clone(),
             bootstrap.identity.clone(),
             bootstrap.auth_state.clone(),
-            authorized,
+            authorized.clone(),
         )
         .await
     };
+    if let Some(ref sid) = session_id
+        && let Ok(auth_map) = authorized.lock()
+        && let Some(sess) = auth_map.get(sid)
+        && let Ok(mut sc_map) = sidecar_sessions.lock()
+    {
+        let now = Instant::now();
+        sc_map.retain(|_, s| s.expires > now);
+        let mut active = sess.clone();
+        active.expires = now + Duration::from_secs(24 * 3600);
+        sc_map.insert(sid.clone(), active);
+    }
     let resp = LanBootstrapResponse {
         accepted,
         host_display_name: bootstrap.host_name.clone(),

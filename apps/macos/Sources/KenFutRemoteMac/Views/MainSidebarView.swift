@@ -54,7 +54,12 @@ struct MainSidebarView: View {
             let trustedLocal = device.id == "local-this-mac"
                 && device.ownerUsername == nil
                 && device.observedAddress == nil
-            FileTransferSplitView(device: device, isLocalDevice: trustedLocal) {
+            FileTransferSplitView(
+                device: device,
+                isLocalDevice: trustedLocal,
+                unifiedCore: store.unifiedCore,
+                sidecar: SidecarClientBridge(rustCore: store.rustCore)
+            ) {
                 activeFileTransferDevice = nil
             }
         }
@@ -62,12 +67,22 @@ struct MainSidebarView: View {
             let trustedLocal = device.id == "local-this-mac"
                 && device.ownerUsername == nil
                 && device.observedAddress == nil
-            TerminalSessionView(device: device, isLocalDevice: trustedLocal) {
+            TerminalSessionView(
+                device: device,
+                isLocalDevice: trustedLocal,
+                unifiedCore: store.unifiedCore,
+                sidecar: SidecarClientBridge(rustCore: store.rustCore)
+            ) {
                 activeTerminalDevice = nil
             }
         }
         .sheet(item: $activePortForwardDevice) { device in
-            PortForwardPanelView(device: device, rustCore: store.rustCore) {
+            PortForwardPanelView(
+                device: device,
+                rustCore: store.rustCore,
+                unifiedCore: store.unifiedCore,
+                sidecar: SidecarClientBridge(rustCore: store.rustCore)
+            ) {
                 activePortForwardDevice = nil
             }
         }
