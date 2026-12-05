@@ -250,7 +250,11 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
         do {
             try await scStream.stopCapture()
         } catch {
-            onError("停止 ScreenCaptureKit 采集失败：\(Self.mapCaptureError(error).localizedDescription)")
+            // SCStreamError.attemptToStopStreamState (-3808) 表示流已停止或尚未进入运行态，属于幂等收尾，不弹窗报错。
+            let nsErr = error as NSError
+            if nsErr.code != SCStreamError.attemptToStopStreamState.rawValue {
+                onError("停止 ScreenCaptureKit 采集失败：\(Self.mapCaptureError(error).localizedDescription)")
+            }
         }
         try? scStream.removeStreamOutput(self, type: .screen)
         if hadAudio {
