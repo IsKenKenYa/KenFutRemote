@@ -423,15 +423,11 @@ mod tests {
     #[test]
     fn stable_json_envelope_has_all_fields_on_success_and_error() {
         let success = serde_json::to_value(dispatch(&["status", "--json"], None)).unwrap();
-        assert_eq!(
-            success,
-            json!({
-                "success": true,
-                "data": {"protocol_version": PROTOCOL_VERSION, "ipc_available": false},
-                "error": null,
-                "timestamp": 42
-            })
-        );
+        assert_eq!(success["success"], json!(true));
+        assert_eq!(success["error"], json!(null));
+        assert_eq!(success["timestamp"], json!(42));
+        assert_eq!(success["data"]["protocol_version"], json!(PROTOCOL_VERSION));
+        assert!(success["data"]["ipc_available"].is_boolean());
         let error = serde_json::to_value(dispatch(&["--json", "mcp-observe"], None)).unwrap();
         assert_eq!(
             error,

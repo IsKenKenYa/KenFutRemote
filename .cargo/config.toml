@@ -1,0 +1,3 @@
+[env]
+# CMake 4.x 兼容 audiopus_sys 内嵌旧版 Opus CMakeLists.txt
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

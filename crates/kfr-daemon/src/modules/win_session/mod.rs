@@ -96,6 +96,8 @@ pub enum Session0Error {
     SasLibraryMissing,
     #[error("参数无效：{0}")]
     InvalidArgument(&'static str),
+    #[error("Win32 调用 {api} 失败（错误码 {code}）")]
+    Win32 { api: &'static str, code: u32 },
 }
 
 /// 将 Win32 `GetUserObjectInformationW(UOI_NAME)` 返回的桌面名称归类。

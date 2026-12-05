@@ -1456,7 +1456,7 @@ mod tests {
 
         // 4) Remote PTY via kfr-sidecar-v1
         let pty = RemotePtyClient::open(&addr, &spki, &sid, 100, 30).unwrap();
-        pty.write(b"echo KFR_REMOTE_PTY_OK\nexit\n").unwrap();
+        pty.write(b"echo KFR_REMOTE_PTY_OK\r\nexit\r\n").unwrap();
         let mut collected = String::new();
         for _ in 0..40 {
             let (chunk, exited, _) = pty.poll_output(100);

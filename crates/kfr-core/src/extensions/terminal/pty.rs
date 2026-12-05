@@ -854,8 +854,11 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
 
+        const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
         let mut si: StartupInfoExW = unsafe { std::mem::zeroed() };
         si.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+        // 强制子进程绑定到 ConPTY 而非继承父进程的重定向管道句柄。
+        si.startup_info.dw_flags = STARTF_USESTDHANDLES;
         si.lp_attribute_list = attr_buf.as_mut_ptr().cast();
 
         let mut cmdline = program.to_owned();
@@ -932,6 +935,7 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

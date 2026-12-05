@@ -6,12 +6,14 @@
 use std::ffi::{CStr, CString, c_char};
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(unix)]
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
