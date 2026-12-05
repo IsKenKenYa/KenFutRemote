@@ -108,6 +108,11 @@ public sealed partial class StreamSessionWindow : Window
             ? $"Rust Policy: {clientPolicyVerdict.MatchedRuleId ?? "DefaultProfile"} (max {clientPolicyVerdict.MaxFps} FPS)"
             : "Rust Policy: unavailable";
 
+        Activated += (_, args) =>
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated && _remoteClient is not null)
+                _inputRouter.ReleaseAllInputs(_remoteClient);
+        };
         Closed += OnWindowClosed;
         StreamSwapChainPanel.Loaded += (_, _) =>
         {

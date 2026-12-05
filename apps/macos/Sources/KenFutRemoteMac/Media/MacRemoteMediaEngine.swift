@@ -701,6 +701,14 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
                 self.captureSource = source
             }
 
+            let displays = await MainActor.run { MacCursorShapeHelper.enumerateLocalDisplays() }
+            let clampedIdx = max(0, min(displayIndex, max(0, displays.count - 1)))
+            if displays.indices.contains(clampedIdx) {
+                inputInjector.setActiveDisplayID(CGDirectDisplayID(displays[clampedIdx].id))
+            } else {
+                inputInjector.setActiveDisplayID(CGMainDisplayID())
+            }
+
             try await source.start(
                 targetFps: fps,
                 resolutionPreset: resolutionPreset,

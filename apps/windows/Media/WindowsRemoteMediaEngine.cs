@@ -375,7 +375,8 @@ public sealed class WindowsUnifiedHost : IDisposable
         }
         else if (state == 2)
         {
-            _onLog?.Invoke("远端设备已断开，停止采集与硬件编码");
+            _onLog?.Invoke("远端设备已断开，停止采集与硬件编码并释放残余键鼠状态");
+            WindowsInputInjector.ReleaseAllInputs();
             lock (_audioLock)
             {
                 _audioSessionActive = false;
