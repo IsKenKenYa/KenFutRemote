@@ -368,6 +368,19 @@ struct MacShellDiagnosticsTests {
             let backToMac = try #require(MacKeycodeMapper.set1ScancodeToMacKeyCode(pair.set1, swapCtrlCmd: false))
             #expect(UInt16(backToMac) == pair.mac)
         }
+
+        // Win32 VirtualKey -> macOS CGKeyCode mapping (letters, digits, Enter, Backspace, arrows, Ctrl <-> Cmd)
+        #expect(MacKeycodeMapper.winVirtualKeyToMacKeyCode(0x41, swapCtrlCmd: true) == 0x00) // VK_A -> kVK_ANSI_A
+        #expect(MacKeycodeMapper.winVirtualKeyToMacKeyCode(0x30, swapCtrlCmd: true) == 0x1D) // VK_0 -> kVK_ANSI_0
+        #expect(MacKeycodeMapper.winVirtualKeyToMacKeyCode(0x0D, swapCtrlCmd: true) == 0x24) // VK_RETURN -> kVK_Return
+        #expect(MacKeycodeMapper.winVirtualKeyToMacKeyCode(0x08, swapCtrlCmd: true) == 0x33) // VK_BACK -> kVK_Delete
+        #expect(MacKeycodeMapper.winVirtualKeyToMacKeyCode(0x20, swapCtrlCmd: true) == 0x31) // VK_SPACE -> kVK_Space
+        #expect(MacKeycodeMapper.winVirtualKeyToMacKeyCode(0x26, swapCtrlCmd: true) == 0x7E) // VK_UP -> kVK_UpArrow
+        #expect(MacKeycodeMapper.winVirtualKeyToMacKeyCode(0x28, swapCtrlCmd: true) == 0x7D) // VK_DOWN -> kVK_DownArrow
+        #expect(MacKeycodeMapper.winVirtualKeyToMacKeyCode(0x25, swapCtrlCmd: true) == 0x7B) // VK_LEFT -> kVK_LeftArrow
+        #expect(MacKeycodeMapper.winVirtualKeyToMacKeyCode(0x27, swapCtrlCmd: true) == 0x7C) // VK_RIGHT -> kVK_RightArrow
+        #expect(MacKeycodeMapper.winVirtualKeyToMacKeyCode(0xA2, swapCtrlCmd: true) == 0x37) // VK_LCONTROL -> kVK_Command
+        #expect(MacKeycodeMapper.winVirtualKeyToMacKeyCode(0x5B, swapCtrlCmd: true) == 0x3B) // VK_LWIN -> kVK_Control
     }
 
     @Test("SessionControlPayload JSON round-trips clipboard, displays, cursor shape, audio, privacy, and PLI")

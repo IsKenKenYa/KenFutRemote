@@ -290,15 +290,19 @@ final class AppStore {
         if remoteMediaHost == nil {
             let diag = diagnostics
             let priv = privacyScreen
+            priv.onOverlayWindowIDsChanged = { [weak self] ids in
+                self?.remoteMediaHost?.updateExcludedWindowIDs(ids)
+            }
             remoteMediaHost = MacRemoteMediaHost(
                 unifiedCore: unified,
-                onPrivacyModeRequest: { enabled in
+                onPrivacyModeRequest: { [weak self] enabled in
                     Task { @MainActor in
                         if enabled {
                             priv.activate(muteLocalSpeaker: true)
                         } else {
                             priv.deactivate()
                         }
+                        self?.remoteMediaHost?.updateExcludedWindowIDs(priv.activeOverlayWindowIDs)
                     }
                 },
                 onSendSasRequest: {
@@ -322,6 +326,14 @@ final class AppStore {
                             category: "unified-host",
                             "远端虚拟显示器控制(\(enabled ? "开启" : "关闭") \(width)×\(height)@\(refreshHz)Hz) -> \(result)"
                         )
+                    }
+                },
+                onSessionEnded: {
+                    Task { @MainActor in
+                        if priv.isActive {
+                            priv.deactivate()
+                            diag.log(level: "INFO", category: "unified-host", "远端会话已断开，已自动关闭隐私屏并恢复本机显示与声音")
+                        }
                     }
                 },
                 onStreamError: { [weak self] message in

@@ -14,6 +14,8 @@ public final class MacPrivacyScreenController {
     public private(set) var isActive: Bool = false
     public private(set) var isSpeakerMutedBySession: Bool = false
     public private(set) var activeOverlayWindowIDs: Set<CGWindowID> = []
+    @ObservationIgnored
+    public var onOverlayWindowIDsChanged: ((Set<CGWindowID>) -> Void)?
 
     @ObservationIgnored
     private var panels: [NSPanel] = []
@@ -67,6 +69,7 @@ public final class MacPrivacyScreenController {
             panel.backgroundColor = .black
             panel.isOpaque = true
             panel.hasShadow = false
+            panel.sharingType = .none
             panel.hidesOnDeactivate = false
             panel.ignoresMouseEvents = true
             panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
@@ -96,6 +99,7 @@ public final class MacPrivacyScreenController {
         panels = createdPanels
         activeOverlayWindowIDs = ids
         isActive = true
+        onOverlayWindowIDsChanged?(ids)
 
         if muteLocalSpeaker {
             muteDefaultSpeakerIfUnmuted()
@@ -118,6 +122,7 @@ public final class MacPrivacyScreenController {
         panels.removeAll()
         activeOverlayWindowIDs.removeAll()
         isActive = false
+        onOverlayWindowIDsChanged?([])
     }
 
     // MARK: - Emergency Exit & Lifecycle Observers

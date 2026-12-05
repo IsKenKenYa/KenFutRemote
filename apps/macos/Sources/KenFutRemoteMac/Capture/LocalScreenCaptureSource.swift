@@ -79,6 +79,8 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
     private var activeDisplay: SCDisplay?
     private var activeDisplayRefreshHz: Double = 60.0
     private var audioCaptureEnabled: Bool = false
+    private var currentFilterMode: CaptureFilterMode = .fastDisplayDirect
+    private var excludedWindowIDs: Set<CGWindowID> = []
 
     // Accessed strictly on `sampleQueue` / `audioQueue`.
     private var activeFramesInWindow = 0
@@ -114,6 +116,7 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
         filterMode: CaptureFilterMode = .fastDisplayDirect,
         displayIndex: Int = 0,
         capturesAudio: Bool = false,
+        excludedWindowIDs: Set<CGWindowID> = [],
         bypassPreflight: Bool = false
     ) async throws {
         if !bypassPreflight && !CGPreflightScreenCaptureAccess() {
@@ -143,10 +146,17 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
         let display = orderedDisplays[clampedIndex]
         self.activeDisplay = display
         self.audioCaptureEnabled = capturesAudio && (onAudioPcm16 != nil)
+        self.currentFilterMode = filterMode
+        self.excludedWindowIDs = excludedWindowIDs
         let refreshHz = Self.detectDisplayRefreshRate(displayID: display.displayID)
         self.activeDisplayRefreshHz = refreshHz
 
-        let filter = Self.makeContentFilter(display: display, content: content, mode: filterMode)
+        let filter = Self.makeContentFilter(
+            display: display,
+            content: content,
+            mode: filterMode,
+            excludedWindowIDs: excludedWindowIDs
+        )
         let cfg = Self.makeStreamConfiguration(
             for: display,
             displayRefreshHz: refreshHz,
@@ -187,13 +197,40 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
 
     /// Dynamically switches between unfiltered hardware scanout and SCK window-exclusion filtering.
     func updateFilterMode(_ mode: CaptureFilterMode) async {
+        self.currentFilterMode = mode
         guard let scStream = stream, let display = activeDisplay else { return }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(
                 false,
                 onScreenWindowsOnly: true
             )
-            let filter = Self.makeContentFilter(display: display, content: content, mode: mode)
+            let filter = Self.makeContentFilter(
+                display: display,
+                content: content,
+                mode: mode,
+                excludedWindowIDs: excludedWindowIDs
+            )
+            try await scStream.updateContentFilter(filter)
+        } catch {
+            onError(Self.mapCaptureError(error).localizedDescription)
+        }
+    }
+
+    /// 实时同步隐私屏黑幕窗口 ID，通过 `SCContentFilter(display:excludingWindows:)` 在硬件合成层剔除黑幕。
+    func updateExcludedWindowIDs(_ ids: Set<CGWindowID>) async {
+        self.excludedWindowIDs = ids
+        guard let scStream = stream, let display = activeDisplay else { return }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: true
+            )
+            let filter = Self.makeContentFilter(
+                display: display,
+                content: content,
+                mode: currentFilterMode,
+                excludedWindowIDs: ids
+            )
             try await scStream.updateContentFilter(filter)
         } catch {
             onError(Self.mapCaptureError(error).localizedDescription)
@@ -204,6 +241,8 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
         guard let scStream = stream else { return }
         stream = nil
         activeDisplay = nil
+        let hadAudio = audioCaptureEnabled
+        audioCaptureEnabled = false
         activityLock.withLock {
             activity = .live
             consecutiveStaticFrames = 0
@@ -212,6 +251,10 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
             try await scStream.stopCapture()
         } catch {
             onError("停止 ScreenCaptureKit 采集失败：\(Self.mapCaptureError(error).localizedDescription)")
+        }
+        try? scStream.removeStreamOutput(self, type: .screen)
+        if hadAudio {
+            try? scStream.removeStreamOutput(self, type: .audio)
         }
     }
 
@@ -384,16 +427,25 @@ final class LocalScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate
     private static func makeContentFilter(
         display: SCDisplay,
         content: SCShareableContent,
-        mode: CaptureFilterMode
+        mode: CaptureFilterMode,
+        excludedWindowIDs: Set<CGWindowID> = []
     ) -> SCContentFilter {
         switch mode {
         case .fastDisplayDirect:
+            if !excludedWindowIDs.isEmpty {
+                let excluded = content.windows.filter { excludedWindowIDs.contains($0.windowID) }
+                if !excluded.isEmpty {
+                    return SCContentFilter(display: display, excludingWindows: excluded)
+                }
+            }
             // Unfiltered full-display scanout fast path (matches Osmium AppleHost.mm normal capture).
-            // The local preview NSWindow uses `sharingType = .none` to avoid hall-of-mirrors.
+            // The local preview NSWindow and privacy panels use `sharingType = .none`.
             return SCContentFilter(display: display, excludingWindows: [])
         case .sckWindowFilter:
             let ownPid = ProcessInfo.processInfo.processIdentifier
-            let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPid }
+            let ownWindows = content.windows.filter {
+                $0.owningApplication?.processID == ownPid || excludedWindowIDs.contains($0.windowID)
+            }
             if !ownWindows.isEmpty {
                 return SCContentFilter(display: display, excludingWindows: ownWindows)
             }

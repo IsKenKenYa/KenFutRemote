@@ -166,4 +166,67 @@ public enum MacKeycodeMapper {
     public static var allCanonicalPairs: [(mac: UInt16, set1: UInt16)] {
         pairs
     }
+
+    /// Win32 VirtualKey (`VK_*`) -> Apple Carbon `CGKeyCode` (`kVK_*`) 映射表（移植自 RustDesk `enigo`）。
+    private static let winVkToMac: [UInt16: UInt16] = [
+        // 字母 A-Z (VK_A 0x41 .. VK_Z 0x5A)
+        0x41: UInt16(kVK_ANSI_A), 0x42: UInt16(kVK_ANSI_B), 0x43: UInt16(kVK_ANSI_C), 0x44: UInt16(kVK_ANSI_D),
+        0x45: UInt16(kVK_ANSI_E), 0x46: UInt16(kVK_ANSI_F), 0x47: UInt16(kVK_ANSI_G), 0x48: UInt16(kVK_ANSI_H),
+        0x49: UInt16(kVK_ANSI_I), 0x4A: UInt16(kVK_ANSI_J), 0x4B: UInt16(kVK_ANSI_K), 0x4C: UInt16(kVK_ANSI_L),
+        0x4D: UInt16(kVK_ANSI_M), 0x4E: UInt16(kVK_ANSI_N), 0x4F: UInt16(kVK_ANSI_O), 0x50: UInt16(kVK_ANSI_P),
+        0x51: UInt16(kVK_ANSI_Q), 0x52: UInt16(kVK_ANSI_R), 0x53: UInt16(kVK_ANSI_S), 0x54: UInt16(kVK_ANSI_T),
+        0x55: UInt16(kVK_ANSI_U), 0x56: UInt16(kVK_ANSI_V), 0x57: UInt16(kVK_ANSI_W), 0x58: UInt16(kVK_ANSI_X),
+        0x59: UInt16(kVK_ANSI_Y), 0x5A: UInt16(kVK_ANSI_Z),
+        // 数字 0-9 (VK_0 0x30 .. VK_9 0x39)
+        0x30: UInt16(kVK_ANSI_0), 0x31: UInt16(kVK_ANSI_1), 0x32: UInt16(kVK_ANSI_2), 0x33: UInt16(kVK_ANSI_3),
+        0x34: UInt16(kVK_ANSI_4), 0x35: UInt16(kVK_ANSI_5), 0x36: UInt16(kVK_ANSI_6), 0x37: UInt16(kVK_ANSI_7),
+        0x38: UInt16(kVK_ANSI_8), 0x39: UInt16(kVK_ANSI_9),
+        // 常用控制与编辑键
+        0x08: UInt16(kVK_Delete),        // VK_BACK (Backspace)
+        0x09: UInt16(kVK_Tab),           // VK_TAB
+        0x0D: UInt16(kVK_Return),        // VK_RETURN
+        0x1B: UInt16(kVK_Escape),        // VK_ESCAPE
+        0x20: UInt16(kVK_Space),         // VK_SPACE
+        0x21: UInt16(kVK_PageUp),        // VK_PRIOR
+        0x22: UInt16(kVK_PageDown),      // VK_NEXT
+        0x23: UInt16(kVK_End),           // VK_END
+        0x24: UInt16(kVK_Home),          // VK_HOME
+        0x25: UInt16(kVK_LeftArrow),     // VK_LEFT
+        0x26: UInt16(kVK_UpArrow),       // VK_UP
+        0x27: UInt16(kVK_RightArrow),    // VK_RIGHT
+        0x28: UInt16(kVK_DownArrow),     // VK_DOWN
+        0x2E: UInt16(kVK_ForwardDelete), // VK_DELETE
+        // 修饰键
+        0x10: UInt16(kVK_Shift),         // VK_SHIFT
+        0xA0: UInt16(kVK_Shift),         // VK_LSHIFT
+        0xA1: UInt16(kVK_RightShift),    // VK_RSHIFT
+        0x11: UInt16(kVK_Control),       // VK_CONTROL
+        0xA2: UInt16(kVK_Control),       // VK_LCONTROL
+        0xA3: UInt16(kVK_RightControl),  // VK_RCONTROL
+        0x12: UInt16(kVK_Option),        // VK_MENU
+        0xA4: UInt16(kVK_Option),        // VK_LMENU
+        0xA5: UInt16(kVK_RightOption),   // VK_RMENU
+        0x5B: UInt16(kVK_Command),       // VK_LWIN
+        0x5C: UInt16(kVK_RightCommand),  // VK_RWIN
+        0x14: UInt16(kVK_CapsLock),      // VK_CAPITAL
+        // 功能键 F1-F12
+        0x70: UInt16(kVK_F1), 0x71: UInt16(kVK_F2), 0x72: UInt16(kVK_F3), 0x73: UInt16(kVK_F4),
+        0x74: UInt16(kVK_F5), 0x75: UInt16(kVK_F6), 0x76: UInt16(kVK_F7), 0x77: UInt16(kVK_F8),
+        0x78: UInt16(kVK_F9), 0x79: UInt16(kVK_F10), 0x7A: UInt16(kVK_F11), 0x7B: UInt16(kVK_F12),
+    ]
+
+    /// 将 Win32 VirtualKey 转换为 macOS Carbon `CGKeyCode`（支持 `Ctrl <-> Cmd` 互换）。
+    public static func winVirtualKeyToMacKeyCode(_ vk: UInt16, swapCtrlCmd: Bool) -> CGKeyCode? {
+        var mapped = winVkToMac[vk]
+        if swapCtrlCmd, let code = mapped {
+            switch Int(code) {
+            case kVK_Control: mapped = UInt16(kVK_Command)
+            case kVK_RightControl: mapped = UInt16(kVK_RightCommand)
+            case kVK_Command: mapped = UInt16(kVK_Control)
+            case kVK_RightCommand: mapped = UInt16(kVK_RightControl)
+            default: break
+            }
+        }
+        return mapped.map { CGKeyCode($0) }
+    }
 }

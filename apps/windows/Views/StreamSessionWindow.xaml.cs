@@ -45,6 +45,7 @@ public sealed partial class StreamSessionWindow : Window
     private LocalSurfacePreview? _preview;
     private WindowsRemoteMediaClient? _remoteClient;
     private DirectFlipStreamWindow? _directFlipWindow;
+    private Win32KeyboardHook? _keyboardHook;
     private MediaTimingSnapshotDto? _lastTimingSnapshot;
     private bool _excludeSelfFromCapture = true;
     private bool _showTelemetryOsd;
@@ -86,6 +87,15 @@ public sealed partial class StreamSessionWindow : Window
         IntPtr hwnd = WindowNative.GetWindowHandle(this);
         int dark = 1;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+        if (!IsLocalPreview)
+        {
+            _keyboardHook = new Win32KeyboardHook(
+                hwnd,
+                swapCtrlCmd: session.Device.Platform == DevicePlatform.Macos,
+                shouldCapture: () => AllowRemoteInput && _remoteClient is not null,
+                onKeyEvent: (sc, down, mods) => _remoteClient?.SendKey(sc, down, mods));
+            _keyboardHook.Install();
+        }
         HudDeviceName.Text = session.Device.DisplayName;
         HudRouteLabel.Text = session.NegotiatedRoute switch
         {
@@ -356,14 +366,33 @@ public sealed partial class StreamSessionWindow : Window
     private void OnVideoPointerReleased(object sender, PointerRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null) _inputRouter.OnPointerReleased(_remoteClient, e); }
     private void OnVideoPointerCaptureLost(object sender, PointerRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null) _inputRouter.OnPointerCaptureLost(_remoteClient); }
     private void OnVideoPointerWheelChanged(object sender, PointerRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null) _inputRouter.OnPointerWheelChanged(_remoteClient, e); }
-    private void OnVideoKeyDown(object sender, KeyRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null) _inputRouter.OnKey(_remoteClient, e, true); }
-    private void OnVideoKeyUp(object sender, KeyRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null) _inputRouter.OnKey(_remoteClient, e, false); }
+    private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (!AllowRemoteInput || _remoteClient is null) return;
+        // WH_KEYBOARD_LL 钩子已安装时会直接拦截并转发；此隧道事件作为钩子不可用时的同步兜底，
+        // 同时阻止 Space / Enter / Tab 等按键误触发顶部工具栏按钮。
+        e.Handled = true;
+        if (_keyboardHook is null) _inputRouter.OnKey(_remoteClient, e, true);
+    }
+
+    private void OnRootPreviewKeyUp(object sender, KeyRoutedEventArgs e)
+    {
+        if (!AllowRemoteInput || _remoteClient is null) return;
+        e.Handled = true;
+        if (_keyboardHook is null) _inputRouter.OnKey(_remoteClient, e, false);
+    }
+
+    private void RestoreVideoFocus() => VideoInputSurface.Focus(FocusState.Programmatic);
+
+    private void OnVideoKeyDown(object sender, KeyRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null && _keyboardHook is null) { e.Handled = true; _inputRouter.OnKey(_remoteClient, e, true); } }
+    private void OnVideoKeyUp(object sender, KeyRoutedEventArgs e) { if (AllowRemoteInput && _remoteClient is not null && _keyboardHook is null) { e.Handled = true; _inputRouter.OnKey(_remoteClient, e, false); } }
 
     private void OnTogglePrivacyClick(object sender, RoutedEventArgs e)
     {
         _remotePrivacyEnabled = !_remotePrivacyEnabled;
         PrivacyToggleButton.Content = _remotePrivacyEnabled ? "隐私屏: 开" : "隐私屏";
         _remoteClient?.SendControlJson($"{{\"type\":\"privacy_mode\",\"enabled\":{(_remotePrivacyEnabled ? "true" : "false")}}}");
+        RestoreVideoFocus();
     }
 
     private void OnToggleVirtualDisplayClick(object sender, RoutedEventArgs e)
@@ -377,11 +406,13 @@ public sealed partial class StreamSessionWindow : Window
         ushort hz = (ushort)Math.Clamp(_displayRefreshHz, 30, 120);
         _remoteClient?.SendControlJson(
             $"{{\"type\":\"virtual_display_toggle\",\"enabled\":{(_remoteVirtualDisplayEnabled ? "true" : "false")},\"width\":{w},\"height\":{h},\"refresh_hz\":{hz}}}");
+        RestoreVideoFocus();
     }
 
     private void OnSendSasClick(object sender, RoutedEventArgs e)
     {
         _remoteClient?.SendControlJson("{\"type\":\"send_sas\"}");
+        RestoreVideoFocus();
     }
 
     private SidecarSessionContext? CurrentSidecarContext()
@@ -456,6 +487,7 @@ public sealed partial class StreamSessionWindow : Window
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        _keyboardHook?.Dispose(); _keyboardHook = null;
         _directFlipWindow?.Close(); _directFlipWindow = null;
         StopPreview(); StopRemoteClient();
         if (!_disconnectNotified) { _disconnectNotified = true; _onDisconnected(_session.Id); }

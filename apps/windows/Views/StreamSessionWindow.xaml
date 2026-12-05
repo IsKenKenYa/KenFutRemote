@@ -6,7 +6,7 @@
     Title="远控画面">
 
     <!-- Keep the top control bar cleanly separated from SwapChainPanel (zero overlapping blur) -->
-    <Grid RequestedTheme="Dark" Background="#0A0D12">
+    <Grid RequestedTheme="Dark" Background="#0A0D12" PreviewKeyDown="OnRootPreviewKeyDown" PreviewKeyUp="OnRootPreviewKeyUp">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -68,6 +68,7 @@
 
                 <Button
                     x:Name="PrivacyToggleButton"
+                    IsTabStop="False"
                     Grid.Column="3"
                     Click="OnTogglePrivacyClick"
                     Content="隐私屏"
@@ -82,6 +83,7 @@
 
                 <Button
                     x:Name="VirtualDisplayButton"
+                    IsTabStop="False"
                     Grid.Column="4"
                     Click="OnToggleVirtualDisplayClick"
                     Content="虚拟屏"
@@ -96,6 +98,7 @@
 
                 <Button
                     x:Name="SendSasButton"
+                    IsTabStop="False"
                     Grid.Column="5"
                     Click="OnSendSasClick"
                     Content="Ctrl+Alt+Del"
@@ -110,6 +113,7 @@
 
                 <Button
                     x:Name="FileTransferButton"
+                    IsTabStop="False"
                     Grid.Column="6"
                     Click="OnOpenFileTransferClick"
                     Content="文件"
@@ -124,6 +128,7 @@
 
                 <Button
                     x:Name="TerminalButton"
+                    IsTabStop="False"
                     Grid.Column="7"
                     Click="OnOpenTerminalClick"
                     Content="终端"
@@ -138,6 +143,7 @@
 
                 <Button
                     x:Name="PortForwardButton"
+                    IsTabStop="False"
                     Grid.Column="8"
                     Click="OnOpenPortForwardClick"
                     Content="端口"
@@ -152,6 +158,7 @@
 
                 <Button
                     x:Name="OsdToggleButton"
+                    IsTabStop="False"
                     Grid.Column="9"
                     Click="OnToggleOsdClick"
                     Content="性能 OSD"
@@ -166,6 +173,7 @@
 
                 <Button
                     x:Name="ExcludeSelfButton"
+                    IsTabStop="False"
                     Grid.Column="10"
                     Click="OnToggleExcludeSelfClick"
                     Content="防套娃: 开"
@@ -179,6 +187,7 @@
 
                 <Button
                     x:Name="DirectFlipButton"
+                    IsTabStop="False"
                     Grid.Column="11"
                     Click="OnOpenDirectFlipHwndClick"
                     Content="独立 DirectFlip 窗"
@@ -194,6 +203,7 @@
 
                 <Button
                     Grid.Column="12"
+                    IsTabStop="False"
                     Click="OnDisconnectClick"
                     Content="断开"
                     FontSize="12"

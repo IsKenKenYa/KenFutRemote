@@ -110,7 +110,11 @@ internal sealed class StreamInputRouter
 
     public void OnKey(WindowsRemoteMediaClient client, KeyRoutedEventArgs e, bool pressed)
     {
-        ushort sc = (ushort)((uint)e.KeyStatus.ScanCode | (e.KeyStatus.IsExtendedKey ? 0xE000u : 0u));
+        ushort sc = Win32KeyboardHook.ResolveSet1Scancode(
+            (uint)e.Key,
+            e.KeyStatus.ScanCode,
+            e.KeyStatus.IsExtendedKey);
+        if (sc == 0) return;
         byte mods = 0;
         if (IsDown(VirtualKey.Shift)) mods |= 0x01;
         if (IsDown(VirtualKey.Control)) mods |= 0x02;

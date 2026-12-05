@@ -71,6 +71,9 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
     private var onPrivacyModeRequest: (@Sendable (Bool) -> Void)?
     private var onSendSasRequest: (@Sendable () -> Void)?
     private var onVirtualDisplayToggleRequest: (@Sendable (Bool, UInt32, UInt32, UInt16) -> Void)?
+    private var onSessionEnded: (@Sendable () -> Void)?
+    private var excludedWindowIDs: Set<CGWindowID> = []
+    private var captureGeneration: UInt64 = 0
 
     // Live session parameters & congestion-adaptive bitrate state
     private var activeCodec: VideoCodec = .hevc
@@ -100,6 +103,7 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
         onPrivacyModeRequest: (@Sendable (Bool) -> Void)? = nil,
         onSendSasRequest: (@Sendable () -> Void)? = nil,
         onVirtualDisplayToggleRequest: (@Sendable (Bool, UInt32, UInt32, UInt16) -> Void)? = nil,
+        onSessionEnded: (@Sendable () -> Void)? = nil,
         onStreamError: (@Sendable (String) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
     ) {
@@ -107,8 +111,22 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
         self.onPrivacyModeRequest = onPrivacyModeRequest
         self.onSendSasRequest = onSendSasRequest
         self.onVirtualDisplayToggleRequest = onVirtualDisplayToggleRequest
+        self.onSessionEnded = onSessionEnded
         self.onStreamError = onStreamError
         self.onLog = onLog
+    }
+
+    /// 实时同步隐私屏黑幕窗口 ID 给正在运行的 ScreenCaptureKit 流。
+    public func updateExcludedWindowIDs(_ ids: Set<CGWindowID>) {
+        let src: LocalScreenCaptureSource? = lock.withLock {
+            excludedWindowIDs = ids
+            return captureSource
+        }
+        if let src {
+            Task {
+                await src.updateExcludedWindowIDs(ids)
+            }
+        }
     }
 
     deinit {
@@ -359,6 +377,7 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
         relayAttachCondition.unlock()
 
         stopActiveCaptureAndEncoder()
+        onSessionEnded?()
         lock.lock()
         let handle = hostHandle
         let retained = retainedSelf
@@ -513,9 +532,10 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
                 await self?.startHostPeripherals()
             }
         } else if state == 2 {
-            onLog?("远端客户端已断开，停止屏幕/音频采集与硬件编码并释放残余键鼠状态（0% 空闲损耗）")
+            onLog?("远端客户端已断开，停止屏幕/音频采集与硬件编码并自动退出隐私屏与残余键鼠状态")
             inputInjector.releaseAllInputs()
             stopActiveCaptureAndEncoder()
+            onSessionEnded?()
         } else if state == 3 {
             lock.lock()
             encoder?.requestKeyframe()
@@ -694,12 +714,15 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
                 }
             )
 
-            // 先登记句柄再启动采集：首帧回调与活动度回调都会读取 captureSource / encoder。
-            lock.withLock {
+            // 先登记句柄与代次号再启动采集；若启动期间会话已断开，立刻停止并丢弃，绝不残留后台 SCStream。
+            let myGeneration: UInt64 = lock.withLock {
+                self.captureGeneration &+= 1
                 self.throttle.setStatic(false)
                 self.encoder = enc
                 self.captureSource = source
+                return self.captureGeneration
             }
+            let currentExcluded = lock.withLock { excludedWindowIDs }
 
             try await source.start(
                 targetFps: fps,
@@ -707,8 +730,15 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
                 filterMode: .fastDisplayDirect,
                 displayIndex: displayIndex,
                 capturesAudio: capturesAudio,
+                excludedWindowIDs: currentExcluded,
                 bypassPreflight: false
             )
+
+            let stillCurrent = lock.withLock { self.captureGeneration == myGeneration }
+            if !stillCurrent {
+                await source.stop()
+                enc.invalidate()
+            }
         } catch {
             stopCaptureAndEncoderOnly()
             let message = "启动被控端视频编码链路失败：\(error.localizedDescription)"
@@ -800,6 +830,7 @@ public final class MacRemoteMediaHost: @unchecked Sendable {
 
     private func stopCaptureAndEncoderOnly() {
         lock.lock()
+        captureGeneration &+= 1
         let src = captureSource
         let enc = encoder
         captureSource = nil
