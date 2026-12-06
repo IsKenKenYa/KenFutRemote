@@ -584,6 +584,12 @@ struct SettingsSheetView: View {
                                         let list = try await store.accountAuth.listMyDevices()
                                         store.accountAuthStatus = "已同步 \(list.count) 台账号设备"
                                         for d in list { store.upsertInMemoryDevice(d) }
+                                        store.ownedDevices.sort { lhs, rhs in
+                                            let lf = lhs.displayName.hasPrefix("★ ")
+                                            let rf = rhs.displayName.hasPrefix("★ ")
+                                            if lf != rf { return lf }
+                                            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+                                        }
                                     } catch {
                                         store.accountAuthStatus = error.localizedDescription
                                     }

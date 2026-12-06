@@ -15,6 +15,7 @@ use tokio::{
 };
 
 const DEFAULT_FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_FALLBACK_PAIR_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 客户端 L3 回退隧道句柄，用于 UDP 完全受阻环境下与 `kfr-server` 收发媒体/控制/输入帧。
 pub struct TlsFallbackTunnel {
@@ -35,7 +36,7 @@ impl TlsFallbackTunnel {
         let _ = stream.set_nodelay(true);
         stream.write_all(ticket_id.as_bytes()).await?;
         let mut tag_buf = [0u8; 8];
-        timeout(DEFAULT_FALLBACK_CONNECT_TIMEOUT, stream.read_exact(&mut tag_buf))
+        timeout(DEFAULT_FALLBACK_PAIR_TIMEOUT, stream.read_exact(&mut tag_buf))
             .await
             .context("L3 fallback session_tag handshake timed out")??;
         Ok(Self {

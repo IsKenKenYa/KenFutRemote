@@ -157,7 +157,7 @@ public sealed partial class MainWindow : Window
                     prefs => { _ctrl.SavePreferences(prefs); RefreshAll(); },
                     async clean => { var r = await _ctrl.RunSystemFixAsync(clean); RefreshAll(); return r; },
                     () => { _ctrl.SystemSetup.RefreshFast(); _ctrl.StartHostIfStopped(); RefreshAll(); },
-                    async (u, n, p, i, reg) => { var r = await _ctrl.AccountAuthAsync(u, n, p, i, reg); RefreshAll(); return r; },
+                    async (u, n, p, i, reg, totp) => { var r = await _ctrl.AccountAuthAsync(u, n, p, i, reg, totp); RefreshAll(); return r; },
                     async () => { await _ctrl.AccountAuth.LogoutAsync(); _ctrl.ServerOwned.Clear(); _ctrl.SharedDevices.Clear(); RefreshAll(); },
                     () => Task.FromResult(_ctrl.Diagnostics.ExportDiagnosticBundle(_ctrl.GpuReport, _ctrl.RustCore))));
                 break;

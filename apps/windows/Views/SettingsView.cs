@@ -41,7 +41,7 @@ internal static class SettingsView
         Action<KfrPreferencesDto> onSavePrefs,
         Func<bool, Task<ElevatedActionResult>> onRunSystemFix,
         Action onRefreshSystem,
-        Func<string, string, string, string?, bool, Task<(bool Ok, string Msg)>> onAccountAuth,
+        Func<string, string, string, string?, bool, string?, Task<(bool Ok, string Msg)>> onAccountAuth,
         Func<Task> onAccountLogout,
         Func<Task<string>> onExportDiagnostics)
     {
@@ -310,7 +310,7 @@ internal static class SettingsView
         KfrAppStateDto state,
         AccountAuthClient auth,
         Action<KfrPreferencesDto> onSave,
-        Func<string, string, string, string?, bool, Task<(bool Ok, string Msg)>> onAuth,
+        Func<string, string, string, string?, bool, string?, Task<(bool Ok, string Msg)>> onAuth,
         Func<Task> onLogout)
     {
         var body = new StackPanel { Spacing = 12 };
@@ -341,6 +341,7 @@ internal static class SettingsView
             var urlBox = new TextBox { PlaceholderText = "https://your-kfr-server.example.com", Text = state.Preferences.ServerUrl };
             var userBox = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "Username" : "用户名" };
             var passBox = new PasswordBox { PlaceholderText = AppStrings.IsEnglish ? "Password" : "密码" };
+            var totpBox = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "2FA code (optional)" : "2FA 动态码（未开启可留空）" };
             var inviteBox = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "Invite code (for registration)" : "邀请码（仅注册时填写）" };
             var status = UiFactory.Caption("");
             status.Visibility = Visibility.Collapsed;
@@ -350,20 +351,21 @@ internal static class SettingsView
             {
                 state.Preferences.ServerUrl = urlBox.Text.Trim();
                 onSave(state.Preferences);
-                var (ok, msg) = await onAuth(urlBox.Text.Trim(), userBox.Text.Trim(), passBox.Password, null, false);
+                var (ok, msg) = await onAuth(urlBox.Text.Trim(), userBox.Text.Trim(), passBox.Password, null, false, totpBox.Text.Trim());
                 status.Text = msg; status.Foreground = ok ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71); status.Visibility = Visibility.Visible;
             }));
             btnRow.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Register" : "注册账号", async (_, _) =>
             {
                 state.Preferences.ServerUrl = urlBox.Text.Trim();
                 onSave(state.Preferences);
-                var (ok, msg) = await onAuth(urlBox.Text.Trim(), userBox.Text.Trim(), passBox.Password, inviteBox.Text.Trim(), true);
+                var (ok, msg) = await onAuth(urlBox.Text.Trim(), userBox.Text.Trim(), passBox.Password, inviteBox.Text.Trim(), true, null);
                 status.Text = msg; status.Foreground = ok ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71); status.Visibility = Visibility.Visible;
             }));
 
             body.Children.Add(urlBox);
             body.Children.Add(userBox);
             body.Children.Add(passBox);
+            body.Children.Add(totpBox);
             body.Children.Add(inviteBox);
             body.Children.Add(btnRow);
             body.Children.Add(status);

@@ -276,7 +276,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
     /// 纯合并函数：将云端地址簿的别名、分组、标签与收藏状态合入设备列表并按收藏置顶排序。
     public static func mergeAddressBook(devices: [DeviceItem], entries: [AddressBookEntryDTO]) -> [DeviceItem] {
         guard !entries.isEmpty else { return devices }
-        let map = Dictionary(uniqueKeysWithValues: entries.map { ($0.device_id, $0) })
+        let map = Dictionary(entries.map { ($0.device_id, $0) }, uniquingKeysWith: { _, latest in latest })
         let merged = devices.map { dev -> (DeviceItem, Bool) in
             guard let entry = map[dev.id] else { return (dev, false) }
             let baseName = entry.alias.isEmpty ? dev.displayName : entry.alias
@@ -373,7 +373,11 @@ public final class MacAccountAuthClient: @unchecked Sendable {
             throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
         }
         struct RevokeReply: Decodable { let ok: Bool; let kicked_sessions: Int? }
-        return (try? JSONDecoder().decode(RevokeReply.self, from: data).kicked_sessions) ?? 0
+        let reply = try JSONDecoder().decode(RevokeReply.self, from: data)
+        guard reply.ok else {
+            throw AccountAuthError.serverError(http.statusCode, "服务端拒绝吊销该设备")
+        }
+        return reply.kicked_sessions ?? 0
     }
 
     public func listRelayNodes() async throws -> [RelayNodeDescriptorDTO] {
