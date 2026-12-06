@@ -343,16 +343,29 @@ async fn login(State(state): State<ApiState>, Json(input): Json<Login>) -> Resul
         .storage
         .get_user_credentials(&input.tenant_id, &input.username)
         .await?;
-    ApiState::run_password_task(permit, move || {
+    let user = ApiState::run_password_task(permit, move || {
         let hash = credentials.as_ref().map_or("", |(_, hash)| hash.as_str());
         if verify_password(&input.password, hash) {
-            credentials.map(|(user, _)| Json(user))
+            credentials.map(|(user, _)| user)
         } else {
             None
         }
     })
     .await?
-    .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid credentials"))
+    .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid credentials"))?;
+
+    if let Some(totp) = state.storage.get_totp_secret(&user.id).await?
+        && totp.enabled
+    {
+        let code = input.totp_code.as_deref().unwrap_or("");
+        if !crate::totp::verify_totp_code(&totp.secret_base32, code, unix_now()) {
+            return Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "valid totp_code required for 2FA-enabled account",
+            ));
+        }
+    }
+    Ok(Json(user))
 }
 
 #[derive(Deserialize)]

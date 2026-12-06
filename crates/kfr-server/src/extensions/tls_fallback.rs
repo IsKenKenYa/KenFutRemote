@@ -11,6 +11,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+pub use kfr_protocol::extensions::tls_fallback::{
+    FRAME_HEADER_LEN, FallbackFrameKind, MAX_FALLBACK_FRAME_BYTES, TICKET_HEX_LEN,
+    decode_frame_header, encode_frame_header,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -24,31 +28,6 @@ use crate::{
     storage::ServerStorage,
     unix_now,
 };
-
-/// 单帧最大负载上限（4 MiB），防止恶意超长帧耗尽内存。
-pub const MAX_FALLBACK_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const TICKET_HEX_LEN: usize = 64;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum FallbackFrameKind {
-    Control = 0,
-    Video = 1,
-    Audio = 2,
-    Input = 3,
-}
-
-impl FallbackFrameKind {
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Control),
-            1 => Some(Self::Video),
-            2 => Some(Self::Audio),
-            3 => Some(Self::Input),
-            _ => None,
-        }
-    }
-}
 
 pub struct TlsFallbackServer {
     listener: TcpListener,
@@ -222,23 +201,17 @@ async fn handle_peer(
     .await
 }
 
-async fn read_raw_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Option<(u8, Vec<u8>)>> {
-    let mut header = [0u8; 5];
+async fn read_raw_frame<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<Option<(FallbackFrameKind, Vec<u8>)>> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
     match reader.read_exact(&mut header).await {
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(err) => return Err(err.into()),
     }
-    let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
-    ensure!(
-        len <= MAX_FALLBACK_FRAME_BYTES,
-        "fallback frame length {len} exceeds maximum {MAX_FALLBACK_FRAME_BYTES}"
-    );
-    let kind = header[4];
-    ensure!(
-        FallbackFrameKind::from_u8(kind).is_some(),
-        "unknown fallback frame kind {kind}"
-    );
+    let (kind, len) = decode_frame_header(header)
+        .ok_or_else(|| anyhow::anyhow!("malformed or oversized fallback frame header"))?;
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload).await?;
     Ok(Some((kind, payload)))
@@ -246,16 +219,11 @@ async fn read_raw_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Optio
 
 async fn write_raw_frame<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
-    kind: u8,
+    kind: FallbackFrameKind,
     payload: &[u8],
 ) -> Result<()> {
-    ensure!(
-        payload.len() <= MAX_FALLBACK_FRAME_BYTES,
-        "fallback frame exceeds max length"
-    );
-    let mut header = [0u8; 5];
-    header[..4].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    header[4] = kind;
+    let header = encode_frame_header(kind, payload.len())
+        .ok_or_else(|| anyhow::anyhow!("fallback frame exceeds max length"))?;
     writer.write_all(&header).await?;
     writer.write_all(payload).await?;
     Ok(())
@@ -269,17 +237,21 @@ async fn pump_direction(
     guard: Arc<crate::relay::guard::ActiveSessionGuard>,
 ) -> Result<()> {
     while let Some((kind, payload)) = read_raw_frame(&mut reader).await? {
-        if kind == FallbackFrameKind::Input as u8 && !allow_input_frames {
+        if kind == FallbackFrameKind::Input && !allow_input_frames {
             continue;
         }
         let delay = limiter
             .as_ref()
-            .and_then(|b| b.lock().ok().map(|mut bucket| bucket.consume_or_delay(payload.len() + 5)))
+            .and_then(|b| {
+                b.lock()
+                    .ok()
+                    .map(|mut bucket| bucket.consume_or_delay(payload.len() + FRAME_HEADER_LEN))
+            })
             .unwrap_or(Duration::ZERO);
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        guard.record_bytes(payload.len() + 5);
+        guard.record_bytes(payload.len() + FRAME_HEADER_LEN);
         write_raw_frame(&mut writer, kind, &payload).await?;
     }
     let _ = writer.shutdown().await;
@@ -347,55 +319,17 @@ async fn bridge_framed_streams(
     Ok(())
 }
 
-/// 客户端 L3 回退隧道句柄，用于 UDP 完全受阻环境下的帧与控制消息收发。
-pub struct TlsFallbackTunnel {
-    stream: TcpStream,
-    session_tag: u64,
-}
-
-impl TlsFallbackTunnel {
-    pub async fn connect(addr: SocketAddr, ticket_id: &str) -> Result<Self> {
-        ensure!(
-            ticket_id.len() == TICKET_HEX_LEN && decode_hex::<32>(ticket_id).is_some(),
-            "invalid fallback ticket_id"
-        );
-        let mut stream = TcpStream::connect(addr).await?;
-        let _ = stream.set_nodelay(true);
-        stream.write_all(ticket_id.as_bytes()).await?;
-        let mut tag_buf = [0u8; 8];
-        stream.read_exact(&mut tag_buf).await?;
-        Ok(Self {
-            stream,
-            session_tag: u64::from_be_bytes(tag_buf),
-        })
-    }
-
-    pub fn session_tag(&self) -> u64 {
-        self.session_tag
-    }
-
-    pub async fn send_frame(&mut self, kind: FallbackFrameKind, payload: &[u8]) -> Result<()> {
-        write_raw_frame(&mut self.stream, kind as u8, payload).await
-    }
-
-    pub async fn recv_frame(&mut self) -> Result<Option<(FallbackFrameKind, Vec<u8>)>> {
-        let Some((raw_kind, payload)) = read_raw_frame(&mut self.stream).await? else {
-            return Ok(None);
-        };
-        let kind = FallbackFrameKind::from_u8(raw_kind)
-            .ok_or_else(|| anyhow::anyhow!("unknown frame kind {raw_kind}"))?;
-        Ok(Some((kind, payload)))
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use kfr_core::extensions::tls_fallback::{
+        RelayTransportOutcome, TlsFallbackTunnel, connect_relay_with_l3_fallback,
+    };
     use kfr_protocol::signal::{RelayPeerRole, RelayTicket};
 
     use super::*;
 
     #[tokio::test]
-    async fn l3_fallback_pairs_forwards_frames_and_supports_operator_kick() {
+    async fn kfr_core_l3_fallback_scheduler_connects_forwards_frames_and_honors_kick() {
         let tickets = RelayTickets::new(true);
         let registry = RelayRegistry::new();
         let host_ticket = RelayTicket {
@@ -432,12 +366,27 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let srv_task = tokio::spawn(server.serve());
 
-        let (mut host, mut client) = tokio::try_join!(
-            TlsFallbackTunnel::connect(addr, &host_ticket.ticket_id),
-            TlsFallbackTunnel::connect(addr, &client_ticket.ticket_id),
-        )
-        .unwrap();
+        // 模拟 UDP QUIC Relay 不可达，验证 kfr-core 自动无缝回退至 L3 TCP/TLS 隧道
+        let host_fut = connect_relay_with_l3_fallback(
+            Duration::from_millis(20),
+            || async { Err::<(), _>(anyhow::anyhow!("udp blocked")) },
+            Some(addr),
+            &host_ticket.ticket_id,
+        );
+        let client_fut = TlsFallbackTunnel::connect(addr, &client_ticket.ticket_id);
+        let (host_outcome, mut client) = tokio::try_join!(host_fut, client_fut).unwrap();
+        let mut host = match host_outcome {
+            RelayTransportOutcome::L3Fallback(t) => t,
+            RelayTransportOutcome::Quic(_) => panic!("expected L3 fallback"),
+        };
         assert_eq!(host.session_tag(), client.session_tag());
+
+        host.send_frame(FallbackFrameKind::Control, b"media-hello-ok")
+            .await
+            .unwrap();
+        let (kind, payload) = client.recv_frame().await.unwrap().unwrap();
+        assert_eq!(kind, FallbackFrameKind::Control);
+        assert_eq!(payload, b"media-hello-ok");
 
         host.send_frame(FallbackFrameKind::Video, b"hevc-idr-frame")
             .await
@@ -454,7 +403,6 @@ mod tests {
         assert_eq!(kind, FallbackFrameKind::Input);
         assert_eq!(payload, b"mouse-click");
 
-        // Operator kick closes the active L3 session immediately
         assert!(registry.kick_session(host.session_tag()));
         let closed = timeout(Duration::from_secs(2), host.recv_frame())
             .await

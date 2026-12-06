@@ -6,3 +6,4 @@ pub mod obfuscation;
 pub mod policy;
 pub mod sidecar;
 pub mod telemetry;
+pub mod tls_fallback;
