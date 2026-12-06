@@ -76,6 +76,7 @@ public sealed class WindowsUnifiedHost : IDisposable
     [DllImport("kernel32.dll")] private static extern nuint GlobalSize(IntPtr hMem);
     private const uint CF_HDROP = 15;
     [DllImport("kernel32.dll")] private static extern IntPtr GlobalAlloc(uint uFlags, nuint dwBytes);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalFree(IntPtr hMem);
     [DllImport("kernel32.dll")] private static extern IntPtr GlobalLock(IntPtr hMem);
     [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(IntPtr hMem);
 
@@ -870,17 +871,24 @@ public sealed class WindowsUnifiedHost : IDisposable
     {
         if (pngBytes.Length == 0 || pngBytes.Length > 8 * 1024 * 1024) return false;
         uint cfPng = RegisterClipboardFormatW("PNG");
-        if (cfPng == 0 || !OpenClipboard(IntPtr.Zero)) return false;
+        if (cfPng == 0) return false;
+        IntPtr hMem = GlobalAlloc(GMEM_MOVEABLE, (nuint)pngBytes.Length);
+        if (hMem == IntPtr.Zero) return false;
+        IntPtr ptr = GlobalLock(hMem);
+        if (ptr == IntPtr.Zero) { GlobalFree(hMem); return false; }
+        try { Marshal.Copy(pngBytes, 0, ptr, pngBytes.Length); }
+        finally { GlobalUnlock(hMem); }
+
+        if (!OpenClipboard(IntPtr.Zero)) { GlobalFree(hMem); return false; }
         try
         {
             EmptyClipboard();
-            IntPtr hMem = GlobalAlloc(GMEM_MOVEABLE, (nuint)pngBytes.Length);
-            if (hMem == IntPtr.Zero) return false;
-            IntPtr ptr = GlobalLock(hMem);
-            if (ptr == IntPtr.Zero) return false;
-            try { Marshal.Copy(pngBytes, 0, ptr, pngBytes.Length); }
-            finally { GlobalUnlock(hMem); }
-            return SetClipboardData(cfPng, hMem) != IntPtr.Zero;
+            if (SetClipboardData(cfPng, hMem) == IntPtr.Zero)
+            {
+                GlobalFree(hMem);
+                return false;
+            }
+            return true;
         }
         finally { CloseClipboard(); }
     }

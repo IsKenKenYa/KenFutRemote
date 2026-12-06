@@ -453,7 +453,7 @@ struct MainSidebarView: View {
                         Button(isFav ? "取消地址簿收藏" : "收藏到地址簿") {
                             Task {
                                 do {
-                                    let existing = (try? await store.accountAuth.listAddressBook())?.first { $0.device_id == device.id }
+                                    let existing = try await store.accountAuth.listAddressBook().first { $0.device_id == device.id }
                                     let keptAlias = (existing?.alias.isEmpty == false) ? existing!.alias : cleanAlias
                                     let keptGroup = existing?.group_name ?? ""
                                     let keptTags = existing?.tags ?? []
@@ -474,13 +474,17 @@ struct MainSidebarView: View {
                         }
                         Button("编辑备注与分组…") {
                             Task {
-                                let existing = (try? await store.accountAuth.listAddressBook())?.first { $0.device_id == device.id }
-                                addressBookAliasDraft = (existing?.alias.isEmpty == false) ? existing!.alias : cleanAlias
-                                addressBookGroupDraft = existing?.group_name ?? ""
-                                addressBookTagsDraft = existing?.tags ?? []
-                                addressBookNotesDraft = existing?.notes ?? ""
-                                addressBookFavDraft = existing?.favorite ?? isFav
-                                addressBookEditDevice = device
+                                do {
+                                    let existing = try await store.accountAuth.listAddressBook().first { $0.device_id == device.id }
+                                    addressBookAliasDraft = (existing?.alias.isEmpty == false) ? existing!.alias : cleanAlias
+                                    addressBookGroupDraft = existing?.group_name ?? ""
+                                    addressBookTagsDraft = existing?.tags ?? []
+                                    addressBookNotesDraft = existing?.notes ?? ""
+                                    addressBookFavDraft = existing?.favorite ?? isFav
+                                    addressBookEditDevice = device
+                                } catch {
+                                    store.alertMessage = "读取地址簿失败：\(error.localizedDescription)"
+                                }
                             }
                         }
                         if device.ownerUsername == nil {

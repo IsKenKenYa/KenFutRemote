@@ -281,7 +281,7 @@ public sealed partial class StreamSessionWindow : Window
             if (connected)
             {
                 _remoteClient = client;
-                _lastLocalClipboardSeq = WindowsRemoteMediaHost.CurrentClipboardSequenceNumber();
+                _lastLocalClipboardSeq = WindowsUnifiedHost.CurrentClipboardSequenceNumber();
                 _timingPollTimer.Start();
             }
             else client.Dispose();
@@ -552,19 +552,20 @@ public sealed partial class StreamSessionWindow : Window
                         var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
                         pkg.SetText(text);
                         Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
-                        _lastLocalClipboardSeq = WindowsRemoteMediaHost.CurrentClipboardSequenceNumber();
+                        _lastLocalClipboardSeq = WindowsUnifiedHost.CurrentClipboardSequenceNumber();
                     });
                 }
             }
             else if (type == "clipboard_image" && doc.RootElement.TryGetProperty("data_base64", out var b64Prop))
             {
                 string b64 = b64Prop.GetString() ?? "";
-                if (b64.Length is > 0 and <= 11_000_000)
+                if (b64.Length is > 0 and <= 11_184_812)
                 {
                     byte[] pngBytes = Convert.FromBase64String(b64);
-                    if (WindowsRemoteMediaHost.WriteLocalClipboardPng(pngBytes))
+                    if (WindowsUnifiedHost.WriteLocalClipboardPng(pngBytes))
                     {
-                        _lastLocalClipboardSeq = WindowsRemoteMediaHost.CurrentClipboardSequenceNumber();
+                        _lastSyncedClientClipboard = "";
+                        _lastLocalClipboardSeq = WindowsUnifiedHost.CurrentClipboardSequenceNumber();
                     }
                 }
             }
@@ -581,19 +582,20 @@ public sealed partial class StreamSessionWindow : Window
     {
         var client = _remoteClient;
         if (client is null || !AllowRemoteInput) return;
-        uint seq = WindowsRemoteMediaHost.CurrentClipboardSequenceNumber();
+        uint seq = WindowsUnifiedHost.CurrentClipboardSequenceNumber();
         if (seq == _lastLocalClipboardSeq) return;
-        _lastLocalClipboardSeq = seq;
         if (Interlocked.Exchange(ref _clipSyncBusy, 1) != 0) return;
+        _lastLocalClipboardSeq = seq;
 
         SidecarSessionContext? sidecarCtx = CurrentSidecarContext();
         _ = Task.Run(() =>
         {
             try
             {
-                var files = WindowsRemoteMediaHost.ReadLocalClipboardFiles();
+                var files = WindowsUnifiedHost.ReadLocalClipboardFiles();
                 if (files.Count > 0)
                 {
+                    _lastSyncedClientClipboard = "";
                     string offerId = Guid.NewGuid().ToString("N");
                     var stagedEntries = new List<object>(files.Count);
                     if (sidecarCtx is not null)
@@ -626,9 +628,10 @@ public sealed partial class StreamSessionWindow : Window
                     return;
                 }
 
-                if (WindowsRemoteMediaHost.ReadLocalClipboardPng() is byte[] pngBytes
+                if (WindowsUnifiedHost.ReadLocalClipboardPng() is byte[] pngBytes
                     && pngBytes.Length is > 0 and <= 8 * 1024 * 1024)
                 {
+                    _lastSyncedClientClipboard = "";
                     ulong msgSeq = ++_clientClipMsgSeq;
                     string imgPayload = JsonSerializer.Serialize(new
                     {
@@ -643,7 +646,7 @@ public sealed partial class StreamSessionWindow : Window
                     return;
                 }
 
-                string? text = WindowsRemoteMediaHost.ReadLocalClipboardText();
+                string? text = WindowsUnifiedHost.ReadLocalClipboardText();
                 if (!string.IsNullOrEmpty(text) && text != _lastSyncedClientClipboard && text.Length <= 65536)
                 {
                     _lastSyncedClientClipboard = text;

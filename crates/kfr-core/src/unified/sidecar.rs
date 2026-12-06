@@ -177,33 +177,32 @@ async fn handle_sidecar_stream(
                 return send_error_and_finish(&mut send, code, msg).await;
             }
             let dir_path = PathBuf::from(&path);
-            if is_forbidden_identity_path(&dir_path) {
-                return send_error_and_finish(
-                    &mut send,
-                    "permission_denied",
-                    "listing KenFutRemote identity key directory is forbidden",
-                )
-                .await;
-            }
-            let res = tokio::task::spawn_blocking(move || {
-                browser::list_directory(&dir_path, include_hidden)
+            let res = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<SidecarFsEntry>, (&'static str, String)> {
+                if is_forbidden_identity_path(&dir_path) {
+                    return Err((
+                        "permission_denied",
+                        "listing KenFutRemote identity key directory is forbidden".to_owned(),
+                    ));
+                }
+                let entries = browser::list_directory(&dir_path, include_hidden)
+                    .map_err(|err| ("io_error", err.to_string()))?;
+                Ok(entries
+                    .into_iter()
+                    .filter(|e| !is_forbidden_identity_path(Path::new(&e.path)))
+                    .map(|e| SidecarFsEntry {
+                        name: e.name,
+                        path: e.path,
+                        is_dir: e.is_dir,
+                        is_symlink: e.is_symlink,
+                        size_bytes: e.size_bytes,
+                        modified_unix_secs: e.modified_unix_secs,
+                    })
+                    .collect())
             })
             .await
             .context("list_directory panicked")?;
             match res {
-                Ok(entries) => {
-                    let wire = entries
-                        .into_iter()
-                        .filter(|e| !is_forbidden_identity_path(Path::new(&e.path)))
-                        .map(|e| SidecarFsEntry {
-                            name: e.name,
-                            path: e.path,
-                            is_dir: e.is_dir,
-                            is_symlink: e.is_symlink,
-                            size_bytes: e.size_bytes,
-                            modified_unix_secs: e.modified_unix_secs,
-                        })
-                        .collect();
+                Ok(wire) => {
                     write_json_line(
                         &mut send,
                         &SidecarResponse::DirEntries {
@@ -213,12 +212,12 @@ async fn handle_sidecar_stream(
                     )
                     .await?;
                 }
-                Err(err) => {
+                Err((code, message)) => {
                     write_json_line(
                         &mut send,
                         &SidecarResponse::Error {
-                            code: "io_error".to_owned(),
-                            message: err.to_string(),
+                            code: code.to_owned(),
+                            message,
                         },
                     )
                     .await?;

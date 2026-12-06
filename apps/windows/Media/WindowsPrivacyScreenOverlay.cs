@@ -48,8 +48,9 @@ public sealed class WindowsPrivacyScreenOverlay : IDisposable
         get { lock (_lock) return _desiredEnabled; }
     }
 
-    /// 立即切换进程内防窥隐私屏（仅对物理屏幕绘制纯黑遮罩，DXGI 采集与远端画面不受影响）。
-    public void SetEnabled(bool enabled, bool blockLocalInput = true)
+    /// 立即切换进程内防窥隐私屏（仅对物理屏幕绘制纯黑遮罩，DXGI 采集与远端画面不受影响；
+    /// 默认不调用全局 BlockInput 以免阻断媒体回调线程的远端键鼠 SendInput 注入）。
+    public void SetEnabled(bool enabled, bool blockLocalInput = false)
     {
         if (_disposed) return;
         uint tid;
