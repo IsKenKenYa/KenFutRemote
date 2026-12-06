@@ -291,6 +291,8 @@ struct Login {
     tenant_id: String,
     username: String,
     password: String,
+    #[serde(default)]
+    totp_code: Option<String>,
 }
 
 async fn get_user(
@@ -545,6 +547,18 @@ async fn issue_token(
     })
     .await?
     .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid credentials"))?;
+
+    if let Some(totp) = state.storage.get_totp_secret(&user.id).await?
+        && totp.enabled
+    {
+        let code = input.totp_code.as_deref().unwrap_or("");
+        if !crate::totp::verify_totp_code(&totp.secret_base32, code, unix_now()) {
+            return Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "valid totp_code required for 2FA-enabled account",
+            ));
+        }
+    }
 
     Ok(Json(issue_session_pair(&state, user).await?))
 }

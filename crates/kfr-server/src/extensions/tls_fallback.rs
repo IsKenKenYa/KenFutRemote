@@ -21,6 +21,7 @@ use tokio::{
 use crate::{
     relay::{RelayConfig, RelayRegistry, TokenBucket},
     signal::{RelayGrant, RelayTickets, decode_hex},
+    storage::ServerStorage,
     unix_now,
 };
 
@@ -52,6 +53,7 @@ impl FallbackFrameKind {
 pub struct TlsFallbackServer {
     listener: TcpListener,
     tickets: RelayTickets,
+    storage: Option<Arc<dyn ServerStorage>>,
     relay_cfg: RelayConfig,
     registry: RelayRegistry,
 }
@@ -60,6 +62,7 @@ impl TlsFallbackServer {
     pub async fn bind(
         addr: SocketAddr,
         tickets: RelayTickets,
+        storage: Option<Arc<dyn ServerStorage>>,
         relay_cfg: RelayConfig,
         registry: RelayRegistry,
     ) -> Result<Self> {
@@ -69,6 +72,7 @@ impl TlsFallbackServer {
         Ok(Self {
             listener,
             tickets,
+            storage,
             relay_cfg,
             registry,
         })
@@ -85,14 +89,15 @@ impl TlsFallbackServer {
             let (stream, _) = self.listener.accept().await?;
             let _ = stream.set_nodelay(true);
             let tickets = self.tickets.clone();
+            let storage = self.storage.clone();
             let waiting = waiting.clone();
             let relay_cfg = self.relay_cfg;
             let registry = self.registry.clone();
             tokio::spawn(async move {
                 if let Err(err) =
-                    handle_peer(stream, tickets, waiting, relay_cfg, registry).await
+                    handle_peer(stream, tickets, storage, waiting, relay_cfg, registry).await
                 {
-                    tracing::debug!(%err, "L3 fallback peer ended");
+                    tracing::trace!(%err, "L3 fallback peer ended");
                 }
             });
         }
@@ -109,6 +114,7 @@ type WaitingMap = Arc<Mutex<HashMap<u64, (RelayGrant, oneshot::Sender<FallbackPe
 async fn handle_peer(
     mut stream: TcpStream,
     tickets: RelayTickets,
+    storage: Option<Arc<dyn ServerStorage>>,
     waiting: WaitingMap,
     relay_cfg: RelayConfig,
     registry: RelayRegistry,
@@ -169,6 +175,19 @@ async fn handle_peer(
         map.remove(&tag);
     }
     let mut other = matched?;
+    if let Some(storage) = &storage {
+        let decision = storage
+            .check_device_access(
+                &ticket.requesting_user_id,
+                &ticket.host_device_id,
+                unix_now(),
+            )
+            .await?;
+        ensure!(
+            decision.allowed && decision.effective_max_relay_bitrate_kbps > 0,
+            "device access revoked or expired before L3 fallback activation"
+        );
+    }
 
     // 配对成功后回写 8 字节大端 session_tag，协议语义与 QUIC 中转完全一致。
     stream.write_all(&tag.to_be_bytes()).await?;
@@ -181,6 +200,8 @@ async fn handle_peer(
         (cfg, 0) => cfg,
         (cfg, cap) => cfg.min(cap),
     };
+    let a_allow_input = grant.send_datagrams && grant.ticket.allow_datagrams;
+    let b_allow_input = other.grant.send_datagrams && other.grant.ticket.allow_datagrams;
     let guard = Arc::new(registry.register_session(
         tag,
         ticket.session_id,
@@ -192,6 +213,8 @@ async fn handle_peer(
     bridge_framed_streams(
         stream,
         other.stream,
+        a_allow_input,
+        b_allow_input,
         relay_cfg.idle_timeout,
         effective_max_kbps,
         guard,
@@ -238,19 +261,62 @@ async fn write_raw_frame<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
+async fn pump_direction(
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    allow_input_frames: bool,
+    limiter: Option<Arc<Mutex<TokenBucket>>>,
+    guard: Arc<crate::relay::guard::ActiveSessionGuard>,
+) -> Result<()> {
+    while let Some((kind, payload)) = read_raw_frame(&mut reader).await? {
+        if kind == FallbackFrameKind::Input as u8 && !allow_input_frames {
+            continue;
+        }
+        let delay = limiter
+            .as_ref()
+            .and_then(|b| b.lock().ok().map(|mut bucket| bucket.consume_or_delay(payload.len() + 5)))
+            .unwrap_or(Duration::ZERO);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        guard.record_bytes(payload.len() + 5);
+        write_raw_frame(&mut writer, kind, &payload).await?;
+    }
+    let _ = writer.shutdown().await;
+    Ok(())
+}
+
 async fn bridge_framed_streams(
     a: TcpStream,
     b: TcpStream,
+    a_allow_input: bool,
+    b_allow_input: bool,
     idle_timeout: Duration,
     max_kbps: u64,
     guard: Arc<crate::relay::guard::ActiveSessionGuard>,
 ) -> Result<()> {
-    let (mut a_read, mut a_write) = a.into_split();
-    let (mut b_read, mut b_write) = b.into_split();
-    let mut limiter = TokenBucket::from_kbps(max_kbps);
+    let (a_read, a_write) = a.into_split();
+    let (b_read, b_write) = b.into_split();
+    let limiter = TokenBucket::from_kbps(max_kbps).map(|b| Arc::new(Mutex::new(b)));
     let mut kick_rx = guard.kick_receiver();
-    let mut idle_deadline = Instant::now() + idle_timeout;
 
+    // 两个方向各自持有独立的顺序帧读取状态，绝不在 select! 中取消已读入半截的 TCP 帧。
+    let mut task_ab = tokio::spawn(pump_direction(
+        a_read,
+        b_write,
+        a_allow_input,
+        limiter.clone(),
+        guard.clone(),
+    ));
+    let mut task_ba = tokio::spawn(pump_direction(
+        b_read,
+        a_write,
+        b_allow_input,
+        limiter,
+        guard.clone(),
+    ));
+
+    let mut idle_deadline = Instant::now() + idle_timeout;
     loop {
         if *kick_rx.borrow() {
             break;
@@ -259,6 +325,11 @@ async fn bridge_framed_streams(
         tokio::pin!(idle_sleep);
         tokio::select! {
             _ = &mut idle_sleep => {
+                let idle_secs = (unix_now() - guard.last_activity_unix()).max(0) as u64;
+                if idle_secs < idle_timeout.as_secs() {
+                    idle_deadline = Instant::now() + Duration::from_secs(idle_timeout.as_secs() - idle_secs);
+                    continue;
+                }
                 guard.mark_idle_reclaimed();
                 break;
             }
@@ -267,38 +338,12 @@ async fn bridge_framed_streams(
                     break;
                 }
             }
-            frame = read_raw_frame(&mut a_read) => match frame? {
-                Some((kind, payload)) => {
-                    idle_deadline = Instant::now() + idle_timeout;
-                    if let Some(bucket) = limiter.as_mut() {
-                        let delay = bucket.consume_or_delay(payload.len() + 5);
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
-                    }
-                    guard.record_bytes(payload.len() + 5);
-                    write_raw_frame(&mut b_write, kind, &payload).await?;
-                }
-                None => break,
-            },
-            frame = read_raw_frame(&mut b_read) => match frame? {
-                Some((kind, payload)) => {
-                    idle_deadline = Instant::now() + idle_timeout;
-                    if let Some(bucket) = limiter.as_mut() {
-                        let delay = bucket.consume_or_delay(payload.len() + 5);
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
-                    }
-                    guard.record_bytes(payload.len() + 5);
-                    write_raw_frame(&mut a_write, kind, &payload).await?;
-                }
-                None => break,
-            },
+            _ = &mut task_ab => break,
+            _ = &mut task_ba => break,
         }
     }
-    let _ = a_write.shutdown().await;
-    let _ = b_write.shutdown().await;
+    task_ab.abort();
+    task_ba.abort();
     Ok(())
 }
 
@@ -378,6 +423,7 @@ mod tests {
         let server = TlsFallbackServer::bind(
             "127.0.0.1:0".parse().unwrap(),
             tickets,
+            None,
             RelayConfig::default(),
             registry.clone(),
         )

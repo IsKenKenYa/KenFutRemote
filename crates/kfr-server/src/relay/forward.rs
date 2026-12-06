@@ -44,6 +44,12 @@ pub(super) async fn forward(
         tokio::pin!(idle_sleep);
         tokio::select! {
             _ = &mut idle_sleep => {
+                // 检查后台可靠流/单向流实际传输时间戳，避免单条长流在活跃传输中被误杀。
+                let idle_secs = (crate::unix_now() - guard.last_activity_unix()).max(0) as u64;
+                if idle_secs < idle_timeout.as_secs() {
+                    idle_deadline = Instant::now() + Duration::from_secs(idle_timeout.as_secs() - idle_secs);
+                    continue;
+                }
                 guard.mark_idle_reclaimed();
                 tracing::info!("reclaiming idle relay session after {}s of inactivity", idle_timeout.as_secs());
                 break;

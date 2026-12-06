@@ -416,16 +416,13 @@ pub fn issue_media_session(
     let canonical_client_id = if let Some(pub_hex) = client_ed25519_pub_hex.as_deref() {
         // 已携带公钥时，会话仲裁键统一收敛到公钥派生 ID，杜绝不同自报名称绕过单会话仲裁。
         derive_device_id_from_ed25519_pub_hex(pub_hex).unwrap_or_else(|_| {
-            if client_device_id.trim().is_empty() {
-                "unknown".into()
-            } else {
-                client_device_id.into()
-            }
+            format!("temp:{}", client_device_id.trim())
         })
     } else if client_device_id.trim().is_empty() {
-        "unknown".into()
+        "temp:unknown".into()
     } else {
-        client_device_id.into()
+        // 无公钥临时会话加 `temp:` 命名空间隔离，绝不与已配对公钥设备共享同设备接管键。
+        format!("temp:{}", client_device_id.trim())
     };
     map.insert(
         sid.clone(),

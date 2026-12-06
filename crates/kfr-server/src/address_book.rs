@@ -159,6 +159,14 @@ async fn totp_setup(
     headers: HeaderMap,
 ) -> Result<Json<TotpSetupResponse>> {
     let claims = require_user_claims(&state, &headers)?;
+    if let Some(existing) = state.storage.get_totp_secret(&claims.user_id).await?
+        && existing.enabled
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "totp already enabled; disable with valid code before rotating",
+        ));
+    }
     let secret = generate_secret_base32()
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "totp generation failed"))?;
     let rec = state

@@ -110,11 +110,11 @@ async function refresh() {
     ].map(([l,v]) => '<div class="stat"><div class="label">' + l + '</div><div class="value">' + v + '</div></div>').join('');
 
     document.getElementById('sessions-body').innerHTML = m.active_sessions.length
-      ? m.active_sessions.map(s => '<tr><td>' + s.session_tag + '</td><td>' + esc(s.session_id) + '</td><td>' + esc(s.host_device_id) + '</td><td>' + esc(s.client_device_id) + '</td><td>' + fmtBytes(s.bytes_forwarded) + '</td><td>' + (s.max_kbps || '不限') + ' kbps</td><td><button class="danger" onclick="kickSession(' + s.session_tag + ')">踢出会话</button></td></tr>').join('')
+      ? m.active_sessions.map(s => '<tr><td>' + esc(s.session_tag_str) + '</td><td>' + esc(s.session_id) + '</td><td>' + esc(s.host_device_id) + '</td><td>' + esc(s.client_device_id) + '</td><td>' + fmtBytes(s.bytes_forwarded) + '</td><td>' + (s.max_kbps || '不限') + ' kbps</td><td><button class="danger" data-action="kick" data-tag="' + esc(s.session_tag_str) + '">踢出会话</button></td></tr>').join('')
       : '<tr><td colspan="7" class="status-msg">当前无活跃中转会话</td></tr>';
 
     document.getElementById('devices-body').innerHTML = data.devices.length
-      ? data.devices.map(d => '<tr><td>' + esc(d.id) + '</td><td>' + esc(d.display_name) + '</td><td><span class="badge">' + esc(d.platform) + '</span></td><td>' + esc(d.owner_user_id) + '</td><td>' + esc(d.last_observed_addr || '-') + '</td><td><button class="danger" onclick="revokeDevice(\'' + esc(d.id) + '\')">吊销设备</button></td></tr>').join('')
+      ? data.devices.map(d => '<tr><td>' + esc(d.id) + '</td><td>' + esc(d.display_name) + '</td><td><span class="badge">' + esc(d.platform) + '</span></td><td>' + esc(d.owner_user_id) + '</td><td>' + esc(d.last_observed_addr || '-') + '</td><td><button class="danger" data-action="revoke" data-device-id="' + esc(d.id) + '">吊销设备</button></td></tr>').join('')
       : '<tr><td colspan="6" class="status-msg">暂无已注册设备</td></tr>';
 
     document.getElementById('shares-body').innerHTML = data.shares.length
@@ -128,15 +128,22 @@ async function refresh() {
     statusEl.textContent = '请求失败：' + e.message;
   }
 }
-async function kickSession(tag) {
-  await fetch('/api/v1/admin/relay/sessions/' + tag + '/kick', { method: 'POST', headers: headers() });
-  refresh();
-}
-async function revokeDevice(id) {
-  if (!confirm('确认吊销设备 ' + id + ' 并断开其活跃中转会话？')) return;
-  await fetch('/api/v1/admin/devices/' + encodeURIComponent(id) + '/revoke', { method: 'POST', headers: headers() });
-  refresh();
-}
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-action]');
+  if (!btn) return;
+  const statusEl = document.getElementById('status');
+  if (btn.dataset.action === 'kick') {
+    const res = await fetch('/api/v1/admin/relay/sessions/' + encodeURIComponent(btn.dataset.tag) + '/kick', { method: 'POST', headers: headers() });
+    if (!res.ok) { statusEl.textContent = '踢出会话失败 (' + res.status + ')'; return; }
+    refresh();
+  } else if (btn.dataset.action === 'revoke') {
+    const id = btn.dataset.deviceId;
+    if (!confirm('确认吊销设备 ' + id + ' 并断开其活跃中转会话？')) return;
+    const res = await fetch('/api/v1/admin/devices/' + encodeURIComponent(id) + '/revoke', { method: 'POST', headers: headers() });
+    if (!res.ok) { statusEl.textContent = '吊销设备失败 (' + res.status + ')'; return; }
+    refresh();
+  }
+});
 refresh();
 </script>
 </body>

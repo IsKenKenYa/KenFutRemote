@@ -70,8 +70,21 @@ fn parse_relay_nodes(raw: &[String]) -> Result<Vec<RelayNodeDescriptor>> {
     for (idx, item) in raw.iter().enumerate() {
         let parts: Vec<&str> = item.split('|').collect();
         ensure!(
-            parts.len() >= 2 && !parts[0].trim().is_empty() && !parts[1].trim().is_empty(),
+            (2..=4).contains(&parts.len()),
             "invalid --relay-node '{item}': expected addr|spki_hex[|region[|latency_ms]]"
+        );
+        let addr_str = parts[0].trim();
+        let parsed_addr: SocketAddr = addr_str
+            .parse()
+            .with_context(|| format!("invalid --relay-node socket address '{addr_str}'"))?;
+        ensure!(
+            !parsed_addr.ip().is_unspecified() && parsed_addr.port() != 0,
+            "invalid --relay-node address '{addr_str}': must not be wildcard or port 0"
+        );
+        let spki = parts[1].trim().to_ascii_lowercase();
+        ensure!(
+            spki.len() == 64 && spki.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid --relay-node SPKI fingerprint '{spki}': expected 64 hex characters"
         );
         let region = parts
             .get(2)
@@ -79,14 +92,18 @@ fn parse_relay_nodes(raw: &[String]) -> Result<Vec<RelayNodeDescriptor>> {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("default")
             .to_owned();
-        let latency_hint_ms = parts
-            .get(3)
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(50);
+        let latency_hint_ms = if let Some(raw_ms) = parts.get(3).filter(|s| !s.trim().is_empty()) {
+            raw_ms
+                .trim()
+                .parse::<u32>()
+                .with_context(|| format!("invalid --relay-node latency_ms '{raw_ms}'"))?
+        } else {
+            50
+        };
         out.push(RelayNodeDescriptor {
             node_id: format!("relay-{}", idx + 1),
-            relay_addr: parts[0].trim().to_owned(),
-            relay_spki_pin_hex: parts[1].trim().to_ascii_lowercase(),
+            relay_addr: parsed_addr.to_string(),
+            relay_spki_pin_hex: spki,
             region,
             healthy: true,
             active_sessions: 0,
@@ -238,13 +255,18 @@ async fn main() -> Result<()> {
             let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
             storage.ensure_default_tenant().await?;
             let storage_dyn: Arc<dyn ServerStorage> = storage;
-            let fallback_task = async {
-                if let Some(addr) = args.tls_fallback_bind {
+            let fallback_storage = storage_dyn.clone();
+            let fallback_tickets = tickets.clone();
+            let fallback_registry = relay_registry.clone();
+            let fallback_bind = args.tls_fallback_bind;
+            let fallback_task = async move {
+                if let Some(addr) = fallback_bind {
                     let server = kfr_server::extensions::tls_fallback::TlsFallbackServer::bind(
                         addr,
-                        tickets.clone(),
+                        fallback_tickets,
+                        Some(fallback_storage),
                         relay_cfg,
-                        relay_registry.clone(),
+                        fallback_registry,
                     )
                     .await?;
                     server.serve().await

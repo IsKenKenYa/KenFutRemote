@@ -131,6 +131,7 @@ impl RelayNodeDescriptor {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ActiveRelaySnapshot {
     pub session_tag: u64,
+    pub session_tag_str: String,
     pub session_id: String,
     pub host_device_id: String,
     pub client_device_id: String,
@@ -201,6 +202,10 @@ impl ActiveSessionGuard {
     pub fn touch_activity(&self) {
         self.last_activity_unix
             .store(unix_now().max(0) as u64, Ordering::Relaxed);
+    }
+
+    pub fn last_activity_unix(&self) -> i64 {
+        self.last_activity_unix.load(Ordering::Relaxed) as i64
     }
 
     pub fn kick_receiver(&self) -> watch::Receiver<bool> {
@@ -336,6 +341,7 @@ impl RelayRegistry {
                 map.values()
                     .map(|e| ActiveRelaySnapshot {
                         session_tag: e.session_tag,
+                        session_tag_str: e.session_tag.to_string(),
                         session_id: e.session_id.clone(),
                         host_device_id: e.host_device_id.clone(),
                         client_device_id: e.client_device_id.clone(),
