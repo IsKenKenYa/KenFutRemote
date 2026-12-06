@@ -202,4 +202,37 @@ struct UpstreamPortedSubsystemTests {
             Issue.record("Expected .clipboardFileOffer payload")
         }
     }
+
+    @Test("MacAccountAuthClient merges address book aliases/favorites and selects lowest-latency healthy relay")
+    func addressBookMergeAndRelayNodeSelection() {
+        let devices = [
+            DeviceItem(id: "dev-a", displayName: "Alpha", platform: .macos, isOnline: true, route: .l1DirectUdp),
+            DeviceItem(id: "dev-b", displayName: "Beta", platform: .windows, isOnline: true, route: .l1DirectUdp),
+        ]
+        let entries = [
+            AddressBookEntryDTO(
+                user_id: "u1",
+                device_id: "dev-b",
+                alias: "主力工作站",
+                group_name: "研发组",
+                tags: ["4K", "Win11"],
+                notes: "",
+                favorite: true,
+                updated_at_unix: 100
+            )
+        ]
+        let merged = MacAccountAuthClient.mergeAddressBook(devices: devices, entries: entries)
+        #expect(merged.count == 2)
+        #expect(merged[0].id == "dev-b")
+        #expect(merged[0].displayName == "★ 主力工作站")
+        #expect(merged[0].resolutionHint == "研发组 · 4K / Win11")
+
+        let nodes = [
+            RelayNodeDescriptorDTO(node_id: "bad", relay_addr: "10.0.0.1:4433", relay_spki_pin_hex: "aa", region: "us", healthy: false, active_sessions: 0, max_sessions: 100, latency_hint_ms: 5),
+            RelayNodeDescriptorDTO(node_id: "slow", relay_addr: "10.0.0.2:4433", relay_spki_pin_hex: "bb", region: "eu", healthy: true, active_sessions: 1, max_sessions: 100, latency_hint_ms: 85),
+            RelayNodeDescriptorDTO(node_id: "fast", relay_addr: "10.0.0.3:4433", relay_spki_pin_hex: "cc", region: "ap", healthy: true, active_sessions: 8, max_sessions: 100, latency_hint_ms: 18),
+        ]
+        let best = MacAccountAuthClient.selectBestRelayNode(from: nodes)
+        #expect(best?.node_id == "fast")
+    }
 }

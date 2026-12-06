@@ -55,6 +55,30 @@ public sealed class RelayTicketPairResponseDto
     [JsonPropertyName("client_ticket")] public RelayTicketDto ClientTicket { get; set; } = new();
 }
 
+public sealed class AddressBookEntryDto
+{
+    [JsonPropertyName("user_id")] public string UserId { get; set; } = "";
+    [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    [JsonPropertyName("alias")] public string Alias { get; set; } = "";
+    [JsonPropertyName("group_name")] public string GroupName { get; set; } = "";
+    [JsonPropertyName("tags")] public List<string> Tags { get; set; } = [];
+    [JsonPropertyName("notes")] public string Notes { get; set; } = "";
+    [JsonPropertyName("favorite")] public bool Favorite { get; set; }
+    [JsonPropertyName("updated_at_unix")] public long UpdatedAtUnix { get; set; }
+}
+
+public sealed class RelayNodeDescriptorDto
+{
+    [JsonPropertyName("node_id")] public string NodeId { get; set; } = "";
+    [JsonPropertyName("relay_addr")] public string RelayAddr { get; set; } = "";
+    [JsonPropertyName("relay_spki_pin_hex")] public string RelaySpkiPinHex { get; set; } = "";
+    [JsonPropertyName("region")] public string Region { get; set; } = "";
+    [JsonPropertyName("healthy")] public bool Healthy { get; set; }
+    [JsonPropertyName("active_sessions")] public ulong ActiveSessions { get; set; }
+    [JsonPropertyName("max_sessions")] public ulong MaxSessions { get; set; }
+    [JsonPropertyName("latency_hint_ms")] public uint LatencyHintMs { get; set; }
+}
+
 public sealed class SignalChallengeDto
 {
     [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
@@ -171,6 +195,7 @@ public sealed class AccountAuthClient
         string username,
         string password,
         string tenantId = "default",
+        string? totpCode = null,
         CancellationToken ct = default)
     {
         string baseUrl = ValidateServerUrl(serverUrl);
@@ -179,6 +204,7 @@ public sealed class AccountAuthClient
             tenant_id = string.IsNullOrWhiteSpace(tenantId) ? "default" : tenantId.Trim(),
             username = username.Trim(),
             password,
+            totp_code = string.IsNullOrWhiteSpace(totpCode) ? null : totpCode.Trim(),
         };
         var dto = await PostAuthAsync($"{baseUrl}/api/v1/auth/token", payload, ct);
         PersistSession(baseUrl, dto);
@@ -257,6 +283,14 @@ public sealed class AccountAuthClient
         var shared = new List<DeviceItem>();
         string myUserId = CurrentSession.User.Id;
 
+        var addressBook = new Dictionary<string, AddressBookEntryDto>(StringComparer.Ordinal);
+        try
+        {
+            foreach (var entry in await ListAddressBookAsync(ct))
+                addressBook[entry.DeviceId] = entry;
+        }
+        catch { /* 旧版服务端无地址簿接口时静默沿用基础设备列表 */ }
+
         foreach (var rec in records)
         {
             var platform = rec.Platform.ToLowerInvariant() switch
@@ -271,15 +305,27 @@ public sealed class AccountAuthClient
             bool online = rec.LastSeenUnix != 0 && (now - rec.LastSeenUnix) < 120;
             bool isOwner = string.Equals(rec.OwnerUserId, myUserId, StringComparison.Ordinal);
 
+            string displayName = rec.DisplayName;
+            string resolutionHint = "账号同步 · 原生串流";
+            if (addressBook.TryGetValue(rec.Id, out var ab))
+            {
+                string baseName = string.IsNullOrWhiteSpace(ab.Alias) ? rec.DisplayName : ab.Alias;
+                displayName = ab.Favorite ? $"★ {baseName}" : baseName;
+                var parts = new List<string>();
+                if (!string.IsNullOrWhiteSpace(ab.GroupName)) parts.Add(ab.GroupName);
+                if (ab.Tags.Count > 0) parts.Add(string.Join(" / ", ab.Tags));
+                if (parts.Count > 0) resolutionHint = string.Join(" · ", parts);
+            }
+
             var item = new DeviceItem
             {
                 Id = rec.Id,
-                DisplayName = rec.DisplayName,
+                DisplayName = displayName,
                 Platform = platform,
                 IsOnline = online,
                 Route = ConnectionRoute.L1DirectUdp,
                 ObservedAddress = rec.LastObservedAddr,
-                ResolutionHint = "账号同步 · 原生串流",
+                ResolutionHint = resolutionHint,
                 OwnerUsername = isOwner ? null : rec.OwnerUserId,
                 SharePermission = isOwner ? null : SharePermission.Control,
             };
@@ -288,7 +334,73 @@ public sealed class AccountAuthClient
             else shared.Add(item);
         }
 
+        owned.Sort((a, b) =>
+        {
+            bool fa = addressBook.TryGetValue(a.Id, out var ea) && ea.Favorite;
+            bool fb = addressBook.TryGetValue(b.Id, out var eb) && eb.Favorite;
+            int cmp = fb.CompareTo(fa);
+            return cmp != 0 ? cmp : string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
+        });
         return (owned, shared);
+    }
+
+    public async Task<List<AddressBookEntryDto>> ListAddressBookAsync(CancellationToken ct = default)
+    {
+        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/v1/me/address-book");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using var resp = await Http.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode) return [];
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        return await JsonSerializer.DeserializeAsync<List<AddressBookEntryDto>>(stream, cancellationToken: ct) ?? [];
+    }
+
+    public async Task<AddressBookEntryDto?> UpsertAddressBookEntryAsync(
+        string deviceId,
+        string alias,
+        string groupName,
+        IReadOnlyList<string>? tags = null,
+        string notes = "",
+        bool favorite = false,
+        CancellationToken ct = default)
+    {
+        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Put, $"{baseUrl}/api/v1/me/address-book/{Uri.EscapeDataString(deviceId)}");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        req.Content = new StringContent(
+            JsonSerializer.Serialize(new
+            {
+                alias,
+                group_name = groupName,
+                tags = tags ?? [],
+                notes,
+                favorite,
+            }),
+            Encoding.UTF8,
+            "application/json");
+        using var resp = await Http.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode) return null;
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        return await JsonSerializer.DeserializeAsync<AddressBookEntryDto>(stream, cancellationToken: ct);
+    }
+
+    public async Task<bool> RevokeMyDeviceAsync(string deviceId, CancellationToken ct = default)
+    {
+        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/me/devices/{Uri.EscapeDataString(deviceId)}/revoke");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using var resp = await Http.SendAsync(req, ct);
+        return resp.IsSuccessStatusCode;
+    }
+
+    public async Task<List<RelayNodeDescriptorDto>> ListRelayNodesAsync(CancellationToken ct = default)
+    {
+        if (CurrentSession is null) return [];
+        string baseUrl = ValidateServerUrl(CurrentSession.ServerUrl);
+        using var resp = await Http.GetAsync($"{baseUrl}/api/v1/relay/nodes", ct);
+        if (!resp.IsSuccessStatusCode) return [];
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        return await JsonSerializer.DeserializeAsync<List<RelayNodeDescriptorDto>>(stream, cancellationToken: ct) ?? [];
     }
 
     public async Task<RelayTicketPairResponseDto> RequestRelayTicketsAsync(
@@ -313,8 +425,24 @@ public sealed class AccountAuthClient
         string body = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"申请中转票据失败（HTTP {(int)resp.StatusCode}）：{body}");
-        return JsonSerializer.Deserialize<RelayTicketPairResponseDto>(body)
+        var ticketResp = JsonSerializer.Deserialize<RelayTicketPairResponseDto>(body)
             ?? throw new InvalidOperationException("服务端返回的中转票据响应无效。");
+        try
+        {
+            var nodes = await ListRelayNodesAsync(ct);
+            var best = nodes
+                .Where(n => n.Healthy && !string.IsNullOrWhiteSpace(n.RelayAddr) && !string.IsNullOrWhiteSpace(n.RelaySpkiPinHex))
+                .OrderBy(n => n.LatencyHintMs)
+                .ThenBy(n => n.ActiveSessions)
+                .FirstOrDefault();
+            if (best is not null)
+            {
+                ticketResp.RelayAddr = best.RelayAddr;
+                ticketResp.RelaySpkiPinHex = best.RelaySpkiPinHex;
+            }
+        }
+        catch { /* 候选节点查询失败时沿用票据自带中转地址 */ }
+        return ticketResp;
     }
 
     public async Task RegisterMyDeviceAsync(

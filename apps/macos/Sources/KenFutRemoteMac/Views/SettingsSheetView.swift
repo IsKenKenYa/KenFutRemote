@@ -31,6 +31,7 @@ struct SettingsSheetView: View {
     @State private var launchAtLogin = false
     @State private var authUsername = ""
     @State private var authPassword = ""
+    @State private var authTotpCode = ""
     @State private var authInviteCode = ""
     @State private var authBusy = false
 
@@ -611,6 +612,9 @@ struct SettingsSheetView: View {
                                 .textFieldStyle(.roundedBorder)
                             SecureField("密码", text: $authPassword)
                                 .textFieldStyle(.roundedBorder)
+                            TextField("2FA 动态码（可选）", text: $authTotpCode)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 120)
                             TextField("邀请码（注册可选）", text: $authInviteCode)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 130)
@@ -625,11 +629,13 @@ struct SettingsSheetView: View {
                                         let pair = try await store.accountAuth.login(
                                             serverUrl: store.settings.serverUrl,
                                             username: authUsername,
-                                            password: authPassword
+                                            password: authPassword,
+                                            totpCode: authTotpCode
                                         )
                                         store.signedInUser = pair.user
                                         store.startSignalRelayPollerIfSignedIn()
                                         authPassword = ""
+                                        authTotpCode = ""
                                         store.accountAuthStatus = "登录成功：\(pair.user.username)（Refresh Token 已写入 Keychain）"
                                     } catch {
                                         store.accountAuthStatus = error.localizedDescription

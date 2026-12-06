@@ -50,6 +50,28 @@ public struct RelayTicketPairResponseDTO: Codable, Sendable, Equatable {
     public let client_ticket: RelayTicketDTO
 }
 
+public struct AddressBookEntryDTO: Codable, Sendable, Equatable {
+    public let user_id: String
+    public let device_id: String
+    public let alias: String
+    public let group_name: String
+    public let tags: [String]
+    public let notes: String
+    public let favorite: Bool
+    public let updated_at_unix: Int64
+}
+
+public struct RelayNodeDescriptorDTO: Codable, Sendable, Equatable {
+    public let node_id: String
+    public let relay_addr: String
+    public let relay_spki_pin_hex: String
+    public let region: String
+    public let healthy: Bool
+    public let active_sessions: UInt64
+    public let max_sessions: UInt64
+    public let latency_hint_ms: UInt32
+}
+
 public struct SignalChallengeDTO: Codable, Sendable, Equatable {
     public let device_id: String
     public let nonce_hex: String
@@ -130,15 +152,19 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         serverUrl: String,
         tenantId: String = "default",
         username: String,
-        password: String
+        password: String,
+        totpCode: String? = nil
     ) async throws -> AuthTokenPairDTO {
         let base = try Self.validateServerUrl(serverUrl)
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "tenant_id": tenantId,
             "username": username,
             "password": password,
         ]
-        let pair: AuthTokenPairDTO = try await postJson(url: base.appendingPathComponent("api/v1/auth/login"), body: body)
+        if let code = totpCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
+            body["totp_code"] = code
+        }
+        let pair: AuthTokenPairDTO = try await postJson(url: base.appendingPathComponent("api/v1/auth/token"), body: body)
         cacheAndPersist(pair: pair, serverUrl: base.absoluteString, tenantId: tenantId)
         return pair
     }
@@ -226,7 +252,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         }
 
         let records = try JSONDecoder().decode([SelfDeviceDTO].self, from: data)
-        return records.map { rec in
+        let rawDevices = records.map { rec -> DeviceItem in
             let platform = DevicePlatform(rawValue: rec.platform) ?? .windows
             let online = rec.last_seen_unix > 0 && (now - rec.last_seen_unix) < 120
             let isOwner = rec.owner_user_id == stored.user.id
@@ -242,6 +268,124 @@ public final class MacAccountAuthClient: @unchecked Sendable {
                 sharePermission: isOwner ? nil : .control
             )
         }
+        // 非阻塞叠加云端地址簿（别名/分组/标签/收藏置顶）；旧版服务端无该路由时优雅忽略。
+        let addressBook = (try? await listAddressBook()) ?? []
+        return Self.mergeAddressBook(devices: rawDevices, entries: addressBook)
+    }
+
+    /// 纯合并函数：将云端地址簿的别名、分组、标签与收藏状态合入设备列表并按收藏置顶排序。
+    public static func mergeAddressBook(devices: [DeviceItem], entries: [AddressBookEntryDTO]) -> [DeviceItem] {
+        guard !entries.isEmpty else { return devices }
+        let map = Dictionary(uniqueKeysWithValues: entries.map { ($0.device_id, $0) })
+        let merged = devices.map { dev -> (DeviceItem, Bool) in
+            guard let entry = map[dev.id] else { return (dev, false) }
+            let baseName = entry.alias.isEmpty ? dev.displayName : entry.alias
+            let displayName = entry.favorite ? "★ \(baseName)" : baseName
+            var meta: [String] = []
+            if !entry.group_name.isEmpty { meta.append(entry.group_name) }
+            if !entry.tags.isEmpty { meta.append(entry.tags.joined(separator: " / ")) }
+            let hint = meta.isEmpty ? dev.resolutionHint : meta.joined(separator: " · ")
+            let updated = DeviceItem(
+                id: dev.id,
+                displayName: displayName,
+                platform: dev.platform,
+                isOnline: dev.isOnline,
+                route: dev.route,
+                observedAddress: dev.observedAddress,
+                resolutionHint: hint,
+                ownerUsername: dev.ownerUsername,
+                sharePermission: dev.sharePermission,
+                maxRelayBitrateKbps: dev.maxRelayBitrateKbps,
+                lanSessionId: dev.lanSessionId,
+                lanSpkiPin: dev.lanSpkiPin,
+                mediaPort: dev.mediaPort
+            )
+            return (updated, entry.favorite)
+        }
+        return merged.sorted { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1 }
+            return lhs.0.displayName.localizedStandardCompare(rhs.0.displayName) == .orderedAscending
+        }.map(\.0)
+    }
+
+    /// 从候选 Relay 节点列表中选出健康且延迟最低的节点。
+    public static func selectBestRelayNode(from nodes: [RelayNodeDescriptorDTO]) -> RelayNodeDescriptorDTO? {
+        nodes
+            .filter { $0.healthy && !$0.relay_addr.isEmpty && !$0.relay_spki_pin_hex.isEmpty }
+            .min { a, b in
+                if a.latency_hint_ms != b.latency_hint_ms { return a.latency_hint_ms < b.latency_hint_ms }
+                return a.active_sessions < b.active_sessions
+            }
+    }
+
+    public func listAddressBook() async throws -> [AddressBookEntryDTO] {
+        let (base, accessToken) = try await validAccessSession()
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/me/address-book"))
+        req.timeoutInterval = 4.0
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
+        }
+        return try JSONDecoder().decode([AddressBookEntryDTO].self, from: data)
+    }
+
+    public func upsertAddressBookEntry(
+        deviceId: String,
+        alias: String,
+        groupName: String,
+        tags: [String] = [],
+        notes: String = "",
+        favorite: Bool = false
+    ) async throws -> AddressBookEntryDTO {
+        let (base, accessToken) = try await validAccessSession()
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/me/address-book/\(deviceId)"))
+        req.httpMethod = "PUT"
+        req.timeoutInterval = 4.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "alias": alias,
+            "group_name": groupName,
+            "tags": tags,
+            "notes": notes,
+            "favorite": favorite,
+        ])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
+        }
+        return try JSONDecoder().decode(AddressBookEntryDTO.self, from: data)
+    }
+
+    @discardableResult
+    public func revokeMyDevice(deviceId: String) async throws -> Int {
+        let (base, accessToken) = try await validAccessSession()
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/me/devices/\(deviceId)/revoke"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
+        }
+        struct RevokeReply: Decodable { let ok: Bool; let kicked_sessions: Int? }
+        return (try? JSONDecoder().decode(RevokeReply.self, from: data).kicked_sessions) ?? 0
+    }
+
+    public func listRelayNodes() async throws -> [RelayNodeDescriptorDTO] {
+        guard let stored = loadStoredSession() else { return [] }
+        let base = try Self.validateServerUrl(stored.serverUrl)
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/relay/nodes"))
+        req.timeoutInterval = 3.0
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            return []
+        }
+        return (try? JSONDecoder().decode([RelayNodeDescriptorDTO].self, from: data)) ?? []
     }
 
     public func requestRelayTickets(
@@ -265,7 +409,19 @@ public final class MacAccountAuthClient: @unchecked Sendable {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
         }
-        return try JSONDecoder().decode(RelayTicketPairResponseDTO.self, from: data)
+        let ticketResp = try JSONDecoder().decode(RelayTicketPairResponseDTO.self, from: data)
+        if let nodes = try? await listRelayNodes(),
+           let best = Self.selectBestRelayNode(from: nodes)
+        {
+            return RelayTicketPairResponseDTO(
+                session_id: ticketResp.session_id,
+                relay_addr: best.relay_addr,
+                relay_spki_pin_hex: best.relay_spki_pin_hex,
+                host_public_key_ed25519: ticketResp.host_public_key_ed25519,
+                client_ticket: ticketResp.client_ticket
+            )
+        }
+        return ticketResp
     }
 
     public func registerMyDevice(

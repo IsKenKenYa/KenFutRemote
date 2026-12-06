@@ -914,6 +914,18 @@ final class AppStore {
         }
     }
 
+    func revokeAccountDevice(deviceId: String) async -> Bool {
+        do {
+            let kicked = try await accountAuth.revokeMyDevice(deviceId: deviceId)
+            ownedDevices.removeAll { $0.id == deviceId }
+            accountAuthStatus = "已吊销设备 \(deviceId)（断开 \(kicked) 条中转会话）"
+            return true
+        } catch {
+            accountAuthStatus = error.localizedDescription
+            return false
+        }
+    }
+
     func shutdownForExit() {
         presenceLoopTask?.cancel()
         presenceLoopTask = nil

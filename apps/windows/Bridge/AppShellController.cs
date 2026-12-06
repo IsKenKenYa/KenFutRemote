@@ -274,17 +274,25 @@ internal sealed class AppShellController : IDisposable
         return res;
     }
 
-    public async Task<(bool Ok, string Msg)> AccountAuthAsync(string url, string user, string pass, string? invite, bool register)
+    public async Task<(bool Ok, string Msg)> AccountAuthAsync(string url, string user, string pass, string? invite, bool register, string? totpCode = null)
     {
         try
         {
             if (register) await AccountAuth.RegisterAsync(url, user, pass, invite);
-            else await AccountAuth.LoginAsync(url, user, pass);
+            else await AccountAuth.LoginAsync(url, user, pass, totpCode: totpCode);
             await SyncAccountDevicesAsync();
             StartSignalRelayPollerIfSignedIn();
             return (true, "登录并同步设备成功");
         }
         catch (Exception ex) { return (false, ex.Message); }
+    }
+
+    public async Task<bool> RevokeAccountDeviceAsync(string deviceId)
+    {
+        if (!AccountAuth.IsSignedIn) return false;
+        bool ok = await AccountAuth.RevokeMyDeviceAsync(deviceId);
+        if (ok) await SyncAccountDevicesAsync();
+        return ok;
     }
 
     public async Task SyncAccountDevicesAsync()
