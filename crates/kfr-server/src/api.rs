@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     auth::{ARGON2ID_PREFIX, hash_password, is_argon2id_hash, verify_password},
+    relay::{RelayNodeDescriptor, RelayRegistry},
     signal::{
         PresenceToken, RelayEndpointInfo, RelayTicketPairResponse, SignalError, SignalEvent,
         SignalService, decode_hex,
@@ -38,14 +39,16 @@ pub struct AuthPolicy {
 }
 
 #[derive(Clone)]
-struct ApiState {
-    storage: Arc<dyn ServerStorage>,
-    signal: SignalService,
+pub(crate) struct ApiState {
+    pub(crate) storage: Arc<dyn ServerStorage>,
+    pub(crate) signal: SignalService,
     operator_password_workers: Arc<Semaphore>,
     login_password_workers: Arc<Semaphore>,
-    token_signing_key: Arc<ring::hmac::Key>,
+    pub(crate) token_signing_key: Arc<ring::hmac::Key>,
     auth_policy: AuthPolicy,
-    relay_info: RelayEndpointInfo,
+    pub(crate) relay_info: RelayEndpointInfo,
+    pub(crate) relay_registry: RelayRegistry,
+    pub(crate) relay_nodes: Vec<RelayNodeDescriptor>,
 }
 
 /// An unset operator token is for trusted local development only.
@@ -78,6 +81,26 @@ pub fn router_with_relay(
     admin_token: Option<String>,
     auth_policy: AuthPolicy,
     relay_info: RelayEndpointInfo,
+) -> Router {
+    router_with_relay_registry(
+        storage,
+        signal,
+        admin_token,
+        auth_policy,
+        relay_info,
+        RelayRegistry::new(),
+        Vec::new(),
+    )
+}
+
+pub fn router_with_relay_registry(
+    storage: Arc<dyn ServerStorage>,
+    signal: SignalService,
+    admin_token: Option<String>,
+    auth_policy: AuthPolicy,
+    relay_info: RelayEndpointInfo,
+    relay_registry: RelayRegistry,
+    extra_relay_nodes: Vec<RelayNodeDescriptor>,
 ) -> Router {
     // Always use an independent high-entropy 32-byte signing secret (never derive from admin_token
     // so account tokens cannot be used to offline-guess the operator credential).
@@ -125,6 +148,7 @@ pub fn router_with_relay(
         .route("/api/v1/signal/answer", post(answer))
         .route("/api/v1/signal/events", post(events))
         .route("/api/v1/relay/tickets", post(request_relay_tickets))
+        .route("/api/v1/relay/nodes", get(list_relay_nodes))
         .merge(management)
         .with_state(ApiState {
             storage,
@@ -134,7 +158,27 @@ pub fn router_with_relay(
             token_signing_key,
             auth_policy,
             relay_info,
+            relay_registry,
+            relay_nodes: extra_relay_nodes,
         })
+}
+
+async fn list_relay_nodes(State(state): State<ApiState>) -> Json<Vec<RelayNodeDescriptor>> {
+    let mut nodes = state.relay_nodes.clone();
+    if !state.relay_info.relay_addr.is_empty() {
+        nodes.push(RelayNodeDescriptor {
+            node_id: "primary".into(),
+            relay_addr: state.relay_info.relay_addr.clone(),
+            relay_spki_pin_hex: state.relay_info.relay_spki_pin_hex.clone(),
+            region: "local".into(),
+            healthy: true,
+            active_sessions: state.relay_registry.active_session_count(),
+            max_sessions: 1024,
+            latency_hint_ms: 0,
+        });
+    }
+    RelayNodeDescriptor::sort_candidates(&mut nodes);
+    Json(nodes)
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {

@@ -1,44 +1,102 @@
-use std::{future::pending, sync::Arc};
+use std::{
+    future::pending,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::Result;
 use bytes::Bytes;
 use quinn::{Connection, ReadError, RecvStream, SendStream, VarInt, WriteError};
-use tokio::{sync::Semaphore, task::JoinSet};
+use tokio::{
+    sync::Semaphore,
+    task::JoinSet,
+    time::{Instant, sleep_until},
+};
 
-use super::{MAX_CONCURRENT_UNI_STREAMS, Peer, RelayDatagramFrame};
+use super::{
+    MAX_CONCURRENT_UNI_STREAMS, Peer, RelayDatagramFrame,
+    guard::{ActiveSessionGuard, TokenBucket},
+};
 
 const COPY_CHUNK_BYTES: usize = 8 * 1024;
 const FORWARD_ERROR: VarInt = VarInt::from_u32(1);
 
-pub(super) async fn forward(a: &Peer, b: &Peer) {
+pub(super) async fn forward(
+    a: &Peer,
+    b: &Peer,
+    idle_timeout: Duration,
+    max_kbps: u64,
+    guard: Arc<ActiveSessionGuard>,
+) {
     let streams = a.grant.ticket.allow_reliable_streams && b.grant.ticket.allow_reliable_streams;
     let a_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_STREAMS as usize));
     let b_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_STREAMS as usize));
+    let limiter = TokenBucket::from_kbps(max_kbps).map(|b| Arc::new(Mutex::new(b)));
+    let mut kick_rx = guard.kick_receiver();
     let mut uni_tasks = JoinSet::new();
+    let mut idle_deadline = Instant::now() + idle_timeout;
+
     loop {
+        if *kick_rx.borrow() {
+            break;
+        }
+        let idle_sleep = sleep_until(idle_deadline);
+        tokio::pin!(idle_sleep);
         tokio::select! {
+            _ = &mut idle_sleep => {
+                guard.mark_idle_reclaimed();
+                tracing::info!("reclaiming idle relay session after {}s of inactivity", idle_timeout.as_secs());
+                break;
+            }
+            changed = kick_rx.changed() => {
+                if changed.is_err() || *kick_rx.borrow() {
+                    break;
+                }
+            }
             datagram = a.connection.read_datagram() => match datagram {
-                Ok(bytes) => forward_datagram(a, b, bytes),
+                Ok(bytes) => {
+                    idle_deadline = Instant::now() + idle_timeout;
+                    forward_datagram(a, b, bytes, limiter.as_ref(), &guard);
+                }
                 Err(_) => break,
             },
             datagram = b.connection.read_datagram() => match datagram {
-                Ok(bytes) => forward_datagram(b, a, bytes),
+                Ok(bytes) => {
+                    idle_deadline = Instant::now() + idle_timeout;
+                    forward_datagram(b, a, bytes, limiter.as_ref(), &guard);
+                }
                 Err(_) => break,
             },
             stream = a.connection.accept_bi() => match stream {
-                Ok((send, recv)) => reliable_stream_hook(streams, &b.connection, send, recv),
+                Ok((send, recv)) => {
+                    idle_deadline = Instant::now() + idle_timeout;
+                    guard.touch_activity();
+                    reliable_stream_hook(streams, &b.connection, send, recv, limiter.clone(), guard.clone());
+                }
                 Err(_) => break,
             },
             stream = b.connection.accept_bi() => match stream {
-                Ok((send, recv)) => reliable_stream_hook(streams, &a.connection, send, recv),
+                Ok((send, recv)) => {
+                    idle_deadline = Instant::now() + idle_timeout;
+                    guard.touch_activity();
+                    reliable_stream_hook(streams, &a.connection, send, recv, limiter.clone(), guard.clone());
+                }
                 Err(_) => break,
             },
             stream = a.connection.accept_uni() => match stream {
-                Ok(recv) => start_uni(streams, b, recv, &a_limit, &mut uni_tasks),
+                Ok(recv) => {
+                    idle_deadline = Instant::now() + idle_timeout;
+                    guard.touch_activity();
+                    start_uni(streams, b, recv, &a_limit, &mut uni_tasks, limiter.clone(), guard.clone());
+                }
                 Err(_) => break,
             },
             stream = b.connection.accept_uni() => match stream {
-                Ok(recv) => start_uni(streams, a, recv, &b_limit, &mut uni_tasks),
+                Ok(recv) => {
+                    idle_deadline = Instant::now() + idle_timeout;
+                    guard.touch_activity();
+                    start_uni(streams, a, recv, &b_limit, &mut uni_tasks, limiter.clone(), guard.clone());
+                }
                 Err(_) => break,
             },
             _ = uni_tasks.join_next(), if !uni_tasks.is_empty() => {},
@@ -53,6 +111,8 @@ fn start_uni(
     mut recv: RecvStream,
     limit: &Arc<Semaphore>,
     tasks: &mut JoinSet<()>,
+    limiter: Option<Arc<Mutex<TokenBucket>>>,
+    guard: Arc<ActiveSessionGuard>,
 ) {
     if !allowed {
         let _ = recv.stop(FORWARD_ERROR);
@@ -65,11 +125,26 @@ fn start_uni(
     let to = to.connection.clone();
     tasks.spawn(async move {
         let _permit = permit;
-        forward_uni(to, recv).await;
+        forward_uni(to, recv, limiter, guard).await;
     });
 }
 
-async fn forward_uni(to: Connection, mut recv: RecvStream) {
+async fn pace_stream(limiter: &Option<Arc<Mutex<TokenBucket>>>, bytes: usize) {
+    let delay = limiter
+        .as_ref()
+        .and_then(|bucket| bucket.lock().ok().map(|mut b| b.consume_or_delay(bytes)))
+        .unwrap_or(Duration::ZERO);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+}
+
+async fn forward_uni(
+    to: Connection,
+    mut recv: RecvStream,
+    limiter: Option<Arc<Mutex<TokenBucket>>>,
+    guard: Arc<ActiveSessionGuard>,
+) {
     let Ok(mut send) = to.open_uni().await else {
         let _ = recv.stop(FORWARD_ERROR);
         return;
@@ -98,6 +173,8 @@ async fn forward_uni(to: Connection, mut recv: RecvStream) {
                 }
             }
         };
+        pace_stream(&limiter, chunk.bytes.len()).await;
+        guard.record_bytes(chunk.bytes.len());
         tokio::select! {
             result = &mut stopped => {
                 let _ = recv.stop(result.ok().flatten().unwrap_or(FORWARD_ERROR));
@@ -128,12 +205,25 @@ async fn forward_uni(to: Connection, mut recv: RecvStream) {
     }
 }
 
-fn forward_datagram(from: &Peer, to: &Peer, bytes: Bytes) {
+fn forward_datagram(
+    from: &Peer,
+    to: &Peer,
+    bytes: Bytes,
+    limiter: Option<&Arc<Mutex<TokenBucket>>>,
+    guard: &ActiveSessionGuard,
+) {
     if from.grant.send_datagrams
         && from.grant.ticket.allow_datagrams
         && to.grant.ticket.allow_datagrams
         && RelayDatagramFrame::header(&bytes).is_ok_and(|(tag, _)| tag == from.grant.session_tag)
     {
+        if let Some(bucket) = limiter
+            && let Ok(mut b) = bucket.lock()
+            && !b.try_consume(bytes.len())
+        {
+            return;
+        }
+        guard.record_bytes(bytes.len());
         // Unsupported/oversized datagrams are dropped; Quinn may evict old queued datagrams.
         let _ = to.connection.send_datagram(bytes);
     }
@@ -144,6 +234,8 @@ fn reliable_stream_hook(
     peer: &Connection,
     mut send: SendStream,
     mut recv: RecvStream,
+    limiter: Option<Arc<Mutex<TokenBucket>>>,
+    guard: Arc<ActiveSessionGuard>,
 ) {
     if !allowed {
         let _ = send.reset(1u8.into());
@@ -155,8 +247,8 @@ fn reliable_stream_hook(
         let result = async {
             let (mut other_send, mut other_recv) = peer.open_bi().await?;
             tokio::try_join!(
-                copy_stream(&mut recv, &mut other_send),
-                copy_stream(&mut other_recv, &mut send)
+                copy_stream(&mut recv, &mut other_send, &limiter, &guard),
+                copy_stream(&mut other_recv, &mut send, &limiter, &guard)
             )?;
             Ok::<_, anyhow::Error>(())
         }
@@ -167,8 +259,24 @@ fn reliable_stream_hook(
     });
 }
 
-async fn copy_stream(recv: &mut RecvStream, send: &mut SendStream) -> Result<()> {
-    tokio::io::copy(recv, send).await?;
-    send.finish()?;
-    Ok(())
+async fn copy_stream(
+    recv: &mut RecvStream,
+    send: &mut SendStream,
+    limiter: &Option<Arc<Mutex<TokenBucket>>>,
+    guard: &ActiveSessionGuard,
+) -> Result<()> {
+    let mut buf = [0u8; COPY_CHUNK_BYTES];
+    loop {
+        match recv.read(&mut buf).await? {
+            Some(n) => {
+                pace_stream(limiter, n).await;
+                guard.record_bytes(n);
+                send.write_all(&buf[..n]).await?;
+            }
+            None => {
+                send.finish()?;
+                return Ok(());
+            }
+        }
+    }
 }

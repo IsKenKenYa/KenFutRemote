@@ -10,6 +10,7 @@ repositories=(
     "kunkundi/minirtc@eb20825"
     "EasyTier/EasyTier@dbd665d"
     "rustdesk/rustdesk@e78e6ab"
+    "rustdesk/rustdesk-server@master"
     "zephyr4123/snug@4547049"
     "OsmiumRemote/Osmium@9a80da0"
     "games-on-whales/wolf@10f286b"

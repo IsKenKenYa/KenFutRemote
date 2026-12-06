@@ -17,7 +17,12 @@ use thiserror::Error;
 use tokio::{sync::oneshot, time::timeout};
 
 mod forward;
+pub mod guard;
 use forward::forward;
+pub use guard::{
+    ActiveRelaySnapshot, DEFAULT_ORPHAN_WAIT_TIMEOUT, DEFAULT_RELAY_IDLE_TIMEOUT, RelayConfig,
+    RelayMetricsSnapshot, RelayNodeDescriptor, RelayRegistry, TokenBucket,
+};
 
 use crate::{
     signal::{RelayGrant, RelayTickets, decode_hex},
@@ -85,7 +90,27 @@ pub async fn serve(
     tickets: RelayTickets,
     storage: Option<Arc<dyn ServerStorage>>,
 ) -> Result<()> {
-    serve_endpoint(self::bind(bind, config)?, tickets, storage).await
+    serve_with_options(
+        bind,
+        config,
+        tickets,
+        storage,
+        RelayConfig::default(),
+        RelayRegistry::new(),
+    )
+    .await
+}
+
+pub async fn serve_with_options(
+    bind: SocketAddr,
+    config: ServerConfig,
+    tickets: RelayTickets,
+    storage: Option<Arc<dyn ServerStorage>>,
+    relay_cfg: RelayConfig,
+    registry: RelayRegistry,
+) -> Result<()> {
+    serve_endpoint_with_options(self::bind(bind, config)?, tickets, storage, relay_cfg, registry)
+        .await
 }
 
 pub fn bind(bind: SocketAddr, mut config: ServerConfig) -> Result<Endpoint> {
@@ -98,12 +123,41 @@ pub async fn serve_endpoint(
     tickets: RelayTickets,
     storage: Option<Arc<dyn ServerStorage>>,
 ) -> Result<()> {
-    tracing::info!(addr = %endpoint.local_addr()?, "QUIC relay listening");
+    serve_endpoint_with_options(
+        endpoint,
+        tickets,
+        storage,
+        RelayConfig::default(),
+        RelayRegistry::new(),
+    )
+    .await
+}
+
+pub async fn serve_endpoint_with_options(
+    endpoint: Endpoint,
+    tickets: RelayTickets,
+    storage: Option<Arc<dyn ServerStorage>>,
+    relay_cfg: RelayConfig,
+    registry: RelayRegistry,
+) -> Result<()> {
+    tracing::info!(
+        addr = %endpoint.local_addr()?,
+        max_kbps_per_session = relay_cfg.max_kbps_per_session,
+        idle_timeout_secs = relay_cfg.idle_timeout.as_secs(),
+        "QUIC relay listening"
+    );
     let waiting: Waiting = Arc::default();
     while let Some(incoming) = endpoint.accept().await {
-        let (tickets, waiting, storage) = (tickets.clone(), waiting.clone(), storage.clone());
+        let (tickets, waiting, storage, registry) = (
+            tickets.clone(),
+            waiting.clone(),
+            storage.clone(),
+            registry.clone(),
+        );
         tokio::spawn(async move {
-            if let Err(error) = attach(incoming, tickets, waiting, storage).await {
+            if let Err(error) =
+                attach_with_options(incoming, tickets, waiting, storage, relay_cfg, registry).await
+            {
                 tracing::debug!(%error, "QUIC relay connection ended");
             }
         });
@@ -119,11 +173,31 @@ struct Peer {
 
 type Waiting = Arc<Mutex<HashMap<u64, (RelayGrant, oneshot::Sender<Peer>)>>>;
 
+#[cfg(test)]
 async fn attach(
     incoming: Incoming,
     tickets: RelayTickets,
     waiting: Waiting,
     storage: Option<Arc<dyn ServerStorage>>,
+) -> Result<()> {
+    attach_with_options(
+        incoming,
+        tickets,
+        waiting,
+        storage,
+        RelayConfig::default(),
+        RelayRegistry::new(),
+    )
+    .await
+}
+
+async fn attach_with_options(
+    incoming: Incoming,
+    tickets: RelayTickets,
+    waiting: Waiting,
+    storage: Option<Arc<dyn ServerStorage>>,
+    relay_cfg: RelayConfig,
+    registry: RelayRegistry,
 ) -> Result<()> {
     let (connection, auth, grant) = timeout(Duration::from_secs(5), async {
         let connection = incoming.await?;
@@ -147,7 +221,12 @@ async fn attach(
         grant: grant.clone(),
     };
     let other = {
-        let mut waiting = waiting.lock().unwrap();
+        let mut waiting = waiting
+            .lock()
+            .map_err(|_| anyhow::anyhow!("relay waiting map poisoned"))?;
+        let now = unix_now();
+        // 顺手清理已过期或已断开的半开等待槽位，避免僵尸条目堆积。
+        waiting.retain(|_, (g, tx)| !tx.is_closed() && !g.ticket.is_expired(now));
         if let Some((first, sender)) = waiting.get(&tag) {
             let first = &first.ticket;
             ensure!(
@@ -157,11 +236,14 @@ async fn attach(
                     && first.host_device_id == ticket.host_device_id
                     && first.client_device_id == ticket.client_device_id
                     && first.requesting_user_id == ticket.requesting_user_id
-                    && !first.is_expired(unix_now()),
+                    && !first.is_expired(now),
                 "relay ticket does not match waiting peer"
             );
             ensure!(!sender.is_closed(), "relay peer disconnected");
-            let (_, sender) = waiting.remove(&tag).unwrap();
+            let (_, sender) = waiting
+                .remove(&tag)
+                .ok_or_else(|| anyhow::anyhow!("relay peer disappeared"))?;
+            registry.set_waiting_peers(waiting.len());
             sender
                 .send(peer)
                 .map_err(|_| anyhow::anyhow!("relay peer disconnected"))?;
@@ -169,15 +251,20 @@ async fn attach(
         }
         let (send, recv) = oneshot::channel();
         waiting.insert(tag, (grant.clone(), send));
+        registry.set_waiting_peers(waiting.len());
         recv
     };
 
-    let remaining = (ticket.expires_at_unix - unix_now()).max(0) as u64;
+    let ticket_remaining = Duration::from_secs((ticket.expires_at_unix - unix_now()).max(0) as u64);
+    let wait_budget = ticket_remaining.min(relay_cfg.orphan_wait_timeout);
     let matched = tokio::select! {
-        result = timeout(Duration::from_secs(remaining), other) => result.context("relay peer did not attach in time").and_then(|inner| inner.context("relay peer did not attach")),
+        result = timeout(wait_budget, other) => result.context("relay peer did not attach in time").and_then(|inner| inner.context("relay peer did not attach")),
         _ = connection.closed() => Err(anyhow::anyhow!("relay peer disconnected")),
     };
-    waiting.lock().unwrap().remove(&tag);
+    if let Ok(mut w) = waiting.lock() {
+        w.remove(&tag);
+        registry.set_waiting_peers(w.len());
+    }
     let mut other = matched?;
     // Re-check current ACL against storage before activating relay forwarding so
     // shares revoked or expired after ticket issuance cannot start a new relay session.
@@ -194,10 +281,30 @@ async fn attach(
             "device access revoked or expired before relay activation"
         );
     }
+
+    let ticket_cap_kbps = u64::from(
+        peer.grant
+            .ticket
+            .max_bitrate_kbps
+            .min(other.grant.ticket.max_bitrate_kbps),
+    );
+    let effective_max_kbps = match (relay_cfg.max_kbps_per_session, ticket_cap_kbps) {
+        (0, cap) => cap,
+        (cfg, 0) => cfg,
+        (cfg, cap) => cfg.min(cap),
+    };
+    let guard = Arc::new(registry.register_session(
+        tag,
+        peer.grant.ticket.session_id.clone(),
+        peer.grant.ticket.host_device_id.clone(),
+        peer.grant.ticket.client_device_id.clone(),
+        effective_max_kbps,
+    ));
+
     // Connection handles must remain alive while streams and datagrams are forwarded.
     let result = async {
         tokio::try_join!(ack(&mut peer.auth, tag), ack(&mut other.auth, tag))?;
-        forward(&peer, &other).await;
+        forward(&peer, &other, relay_cfg.idle_timeout, effective_max_kbps, guard).await;
         Ok(())
     }
     .await;

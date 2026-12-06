@@ -1,10 +1,11 @@
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use kfr_protocol::extensions::media::MEDIA_ALPN;
 use kfr_server::{
-    api, relay,
+    api,
+    relay::{self, RelayConfig, RelayNodeDescriptor, RelayRegistry},
     signal::{RelayEndpointInfo, RelayTickets, SignalService},
     storage::{ServerStorage, SqliteStorage},
 };
@@ -47,9 +48,50 @@ struct Args {
     relay_cert: Option<PathBuf>,
     #[arg(long)]
     relay_key: Option<PathBuf>,
+    /// 单中转会话带宽上限（kbps，0 表示仅受票据上限约束）。
+    #[arg(long, default_value_t = 0)]
+    relay_max_kbps_per_session: u64,
+    /// 单中转会话无活动空闲回收超时（秒）。
+    #[arg(long, default_value_t = 30)]
+    relay_idle_timeout_secs: u64,
+    /// 额外候选 Relay 节点（格式 `addr|spki_hex|region|latency_ms`，可重复传入）。
+    #[arg(long = "relay-node")]
+    relay_nodes: Vec<String>,
     /// Print the selected services and exit without opening sockets or SQLite.
     #[arg(long)]
     dry_run: bool,
+}
+
+fn parse_relay_nodes(raw: &[String]) -> Result<Vec<RelayNodeDescriptor>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.iter().enumerate() {
+        let parts: Vec<&str> = item.split('|').collect();
+        ensure!(
+            parts.len() >= 2 && !parts[0].trim().is_empty() && !parts[1].trim().is_empty(),
+            "invalid --relay-node '{item}': expected addr|spki_hex[|region[|latency_ms]]"
+        );
+        let region = parts
+            .get(2)
+            .copied()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let latency_hint_ms = parts
+            .get(3)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(50);
+        out.push(RelayNodeDescriptor {
+            node_id: format!("relay-{}", idx + 1),
+            relay_addr: parts[0].trim().to_owned(),
+            relay_spki_pin_hex: parts[1].trim().to_ascii_lowercase(),
+            region,
+            healthy: true,
+            active_sessions: 0,
+            max_sessions: 1024,
+            latency_hint_ms,
+        });
+    }
+    Ok(out)
 }
 
 fn relay_config(args: &Args) -> Result<(quinn::ServerConfig, RelayEndpointInfo)> {
@@ -124,6 +166,8 @@ async fn serve_api(
     storage: Arc<dyn ServerStorage>,
     tickets: RelayTickets,
     relay_info: RelayEndpointInfo,
+    relay_registry: RelayRegistry,
+    extra_nodes: Vec<RelayNodeDescriptor>,
 ) -> Result<()> {
     let admin_token = args.admin_token.clone();
     ensure!(
@@ -141,7 +185,7 @@ async fn serve_api(
             "loopback management API has no operator token (--allow-insecure-local-admin); do NOT expose via reverse proxy"
         );
     }
-    let router = api::router_with_relay(
+    let router = api::router_with_relay_registry(
         storage.clone(),
         SignalService::new(storage, tickets),
         admin_token,
@@ -150,6 +194,8 @@ async fn serve_api(
             invite_code: args.invite_code.clone(),
         },
         relay_info,
+        relay_registry,
+        extra_nodes,
     );
     let listener = tokio::net::TcpListener::bind(args.api_bind)
         .await
@@ -176,6 +222,13 @@ async fn main() -> Result<()> {
         )
         .init();
     let tickets = RelayTickets::new(args.mode == Mode::All);
+    let relay_registry = RelayRegistry::new();
+    let extra_nodes = parse_relay_nodes(&args.relay_nodes)?;
+    let relay_cfg = RelayConfig {
+        max_kbps_per_session: args.relay_max_kbps_per_session,
+        idle_timeout: Duration::from_secs(args.relay_idle_timeout_secs.max(5)),
+        ..RelayConfig::default()
+    };
     match args.mode {
         Mode::All => {
             let (config, relay_info) = relay_config(&args)?;
@@ -183,21 +236,51 @@ async fn main() -> Result<()> {
             storage.ensure_default_tenant().await?;
             let storage_dyn: Arc<dyn ServerStorage> = storage;
             tokio::try_join!(
-                serve_api(&args, storage_dyn.clone(), tickets.clone(), relay_info),
-                relay::serve(args.relay_bind, config, tickets, Some(storage_dyn))
+                serve_api(
+                    &args,
+                    storage_dyn.clone(),
+                    tickets.clone(),
+                    relay_info,
+                    relay_registry.clone(),
+                    extra_nodes,
+                ),
+                relay::serve_with_options(
+                    args.relay_bind,
+                    config,
+                    tickets,
+                    Some(storage_dyn),
+                    relay_cfg,
+                    relay_registry,
+                )
             )?;
         }
         Mode::Signal => {
             let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
             storage.ensure_default_tenant().await?;
-            serve_api(&args, storage, tickets, RelayEndpointInfo::default()).await?;
+            serve_api(
+                &args,
+                storage,
+                tickets,
+                RelayEndpointInfo::default(),
+                relay_registry,
+                extra_nodes,
+            )
+            .await?;
         }
         Mode::Relay => {
             let (config, _) = relay_config(&args)?;
             tracing::warn!(
                 "standalone relay has no ticket issuer; use --mode all to relay sessions"
             );
-            relay::serve(args.relay_bind, config, tickets, None).await?;
+            relay::serve_with_options(
+                args.relay_bind,
+                config,
+                tickets,
+                None,
+                relay_cfg,
+                relay_registry,
+            )
+            .await?;
         }
     }
     Ok(())
