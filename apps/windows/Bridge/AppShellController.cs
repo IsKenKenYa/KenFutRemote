@@ -82,7 +82,7 @@ internal sealed class AppShellController : IDisposable
     {
         UnifiedHost.ClipboardImageReceived += pngBytes =>
         {
-            WindowsUnifiedHost.WriteLocalClipboardPng(pngBytes);
+            UnifiedHost.ApplyRemoteClipboardPng(pngBytes);
         };
         UnifiedHost.SendSasRequested += () => EnqueueHostControl(() =>
         {

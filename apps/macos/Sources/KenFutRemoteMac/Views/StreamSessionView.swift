@@ -942,7 +942,23 @@ struct StreamSessionView: View {
                     client.sendControl(.clipboardImage(seq: seq, mime: mime, width: width, height: height, dataBase64: dataBase64))
                 },
                 onLocalFilesChanged: { offerId, entries in
-                    client.sendControl(.clipboardFileOffer(offerId: offerId, entries: entries))
+                    guard let endpoint = session.device.observedAddress, !endpoint.isEmpty,
+                          let spki = session.device.lanSpkiPin, !spki.isEmpty
+                    else { return }
+                    let ctx = SidecarSessionContext(
+                        endpoint: endpoint,
+                        spkiSha256Hex: spki,
+                        sessionId: activeLanSessionId ?? session.id
+                    )
+                    let bridge = SidecarClientBridge(rustCore: rustCore)
+                    let localPaths = entries.map(\.remote_path)
+                    Task.detached(priority: .utility) {
+                        if case .success(let staged) = bridge.stageClipboardFiles(ctx: ctx, localPaths: localPaths),
+                           !staged.isEmpty
+                        {
+                            client.sendControl(.clipboardFileOffer(offerId: offerId, entries: staged))
+                        }
+                    }
                 }
             )
             startTimingPolling(client: client)

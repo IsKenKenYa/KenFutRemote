@@ -3,13 +3,13 @@
 
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use kfr_protocol::extensions::sidecar::PortForwardRule;
 use serde_json::json;
 
 use super::sidecar::{
-    RemotePortForwardClient, RemotePtyClient, sidecar_clipboard_stage, sidecar_download_file,
+    RemotePortForwardClient, RemotePtyClient, sidecar_clipboard_stage_files, sidecar_download_file,
     sidecar_list_dir, sidecar_list_roots, sidecar_upload_file,
 };
 
@@ -146,7 +146,9 @@ pub unsafe extern "C" fn kfr_core_sidecar_upload_file(
     .unwrap_or_else(|_| err_json("panic in kfr_core_sidecar_upload_file"))
 }
 
-/// Stages a clipboard file offer on the remote host via `kfr-sidecar-v1`.
+/// Reads local file bytes and pushes them into the remote host's staging directory via
+/// `ClipboardStage` + `ClipboardMaterialize`, returning the host's materialized paths.
+/// `paths_json_utf8` accepts a JSON array of local path strings (`["/a/b.txt"]`) or `{"paths":[...]}`.
 ///
 /// # Safety
 /// All string pointers must be valid NUL-terminated UTF-8 C strings. Free result with `kfr_core_string_free`.
@@ -155,27 +157,33 @@ pub unsafe extern "C" fn kfr_core_sidecar_clipboard_stage(
     endpoint_utf8: *const c_char,
     spki_hex_utf8: *const c_char,
     session_id_utf8: *const c_char,
-    offer_json_utf8: *const c_char,
+    paths_json_utf8: *const c_char,
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
-        let (Some(ep), Some(spki), Some(sid), Some(offer_raw)) = (
+        let (Some(ep), Some(spki), Some(sid), Some(raw)) = (
             cstr_to_str(endpoint_utf8),
             cstr_to_str(spki_hex_utf8),
             cstr_to_str(session_id_utf8),
-            cstr_to_str(offer_json_utf8),
+            cstr_to_str(paths_json_utf8),
         ) else {
             return err_json("invalid arguments");
         };
-        let offer: kfr_protocol::extensions::sidecar::FileOfferList =
-            match serde_json::from_str(offer_raw) {
-                Ok(v) => v,
-                Err(err) => return err_json(&format!("invalid offer json: {err}")),
-            };
-        match sidecar_clipboard_stage(ep, spki, sid, offer) {
-            Ok((revision, marker_path)) => to_owned_c_json(json!({
+        let paths: Vec<PathBuf> = if let Ok(list) = serde_json::from_str::<Vec<String>>(raw) {
+            list.into_iter().map(PathBuf::from).collect()
+        } else if let Ok(obj) = serde_json::from_str::<serde_json::Value>(raw)
+            && let Some(arr) = obj.get("paths").and_then(|v| v.as_array())
+        {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(PathBuf::from))
+                .collect()
+        } else {
+            return err_json("invalid paths json: expected string array or {\"paths\":[...]}");
+        };
+        match sidecar_clipboard_stage_files(ep, spki, sid, &paths) {
+            Ok((revision, files)) => to_owned_c_json(json!({
                 "ok": true,
                 "revision": revision,
-                "marker_path": marker_path,
+                "files": files,
             })),
             Err(err) => err_json(&err.to_string()),
         }

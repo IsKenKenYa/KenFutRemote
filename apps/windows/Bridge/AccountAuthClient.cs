@@ -67,18 +67,6 @@ public sealed class AddressBookEntryDto
     [JsonPropertyName("updated_at_unix")] public long UpdatedAtUnix { get; set; }
 }
 
-public sealed class RelayNodeDescriptorDto
-{
-    [JsonPropertyName("node_id")] public string NodeId { get; set; } = "";
-    [JsonPropertyName("relay_addr")] public string RelayAddr { get; set; } = "";
-    [JsonPropertyName("relay_spki_pin_hex")] public string RelaySpkiPinHex { get; set; } = "";
-    [JsonPropertyName("region")] public string Region { get; set; } = "";
-    [JsonPropertyName("healthy")] public bool Healthy { get; set; }
-    [JsonPropertyName("active_sessions")] public ulong ActiveSessions { get; set; }
-    [JsonPropertyName("max_sessions")] public ulong MaxSessions { get; set; }
-    [JsonPropertyName("latency_hint_ms")] public uint LatencyHintMs { get; set; }
-}
-
 public sealed class SignalChallengeDto
 {
     [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";

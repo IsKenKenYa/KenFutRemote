@@ -164,16 +164,30 @@ public static class KfrSidecarClient
         return (entries, null);
     }
 
-    public static (bool Ok, string? Error) StageClipboardOffer(SidecarSessionContext ctx, string offerJson)
+    public static (List<(string Name, ulong Size, string RemotePath)> Files, string? Error) StageClipboardFiles(
+        SidecarSessionContext ctx, IReadOnlyList<string> localPaths)
     {
-        string? json = TakeString(kfr_core_sidecar_clipboard_stage(ctx.Endpoint, ctx.SpkiSha256Hex, ctx.SessionId, offerJson));
-        if (string.IsNullOrEmpty(json)) return (false, "空响应");
+        string pathsJson = JsonSerializer.Serialize(localPaths);
+        string? json = TakeString(kfr_core_sidecar_clipboard_stage(ctx.Endpoint, ctx.SpkiSha256Hex, ctx.SessionId, pathsJson));
+        if (string.IsNullOrEmpty(json)) return (new(), "空响应");
         using var doc = JsonDocument.Parse(json);
         if (!doc.RootElement.GetProperty("ok").GetBoolean())
         {
-            return (false, doc.RootElement.TryGetProperty("error", out var err) ? err.GetString() : "暂存文件剪贴板失败");
+            return (new(), doc.RootElement.TryGetProperty("error", out var err) ? err.GetString() : "推送剪贴板文件失败");
         }
-        return (true, null);
+        var outFiles = new List<(string, ulong, string)>();
+        if (doc.RootElement.TryGetProperty("files", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var el in arr.EnumerateArray())
+            {
+                string name = el.TryGetProperty("name", out var np) ? (np.GetString() ?? "") : "";
+                string remotePath = el.TryGetProperty("remote_path", out var rp) ? (rp.GetString() ?? "") : "";
+                ulong size = el.TryGetProperty("size", out var sp) && sp.TryGetUInt64(out ulong s) ? s : 0;
+                if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(remotePath))
+                    outFiles.Add((name, size, remotePath));
+            }
+        }
+        return (outFiles, null);
     }
 
     public static (ulong Bytes, string? Error) DownloadFile(SidecarSessionContext ctx, string remotePath, string localPath)

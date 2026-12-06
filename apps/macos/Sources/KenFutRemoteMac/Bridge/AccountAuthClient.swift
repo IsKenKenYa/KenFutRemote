@@ -61,17 +61,6 @@ public struct AddressBookEntryDTO: Codable, Sendable, Equatable {
     public let updated_at_unix: Int64
 }
 
-public struct RelayNodeDescriptorDTO: Codable, Sendable, Equatable {
-    public let node_id: String
-    public let relay_addr: String
-    public let relay_spki_pin_hex: String
-    public let region: String
-    public let healthy: Bool
-    public let active_sessions: UInt64
-    public let max_sessions: UInt64
-    public let latency_hint_ms: UInt32
-}
-
 public struct SignalChallengeDTO: Codable, Sendable, Equatable {
     public let device_id: String
     public let nonce_hex: String
@@ -306,16 +295,6 @@ public final class MacAccountAuthClient: @unchecked Sendable {
             if lhs.1 != rhs.1 { return lhs.1 }
             return lhs.0.displayName.localizedStandardCompare(rhs.0.displayName) == .orderedAscending
         }.map(\.0)
-    }
-
-    /// 从候选 Relay 节点列表中选出健康且延迟最低的节点。
-    public static func selectBestRelayNode(from nodes: [RelayNodeDescriptorDTO]) -> RelayNodeDescriptorDTO? {
-        nodes
-            .filter { $0.healthy && !$0.relay_addr.isEmpty && !$0.relay_spki_pin_hex.isEmpty }
-            .min { a, b in
-                if a.latency_hint_ms != b.latency_hint_ms { return a.latency_hint_ms < b.latency_hint_ms }
-                return a.active_sessions < b.active_sessions
-            }
     }
 
     public func listAddressBook() async throws -> [AddressBookEntryDTO] {

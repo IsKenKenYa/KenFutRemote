@@ -53,6 +53,9 @@ public final class SidecarClientBridge: @unchecked Sendable {
         UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
         UnsafePointer<CChar>?, UnsafePointer<CChar>?
     ) -> UnsafeMutablePointer<CChar>?
+    private typealias FnClipboardStage = @convention(c) (
+        UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?
+    ) -> UnsafeMutablePointer<CChar>?
     private typealias FnPtyOpen = @convention(c) (
         UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UInt16, UInt16
     ) -> UnsafeMutableRawPointer?
@@ -86,6 +89,7 @@ public final class SidecarClientBridge: @unchecked Sendable {
     private let fnListDir: FnListDir?
     private let fnDownloadFile: FnTransferFile?
     private let fnUploadFile: FnTransferFile?
+    private let fnClipboardStage: FnClipboardStage?
     private let fnPtyOpen: FnPtyOpen?
     private let fnPtyWrite: FnPtyWrite?
     private let fnPtyResize: FnPtyResize?
@@ -104,6 +108,7 @@ public final class SidecarClientBridge: @unchecked Sendable {
             self.fnListDir = nil
             self.fnDownloadFile = nil
             self.fnUploadFile = nil
+            self.fnClipboardStage = nil
             self.fnPtyOpen = nil
             self.fnPtyWrite = nil
             self.fnPtyResize = nil
@@ -125,6 +130,7 @@ public final class SidecarClientBridge: @unchecked Sendable {
         self.fnListDir = sym("kfr_core_sidecar_list_dir", as: FnListDir.self)
         self.fnDownloadFile = sym("kfr_core_sidecar_download_file", as: FnTransferFile.self)
         self.fnUploadFile = sym("kfr_core_sidecar_upload_file", as: FnTransferFile.self)
+        self.fnClipboardStage = sym("kfr_core_sidecar_clipboard_stage", as: FnClipboardStage.self)
         self.fnPtyOpen = sym("kfr_core_sidecar_pty_open", as: FnPtyOpen.self)
         self.fnPtyWrite = sym("kfr_core_sidecar_pty_write", as: FnPtyWrite.self)
         self.fnPtyResize = sym("kfr_core_sidecar_pty_resize", as: FnPtyResize.self)
@@ -141,6 +147,30 @@ public final class SidecarClientBridge: @unchecked Sendable {
         guard let ptr else { return nil }
         defer { fnStringFree?(ptr) }
         return String(cString: ptr)
+    }
+
+    public func stageClipboardFiles(ctx: SidecarSessionContext, localPaths: [String]) -> Result<[ClipboardFileOfferItem], Error> {
+        guard let fn = fnClipboardStage else {
+            return .failure(NSError(domain: "Sidecar", code: -1, userInfo: [NSLocalizedDescriptionKey: "kfr_core_sidecar_clipboard_stage 不可用"]))
+        }
+        guard let pathsData = try? JSONEncoder().encode(localPaths),
+              let pathsJson = String(data: pathsData, encoding: .utf8),
+              let json = takeString(fn(ctx.endpoint, ctx.spkiSha256Hex, ctx.sessionId, pathsJson)),
+              let data = json.data(using: .utf8)
+        else {
+            return .failure(NSError(domain: "Sidecar", code: -2, userInfo: [NSLocalizedDescriptionKey: "空响应"]))
+        }
+        struct StagedDTO: Decodable { let name: String; let size: UInt64; let remote_path: String }
+        struct Resp: Decodable { let ok: Bool; let files: [StagedDTO]?; let error: String? }
+        do {
+            let r = try JSONDecoder().decode(Resp.self, from: data)
+            if r.ok, let files = r.files {
+                return .success(files.map { ClipboardFileOfferItem(name: $0.name, size: $0.size, remotePath: $0.remote_path) })
+            }
+            return .failure(NSError(domain: "Sidecar", code: -3, userInfo: [NSLocalizedDescriptionKey: r.error ?? "推送剪贴板文件失败"]))
+        } catch {
+            return .failure(error)
+        }
     }
 
     public func listRoots(ctx: SidecarSessionContext) -> Result<[SidecarRootVolumeDTO], Error> {

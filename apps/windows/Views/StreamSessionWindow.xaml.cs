@@ -575,7 +575,7 @@ public sealed partial class StreamSessionWindow : Window
                 DispatcherQueue.TryEnqueue(() => HudTelemetryText.Text = $"远端已撤销权限（{reason}）");
             }
         }
-        catch { /* 忽略畸形控制消息，避免中断渲染 */ }
+        catch (Exception ex) { System.Diagnostics.Trace.WriteLine($"[kfr-client] ignored malformed control msg: {ex.Message}"); }
     }
 
     private void PollLocalClipboardToRemote()
@@ -596,33 +596,20 @@ public sealed partial class StreamSessionWindow : Window
                 if (files.Count > 0)
                 {
                     _lastSyncedClientClipboard = "";
-                    string offerId = Guid.NewGuid().ToString("N");
-                    var stagedEntries = new List<object>(files.Count);
-                    if (sidecarCtx is not null)
+                    if (sidecarCtx is null) return;
+                    var (stagedFiles, stageErr) = KfrSidecarClient.StageClipboardFiles(
+                        sidecarCtx,
+                        files.Select(f => f.Path).ToArray());
+                    if (stageErr is not null || stagedFiles.Count == 0)
                     {
-                        ulong rev = ++_clientClipMsgSeq;
-                        string stageJson = JsonSerializer.Serialize(new
-                        {
-                            revision = rev,
-                            source_device_id = _store?.Info.LocalDeviceId ?? Environment.MachineName,
-                            files = files.Select((f, idx) => new
-                            {
-                                file_id = (ulong)(idx + 1),
-                                relative_path = f.Name,
-                                size_bytes = f.Size,
-                            }).ToArray(),
-                        });
-                        KfrSidecarClient.StageClipboardOffer(sidecarCtx, stageJson);
-                    }
-                    foreach (var f in files)
-                    {
-                        stagedEntries.Add(new { name = f.Name, size = f.Size, remote_path = f.Path });
+                        System.Diagnostics.Trace.WriteLine($"[kfr-client] clipboard file stage failed: {stageErr}");
+                        return;
                     }
                     string offerPayload = JsonSerializer.Serialize(new
                     {
                         type = "clipboard_file_offer",
-                        offer_id = offerId,
-                        entries = stagedEntries,
+                        offer_id = Guid.NewGuid().ToString("N"),
+                        entries = stagedFiles.Select(f => new { name = f.Name, size = f.Size, remote_path = f.RemotePath }).ToArray(),
                     });
                     client.SendControlJson(offerPayload);
                     return;
@@ -660,7 +647,7 @@ public sealed partial class StreamSessionWindow : Window
                     client.SendControlJson(textPayload);
                 }
             }
-            catch { /* 剪贴板瞬态占用时不中断主控会话 */ }
+            catch (Exception ex) { System.Diagnostics.Trace.WriteLine($"[kfr-client] clipboard sync skipped: {ex.Message}"); }
             finally { Interlocked.Exchange(ref _clipSyncBusy, 0); }
         });
     }

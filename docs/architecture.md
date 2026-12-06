@@ -45,7 +45,7 @@ migrations/
 | `ALPN "kfr-portfwd-v1"` 双向流 | JSON 握手 + 原始字节流 | 经会话鉴权与 `:47990` 管理端口护栏的 TCP 端口映射 |
 
 - **媒体端口**：认证响应字段为 `media_port`（旧对端的 `gamestream_port` 由 serde alias 兼容）；单端口架构下它恒等于 `:52888`。
-- **能力与策略**：`HostMediaCapabilities`（编码格式位 + 4:4:4/HDR10 许可）与 `config/kfr-policy.default.json` 的策略结论共同决定编码器选型；Windows 端支持 H.264/HEVC/AV1 及 4:4:4/HDR10 协商，macOS 端仅上报经实测通过的 4:2:0 SDR 硬件编解码位（当前暂不上报 4:4:4 与 HDR10）；静态桌面按协商出的 `static_fps`（1–15）降频，首帧或输入立即恢复实时帧率。
+- **能力与策略**：`HostMediaCapabilities`（编码格式位）与 `config/kfr-policy.default.json` 的策略结论共同决定编码器选型；Windows 与 macOS 主机当前均编码并上报经实测通过的 4:2:0 8-bit SDR 硬件流（macOS 主控端具备 10-bit P010 Metal 渲染管线）；静态桌面按协商出的 `static_fps`（1–15）降频，首帧或输入立即恢复实时帧率。
 - **权限位图**：`SessionPermissions`（查看/键鼠/声音/剪贴板/文件/端口映射/隐私屏）由被控端唯一持有，握手时裁剪下发；每个入站 DATAGRAM 与控制消息都重新校验，撤销后下一个包即丢弃并向主控端推送 `permission_revoked`；丢弃计数经 `kfr_core_host_status_json` 的 `permission_denials` 暴露，热路径不写日志。
 - **音频**：Opus 48 kHz 立体声、10 ms 一帧、恒定码率、低延迟模式，一帧一个 DATAGRAM；主机侧对任意长度 PCM16 重新切帧并自行分配序号。
 
@@ -107,13 +107,13 @@ migrations/
 
 ## Sidecar、LAN Direct 与 CLI
 
-- **Sidecar**：双向剪贴板（文本/PNG）、大文件断点续传、反向 TCP 端口映射（`kfr-portfwd-v1`，`:47990` 禁转护栏）、远程终端；与实时媒体通道分离，独立背压。
-- **LAN Direct**：离线/专线场景 `kfr-daemon` 监听 `:52888` 提供引导；`--attach`、`--dry-run`、`--relay-addr` 等 M1 legacy attach 已移除，调用时显式返回 `legacy attach removed`（退出码 1）。
-- **CLI**：`kfr-cli` 通过本机 IPC 与客户端/守护进程通信，统一 `{"success","data","error","timestamp"}`；`KFR_IN_MUX=1` 防止远端会话内嵌套；`mcp-observe` 带 `generation_id` 与人工接管护栏。
+- **Sidecar**：双向剪贴板（文本 / PNG / 文件暂存物化）、双栏分块文件传输、本地到远端回环 TCP 端口映射（`kfr-portfwd-v1`，`:47990` 禁转护栏）、远程 PTY 终端；与实时媒体通道分离，独立背压。
+- **LAN Direct**：离线/专线场景 `kfr-daemon` 监听 `:52888` 提供认证与控制面本地 IPC（不直接承担桌面视频采集）；`--attach`、`--dry-run`、`--relay-addr` 等 M1 legacy attach 已移除，调用时显式返回 `legacy attach removed`（退出码 1）。
+- **CLI**：`kfr-cli` 通过本机 IPC 与客户端/守护进程通信，统一 `{"success","data","error","timestamp"}`；`KFR_IN_MUX=1` 防止远端会话内嵌套。
 
 ## 平台能力与路线
 
-- **Windows**：Session 0 服务 + 活动控制台会话进程拉起（`WTSQueryUserToken`/`CreateProcessAsUserW`/`OpenInputDesktop`/`SetThreadDesktop`/`SendSAS`）、锁屏/安全桌面检测与自动恢复、Windows `WDA_EXCLUDEFROMCAPTURE` 防窥隐私屏（含 `BlockInput` 同线程成对校验）、IddCx 虚拟显示器动态加载——均已接入 `kfrd` 本地 IPC 与远控会话控制流。
+- **Windows**：桌面态进程内采集/编码/渲染与 `WDA_EXCLUDEFROMCAPTURE` 防窥隐私屏；`kfrd` 服务态负责 Session 0 活动控制台会话进程拉起（`WTSQueryUserToken`/`CreateProcessAsUserW`/`OpenInputDesktop`/`SetThreadDesktop`/`SendSAS`）、隐私屏 helper 托管与本地 IPC（服务态自身不采集桌面画面，IddCx 虚拟屏驱动分发待后续版本接入）。
 - **macOS**：ScreenCaptureKit/VideoToolbox 采集编码、TCC 权限引导、`CGVirtualDisplay` 运行期虚拟屏（主队列 `CFRelease`）及通过 `:52888` 远控开关与本地 IPC 调用。
 - **物理主机身份**：Windows `%LOCALAPPDATA%` 与 macOS `~/Library/Application Support` 下唯一状态根，读取失败/损坏即显式报错，不静默回退。
 
