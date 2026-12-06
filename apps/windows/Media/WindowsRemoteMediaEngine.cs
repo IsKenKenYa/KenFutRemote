@@ -813,8 +813,13 @@ public sealed class WindowsUnifiedHost : IDisposable
                 if (DragQueryFileW(hDrop, i, buf, len + 1) == 0) continue;
                 string path = new(buf, 0, (int)len);
                 if (!File.Exists(path)) continue;
-                var fi = new FileInfo(path);
-                result.Add((fi.Name, (ulong)Math.Max(0L, fi.Length), path));
+                try
+                {
+                    var fi = new FileInfo(path);
+                    result.Add((fi.Name, (ulong)Math.Max(0L, fi.Length), path));
+                }
+                catch (IOException) { continue; }
+                catch (UnauthorizedAccessException) { continue; }
             }
             return result;
         }

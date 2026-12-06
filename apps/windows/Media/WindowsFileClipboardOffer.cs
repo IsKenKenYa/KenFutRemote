@@ -115,6 +115,11 @@ public sealed class WindowsFileClipboardOfferController : IDisposable
         FilePromiseDataObject? initialOffer;
         lock (_lock)
         {
+            if (_disposed)
+            {
+                OleUninitialize();
+                return;
+            }
             _staThreadId = GetCurrentThreadId();
             initialOffer = _pendingOffer;
         }

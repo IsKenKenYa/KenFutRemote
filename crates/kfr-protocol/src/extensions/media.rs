@@ -139,6 +139,12 @@ pub enum CursorShapeKind {
     Hidden,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClipboardFileOfferEntry {
+    pub name: String,
+    pub size: u64,
+}
+
 /// Reliable E2EE control-channel messages exchanged over the dedicated `kfr-media-v1` control stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -153,6 +159,12 @@ pub enum SessionControlMsg {
         width: u32,
         height: u32,
         data_base64: String,
+    },
+    /// Bidirectional delayed-materialization clipboard file offer metadata.
+    ClipboardFileOffer {
+        #[serde(default)]
+        seq: u64,
+        files: Vec<ClipboardFileOfferEntry>,
     },
     /// Host -> Client: current authoritative session capability bitmap.
     SessionPermissions { permissions: SessionPermissions },
@@ -197,9 +209,9 @@ impl SessionControlMsg {
     /// Capability required before the peer may act on this message, if any.
     pub fn required_permission(&self) -> Option<SessionPermissions> {
         match self {
-            Self::ClipboardText { .. } | Self::ClipboardImage { .. } => {
-                Some(SessionPermissions::CLIPBOARD)
-            }
+            Self::ClipboardText { .. }
+            | Self::ClipboardImage { .. }
+            | Self::ClipboardFileOffer { .. } => Some(SessionPermissions::CLIPBOARD),
             Self::PrivacyMode { .. } => Some(SessionPermissions::PRIVACY_MODE),
             Self::SendSas => Some(SessionPermissions::INPUT),
             Self::AudioConfig { .. } => Some(SessionPermissions::AUDIO),

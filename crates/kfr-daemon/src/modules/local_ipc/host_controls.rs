@@ -125,6 +125,7 @@ impl DaemonHostControls {
                     target: win_session::HelperLaunchTarget::ActiveUser,
                     desktop_name: r"winsta0\default".to_owned(),
                 };
+                self.terminate_privacy_helper();
                 let pid = win_session::launch_in_session(&spec)
                     .map_err(|e| format!("Session 0 跨会话启动隐私屏 helper 失败：{e}"))?;
                 if let Ok(mut slot) = self.privacy_helper_pid.lock() {

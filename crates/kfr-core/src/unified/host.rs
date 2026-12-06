@@ -427,7 +427,11 @@ impl KfrCoreHostHandle {
             return -6;
         }
         if matches!(serde_json::from_str::<SessionControlMsg>(json_utf8),
-            Ok(SessionControlMsg::ClipboardText { .. } | SessionControlMsg::ClipboardImage { .. }))
+            Ok(
+                SessionControlMsg::ClipboardText { .. }
+                | SessionControlMsg::ClipboardImage { .. }
+                | SessionControlMsg::ClipboardFileOffer { .. },
+            ))
             && !self.permissions.allows(SessionPermissions::CLIPBOARD)
         {
             self.permissions.record_denial(DenialKind::Control);

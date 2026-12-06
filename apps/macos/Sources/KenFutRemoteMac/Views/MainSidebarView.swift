@@ -431,8 +431,8 @@ struct MainSidebarView: View {
                         }
                         Button("从账号吊销设备", role: .destructive) {
                             Task {
-                                _ = await store.revokeAccountDevice(deviceId: device.id)
-                                if let first = store.ownedDevices.first {
+                                let revoked = await store.revokeAccountDevice(deviceId: device.id)
+                                if revoked, let first = store.ownedDevices.first {
                                     store.selectedDestination = .device(first.id)
                                 }
                             }

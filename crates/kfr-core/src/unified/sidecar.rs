@@ -73,23 +73,20 @@ fn authorize_sidecar_session(
     }
     let now = Instant::now();
     // 仅信任已完成身份认证的 sidecar_sessions，禁止回退到尚未完成验签的 media.authorized。
-    let cap = media.sidecar_sessions.lock().ok().and_then(|mut map| {
-        map.retain(|_, s| s.expires > now);
-        if let Some(entry) = map.get_mut(session_id) {
-            // 活跃侧信道请求自动滑动续期，防止长文件传输、远程终端或端口转发中途超时中断。
-            entry.expires = now + Duration::from_secs(300);
-            Some(entry.max_permissions)
-        } else {
-            None
-        }
-    });
-    let Some(max_perms) = cap else {
+    let mut map = media
+        .sidecar_sessions
+        .lock()
+        .map_err(|_| ("internal", "session map lock poisoned"))?;
+    map.retain(|_, s| s.expires > now);
+    let Some(entry) = map.get_mut(session_id) else {
         return Err(("unauthorized", "session_id not authorized or expired"));
     };
-    let effective = max_perms.clamp_to(media.gate.snapshot());
+    let effective = entry.max_permissions.clamp_to(media.gate.snapshot());
     if !effective.grants(required) {
         return Err(("permission_denied", "required session permission not granted"));
     }
+    // 授权通过后再滑动续期，且保留晚于 300 秒的原到期时间，避免缩短已签发的长会话有效期。
+    entry.expires = entry.expires.max(now + Duration::from_secs(300));
     Ok(())
 }
 

@@ -130,8 +130,11 @@ public sealed partial class MainWindow : Window
                     {
                         _ = Task.Run(async () =>
                         {
-                            await _ctrl.RevokeAccountDeviceAsync(d.Id);
-                            DispatcherQueue.TryEnqueue(() => { _selectedDeviceId = AppShellController.LocalSelfId; RefreshAll(); });
+                            bool ok = await _ctrl.RevokeAccountDeviceAsync(d.Id);
+                            if (ok)
+                            {
+                                DispatcherQueue.TryEnqueue(() => { _selectedDeviceId = AppShellController.LocalSelfId; RefreshAll(); });
+                            }
                         });
                     } : null));
                 break;

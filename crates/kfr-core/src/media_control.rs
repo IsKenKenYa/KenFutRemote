@@ -248,6 +248,11 @@ pub(crate) fn control_message_within_bounds(msg: &SessionControlMsg) -> bool {
             mime.starts_with("image/")
                 && data_base64.len() <= MAX_CLIPBOARD_IMAGE_BYTES.div_ceil(3) * 4
         }
+        SessionControlMsg::ClipboardFileOffer { files, .. } => {
+            !files.is_empty()
+                && files.len() <= 64
+                && files.iter().all(|f| !f.name.is_empty() && f.name.len() <= 512)
+        }
         SessionControlMsg::ReconfigureStream {
             width,
             height,

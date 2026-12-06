@@ -807,10 +807,10 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
                         clientDisplayName.withCString { namePtr in
                             if let code = passcode, !code.isEmpty {
                                 return code.withCString { cPtr in
-                                    fn(store, epPtr, candPtr, tokPtr, cPtr, pairPermanently ? 1 : 0, namePtr, 2, timeoutMs)
+                                    fn(store, epPtr, candPtr, tokPtr, cPtr, pairPermanently ? 1 : 0, namePtr, 1, timeoutMs)
                                 }
                             }
-                            return fn(store, epPtr, candPtr, tokPtr, nil, pairPermanently ? 1 : 0, namePtr, 2, timeoutMs)
+                            return fn(store, epPtr, candPtr, tokPtr, nil, pairPermanently ? 1 : 0, namePtr, 1, timeoutMs)
                         }
                     }
                 }

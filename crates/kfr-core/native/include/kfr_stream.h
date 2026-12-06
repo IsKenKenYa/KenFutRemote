@@ -298,9 +298,9 @@ char *kfr_core_direct_connect_json(
     uint8_t pair_permanently, const char *client_display_name, uint8_t client_platform_code,
     uint32_t timeout_ms);
 char *kfr_core_direct_connect_with_candidates_json(
-    KfrCoreStoreHandle *store, const char *endpoint_addr, const char *passcode_or_null,
-    uint8_t pair_permanently, const char *client_display_name, uint8_t client_platform_code,
-    uint32_t timeout_ms, const char *candidates_json);
+    KfrCoreStoreHandle *store, const char *endpoint_addr, const char *stun_candidates_json,
+    const char *session_token_hex, const char *passcode_or_null, uint8_t pair_permanently,
+    const char *client_display_name, uint8_t client_platform_code, uint32_t timeout_ms);
 char *kfr_core_probe_host_json(
     KfrCoreStoreHandle *store, const char *endpoint_addr, uint32_t timeout_ms);
 
@@ -308,33 +308,34 @@ char *kfr_core_probe_host_json(
 typedef struct KfrCorePtyHandle KfrCorePtyHandle;
 typedef struct KfrCorePortFwdHandle KfrCorePortFwdHandle;
 
-char *kfr_core_sidecar_list_roots_json(
-    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id);
-char *kfr_core_sidecar_list_dir_json(
-    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id,
-    const char *dir_path, uint8_t include_hidden);
-char *kfr_core_sidecar_download_file_json(
-    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id,
-    const char *remote_path, const char *local_path);
-char *kfr_core_sidecar_upload_file_json(
-    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id,
-    const char *local_path, const char *remote_path);
+char *kfr_core_sidecar_list_roots(
+    const char *endpoint_utf8, const char *spki_hex_utf8, const char *session_id_utf8);
+char *kfr_core_sidecar_list_dir(
+    const char *endpoint_utf8, const char *spki_hex_utf8, const char *session_id_utf8,
+    const char *path_utf8, uint8_t include_hidden);
+char *kfr_core_sidecar_download_file(
+    const char *endpoint_utf8, const char *spki_hex_utf8, const char *session_id_utf8,
+    const char *remote_path_utf8, const char *local_path_utf8);
+char *kfr_core_sidecar_upload_file(
+    const char *endpoint_utf8, const char *spki_hex_utf8, const char *session_id_utf8,
+    const char *local_path_utf8, const char *remote_path_utf8);
 KfrCorePtyHandle *kfr_core_sidecar_pty_open(
-    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id,
+    const char *endpoint_utf8, const char *spki_hex_utf8, const char *session_id_utf8,
     uint16_t cols, uint16_t rows);
 int32_t kfr_core_sidecar_pty_write(
-    KfrCorePtyHandle *handle, const uint8_t *bytes, size_t len);
+    KfrCorePtyHandle *handle, const uint8_t *data, size_t len);
 int32_t kfr_core_sidecar_pty_resize(
     KfrCorePtyHandle *handle, uint16_t cols, uint16_t rows);
-char *kfr_core_sidecar_pty_poll_json(KfrCorePtyHandle *handle, uint32_t timeout_ms);
+char *kfr_core_sidecar_pty_poll(KfrCorePtyHandle *handle, uint32_t timeout_ms);
 void kfr_core_sidecar_pty_close(KfrCorePtyHandle *handle);
 KfrCorePortFwdHandle *kfr_core_portfwd_start(
-    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id,
-    const char *rule_id, const char *local_bind, const char *remote_host, uint16_t remote_port);
-char *kfr_core_portfwd_status_json(KfrCorePortFwdHandle *handle);
+    const char *endpoint_utf8, const char *spki_hex_utf8, const char *session_id_utf8,
+    const char *rule_id_utf8, const char *local_bind_utf8, const char *remote_host_utf8,
+    uint16_t remote_port);
+char *kfr_core_portfwd_status(KfrCorePortFwdHandle *handle);
 void kfr_core_portfwd_stop(KfrCorePortFwdHandle *handle);
-char *kfr_core_local_ipc_call_json(const char *endpoint_or_null, const char *req_json);
-char *kfr_core_macos_virtual_display_toggle_json(
+char *kfr_core_local_ipc_call(const char *endpoint_utf8, const char *request_json_utf8);
+char *kfr_core_macos_virtual_display_toggle(
     uint8_t enabled, uint32_t width, uint32_t height, uint16_t refresh_hz);
 
 #ifdef __cplusplus

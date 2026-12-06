@@ -14,6 +14,46 @@ struct PortForwardRuleItem: Identifiable, Hashable {
     var bytesRx: UInt64
 }
 
+/// Serializes `portForwardStatus` polling and `stopPortForward` teardown so a handle is never freed mid-query.
+private final class PortForwardHandleBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handles: [String: UnsafeMutableRawPointer] = [:]
+
+    func insert(id: String, handle: UnsafeMutableRawPointer) {
+        lock.withLock { handles[id] = handle }
+    }
+
+    func pollAll(using bridge: SidecarClientBridge) -> [String: SidecarPortForwardStatusDTO] {
+        lock.withLock {
+            var out: [String: SidecarPortForwardStatusDTO] = [:]
+            for (id, ptr) in handles {
+                if let st = bridge.portForwardStatus(ptr) {
+                    out[id] = st
+                }
+            }
+            return out
+        }
+    }
+
+    func stop(id: String, using bridge: SidecarClientBridge) {
+        lock.withLock {
+            if let ptr = handles.removeValue(forKey: id) {
+                bridge.stopPortForward(ptr)
+            }
+        }
+    }
+
+    func stopAll(using bridge: SidecarClientBridge) {
+        lock.withLock {
+            let all = handles.values
+            handles.removeAll()
+            for ptr in all {
+                bridge.stopPortForward(ptr)
+            }
+        }
+    }
+}
+
 struct PortForwardPanelView: View {
     let device: DeviceItem
     let rustCore: RustCoreDynamicClient?
@@ -32,7 +72,7 @@ struct PortForwardPanelView: View {
             bytesRx: 0
         ),
     ]
-    @State private var activeHandles: [String: UInt] = [:]
+    @State private var handleBox = PortForwardHandleBox()
     @State private var sidecarSession: SidecarSessionContext?
     @State private var passcodeInput: String = ""
     @State private var needsPasscode: Bool = false
@@ -215,17 +255,21 @@ struct PortForwardPanelView: View {
             return
         }
         let bridge = sidecar
+        let box = handleBox
         Task.detached {
-            let handleBits = bridge.startPortForward(
+            let handle = bridge.startPortForward(
                 ctx: ctx,
                 ruleId: rule.id,
                 localBind: rule.localBind,
                 remoteHost: rule.remoteHost,
                 remotePort: rule.remotePort
-            ).map { UInt(bitPattern: $0) }
+            )
+            if let handle {
+                box.insert(id: rule.id, handle: handle)
+            }
+            let started = handle != nil
             await MainActor.run {
-                if let handleBits {
-                    activeHandles[rule.id] = handleBits
+                if started {
                     if let idx = rules.firstIndex(where: { $0.id == rule.id }) {
                         rules[idx].active = true
                     }
@@ -238,35 +282,23 @@ struct PortForwardPanelView: View {
     }
 
     private func stopRuleHandle(id: String) {
-        if let bits = activeHandles.removeValue(forKey: id) {
-            let bridge = sidecar
-            Task.detached {
-                if let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
-                    bridge.stopPortForward(ptr)
-                }
-            }
+        let bridge = sidecar
+        let box = handleBox
+        Task.detached {
+            box.stop(id: id, using: bridge)
         }
     }
 
     private func startStatusPolling() {
         pollTask?.cancel()
         let bridge = sidecar
+        let box = handleBox
         pollTask = Task { @MainActor in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled else { break }
-                let snapshot = activeHandles
-                guard !snapshot.isEmpty else { continue }
                 let stats: [String: SidecarPortForwardStatusDTO] = await Task.detached(priority: .utility) {
-                    var out: [String: SidecarPortForwardStatusDTO] = [:]
-                    for (id, bits) in snapshot {
-                        if let ptr = UnsafeMutableRawPointer(bitPattern: bits),
-                           let st = bridge.portForwardStatus(ptr)
-                        {
-                            out[id] = st
-                        }
-                    }
-                    return out
+                    box.pollAll(using: bridge)
                 }.value
                 for (id, st) in stats {
                     if let idx = rules.firstIndex(where: { $0.id == id }) {
@@ -280,15 +312,10 @@ struct PortForwardPanelView: View {
     }
 
     private func stopAllHandles() {
-        let all = activeHandles.values
-        activeHandles.removeAll()
         let bridge = sidecar
-        for bits in all {
-            Task.detached {
-                if let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
-                    bridge.stopPortForward(ptr)
-                }
-            }
+        let box = handleBox
+        Task.detached {
+            box.stopAll(using: bridge)
         }
     }
 
