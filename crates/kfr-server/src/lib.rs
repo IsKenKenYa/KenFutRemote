@@ -1,11 +1,13 @@
 //! Self-hosted device signaling, access control, and QUIC relay.
 
+pub mod address_book;
 pub mod api;
 pub mod auth;
 pub mod extensions;
 pub mod relay;
 pub mod signal;
 pub mod storage;
+pub mod totp;
 
 pub(crate) fn unix_now() -> i64 {
     std::time::UNIX_EPOCH

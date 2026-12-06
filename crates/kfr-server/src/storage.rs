@@ -6,11 +6,51 @@ use async_trait::async_trait;
 use kfr_protocol::auth::{
     AccessDecision, DevicePlatform, DeviceRecord, DeviceShare, SharePermission, User, UserRole,
 };
+use serde::{Deserialize, Serialize};
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteRow},
 };
 use thiserror::Error;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AddressBookEntry {
+    pub user_id: String,
+    pub device_id: String,
+    pub alias: String,
+    pub group_name: String,
+    pub tags: Vec<String>,
+    pub notes: String,
+    pub favorite: bool,
+    pub updated_at_unix: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TotpRecord {
+    pub user_id: String,
+    pub secret_base32: String,
+    pub enabled: bool,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AuditLogEntry {
+    pub id: String,
+    pub actor_user_id: String,
+    pub action: String,
+    pub target_id: String,
+    pub detail: String,
+    pub created_at_unix: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AdminOverviewData {
+    pub user_count: u64,
+    pub devices: Vec<DeviceRecord>,
+    pub shares: Vec<DeviceShare>,
+    pub recent_audits: Vec<AuditLogEntry>,
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -63,6 +103,17 @@ pub trait ServerStorage: Send + Sync {
         now_unix: i64,
     ) -> Result<Option<User>>;
     async fn revoke_refresh_session(&self, token_hash_hex: &str) -> Result<bool>;
+    async fn upsert_address_book_entry(&self, entry: &AddressBookEntry) -> Result<AddressBookEntry>;
+    async fn list_address_book(&self, user_id: &str) -> Result<Vec<AddressBookEntry>>;
+    async fn delete_address_book_entry(&self, user_id: &str, device_id: &str) -> Result<bool>;
+    async fn upsert_totp_secret(&self, user_id: &str, secret_base32: &str) -> Result<TotpRecord>;
+    async fn get_totp_secret(&self, user_id: &str) -> Result<Option<TotpRecord>>;
+    async fn set_totp_enabled(&self, user_id: &str, enabled: bool) -> Result<bool>;
+    async fn delete_totp_secret(&self, user_id: &str) -> Result<bool>;
+    async fn revoke_device(&self, owner_user_id: Option<&str>, device_id: &str) -> Result<bool>;
+    async fn append_audit_log(&self, entry: &AuditLogEntry) -> Result<()>;
+    async fn list_audit_logs(&self, actor_user_id: &str, limit: u32) -> Result<Vec<AuditLogEntry>>;
+    async fn admin_overview(&self) -> Result<AdminOverviewData>;
 }
 
 #[derive(Clone)]
@@ -78,6 +129,11 @@ impl SqliteStorage {
         let pool = SqlitePool::connect_with(options).await?;
         sqlx::raw_sql(include_str!(
             "../../../migrations/0001_init_multi_tenant.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0002_address_book_totp_audit.sql"
         ))
         .execute(&pool)
         .await?;
@@ -368,6 +424,265 @@ impl ServerStorage for SqliteStorage {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    async fn upsert_address_book_entry(&self, entry: &AddressBookEntry) -> Result<AddressBookEntry> {
+        let tags_json = serde_json::to_string(&entry.tags)
+            .map_err(|_| StorageError::InvalidData("address_book.tags"))?;
+        let now = crate::unix_now();
+        let res = sqlx::query(
+            "INSERT INTO address_book_entries
+                (user_id, device_id, alias, group_name, tags_json, notes, favorite, updated_at_unix)
+             SELECT u.id, d.id, ?, ?, ?, ?, ?, ?
+             FROM users u JOIN devices d ON d.id = ? AND d.tenant_id = u.tenant_id
+             WHERE u.id = ?
+             ON CONFLICT(user_id, device_id) DO UPDATE SET
+                alias = excluded.alias,
+                group_name = excluded.group_name,
+                tags_json = excluded.tags_json,
+                notes = excluded.notes,
+                favorite = excluded.favorite,
+                updated_at_unix = excluded.updated_at_unix",
+        )
+        .bind(&entry.alias)
+        .bind(&entry.group_name)
+        .bind(&tags_json)
+        .bind(&entry.notes)
+        .bind(if entry.favorite { 1i64 } else { 0i64 })
+        .bind(now)
+        .bind(&entry.device_id)
+        .bind(&entry.user_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(StorageError::InvalidRelationship);
+        }
+        Ok(AddressBookEntry {
+            updated_at_unix: now,
+            ..entry.clone()
+        })
+    }
+
+    async fn list_address_book(&self, user_id: &str) -> Result<Vec<AddressBookEntry>> {
+        let rows = sqlx::query(
+            "SELECT user_id, device_id, alias, group_name, tags_json, notes, favorite, updated_at_unix
+             FROM address_book_entries
+             WHERE user_id = ?
+             ORDER BY favorite DESC, group_name ASC, device_id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let tags_json: String = row.try_get("tags_json")?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let fav: i64 = row.try_get("favorite")?;
+            out.push(AddressBookEntry {
+                user_id: row.try_get("user_id")?,
+                device_id: row.try_get("device_id")?,
+                alias: row.try_get("alias")?,
+                group_name: row.try_get("group_name")?,
+                tags,
+                notes: row.try_get("notes")?,
+                favorite: fav != 0,
+                updated_at_unix: row.try_get("updated_at_unix")?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn delete_address_book_entry(&self, user_id: &str, device_id: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "DELETE FROM address_book_entries WHERE user_id = ? AND device_id = ?",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn upsert_totp_secret(&self, user_id: &str, secret_base32: &str) -> Result<TotpRecord> {
+        let now = crate::unix_now();
+        sqlx::query(
+            "INSERT INTO user_totp_secrets (user_id, secret_base32, enabled, created_at_unix, updated_at_unix)
+             VALUES (?, ?, 0, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+                secret_base32 = excluded.secret_base32,
+                enabled = 0,
+                updated_at_unix = excluded.updated_at_unix",
+        )
+        .bind(user_id)
+        .bind(secret_base32)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(TotpRecord {
+            user_id: user_id.to_owned(),
+            secret_base32: secret_base32.to_owned(),
+            enabled: false,
+            created_at_unix: now,
+            updated_at_unix: now,
+        })
+    }
+
+    async fn get_totp_secret(&self, user_id: &str) -> Result<Option<TotpRecord>> {
+        let row = sqlx::query(
+            "SELECT user_id, secret_base32, enabled, created_at_unix, updated_at_unix
+             FROM user_totp_secrets WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| {
+            let enabled: i64 = r.try_get("enabled")?;
+            Ok(TotpRecord {
+                user_id: r.try_get("user_id")?,
+                secret_base32: r.try_get("secret_base32")?,
+                enabled: enabled != 0,
+                created_at_unix: r.try_get("created_at_unix")?,
+                updated_at_unix: r.try_get("updated_at_unix")?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn set_totp_enabled(&self, user_id: &str, enabled: bool) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE user_totp_secrets SET enabled = ?, updated_at_unix = ? WHERE user_id = ?",
+        )
+        .bind(if enabled { 1i64 } else { 0i64 })
+        .bind(crate::unix_now())
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn delete_totp_secret(&self, user_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM user_totp_secrets WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn revoke_device(&self, owner_user_id: Option<&str>, device_id: &str) -> Result<bool> {
+        let res = if let Some(owner) = owner_user_id {
+            sqlx::query("DELETE FROM devices WHERE id = ? AND owner_user_id = ?")
+                .bind(device_id)
+                .bind(owner)
+                .execute(&self.pool)
+                .await?
+        } else {
+            sqlx::query("DELETE FROM devices WHERE id = ?")
+                .bind(device_id)
+                .execute(&self.pool)
+                .await?
+        };
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn append_audit_log(&self, entry: &AuditLogEntry) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO security_audit_logs (id, actor_user_id, action, target_id, detail, created_at_unix)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&entry.id)
+        .bind(&entry.actor_user_id)
+        .bind(&entry.action)
+        .bind(&entry.target_id)
+        .bind(&entry.detail)
+        .bind(entry.created_at_unix)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_audit_logs(&self, actor_user_id: &str, limit: u32) -> Result<Vec<AuditLogEntry>> {
+        let rows = sqlx::query(
+            "SELECT id, actor_user_id, action, target_id, detail, created_at_unix
+             FROM security_audit_logs
+             WHERE actor_user_id = ?
+             ORDER BY created_at_unix DESC
+             LIMIT ?",
+        )
+        .bind(actor_user_id)
+        .bind(i64::from(limit.clamp(1, 200)))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(AuditLogEntry {
+                    id: r.try_get("id")?,
+                    actor_user_id: r.try_get("actor_user_id")?,
+                    action: r.try_get("action")?,
+                    target_id: r.try_get("target_id")?,
+                    detail: r.try_get("detail")?,
+                    created_at_unix: r.try_get("created_at_unix")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn admin_overview(&self) -> Result<AdminOverviewData> {
+        let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&self.pool)
+            .await?;
+        let devices = sqlx::query("SELECT * FROM devices ORDER BY last_seen_unix DESC, id ASC")
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(device_from_row)
+            .collect::<Result<Vec<_>>>()?;
+        let share_rows = sqlx::query(
+            "SELECT id, device_id, owner_user_id, grantee_user_id, permission, max_relay_bitrate_kbps, expires_at_unix, created_at_unix
+             FROM device_shares ORDER BY created_at_unix DESC LIMIT 200",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut shares = Vec::with_capacity(share_rows.len());
+        for r in share_rows {
+            let perm_str: String = r.try_get("permission")?;
+            let permission = SharePermission::parse(&perm_str)
+                .ok_or(StorageError::InvalidData("permission"))?;
+            let max_kbps: Option<i64> = r.try_get("max_relay_bitrate_kbps")?;
+            shares.push(DeviceShare {
+                id: r.try_get("id")?,
+                device_id: r.try_get("device_id")?,
+                owner_user_id: r.try_get("owner_user_id")?,
+                grantee_user_id: r.try_get("grantee_user_id")?,
+                permission,
+                max_relay_bitrate_kbps: max_kbps.map(|v| v.max(0) as u32),
+                expires_at_unix: r.try_get("expires_at_unix")?,
+                created_at_unix: r.try_get("created_at_unix")?,
+            });
+        }
+        let audit_rows = sqlx::query(
+            "SELECT id, actor_user_id, action, target_id, detail, created_at_unix
+             FROM security_audit_logs ORDER BY created_at_unix DESC LIMIT 50",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut recent_audits = Vec::with_capacity(audit_rows.len());
+        for r in audit_rows {
+            recent_audits.push(AuditLogEntry {
+                id: r.try_get("id")?,
+                actor_user_id: r.try_get("actor_user_id")?,
+                action: r.try_get("action")?,
+                target_id: r.try_get("target_id")?,
+                detail: r.try_get("detail")?,
+                created_at_unix: r.try_get("created_at_unix")?,
+            });
+        }
+        Ok(AdminOverviewData {
+            user_count: user_count.max(0) as u64,
+            devices,
+            shares,
+            recent_audits,
+        })
     }
 }
 

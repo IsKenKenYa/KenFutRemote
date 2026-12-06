@@ -230,6 +230,32 @@ fn hash_if_valid(code: &str) -> Result<Option<String>> {
     }
 }
 
+/// 从客户端 Ed25519 公钥（64 字符十六进制）派生规范设备 ID：`dev-<32hex>`。
+/// 用于在会话仲裁与握手期强绑定自报 `client_device_id` 与已验签公钥，防止伪造设备 ID。
+pub fn derive_device_id_from_ed25519_pub_hex(pub_hex: &str) -> Result<String> {
+    let raw = decode_hex_fixed::<32>(pub_hex.trim())?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &raw);
+    let hex: String = digest.as_ref()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!("dev-{hex}"))
+}
+
+/// 校验自报 `client_device_id` 与已验签/绑定的 Ed25519 公钥是否一致：
+/// 若 `client_device_id` 采用 `dev-<32hex>` 规范格式，则必须精确等于公钥派生 ID。
+pub fn verify_device_id_matches_pubkey(client_device_id: &str, pub_hex: &str) -> bool {
+    let trimmed = client_device_id.trim();
+    if let Some(suffix) = trimmed.strip_prefix("dev-")
+        && suffix.len() == 32
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return derive_device_id_from_ed25519_pub_hex(pub_hex)
+            .is_ok_and(|derived| trimmed.eq_ignore_ascii_case(&derived));
+    }
+    true
+}
+
 #[derive(Clone)]
 pub struct AuthorizedSession {
     pub client_device_id: String,
@@ -273,6 +299,9 @@ pub async fn evaluate_auth_request(
             return (false, false, None, Some("invalid_signature"));
         }
         let pub_norm = pub_hex.trim().to_ascii_lowercase();
+        if !verify_device_id_matches_pubkey(&req.client_device_id, &pub_norm) {
+            return (false, false, None, Some("device_id_pubkey_mismatch"));
+        }
         if !store
             .find_paired_client_by_device_id(&req.client_device_id)
             .is_some_and(|rec| rec.ed25519_pub_hex == pub_norm)
@@ -329,6 +358,9 @@ pub async fn evaluate_auth_request(
         if decode_hex_fixed::<32>(pub_hex).is_err() {
             return (false, false, None, Some("invalid_pubkey"));
         }
+        if !verify_device_id_matches_pubkey(&req.client_device_id, pub_hex) {
+            return (false, false, None, Some("device_id_pubkey_mismatch"));
+        }
     } else if bound.count() != 0 {
         return (false, false, None, Some("device_id_requires_pubkey"));
     }
@@ -381,14 +413,24 @@ pub fn issue_media_session(
     {
         map.remove(&oldest);
     }
-    map.insert(
-        sid.clone(),
-        AuthorizedSession {
-            client_device_id: if client_device_id.trim().is_empty() {
+    let canonical_client_id = if let Some(pub_hex) = client_ed25519_pub_hex.as_deref() {
+        // 已携带公钥时，会话仲裁键统一收敛到公钥派生 ID，杜绝不同自报名称绕过单会话仲裁。
+        derive_device_id_from_ed25519_pub_hex(pub_hex).unwrap_or_else(|_| {
+            if client_device_id.trim().is_empty() {
                 "unknown".into()
             } else {
                 client_device_id.into()
-            },
+            }
+        })
+    } else if client_device_id.trim().is_empty() {
+        "unknown".into()
+    } else {
+        client_device_id.into()
+    };
+    map.insert(
+        sid.clone(),
+        AuthorizedSession {
+            client_device_id: canonical_client_id,
             client_ed25519_pub_hex,
             paired,
             max_permissions: SessionPermissions::ALL,
@@ -453,4 +495,23 @@ pub(crate) async fn handle_auth_stream(
         conn.close(2u8.into(), MediaRejectReason::QueueFull.as_str().as_bytes());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_id_cross_check_rejects_spoofed_dev_hex_and_accepts_derived_id() {
+        let pub_hex = "42".repeat(32);
+        let derived = derive_device_id_from_ed25519_pub_hex(&pub_hex).expect("derived id");
+        assert!(derived.starts_with("dev-"));
+        assert_eq!(derived.len(), 36);
+        assert!(verify_device_id_matches_pubkey(&derived, &pub_hex));
+        // 伪造的 dev-<32hex> 必须被拒绝
+        let spoofed = format!("dev-{}", "ff".repeat(16));
+        assert!(!verify_device_id_matches_pubkey(&spoofed, &pub_hex));
+        // 非规范显示名不受 dev-32hex 约束，仲裁键仍由 issue_media_session 收敛到派生 ID
+        assert!(verify_device_id_matches_pubkey("my-laptop", &pub_hex));
+    }
 }

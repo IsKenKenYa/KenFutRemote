@@ -149,6 +149,7 @@ pub fn router_with_relay_registry(
         .route("/api/v1/signal/events", post(events))
         .route("/api/v1/relay/tickets", post(request_relay_tickets))
         .route("/api/v1/relay/nodes", get(list_relay_nodes))
+        .merge(crate::address_book::router())
         .merge(management)
         .with_state(ApiState {
             storage,
@@ -210,7 +211,7 @@ async fn operator_auth(
 
 type Result<T> = std::result::Result<T, ApiError>;
 
-struct ApiError(StatusCode, &'static str);
+pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) &'static str);
 
 impl ApiState {
     async fn run_password_task<T: Send + 'static>(
@@ -373,10 +374,10 @@ fn default_tenant_id() -> String {
 }
 
 #[derive(Serialize, Deserialize)]
-struct AccessTokenClaims {
-    user_id: String,
-    tenant_id: String,
-    exp_unix: i64,
+pub(crate) struct AccessTokenClaims {
+    pub(crate) user_id: String,
+    pub(crate) tenant_id: String,
+    pub(crate) exp_unix: i64,
 }
 
 #[derive(Serialize)]
@@ -583,7 +584,7 @@ async fn logout_token(
     Ok(Json(serde_json::json!({ "revoked": revoked })))
 }
 
-fn require_user_claims(state: &ApiState, headers: &HeaderMap) -> Result<AccessTokenClaims> {
+pub(crate) fn require_user_claims(state: &ApiState, headers: &HeaderMap) -> Result<AccessTokenClaims> {
     let token = bearer(headers).ok_or(ApiError(
         StatusCode::UNAUTHORIZED,
         "user bearer access token required",
