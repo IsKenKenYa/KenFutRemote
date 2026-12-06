@@ -52,8 +52,8 @@ public enum ConnectionPasscodePack {
         // 2. 匹配标签化口令包（连接地址/局域网地址/Address + 验证码/Code）
         let labeledEndpoint = firstCapture(
             in: trimmed,
-            pattern: #"(?:连接地址|局域网地址|Address)\s*[:：]\s*(\[[^\]]+\](?::\d{1,5})?|[A-Za-z0-9._-]+(?::\d{1,5})?)"#
-        )
+            pattern: #"(?:连接地址|局域网地址|Address)\s*[:：]\s*(\[[^\]]+\](?::\d{1,5})?|[A-Za-z0-9._-]+(?::\d{1,5})?)(?=$|[\s|,;])"#
+        ).flatMap { isLikelyEndpoint($0) ? $0 : nil }
         let labeledCode = firstCapture(
             in: trimmed,
             pattern: #"(?:6\s*位验证码|验证码|Code)\s*[:：]\s*(\d{6})(?!\d)"#
@@ -83,18 +83,21 @@ public enum ConnectionPasscodePack {
     }
 
     private static func isLikelyEndpoint(_ s: String) -> Bool {
-        guard !s.isEmpty, s.count <= 253 else { return false }
+        guard !s.isEmpty, s.count <= 253, !s.contains(" ") else { return false }
         if s.hasPrefix("[") {
-            return s.contains("]")
-        }
-        if s.contains(".") {
-            return !s.contains(" ")
+            guard let closeBracket = s.firstIndex(of: "]") else { return false }
+            let after = s[s.index(after: closeBracket)...]
+            if after.isEmpty { return true }
+            guard after.hasPrefix(":"), let port = UInt16(after.dropFirst()), port > 0 else { return false }
+            return true
         }
         if let colon = s.lastIndex(of: ":") {
-            let portPart = String(s[s.index(after: colon)...])
-            return !portPart.isEmpty && portPart.allSatisfy { $0.isASCII && $0.isNumber }
+            let hostPart = s[..<colon]
+            let portPart = s[s.index(after: colon)...]
+            guard !hostPart.isEmpty, let port = UInt16(portPart), port > 0 else { return false }
+            return hostPart.contains(".") || hostPart == "localhost"
         }
-        return false
+        return s.contains(".")
     }
 
     private static func firstCapture(in text: String, pattern: String) -> String? {

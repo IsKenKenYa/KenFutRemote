@@ -63,6 +63,8 @@ struct ConnectionPasscodePackTests {
         #expect(!ConnectionPasscodePack.parseSmartPaste("192.168.5.9:52888").hasBoth)
         #expect(!ConnectionPasscodePack.parseSmartPaste("192.168.5.9:52888#12345").hasBoth)
         #expect(!ConnectionPasscodePack.parseSmartPaste("192.168.5.9:52888#1234567").hasBoth)
+        #expect(!ConnectionPasscodePack.parseSmartPaste("Address: host.example.test:123456 | Code: 123456").hasBoth)
+        #expect(!ConnectionPasscodePack.parseSmartPaste("Address: host.example.test:0 | Code: 123456").hasBoth)
         #expect(!ConnectionPasscodePack.parseSmartPaste("hello world").hasBoth)
     }
 }

@@ -181,25 +181,8 @@ public sealed partial class MainWindow : Window
                     pairedSet,
                     d => SelectDevice(d.Id),
                     (d, p) => _ = MainWindowDialogs.ConnectDeviceAsync(Content.XamlRoot, _ctrl, d, p, RefreshAll, OpenStreamWindow),
-                    d =>
-                    {
-                        bool isLocal = string.Equals(d.Id, "local-this-windows", StringComparison.Ordinal);
-                        SidecarSessionContext? ctx = !string.IsNullOrWhiteSpace(d.ObservedAddress) && !string.IsNullOrWhiteSpace(d.LanDirectSpkiPin)
-                            ? new SidecarSessionContext(d.ObservedAddress, d.LanDirectSpkiPin, d.LanDirectSessionId ?? d.Id)
-                            : null;
-                        var win = new Window { Title = $"双栏文件管理 · {d.DisplayName}", Content = new FileTransferSplitView(d.DisplayName, ctx, isLocal) };
-                        win.AppWindow.Resize(new SizeInt32(960, 620));
-                        win.Activate();
-                    },
-                    d =>
-                    {
-                        SidecarSessionContext? ctx = !string.IsNullOrWhiteSpace(d.ObservedAddress) && !string.IsNullOrWhiteSpace(d.LanDirectSpkiPin)
-                            ? new SidecarSessionContext(d.ObservedAddress, d.LanDirectSpkiPin, d.LanDirectSessionId ?? d.Id)
-                            : null;
-                        var win = new Window { Title = $"远程终端 · {d.DisplayName}", Content = new TerminalSessionView(d.DisplayName, ctx) };
-                        win.AppWindow.Resize(new SizeInt32(820, 540));
-                        win.Activate();
-                    }));
+                    d => _ = OpenSidecarToolForDeviceAsync(d, openTerminal: false),
+                    d => _ = OpenSidecarToolForDeviceAsync(d, openTerminal: true)));
                 break;
 
             case RouteKind.RemoteAssist:
@@ -340,6 +323,54 @@ public sealed partial class MainWindow : Window
         {
             await UiFactory.ShowMessageAsync(Content.XamlRoot, "更新地址簿失败", ex.Message, AppStrings.T("action.ok"));
         }
+    }
+
+    private async Task OpenSidecarToolForDeviceAsync(DeviceItem d, bool openTerminal)
+    {
+        bool isLocal = string.Equals(d.Id, AppShellController.LocalSelfId, StringComparison.Ordinal);
+        SidecarSessionContext? ctx = null;
+        if (!isLocal)
+        {
+            if (_activeSession is not null
+                && string.Equals(_activeSession.Device.Id, d.Id, StringComparison.Ordinal)
+                && !string.IsNullOrWhiteSpace(_activeSession.Device.ObservedAddress)
+                && !string.IsNullOrWhiteSpace(_activeSession.Device.LanDirectSpkiPin)
+                && !string.IsNullOrWhiteSpace(_activeSession.Device.LanDirectSessionId))
+            {
+                ctx = new SidecarSessionContext(
+                    _activeSession.Device.ObservedAddress,
+                    _activeSession.Device.LanDirectSpkiPin,
+                    _activeSession.Device.LanDirectSessionId);
+            }
+            else if (!string.IsNullOrWhiteSpace(d.ObservedAddress))
+            {
+                var res = await _ctrl.Store.DirectConnectAsync(d.ObservedAddress, null, false, Environment.MachineName);
+                if (!res.Ok || !res.Accepted || string.IsNullOrWhiteSpace(res.SessionId) || string.IsNullOrWhiteSpace(res.SpkiSha256Hex))
+                {
+                    await UiFactory.ShowMessageAsync(
+                        Content.XamlRoot,
+                        openTerminal ? "无法打开远程终端" : "无法打开双栏文件管理",
+                        AppShellController.FormatConnectError(res),
+                        AppStrings.T("action.ok"));
+                    return;
+                }
+                ctx = new SidecarSessionContext(d.ObservedAddress, res.SpkiSha256Hex, res.SessionId);
+            }
+            else
+            {
+                await UiFactory.ShowMessageAsync(
+                    Content.XamlRoot,
+                    openTerminal ? "无法打开远程终端" : "无法打开双栏文件管理",
+                    "该设备尚无可用的直连地址，请先完成直连配对后再使用。",
+                    AppStrings.T("action.ok"));
+                return;
+            }
+        }
+        var win = openTerminal
+            ? new Window { Title = $"远程终端 · {d.DisplayName}", Content = new TerminalSessionView(d.DisplayName, ctx) }
+            : new Window { Title = $"双栏文件管理 · {d.DisplayName}", Content = new FileTransferSplitView(d.DisplayName, ctx, isLocal) };
+        win.AppWindow.Resize(new SizeInt32(openTerminal ? 820 : 960, openTerminal ? 540 : 620));
+        win.Activate();
     }
 
     private async void OnSyncClick(object sender, RoutedEventArgs e) { AppShellController.InvalidateLanIpCache(); try { await _ctrl.SyncAccountDevicesAsync(); } catch { } _ctrl.SystemSetup.RefreshFast(); _ctrl.StartHostIfStopped(); RefreshAll(); }

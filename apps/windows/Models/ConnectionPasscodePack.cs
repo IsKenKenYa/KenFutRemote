@@ -12,7 +12,7 @@ public readonly record struct SmartPasteResult(string? Endpoint, string? Passcod
 
 public static partial class ConnectionPasscodePack
 {
-    [GeneratedRegex(@"(?:连接地址|局域网地址|Address)\s*[:：]\s*(\[[^\]]+\](?::\d{1,5})?|[A-Za-z0-9._-]+(?::\d{1,5})?)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?:连接地址|局域网地址|Address)\s*[:：]\s*(\[[^\]]+\](?::\d{1,5})?|[A-Za-z0-9._-]+(?::\d{1,5})?)(?=$|[\s|,;])", RegexOptions.IgnoreCase)]
     private static partial Regex LabeledEndpointRegex();
 
     [GeneratedRegex(@"(?:6\s*位验证码|验证码|Code)\s*[:：]\s*(\d{6})(?!\d)", RegexOptions.IgnoreCase)]
@@ -39,7 +39,8 @@ public static partial class ConnectionPasscodePack
 
         var epMatch = LabeledEndpointRegex().Match(trimmed);
         var codeMatch = LabeledCodeRegex().Match(trimmed);
-        string? labeledEp = epMatch.Success ? epMatch.Groups[1].Value.Trim() : null;
+        string? rawEp = epMatch.Success ? epMatch.Groups[1].Value.Trim() : null;
+        string? labeledEp = rawEp is not null && IsLikelyEndpoint(rawEp) ? rawEp : null;
         string? labeledCode = codeMatch.Success ? codeMatch.Groups[1].Value.Trim() : null;
         if (labeledEp is not null || labeledCode is not null)
         {
@@ -67,14 +68,22 @@ public static partial class ConnectionPasscodePack
 
     private static bool IsLikelyEndpoint(string s)
     {
-        if (string.IsNullOrEmpty(s) || s.Length > 253) return false;
-        if (s.StartsWith('[')) return s.Contains(']');
-        if (s.Contains('.')) return !s.Contains(' ');
+        if (string.IsNullOrEmpty(s) || s.Length > 253 || s.Contains(' ')) return false;
+        if (s.StartsWith('['))
+        {
+            int close = s.IndexOf(']');
+            if (close < 0) return false;
+            string after = s[(close + 1)..];
+            if (after.Length == 0) return true;
+            return after.StartsWith(':') && ushort.TryParse(after[1..], out ushort p) && p > 0;
+        }
         int colon = s.LastIndexOf(':');
         if (colon > 0 && colon < s.Length - 1)
         {
-            return s[(colon + 1)..].All(char.IsAsciiDigit);
+            string host = s[..colon];
+            return (host.Contains('.') || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+                && ushort.TryParse(s[(colon + 1)..], out ushort p) && p > 0;
         }
-        return false;
+        return s.Contains('.');
     }
 }

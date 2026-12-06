@@ -457,9 +457,13 @@ public sealed partial class StreamSessionWindow : Window
     {
         if (fps.HasValue) _activeTargetFps = Math.Clamp(fps.Value, 30, 240);
         if (bitrateKbps.HasValue) _activeBitrateKbps = Math.Clamp(bitrateKbps.Value, 2000u, 500_000u);
+        uint w = _inputRouter.RemoteVideoWidth >= 320 ? (uint)_inputRouter.RemoteVideoWidth : 1920u;
+        uint h = _inputRouter.RemoteVideoHeight >= 200 ? (uint)_inputRouter.RemoteVideoHeight : 1080u;
+        w -= w % 2;
+        h -= h % 2;
         string dispField = displayIndex.HasValue ? $",\"display_index\":{displayIndex.Value}" : "";
         _remoteClient?.SendControlJson(
-            $"{{\"type\":\"reconfigure_stream\",\"width\":0,\"height\":0,\"fps\":{_activeTargetFps},\"bitrate_kbps\":{_activeBitrateKbps}{dispField}}}");
+            $"{{\"type\":\"reconfigure_stream\",\"width\":{w},\"height\":{h},\"fps\":{_activeTargetFps},\"bitrate_kbps\":{_activeBitrateKbps}{dispField}}}");
     }
 
     private void TogglePrivacy()
@@ -486,12 +490,13 @@ public sealed partial class StreamSessionWindow : Window
     {
         _remoteAudioMuted = !_remoteAudioMuted;
         _capsuleBar.SetMuted(_remoteAudioMuted);
+        _remoteClient?.SetAudioMuted(_remoteAudioMuted);
         _remoteClient?.SendControlJson($"{{\"type\":\"audio_config\",\"enabled\":{(_remoteAudioMuted ? "false" : "true")}}}");
     }
 
     private void SendSystemKeyChord(StreamKeyChord chord)
     {
-        if (_remoteClient is null) return;
+        if (!AllowRemoteInput || _remoteClient is null) return;
         switch (chord)
         {
             case StreamKeyChord.Sas:

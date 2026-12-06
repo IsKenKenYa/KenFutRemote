@@ -309,7 +309,7 @@ struct StreamSessionView: View {
                 onOpenFileTransfer: { showFileTransferSheet = true },
                 onOpenTerminal: { showTerminalSheet = true },
                 onOpenPortForward: { showPortForwardSheet = true },
-                onToggleFullscreen: { streamWindowRef.window?.toggleFullScreen(nil) },
+                onToggleFullscreen: { (streamWindowRef.window ?? NSApp.keyWindow)?.toggleFullScreen(nil) },
                 onDisconnect: { triggerDisconnect() }
             )
         }
@@ -395,10 +395,14 @@ struct StreamSessionView: View {
         if let fps { activeTargetFps = fps }
         if let bitrateKbps { activeBitrateKbps = bitrateKbps }
         if let displayIndex { activeDisplayIndex = displayIndex }
+        let rawW = width >= 320 ? width : UInt32(max(320, captureWidth > 0 ? captureWidth : 1920))
+        let rawH = height >= 200 ? height : UInt32(max(200, captureHeight > 0 ? captureHeight : 1080))
+        let effW = rawW - (rawW % 2)
+        let effH = rawH - (rawH % 2)
         remoteClient?.sendControl(
             .reconfigureStream(
-                width: width,
-                height: height,
+                width: effW,
+                height: effH,
                 fps: UInt16(activeTargetFps),
                 bitrateKbps: activeBitrateKbps,
                 displayIndex: displayIndex
@@ -407,7 +411,7 @@ struct StreamSessionView: View {
     }
 
     private func sendSystemKeyChord(_ chord: StreamKeyChord) {
-        guard let client = remoteClient else { return }
+        guard session.effectivePermission != .viewOnly, let client = remoteClient else { return }
         switch chord {
         case .sas:
             client.sendControl(.sendSas)

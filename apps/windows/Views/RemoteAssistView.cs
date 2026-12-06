@@ -181,7 +181,7 @@ internal static class RemoteAssistView
                 ? "Paste passcode pack or host IP (e.g. 192.168.5.10:52888)"
                 : "粘贴口令包或输入对方 IP（如 192.168.5.10:52888）",
         };
-        var codeBox = new TextBox { PlaceholderText = AppStrings.T("assist.code_placeholder"), MaxLength = 64, Width = 140 };
+        var codeBox = new TextBox { PlaceholderText = AppStrings.T("assist.code_placeholder"), Width = 140 };
         var status = UiFactory.Caption("");
         status.Visibility = Visibility.Collapsed;
 

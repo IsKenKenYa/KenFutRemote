@@ -53,6 +53,9 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
     private ulong _lastFrameId;
     private int _framesInWindow;
     private double _renderMsAccum;
+    private volatile bool _audioMuted;
+
+    public void SetAudioMuted(bool muted) => _audioMuted = muted;
 
     public WindowsRemoteMediaClient(Action<byte, string> onStateChange, Action<LoopbackTelemetry> onTelemetry)
     {
@@ -145,7 +148,10 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
 
             if (!playback.IsStopRequested)
             {
-                AudioCallbackDelegate audioCallback = (_, _, _, pcm16, sampleCount) => playback.Enqueue(pcm16, sampleCount);
+                AudioCallbackDelegate audioCallback = (_, _, _, pcm16, sampleCount) =>
+                {
+                    if (!_audioMuted) playback.Enqueue(pcm16, sampleCount);
+                };
                 audioRc = KfrStreamNative.MediaClientSetAudioCallback(h, Marshal.GetFunctionPointerForDelegate(audioCallback), IntPtr.Zero);
                 if (audioRc == 0)
                 {

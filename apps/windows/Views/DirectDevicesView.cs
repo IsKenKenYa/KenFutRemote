@@ -34,7 +34,7 @@ internal static class DirectDevicesView
 
         var aliasBox = new TextBox { PlaceholderText = AppStrings.T("direct.alias_placeholder") };
         var addrBox = new TextBox { PlaceholderText = AppStrings.T("direct.addr_placeholder") };
-        var codeBox = new TextBox { PlaceholderText = AppStrings.T("assist.code_placeholder"), MaxLength = 64, Width = 140 };
+        var codeBox = new TextBox { PlaceholderText = AppStrings.T("assist.code_placeholder"), Width = 140 };
         var statusText = UiFactory.Caption("", UiFactory.MutedText);
         statusText.Visibility = Visibility.Collapsed;
 

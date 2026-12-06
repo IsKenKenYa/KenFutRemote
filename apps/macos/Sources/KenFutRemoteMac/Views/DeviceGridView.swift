@@ -6,6 +6,7 @@ import SwiftUI
 
 struct DeviceGridView: View {
     let devices: [DeviceItem]
+    let savedEndpoints: Set<String>
     let pairedEndpoints: Set<String>
     let hasAccount: Bool
     let onRefresh: () -> Void
@@ -32,9 +33,11 @@ struct DeviceGridView: View {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 16) {
                         ForEach(devices) { device in
+                            let isSavedDirect = device.observedAddress.map { savedEndpoints.contains($0) } ?? false
                             let isPaired = device.observedAddress.map { pairedEndpoints.contains($0) } ?? false
                             DeviceCard(
                                 device: device,
+                                isSavedDirect: isSavedDirect,
                                 isPaired: isPaired,
                                 hasAccount: hasAccount,
                                 onConnect: { onConnect(device) },
@@ -63,6 +66,7 @@ struct DeviceGridView: View {
 
 private struct DeviceCard: View {
     let device: DeviceItem
+    let isSavedDirect: Bool
     let isPaired: Bool
     let hasAccount: Bool
     let onConnect: () -> Void
@@ -197,7 +201,9 @@ private struct DeviceCard: View {
                             Button("修改别名与分组…", action: onEditAddressBook)
                             Divider()
                         }
-                        Button(device.observedAddress != nil ? "移除设备" : "吊销设备", role: .destructive, action: onRevokeOrRemove)
+                        if isSavedDirect || (hasAccount && device.ownerUsername == nil) {
+                            Button(isSavedDirect ? "移除设备" : "吊销设备", role: .destructive, action: onRevokeOrRemove)
+                        }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 12, weight: .semibold))

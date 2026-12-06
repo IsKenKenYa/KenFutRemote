@@ -377,8 +377,10 @@ struct MainSidebarView: View {
             case .directDevices:
                 DirectDevicesView(store: store)
             case .allDevices:
+                let savedEps = Set(store.savedHosts.map(\.endpoint))
                 DeviceGridView(
                     devices: store.allKnownDevices,
+                    savedEndpoints: savedEps,
                     pairedEndpoints: Set(store.savedHosts.filter(\.paired).map(\.endpoint)),
                     hasAccount: store.signedInUser != nil,
                     onRefresh: {
@@ -435,9 +437,9 @@ struct MainSidebarView: View {
                         }
                     },
                     onRevokeOrRemove: { device in
-                        if let addr = device.observedAddress {
+                        if let addr = device.observedAddress, savedEps.contains(addr) {
                             store.removeSavedHost(addr)
-                        } else {
+                        } else if store.signedInUser != nil && device.ownerUsername == nil {
                             Task { _ = await store.revokeAccountDevice(deviceId: device.id) }
                         }
                     }
