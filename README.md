@@ -12,7 +12,7 @@
   - **Shared Rust Core (`kfr-core`) + Authentic Native UI Shells (`apps/macos`, `apps/windows`)**: All networking, pairing, signaling, session state, and streaming FFI live in Rust. macOS uses pure **SwiftUI + AppKit + dedicated `CAMetalLayer`**; Windows uses **WinUI 3** for the main app shell and an independent **Win32 `HWND` + D3D11 `FLIP_DISCARD`** stream window to preserve DirectFlip zero-latency.
 - **Self-Hostable Multi-Tenant & Friend-Sharing Rust Server (`kfr-server`)**:
   - Single Rust binary (`kfrs`) built on **`axum` + `sqlx` (SQLite persistence, PostgreSQL-portable schema) + `quinn` (BBR QUIC `DATAGRAM` relay)**.
-  - Native `Tenant → User → Device (Owner) → DeviceShare (Friend ACL & relay bandwidth cap)` isolation from Day 1, with `/admin` reserved for an embedded TypeScript SPA (`web-admin/`).
+  - Native `Tenant → User → Device (Owner) → DeviceShare (Friend ACL & relay bandwidth cap)` isolation, cloud Address Book (`alias`/`group`/`tags`/`favorite`), RFC 6238 TOTP 2FA, trusted device revocation with security audit logs, per-session token-bucket relay rate limiting & idle GC, multi-node relay selection (`/api/v1/relay/nodes`), L3 TCP/TLS 443 fallback tunnel (`--tls-fallback-bind`), and an embedded zero-dependency `/admin` management console (`web-admin/index.html`).
 - **Complete Core + Native Collaborative Extensions**:
   - Core loop: device registration, friend-sharing ACL, STUN NAT discovery & concurrent UDP hole punching (`run_udp_hole_punch`), zero-HOL-blocking QUIC relay with automatic ticket fallback, and native host/client streaming.
   - Built-in extensions mounted on `:52888`: delayed-materialization file clipboard (`materializer.rs`), resumable dual-pane file browser (`browser.rs`), cross-platform real PTY terminal (`pty.rs`), authenticated TCP port forwarding (`kfr-portfwd-v1`), 11-timestamp 6-stage telemetry HUD, GPU fallback policies, Windows Session 0 / SAS / privacy screen / IDD & macOS `CGVirtualDisplay` virtual displays.
@@ -26,7 +26,8 @@ KenFutRemote/
 ├── config/
 │   └── kfr-policy.default.json    # Default GPU/platform capability fallback policy (M2+)
 ├── migrations/
-│   └── 0001_init_multi_tenant.sql # SQLite / PostgreSQL-portable multi-tenant & ACL schema
+│   ├── 0001_init_multi_tenant.sql      # Multi-tenant, users, devices & friend-share ACL schema
+│   └── 0002_address_book_totp_audit.sql # Address book, RFC 6238 TOTP 2FA & security audit logs
 ├── docs/
 │   └── architecture.md            # System architecture & protocol specification
 ├── crates/
@@ -38,7 +39,7 @@ KenFutRemote/
 ├── apps/
 │   ├── macos/                     # Native SwiftUI + AppKit + dedicated MetalLayer shell (Swift 6)
 │   └── windows/                   # Native WinUI 3 main shell + independent DirectFlip HWND seam
-├── web-admin/                     # Reserved Vite SPA admin console (embedded via rust-embed in M2+)
+├── web-admin/                     # Zero-dependency embedded `/admin` console (`index.html`, built into `kfrs`)
 └── examples/
     └── d3d11-overlay/             # Standalone Windows D3D11 Flip-Model same-swapchain prototype
 ```
