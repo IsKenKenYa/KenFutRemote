@@ -119,6 +119,7 @@ pub fn router_with_relay_registry(
             put(upsert_share).delete(revoke_share),
         )
         .route("/api/v1/access-check", post(access_check))
+        .merge(crate::extensions::web_admin::protected_routes())
         .route_layer(middleware::from_fn_with_state(
             admin_token
                 .map(|token| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes())),
@@ -126,15 +127,7 @@ pub fn router_with_relay_registry(
         ));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route(
-            "/admin",
-            get(|| async {
-                (
-                    StatusCode::NOT_IMPLEMENTED,
-                    "Admin UI is deferred; see web-admin/.",
-                )
-            }),
-        )
+        .merge(crate::extensions::web_admin::public_routes())
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/register", post(register_account))
         .route("/api/v1/auth/token", post(issue_token))

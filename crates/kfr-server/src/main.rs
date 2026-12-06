@@ -57,6 +57,9 @@ struct Args {
     /// 额外候选 Relay 节点（格式 `addr|spki_hex|region|latency_ms`，可重复传入）。
     #[arg(long = "relay-node")]
     relay_nodes: Vec<String>,
+    /// 可选 L3 TCP/TLS 443 回退通道监听地址（适用于 UDP 被严格拦截的防火墙环境）。
+    #[arg(long)]
+    tls_fallback_bind: Option<SocketAddr>,
     /// Print the selected services and exit without opening sockets or SQLite.
     #[arg(long)]
     dry_run: bool,
@@ -235,6 +238,20 @@ async fn main() -> Result<()> {
             let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
             storage.ensure_default_tenant().await?;
             let storage_dyn: Arc<dyn ServerStorage> = storage;
+            let fallback_task = async {
+                if let Some(addr) = args.tls_fallback_bind {
+                    let server = kfr_server::extensions::tls_fallback::TlsFallbackServer::bind(
+                        addr,
+                        tickets.clone(),
+                        relay_cfg,
+                        relay_registry.clone(),
+                    )
+                    .await?;
+                    server.serve().await
+                } else {
+                    std::future::pending::<Result<()>>().await
+                }
+            };
             tokio::try_join!(
                 serve_api(
                     &args,
@@ -247,11 +264,12 @@ async fn main() -> Result<()> {
                 relay::serve_with_options(
                     args.relay_bind,
                     config,
-                    tickets,
+                    tickets.clone(),
                     Some(storage_dyn),
                     relay_cfg,
-                    relay_registry,
-                )
+                    relay_registry.clone(),
+                ),
+                fallback_task
             )?;
         }
         Mode::Signal => {

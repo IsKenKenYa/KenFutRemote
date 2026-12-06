@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>KenFutRemote 管理控制台</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#2f81f7; --danger:#f85149; --ok:#3fb950; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; justify-content:space-between; padding:14px 24px; border-bottom:1px solid var(--border); background:var(--card); gap:12px; flex-wrap:wrap; }
+  header h1 { margin:0; font-size:18px; font-weight:600; }
+  .auth-bar { display:flex; gap:8px; align-items:center; }
+  input[type=password] { background:var(--bg); border:1px solid var(--border); color:var(--text); padding:7px 10px; border-radius:6px; width:240px; }
+  button { background:var(--accent); color:#fff; border:none; border-radius:6px; padding:7px 12px; cursor:pointer; font-size:13px; }
+  button.danger { background:var(--danger); }
+  button.secondary { background:#21262d; border:1px solid var(--border); }
+  main { max-width:1200px; margin:20px auto; padding:0 20px 40px; display:grid; gap:20px; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; }
+  .stat { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; }
+  .stat .label { font-size:12px; color:var(--muted); }
+  .stat .value { font-size:24px; font-weight:600; margin-top:6px; }
+  section { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px; overflow-x:auto; }
+  section h2 { margin:0 0 12px; font-size:15px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); }
+  th { color:var(--muted); font-weight:500; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:12px; font-size:12px; background:#21262d; }
+  .badge.ok { color:var(--ok); }
+  .status-msg { font-size:13px; color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>KenFutRemote 服务端控制台</h1>
+  <div class="auth-bar">
+    <input id="token" type="password" placeholder="管理员 Bearer Token（本地免密留空）" />
+    <button onclick="saveAndRefresh()">连接并刷新</button>
+    <button class="secondary" onclick="refresh()">刷新</button>
+    <span id="status" class="status-msg">就绪</span>
+  </div>
+</header>
+<main>
+  <div class="stats" id="stats"></div>
+  <section>
+    <h2>活跃中转会话（Relay Sessions）</h2>
+    <table>
+      <thead><tr><th>Tag</th><th>会话 ID</th><th>被控设备</th><th>主控设备</th><th>已转发流量</th><th>码率上限</th><th>操作</th></tr></thead>
+      <tbody id="sessions-body"><tr><td colspan="7" class="status-msg">暂无数据</td></tr></tbody>
+    </table>
+  </section>
+  <section>
+    <h2>已注册设备（Devices）</h2>
+    <table>
+      <thead><tr><th>设备 ID</th><th>名称</th><th>平台</th><th>所属用户</th><th>最后地址</th><th>操作</th></tr></thead>
+      <tbody id="devices-body"><tr><td colspan="6" class="status-msg">暂无数据</td></tr></tbody>
+    </table>
+  </section>
+  <section>
+    <h2>好友共享授权（Device Shares）</h2>
+    <table>
+      <thead><tr><th>设备 ID</th><th>机主</th><th>被授权用户</th><th>权限</th><th>中转码率上限</th></tr></thead>
+      <tbody id="shares-body"><tr><td colspan="5" class="status-msg">暂无数据</td></tr></tbody>
+    </table>
+  </section>
+  <section>
+    <h2>最近安全审计日志（Security Audits）</h2>
+    <table>
+      <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>目标</th><th>说明</th></tr></thead>
+      <tbody id="audits-body"><tr><td colspan="5" class="status-msg">暂无数据</td></tr></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const tokenInput = document.getElementById('token');
+tokenInput.value = sessionStorage.getItem('kfr_admin_token') || '';
+function headers() {
+  const t = tokenInput.value.trim();
+  return t ? { 'Authorization': 'Bearer ' + t } : {};
+}
+function fmtBytes(b) {
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MB';
+  return (b / 1073741824).toFixed(2) + ' GB';
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function saveAndRefresh() {
+  sessionStorage.setItem('kfr_admin_token', tokenInput.value.trim());
+  refresh();
+}
+async function refresh() {
+  const statusEl = document.getElementById('status');
+  statusEl.textContent = '加载中…';
+  try {
+    const res = await fetch('/api/v1/admin/overview', { headers: headers() });
+    if (!res.ok) { statusEl.textContent = '鉴权失败 (' + res.status + ')'; return; }
+    const data = await res.json();
+    statusEl.textContent = '已同步 ' + new Date().toLocaleTimeString();
+    const m = data.relay;
+    document.getElementById('stats').innerHTML = [
+      ['注册用户数', data.user_count],
+      ['已注册设备', data.devices.length],
+      ['活跃中转会话', m.active_sessions.length],
+      ['等待配对槽位', m.waiting_peers],
+      ['累计转发流量', fmtBytes(m.total_bytes_forwarded)],
+      ['空闲回收 / 踢出', m.idle_reclaimed_count + ' / ' + m.kicked_count]
+    ].map(([l,v]) => '<div class="stat"><div class="label">' + l + '</div><div class="value">' + v + '</div></div>').join('');
+
+    document.getElementById('sessions-body').innerHTML = m.active_sessions.length
+      ? m.active_sessions.map(s => '<tr><td>' + s.session_tag + '</td><td>' + esc(s.session_id) + '</td><td>' + esc(s.host_device_id) + '</td><td>' + esc(s.client_device_id) + '</td><td>' + fmtBytes(s.bytes_forwarded) + '</td><td>' + (s.max_kbps || '不限') + ' kbps</td><td><button class="danger" onclick="kickSession(' + s.session_tag + ')">踢出会话</button></td></tr>').join('')
+      : '<tr><td colspan="7" class="status-msg">当前无活跃中转会话</td></tr>';
+
+    document.getElementById('devices-body').innerHTML = data.devices.length
+      ? data.devices.map(d => '<tr><td>' + esc(d.id) + '</td><td>' + esc(d.display_name) + '</td><td><span class="badge">' + esc(d.platform) + '</span></td><td>' + esc(d.owner_user_id) + '</td><td>' + esc(d.last_observed_addr || '-') + '</td><td><button class="danger" onclick="revokeDevice(\'' + esc(d.id) + '\')">吊销设备</button></td></tr>').join('')
+      : '<tr><td colspan="6" class="status-msg">暂无已注册设备</td></tr>';
+
+    document.getElementById('shares-body').innerHTML = data.shares.length
+      ? data.shares.map(s => '<tr><td>' + esc(s.device_id) + '</td><td>' + esc(s.owner_user_id) + '</td><td>' + esc(s.grantee_user_id) + '</td><td><span class="badge ok">' + esc(s.permission) + '</span></td><td>' + (s.max_relay_bitrate_kbps || '默认') + ' kbps</td></tr>').join('')
+      : '<tr><td colspan="5" class="status-msg">暂无共享记录</td></tr>';
+
+    document.getElementById('audits-body').innerHTML = data.recent_audits.length
+      ? data.recent_audits.map(a => '<tr><td>' + new Date(a.created_at_unix * 1000).toLocaleString() + '</td><td>' + esc(a.actor_user_id) + '</td><td><span class="badge">' + esc(a.action) + '</span></td><td>' + esc(a.target_id) + '</td><td>' + esc(a.detail) + '</td></tr>').join('')
+      : '<tr><td colspan="5" class="status-msg">暂无审计日志</td></tr>';
+  } catch (e) {
+    statusEl.textContent = '请求失败：' + e.message;
+  }
+}
+async function kickSession(tag) {
+  await fetch('/api/v1/admin/relay/sessions/' + tag + '/kick', { method: 'POST', headers: headers() });
+  refresh();
+}
+async function revokeDevice(id) {
+  if (!confirm('确认吊销设备 ' + id + ' 并断开其活跃中转会话？')) return;
+  await fetch('/api/v1/admin/devices/' + encodeURIComponent(id) + '/revoke', { method: 'POST', headers: headers() });
+  refresh();
+}
+refresh();
+</script>
+</body>
+</html>

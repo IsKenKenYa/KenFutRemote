@@ -1,10 +1,8 @@
-# KenFutRemote Web Admin (Placeholder for M2+)
+# KenFutRemote Web Admin
 
-This directory is reserved for the standalone TypeScript/Vite SPA admin console
-(multi-tenant management, device fleet overview, friend-share audit, and relay quota metrics).
+零构建链、零外部运行时依赖的单文件管理控制台（`index.html`），已在编译期直接内嵌至 `kfrs`（`crates/kfr-server/src/extensions/web_admin.rs`）并挂载于 `GET /admin`。
 
-## Integration Strategy
-
-- Built as static assets (`dist/`) during release packaging.
-- Embedded into the single `kfr-server` (`kfrs`) Rust binary via `rust-embed` and served by `axum` under `/admin`.
-- Talks exclusively to `kfr-server`'s versioned REST API (`/api/v1/...`), keeping zero runtime Node.js requirement for self-hosters.
+支持能力：
+- 查看注册用户数、设备列表、好友共享授权列表与最近安全审计日志
+- 实时监控活跃 Relay 中转会话数、等待配对槽位、转发流量与空闲回收计数
+- 管理员一键踢出指定活跃中转会话或吊销设备（受 `--admin-token` / `KFR_ADMIN_TOKEN` 鉴权保护）
