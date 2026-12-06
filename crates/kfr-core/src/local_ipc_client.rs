@@ -269,6 +269,19 @@ mod macos_inproc_vd {
         }
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    const KFR_VIRTUAL_VENDOR_ID: u32 = 0x1E6D;
+    const KFR_VIRTUAL_PRODUCT_ID: u32 = 0x5B11;
+    const RETIRE_GRACE_MS: u64 = 2_500;
+
+    static INPROC_DISPLAY_CREATED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
     fn release_main_queue(ptr: *mut c_void) {
         if ptr.is_null() {
             return;
@@ -280,6 +293,27 @@ mod macos_inproc_vd {
         }
     }
 
+    /// 异步退场释放：避免在调用线程同步 sleep 阻塞，宽限期结束后投递主队列执行 CFRelease。
+    fn schedule_async_release(ptr_addr: usize, created_at: Option<std::time::Instant>) {
+        if ptr_addr == 0 {
+            return;
+        }
+        let wait = created_at
+            .map(|t| {
+                let elapsed = t.elapsed();
+                std::time::Duration::from_millis(RETIRE_GRACE_MS).saturating_sub(elapsed)
+            })
+            .unwrap_or(std::time::Duration::ZERO);
+        if wait.is_zero() {
+            release_main_queue(ptr_addr as *mut c_void);
+            return;
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            release_main_queue(ptr_addr as *mut c_void);
+        });
+    }
+
     pub fn toggle(enabled: bool, width: u32, height: u32, refresh_hz: u16) -> String {
         let Ok(mut slot) = INPROC_DISPLAY.lock() else {
             return json!({ "ok": false, "error": "virtual display lock poisoned" }).to_string();
@@ -287,8 +321,9 @@ mod macos_inproc_vd {
         if !enabled {
             let prev = *slot;
             *slot = 0;
+            let created = INPROC_DISPLAY_CREATED.lock().ok().and_then(|mut g| g.take());
             if prev != 0 {
-                release_main_queue(prev as *mut c_void);
+                schedule_async_release(prev, created);
             }
             return json!({ "ok": true, "enabled": false }).to_string();
         }
@@ -298,8 +333,17 @@ mod macos_inproc_vd {
             return json!({ "ok": false, "error": err.to_string() }).to_string();
         }
         let desc_cls = unsafe { objc_getClass(c"CGVirtualDisplayDescriptor".as_ptr()) };
+        let mode_cls = unsafe { objc_getClass(c"CGVirtualDisplayMode".as_ptr()) };
+        let settings_cls = unsafe { objc_getClass(c"CGVirtualDisplaySettings".as_ptr()) };
         let disp_cls = unsafe { objc_getClass(c"CGVirtualDisplay".as_ptr()) };
-        if desc_cls.is_null() || disp_cls.is_null() {
+        let array_cls = unsafe { objc_getClass(c"NSMutableArray".as_ptr()) };
+        let nsstring_cls = unsafe { objc_getClass(c"NSString".as_ptr()) };
+        if desc_cls.is_null()
+            || mode_cls.is_null()
+            || settings_cls.is_null()
+            || disp_cls.is_null()
+            || array_cls.is_null()
+        {
             return json!({ "ok": false, "error": "CGVirtualDisplay runtime classes unavailable" })
                 .to_string();
         }
@@ -307,27 +351,109 @@ mod macos_inproc_vd {
             return json!({ "ok": true, "enabled": true, "reused": true }).to_string();
         }
         unsafe {
-            let alloc_sel = sel_registerName(c"alloc".as_ptr());
-            let init_sel = sel_registerName(c"init".as_ptr());
-            let init_desc_sel = sel_registerName(c"initWithDescriptor:".as_ptr());
             let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
                 std::mem::transmute(objc_msgSend as *const ());
-            let msg1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+            let msg1_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
                 std::mem::transmute(objc_msgSend as *const ());
+            let msg1_cstr: unsafe extern "C" fn(*mut c_void, *mut c_void, *const std::ffi::c_char) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg1_u32: unsafe extern "C" fn(*mut c_void, *mut c_void, u32) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg1_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg1_cgsize: unsafe extern "C" fn(*mut c_void, *mut c_void, CGSize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg1_ptr_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8 =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_mode: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize, f64) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg0_u32: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32 =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            let alloc_sel = sel_registerName(c"alloc".as_ptr());
+            let init_sel = sel_registerName(c"init".as_ptr());
             let desc = msg0(msg0(desc_cls, alloc_sel), init_sel);
             if desc.is_null() {
                 return json!({ "ok": false, "error": "CGVirtualDisplayDescriptor alloc failed" })
                     .to_string();
             }
-            let display = msg1(msg0(disp_cls, alloc_sel), init_desc_sel, desc);
+            if !nsstring_cls.is_null() {
+                let name = msg1_cstr(
+                    nsstring_cls,
+                    sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                    c"KenFutRemote Virtual Display".as_ptr(),
+                );
+                if !name.is_null() {
+                    let _ = msg1_ptr(desc, sel_registerName(c"setName:".as_ptr()), name);
+                }
+            }
+            msg1_u32(desc, sel_registerName(c"setMaxPixelsWide:".as_ptr()), width.max(3840));
+            msg1_u32(desc, sel_registerName(c"setMaxPixelsHigh:".as_ptr()), height.max(2160));
+            msg1_cgsize(
+                desc,
+                sel_registerName(c"setSizeInMillimeters:".as_ptr()),
+                CGSize { width: 509.0, height: 286.0 },
+            );
+            msg1_u32(desc, sel_registerName(c"setVendorID:".as_ptr()), KFR_VIRTUAL_VENDOR_ID);
+            msg1_u32(desc, sel_registerName(c"setProductID:".as_ptr()), KFR_VIRTUAL_PRODUCT_ID);
+            msg1_u32(desc, sel_registerName(c"setSerialNum:".as_ptr()), 1);
+
+            let display = msg1_ptr(
+                msg0(disp_cls, alloc_sel),
+                sel_registerName(c"initWithDescriptor:".as_ptr()),
+                desc,
+            );
             CFRelease(desc);
             if display.is_null() {
                 return json!({ "ok": false, "error": "CGVirtualDisplay creation failed" })
                     .to_string();
             }
+
+            let modes = msg0(msg0(array_cls, alloc_sel), init_sel);
+            let settings = msg0(msg0(settings_cls, alloc_sel), init_sel);
+            let mode_obj = msg_mode(
+                msg0(mode_cls, alloc_sel),
+                sel_registerName(c"initWithWidth:height:refreshRate:".as_ptr()),
+                width as usize,
+                height as usize,
+                f64::from(refresh_hz.clamp(30, 240)),
+            );
+            if !mode_obj.is_null() && !modes.is_null() {
+                let _ = msg1_ptr(modes, sel_registerName(c"addObject:".as_ptr()), mode_obj);
+                CFRelease(mode_obj);
+            }
+            let applied = if !settings.is_null() && !modes.is_null() {
+                msg1_bool(settings, sel_registerName(c"setHiDPI:".as_ptr()), 1);
+                let _ = msg1_ptr(settings, sel_registerName(c"setModes:".as_ptr()), modes);
+                CFRelease(modes);
+                let ok = msg1_ptr_bool(display, sel_registerName(c"applySettings:".as_ptr()), settings);
+                CFRelease(settings);
+                ok != 0
+            } else {
+                if !modes.is_null() { CFRelease(modes); }
+                if !settings.is_null() { CFRelease(settings); }
+                false
+            };
+            if !applied {
+                release_main_queue(display);
+                return json!({ "ok": false, "error": "CGVirtualDisplay applySettings failed" })
+                    .to_string();
+            }
+            let cg_id = msg0_u32(display, sel_registerName(c"displayID".as_ptr()));
             *slot = display as usize;
+            if let Ok(mut g) = INPROC_DISPLAY_CREATED.lock() {
+                *g = Some(std::time::Instant::now());
+            }
+            json!({
+                "ok": true,
+                "enabled": true,
+                "display_id": cg_id,
+                "width": width,
+                "height": height,
+                "refresh_hz": refresh_hz
+            })
+            .to_string()
         }
-        json!({ "ok": true, "enabled": true, "width": width, "height": height, "refresh_hz": refresh_hz }).to_string()
     }
 }
 

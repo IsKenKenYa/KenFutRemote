@@ -15,6 +15,7 @@ use crate::modules::{
 pub struct DaemonHostControls {
     virtual_displays: Mutex<HostVirtualDisplayManager>,
     privacy_screen: Mutex<PrivacyScreenController>,
+    privacy_helper_pid: Mutex<Option<u32>>,
 }
 
 impl Default for DaemonHostControls {
@@ -28,6 +29,26 @@ impl DaemonHostControls {
         Self {
             virtual_displays: Mutex::new(HostVirtualDisplayManager::platform_default()),
             privacy_screen: Mutex::new(PrivacyScreenController::platform_default()),
+            privacy_helper_pid: Mutex::new(None),
+        }
+    }
+
+    fn terminate_privacy_helper(&self) {
+        let pid = self
+            .privacy_helper_pid
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(pid) = pid else { return };
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .status();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
         }
     }
 
@@ -106,12 +127,17 @@ impl DaemonHostControls {
                 };
                 let pid = win_session::launch_in_session(&spec)
                     .map_err(|e| format!("Session 0 跨会话启动隐私屏 helper 失败：{e}"))?;
+                if let Ok(mut slot) = self.privacy_helper_pid.lock() {
+                    *slot = Some(pid);
+                }
                 return Ok(json!({
                     "active": true,
                     "delegated_session_id": session_id,
                     "helper_pid": pid,
                 }));
             }
+        } else {
+            self.terminate_privacy_helper();
         }
         let mut ctrl = self
             .privacy_screen
@@ -126,8 +152,9 @@ impl DaemonHostControls {
         serde_json::to_value(&status).map_err(|e| e.to_string())
     }
 
-    /// 远端会话断开时立即触发隐私屏自动恢复。
+    /// 远端会话断开时立即触发隐私屏自动恢复并终止任何跨会话 helper。
     pub fn on_session_disconnect(&self) -> Result<Value, String> {
+        self.terminate_privacy_helper();
         let mut ctrl = self
             .privacy_screen
             .lock()
@@ -138,6 +165,7 @@ impl DaemonHostControls {
 
     /// 检测到桌面锁屏（Winlogon/ScreenSaver）时立即恢复隐私屏与本地输入。
     pub fn on_desktop_locked(&self) -> Result<Value, String> {
+        self.terminate_privacy_helper();
         let mut ctrl = self
             .privacy_screen
             .lock()

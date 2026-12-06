@@ -356,15 +356,16 @@ mod imp {
                 .remove(&id)
                 .ok_or(VirtualDisplayError::NotFound(id))?;
             let wait = remaining_retire_grace(entry.created_at, Instant::now());
-            if !wait.is_zero() {
-                tracing::debug!(
-                    display_id = entry.cg_display_id,
-                    wait_ms = wait.as_millis(),
-                    "等待 macOS WindowServer 完成虚拟显示器注册宽限期后再释放"
-                );
-                std::thread::sleep(wait);
+            if wait.is_zero() {
+                release_display_on_main_queue(entry.objc_display);
+            } else {
+                // 异步宽限退场：不在 IPC 调用线程同步 sleep 2.5s，等待宽限期结束后投递主队列释放。
+                let ptr_addr = entry.objc_display as usize;
+                std::thread::spawn(move || {
+                    std::thread::sleep(wait);
+                    release_display_on_main_queue(ptr_addr as *mut c_void);
+                });
             }
-            release_display_on_main_queue(entry.objc_display);
             Ok(())
         }
     }

@@ -76,6 +76,8 @@ internal sealed class AppShellController : IDisposable
         });
     }
 
+    private readonly WindowsPrivacyScreenOverlay _privacyOverlay = new();
+
     private void WireHostControlEvents()
     {
         UnifiedHost.SendSasRequested += () => EnqueueHostControl(() =>
@@ -85,14 +87,15 @@ internal sealed class AppShellController : IDisposable
         });
         UnifiedHost.PrivacyModeRequested += enabled => EnqueueHostControl(() =>
         {
-            string req = $"{{\"op\":\"set_privacy_screen\",\"enabled\":{(enabled ? "true" : "false")},\"block_local_input\":{(enabled ? "true" : "false")}}}";
-            string resp = KfrSidecarClient.CallLocalIpc(req);
-            Diagnostics.Log("INFO", "host-ipc", $"PrivacyMode({enabled}) -> kfrd: {resp}", RustCore);
+            // 桌面态直接通过进程内 WDA_EXCLUDEFROMCAPTURE 遮罩即时生效，不依赖外部 kfrd 管道。
+            _privacyOverlay.SetEnabled(enabled);
+            Diagnostics.Log("INFO", "host-privacy", $"Desktop in-process PrivacyMode({enabled}) applied", RustCore);
         });
         UnifiedHost.SessionDisconnected += () => EnqueueHostControl(() =>
         {
+            _privacyOverlay.SetEnabled(false);
             string resp = KfrSidecarClient.CallLocalIpc("{\"op\":\"session_disconnected\"}");
-            Diagnostics.Log("INFO", "host-ipc", $"SessionDisconnected -> kfrd: {resp}", RustCore);
+            Diagnostics.Log("INFO", "host-ipc", $"SessionDisconnected -> privacy off + kfrd: {resp}", RustCore);
         });
         UnifiedHost.VirtualDisplayToggleRequested += (enabled, width, height, refreshHz) => EnqueueHostControl(() =>
         {
@@ -451,6 +454,7 @@ internal sealed class AppShellController : IDisposable
         _signalPollerCts?.Cancel();
         _signalPollerCts?.Dispose();
         _signalPollerCts = null;
+        _privacyOverlay.Dispose();
         UnifiedHost.Dispose();
         RustCore.Dispose();
         Store.Dispose();

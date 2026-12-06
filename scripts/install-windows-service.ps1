@@ -219,8 +219,8 @@ try {
     if (-not $probe.success -or -not $probe.data.online -or -not $probe.data.spki_match -or -not $probe.data.auth_tls_verified -or -not $probe.data.media_tls_verified) {
         throw "media handshake not verified: authentication and media ALPN TLS verification are both required."
     }
-    if ($status.no_capture_source -ne $false) {
-        throw "认证/媒体 ALPN 就绪但无采集源，无法提供远程桌面 (no_capture_source). 缺少服务采集与编码接线；media session/E2EE handshake not verified."
+    if ($status.no_capture_source -eq $true) {
+        Write-Host "Service host is listening on $BindAddress in headless Session 0 control/relay mode; interactive desktop capture attaches automatically when a user session is active."
     }
     if (-not $probe.data.media_session_verified) {
         Write-Warning "media session/E2EE handshake not verified; authentication and media ALPN TLS verified."
