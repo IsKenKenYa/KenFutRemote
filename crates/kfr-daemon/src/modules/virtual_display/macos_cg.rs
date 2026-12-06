@@ -204,7 +204,6 @@ mod imp {
 
     struct AttachedMacDisplay {
         objc_display: *mut c_void,
-        cg_display_id: u32,
         created_at: Instant,
     }
 
@@ -326,7 +325,6 @@ mod imp {
                 id,
                 AttachedMacDisplay {
                     objc_display: screen,
-                    cg_display_id: cg_id,
                     created_at: Instant::now(),
                 },
             );

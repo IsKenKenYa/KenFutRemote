@@ -88,17 +88,17 @@ impl TokenBucket {
         }
     }
 
-    /// 可靠流限速消费：若令牌不足返回需要平滑等待的时长。
+    /// 可靠流限速消费：若令牌不足返回需要平滑等待的时长，并将透支债务限制在最多 1 秒配额内。
     pub fn consume_or_delay(&mut self, bytes: usize) -> Duration {
         let now = Instant::now();
         self.refill(now);
         let need = bytes as f64;
-        self.tokens -= need;
+        self.tokens = (self.tokens - need).max(-self.bytes_per_sec);
         if self.tokens >= 0.0 {
             Duration::ZERO
         } else {
             let deficit = -self.tokens;
-            Duration::from_secs_f64((deficit / self.bytes_per_sec).min(2.0))
+            Duration::from_secs_f64((deficit / self.bytes_per_sec).min(1.0))
         }
     }
 }
@@ -379,6 +379,10 @@ mod tests {
         assert!(!bucket.try_consume(10_000));
         let delay = bucket.consume_or_delay(8_000);
         assert!(delay > Duration::ZERO);
+        // 超大突发写入不得导致无限负债，债务封顶为 1 秒配额。
+        let huge_delay = bucket.consume_or_delay(1_000_000);
+        assert!(huge_delay <= Duration::from_secs(1));
+        assert!(bucket.tokens >= -bucket.bytes_per_sec);
     }
 
     #[test]

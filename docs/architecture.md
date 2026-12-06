@@ -79,7 +79,7 @@ migrations/
   - **双向流**：控制面与 Sidecar/端口映射独立桥接。
   - **BBR**：relay 默认 `BbrConfig`，避免随机丢包导致窗口坍缩。
 - **E2EE**：X25519 + HKDF + ChaCha20-Poly1305；直连路径已有 TLS 1.3，内层加密可按策略关闭；Relay 路径强制开启，中转节点仅转发密文。
-- **L3 TCP/TLS 443 回退**：已实现并共享于 `kfr-protocol::extensions::tls_fallback`、`kfr-core::extensions::tls_fallback`（含 `connect_relay_with_l3_fallback` 自动调度器）与 `kfr-server`（`--tls-fallback-bind`），复用一次性中转票据、ACL 复检、单会话限流与双向独立帧转发，适用于 UDP 被严格拦截的网络环境。
+- **L3 TCP/TLS 443 回退**：已实现并共享于 `kfr-protocol::extensions::tls_fallback`、`kfr-core::extensions::tls_fallback`（含 `connect_relay_with_l3_fallback` 自动调度器）与 `kfr-server`（`--tls-fallback-bind`），基于 `tokio-rustls` TLS 1.3 与 SPKI SHA-256 指纹校验（复用中转服务端 TLS 证书），并复用一次性中转票据、ACL 复检、单会话限流与双向独立帧转发，适用于 UDP 被严格拦截的网络环境。
 - **用户地址簿、2FA 与审计**：`migrations/0002_address_book_totp_audit.sql` 持久化云端地址簿（别名、分组、标签、备注、收藏）、RFC 6238 TOTP 双因素认证（登录令牌签发强校验）与可信设备一键吊销/审计日志，macOS 与 Windows 客户端均已异步非阻塞接入。
 
 ## C ABI 边界

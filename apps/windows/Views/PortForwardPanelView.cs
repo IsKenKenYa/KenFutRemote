@@ -16,7 +16,9 @@ public sealed class PortForwardPanelView : Grid, IDisposable
     private const ushort ForbiddenAdminPort = 47990;
     private readonly SidecarSessionContext? _remoteCtx;
     private readonly ObservableCollection<string> _rules = new();
+    private readonly List<(string RuleId, string LocalBind, string RemoteHost, ushort RemotePort)> _ruleMeta = new();
     private readonly Dictionary<string, IntPtr> _handles = new();
+    private readonly DispatcherTimer _statusTimer;
     private readonly TextBox _localBindBox;
     private readonly TextBox _remoteHostBox;
     private readonly TextBox _remotePortBox;
@@ -57,7 +59,30 @@ public sealed class PortForwardPanelView : Grid, IDisposable
         var list = new ListView { ItemsSource = _rules, Margin = new Thickness(12, 0, 12, 12) };
         SetRow(list, 2);
         Children.Add(list);
+
+        _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _statusTimer.Tick += (_, _) => PollTrafficCounters();
+        _statusTimer.Start();
+
         Unloaded += (_, _) => Dispose();
+    }
+
+    private void PollTrafficCounters()
+    {
+        if (_handles.Count == 0) return;
+        for (int i = 0; i < _ruleMeta.Count && i < _rules.Count; i++)
+        {
+            var meta = _ruleMeta[i];
+            if (!_handles.TryGetValue(meta.RuleId, out IntPtr handle) || handle == IntPtr.Zero) continue;
+            var st = KfrSidecarClient.GetPortForwardStatus(handle);
+            if (st is null) continue;
+            string stateLabel = st.Active ? "运行中" : "已停止";
+            string line = $"[{stateLabel}] {meta.RuleId}: {meta.LocalBind} -> {meta.RemoteHost}:{meta.RemotePort} · TX {st.BytesTx} B / RX {st.BytesRx} B";
+            if (!string.Equals(_rules[i], line, StringComparison.Ordinal))
+            {
+                _rules[i] = line;
+            }
+        }
     }
 
     private async void OnStartRuleClick(object sender, RoutedEventArgs e)
@@ -89,12 +114,14 @@ public sealed class PortForwardPanelView : Grid, IDisposable
             return;
         }
         _handles[ruleId] = handle;
-        _rules.Add($"[运行中] {ruleId}: {localBind} -> {remoteHost}:{port}");
+        _ruleMeta.Add((ruleId, localBind, remoteHost, port));
+        _rules.Add($"[运行中] {ruleId}: {localBind} -> {remoteHost}:{port} · TX 0 B / RX 0 B");
         _hintText.Text = $"已启动 {localBind} -> {remoteHost}:{port}";
     }
 
     public void Dispose()
     {
+        _statusTimer.Stop();
         if (_handles.Count == 0) return;
         var toStop = new List<IntPtr>(_handles.Values);
         _handles.Clear();

@@ -75,7 +75,13 @@ fn authorize_sidecar_session(
     // 仅信任已完成身份认证的 sidecar_sessions，禁止回退到尚未完成验签的 media.authorized。
     let cap = media.sidecar_sessions.lock().ok().and_then(|mut map| {
         map.retain(|_, s| s.expires > now);
-        map.get(session_id).map(|s| s.max_permissions)
+        if let Some(entry) = map.get_mut(session_id) {
+            // 活跃侧信道请求自动滑动续期，防止长文件传输、远程终端或端口转发中途超时中断。
+            entry.expires = now + Duration::from_secs(300);
+            Some(entry.max_permissions)
+        } else {
+            None
+        }
     });
     let Some(max_perms) = cap else {
         return Err(("unauthorized", "session_id not authorized or expired"));
@@ -85,6 +91,31 @@ fn authorize_sidecar_session(
         return Err(("permission_denied", "required session permission not granted"));
     }
     Ok(())
+}
+
+/// 拦截对本机 KenFutRemote 身份私钥目录（`identity/`）的远程文件读写访问。
+fn is_forbidden_identity_path(path: &Path) -> bool {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        path.parent()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .map(|p| match path.file_name() {
+                Some(name) => p.join(name),
+                None => p,
+            })
+            .unwrap_or_else(|| path.to_path_buf())
+    });
+    let id_dir = crate::store::default_data_root().join("identity");
+    let id_canon = std::fs::canonicalize(&id_dir).unwrap_or(id_dir);
+    if resolved.starts_with(&id_canon) {
+        return true;
+    }
+    let comps: Vec<String> = resolved
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    comps
+        .windows(2)
+        .any(|w| w[0] == "kenfutremote" && w[1] == "identity")
 }
 
 /// Host handler for `SIDECAR_ALPN` (`kfr-sidecar-v1`) on the unified `:52888` endpoint.
@@ -202,6 +233,14 @@ async fn handle_sidecar_stream(
             }
             let chunk_len = length.clamp(1, MAX_READ_CHUNK_BYTES);
             let file_path = PathBuf::from(&path);
+            if is_forbidden_identity_path(&file_path) {
+                return send_error_and_finish(
+                    &mut send,
+                    "permission_denied",
+                    "access to KenFutRemote identity key directory is forbidden",
+                )
+                .await;
+            }
             let res = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
                 let total_bytes = std::fs::metadata(&file_path)?.len();
                 let chunk = browser::read_file_chunk(&file_path, offset, chunk_len)?;
@@ -249,6 +288,14 @@ async fn handle_sidecar_stream(
                 return send_error_and_finish(&mut send, code, msg).await;
             }
             let file_path = PathBuf::from(&path);
+            if is_forbidden_identity_path(&file_path) {
+                return send_error_and_finish(
+                    &mut send,
+                    "permission_denied",
+                    "writing to KenFutRemote identity key directory is forbidden",
+                )
+                .await;
+            }
             let res = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
                 if let Some(parent) = file_path.parent()
                     && !parent.as_os_str().is_empty()
@@ -420,14 +467,6 @@ async fn handle_sidecar_stream(
                 return send_error_and_finish(&mut send, code, msg).await;
             }
             serve_remote_pty(conn, send, reader, request, media, &session_id).await?;
-        }
-        SidecarRequest::Offer(_) | SidecarRequest::Pull(_) | SidecarRequest::Resume(_) => {
-            send_error_and_finish(
-                &mut send,
-                "unsupported_request",
-                "use clipboard_stage/clipboard_materialize or fs_* requests on unified sidecar",
-            )
-            .await?;
         }
     }
     Ok(())
@@ -995,7 +1034,7 @@ pub fn sidecar_upload_file(
 /// Interactive remote PTY client handle over `kfr-sidecar-v1`.
 pub struct RemotePtyClient {
     in_tx: mpsc::Sender<TerminalStreamFrame>,
-    out_rx: Mutex<mpsc::Receiver<TerminalStreamFrame>>,
+    out_rx: tokio::sync::Mutex<mpsc::Receiver<TerminalStreamFrame>>,
     shutdown: Arc<Notify>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -1086,7 +1125,7 @@ impl RemotePtyClient {
 
         Ok(Self {
             in_tx,
-            out_rx: Mutex::new(out_rx),
+            out_rx: tokio::sync::Mutex::new(out_rx),
             shutdown,
             worker: Mutex::new(Some(worker)),
         })
@@ -1130,28 +1169,36 @@ impl RemotePtyClient {
                 _ => {}
             }
         }
-        let Ok(mut rx) = self.out_rx.lock() else {
-            return (Vec::new(), true, None);
-        };
         let mut bytes = Vec::new();
         let mut exited = false;
         let mut exit_code = None;
-        while let Ok(frame) = rx.try_recv() {
-            apply(frame, &mut bytes, &mut exited, &mut exit_code);
-        }
-        if bytes.is_empty()
-            && !exited
-            && timeout_ms > 0
-            && let Ok(rt) = media_runtime()
-        {
-            match rt.block_on(async { timeout(Duration::from_millis(timeout_ms), rx.recv()).await }) {
-                Ok(Some(frame)) => apply(frame, &mut bytes, &mut exited, &mut exit_code),
-                Ok(None) => exited = true,
-                Err(_) => {}
-            }
+        if let Ok(mut rx) = self.out_rx.try_lock() {
             while let Ok(frame) = rx.try_recv() {
                 apply(frame, &mut bytes, &mut exited, &mut exit_code);
             }
+            if !bytes.is_empty() || exited || timeout_ms == 0 {
+                return (bytes, exited, exit_code);
+            }
+        }
+        if timeout_ms > 0
+            && let Ok(rt) = media_runtime()
+        {
+            rt.block_on(async {
+                let mut rx = self.out_rx.lock().await;
+                while let Ok(frame) = rx.try_recv() {
+                    apply(frame, &mut bytes, &mut exited, &mut exit_code);
+                }
+                if bytes.is_empty() && !exited {
+                    match timeout(Duration::from_millis(timeout_ms), rx.recv()).await {
+                        Ok(Some(frame)) => apply(frame, &mut bytes, &mut exited, &mut exit_code),
+                        Ok(None) => exited = true,
+                        Err(_) => {}
+                    }
+                    while let Ok(frame) = rx.try_recv() {
+                        apply(frame, &mut bytes, &mut exited, &mut exit_code);
+                    }
+                }
+            });
         }
         (bytes, exited, exit_code)
     }

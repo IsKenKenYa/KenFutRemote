@@ -1,4 +1,5 @@
-// KenFutRemote macOS Native Shell (AGPL-3.0-only)
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) RustDesk Authors (AGPL-3.0, commit e78e6ab) & KenFutRemote Contributors
 // Complete bidirectional Apple Carbon `kVK_*` <-> PC/AT Set 1 Hardware Scancode mapper
 // (0xE000 high byte marks extended scancodes, matching Windows `KEYEVENTF_EXTENDEDKEY` /
 // `WindowsInputInjector.cs` and `StreamInputRouter.cs`).

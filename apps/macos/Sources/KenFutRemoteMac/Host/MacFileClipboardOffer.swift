@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Ported from CrossDesk `apps/desktop/src/platform/macos/clipboard_file_offer.mm`
-// Copyright (c) CrossDesk Contributors (LGPL-3.0 / GPLv3 §13 compatible with AGPL-3.0-only)
+// Ported from CrossDesk `apps/desktop/src/platform/macos/clipboard_file_offer.mm` (commit cc2ca42)
+// Copyright (c) CrossDesk Contributors (GPL-3.0-only; combined under GPLv3 §13 / AGPLv3 §13)
 //
 // macOS Finder native file clipboard offer:
 // 1. Writes a private hidden marker file URL to `NSPasteboard.general`.

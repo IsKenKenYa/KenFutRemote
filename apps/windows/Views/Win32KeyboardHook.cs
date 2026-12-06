@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) RustDesk Authors (AGPL-3.0)
+// Copyright (c) RustDesk Authors (AGPL-3.0, commit e78e6ab)
 // Adapted from RustDesk Windows WH_KEYBOARD_LL foreground keyboard capture hook.
 
 using System;

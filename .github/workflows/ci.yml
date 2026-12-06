@@ -21,11 +21,15 @@ jobs:
         run: git config --global core.longpaths true
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libopus-dev
       - name: Check workspace
         run: cargo check --workspace
+      - name: Lint workspace with clippy
+        run: cargo clippy --workspace --all-targets
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Build macOS Swift shell

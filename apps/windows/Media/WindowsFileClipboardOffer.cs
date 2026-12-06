@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Ported from CrossDesk `apps/desktop/src/platform/windows/clipboard_file_offer.cpp`
-// Copyright (c) CrossDesk Contributors (LGPL-3.0 / GPLv3 §13 compatible with AGPL-3.0-only)
+// Ported from CrossDesk `apps/desktop/src/platform/windows/clipboard_file_offer.cpp` (commit cc2ca42)
+// Copyright (c) CrossDesk Contributors (GPL-3.0-only; combined under GPLv3 §13 / AGPLv3 §13)
 //
 // Windows Explorer native file clipboard offer via dedicated STA OLE thread:
 // - Exposes `CFSTR_FILEDESCRIPTORW`, `CFSTR_FILECONTENTS` (lazy `IStream`), and `Preferred DropEffect`.

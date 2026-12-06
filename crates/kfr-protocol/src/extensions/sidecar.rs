@@ -9,9 +9,6 @@ pub const PORT_FORWARD_ALPN: &[u8] = b"kfr-portfwd-v1";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum SidecarRequest {
-    Offer(FileOfferList),
-    Pull(FilePullRequest),
-    Resume(FileTransferResume),
     FsListRoots {
         session_id: String,
     },

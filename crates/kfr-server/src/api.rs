@@ -421,8 +421,12 @@ fn decode_hex_vec(hex: &str) -> Option<Vec<u8>> {
     if !hex.len().is_multiple_of(2) {
         return None;
     }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for chunk in hex.as_bytes().chunks_exact(2) {
+    let (chunks, rem) = hex.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
         let s = std::str::from_utf8(chunk).ok()?;
         out.push(u8::from_str_radix(s, 16).ok()?);
     }

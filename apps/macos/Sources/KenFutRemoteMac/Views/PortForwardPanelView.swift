@@ -41,6 +41,7 @@ struct PortForwardPanelView: View {
     @State private var newRemoteHost: String = "127.0.0.1"
     @State private var newRemotePortText: String = "80"
     @State private var validationMessage: String?
+    @State private var pollTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -87,6 +88,11 @@ struct PortForwardPanelView: View {
                             Text("\(rule.localBind) → \(rule.remoteHost):\(rule.remotePort)")
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
+                            if rule.active || rule.bytesTx > 0 || rule.bytesRx > 0 {
+                                Text("TX \(rule.bytesTx) B · RX \(rule.bytesRx) B")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
                         Spacer()
                         Toggle("启用", isOn: Binding(
@@ -114,8 +120,11 @@ struct PortForwardPanelView: View {
             if device.observedAddress != nil {
                 authenticateSession(passcode: nil)
             }
+            startStatusPolling()
         }
         .onDisappear {
+            pollTask?.cancel()
+            pollTask = nil
             stopAllHandles()
         }
     }
@@ -234,6 +243,37 @@ struct PortForwardPanelView: View {
             Task.detached {
                 if let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
                     bridge.stopPortForward(ptr)
+                }
+            }
+        }
+    }
+
+    private func startStatusPolling() {
+        pollTask?.cancel()
+        let bridge = sidecar
+        pollTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { break }
+                let snapshot = activeHandles
+                guard !snapshot.isEmpty else { continue }
+                let stats: [String: SidecarPortForwardStatusDTO] = await Task.detached(priority: .utility) {
+                    var out: [String: SidecarPortForwardStatusDTO] = [:]
+                    for (id, bits) in snapshot {
+                        if let ptr = UnsafeMutableRawPointer(bitPattern: bits),
+                           let st = bridge.portForwardStatus(ptr)
+                        {
+                            out[id] = st
+                        }
+                    }
+                    return out
+                }.value
+                for (id, st) in stats {
+                    if let idx = rules.firstIndex(where: { $0.id == id }) {
+                        rules[idx].bytesTx = st.bytes_tx
+                        rules[idx].bytesRx = st.bytes_rx
+                        rules[idx].active = st.active
+                    }
                 }
             }
         }
