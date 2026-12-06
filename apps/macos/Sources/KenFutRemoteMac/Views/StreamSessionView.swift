@@ -953,13 +953,23 @@ struct StreamSessionView: View {
                     let bridge = SidecarClientBridge(rustCore: rustCore)
                     let localPaths = entries.map(\.remote_path)
                     Task.detached(priority: .utility) {
-                        if case .success(let staged) = bridge.stageClipboardFiles(ctx: ctx, localPaths: localPaths),
-                           !staged.isEmpty
-                        {
+                        switch bridge.stageClipboardFiles(ctx: ctx, localPaths: localPaths) {
+                        case .success(let staged) where !staged.isEmpty:
                             await MainActor.run {
                                 guard remoteClient === client, clipboardSyncEnabled else { return }
+                                if staged.count < localPaths.count {
+                                    statusText = "部分文件超出 4 MiB 剪贴板快传上限，请使用双栏文件传输"
+                                }
                                 client.sendControl(.clipboardFileOffer(offerId: offerId, entries: staged))
                             }
+                        case .failure(let err):
+                            let msg = err.localizedDescription
+                            await MainActor.run {
+                                statusText = msg
+                                diagnostics.log(level: "WARN", category: "clipboard", msg)
+                            }
+                        default:
+                            break
                         }
                     }
                 }

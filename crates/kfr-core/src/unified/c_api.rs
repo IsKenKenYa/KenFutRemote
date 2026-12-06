@@ -18,7 +18,6 @@ pub use super::host_c_api::{
     kfr_core_host_set_assist_config, kfr_core_host_set_audio_bitrate,
     kfr_core_host_set_control_callback, kfr_core_host_set_permissions, kfr_core_host_start,
     kfr_core_host_status_json, kfr_core_host_stop, kfr_core_host_timing_json,
-    kfr_core_policy_capabilities_json,
 };
 
 pub struct KfrCoreStoreHandle {

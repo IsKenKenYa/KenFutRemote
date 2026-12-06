@@ -172,11 +172,16 @@ pub fn sidecar_clipboard_stage_files(
     ensure!(!local_paths.is_empty(), "no local files to stage");
 
     let mut payloads: Vec<(u64, String, Vec<u8>)> = Vec::new();
+    let mut skipped_over_limit = local_paths.len().saturating_sub(MAX_CLIPBOARD_STAGE_FILES);
     for path in local_paths.iter().take(MAX_CLIPBOARD_STAGE_FILES) {
         let Ok(meta) = std::fs::metadata(path) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > MAX_CLIPBOARD_STAGE_FILE_BYTES {
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > MAX_CLIPBOARD_STAGE_FILE_BYTES {
+            skipped_over_limit += 1;
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -190,6 +195,9 @@ pub fn sidecar_clipboard_stage_files(
         };
         let file_id = (payloads.len() as u64) + 1;
         payloads.push((file_id, name.to_owned(), bytes));
+    }
+    if payloads.is_empty() && skipped_over_limit > 0 {
+        bail!("文件超出 4 MiB 剪贴板快传上限，请使用双栏文件传输");
     }
     ensure!(
         !payloads.is_empty(),

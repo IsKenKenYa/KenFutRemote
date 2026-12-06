@@ -8,7 +8,7 @@ mod pty;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,14 +45,52 @@ pub(super) const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) struct SidecarHostState {
     pub(super) materializers: Mutex<HashMap<String, materializer::ClipboardFileMaterializer>>,
     pub(super) staging_root: PathBuf,
+    offered_paths: Mutex<HashSet<PathBuf>>,
 }
 
 impl SidecarHostState {
     pub(crate) fn new(staging_root: PathBuf) -> Self {
+        // 启动时清理上次异常退出可能遗留的 `received-*` 剪贴板暂存目录。
+        if let Ok(entries) = std::fs::read_dir(&staging_root) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.starts_with("received-")
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
         Self {
             materializers: Mutex::new(HashMap::new()),
             staging_root,
+            offered_paths: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// 登记被控端当前主动复制并下发给主控端的文件路径白名单（仅允许规范化后的非私钥文件）。
+    pub(crate) fn set_offered_paths(&self, paths: Vec<PathBuf>) {
+        let mut allowed = HashSet::new();
+        for p in paths {
+            if is_forbidden_identity_path(&p) {
+                continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(&p)
+                && !is_forbidden_identity_path(&canon)
+                && canon.is_file()
+            {
+                allowed.insert(canon);
+            }
+        }
+        if let Ok(mut guard) = self.offered_paths.lock() {
+            *guard = allowed;
+        }
+    }
+
+    pub(crate) fn is_offered_path(&self, canon: &Path) -> bool {
+        self.offered_paths
+            .lock()
+            .map(|g| g.contains(canon))
+            .unwrap_or(false)
     }
 
     pub(crate) fn remove_session(&self, session_id: &str) {

@@ -16,7 +16,7 @@
   - Core-ready server & transport building blocks (ready in Rust crates, pending full production client wiring): multi-node relay catalog (`/api/v1/relay/nodes`), L3 TCP/TLS 443 fallback tunnel (`--tls-fallback-bind`), and cross-NAT STUN UDP hole punching (`run_udp_hole_punch`).
 - **Complete Core + Native Collaborative Extensions**:
   - Production transport path: **L1 LAN / Mesh Direct (`:52888`) + L2 BBR QUIC Relay** with automatic ticket fallback, device registration, friend-sharing ACL, and native host/client streaming.
-  - Built-in extensions mounted on `:52888`: delayed-materialization file clipboard (`materializer.rs`), dual-pane chunked file browser (`browser.rs`), cross-platform real PTY terminal (`pty.rs`), authenticated TCP port forwarding (`kfr-portfwd-v1`), 11-timestamp 6-stage telemetry HUD, GPU fallback policies, Windows desktop privacy screen (`WDA_EXCLUDEFROMCAPTURE`) & macOS `CGVirtualDisplay` virtual display (Windows IDD virtual display driver distribution is pending).
+  - Built-in extensions mounted on `:52888`: delayed-materialization file clipboard (`materializer.rs`), dual-pane chunked file browser (`browser.rs`), cross-platform real PTY terminal (`pty.rs`), authenticated TCP port forwarding (`kfr-portfwd-v1`), 11-timestamp 6-stage telemetry HUD, diagnostic GPU policy checks, Windows desktop privacy screen (`WDA_EXCLUDEFROMCAPTURE`) & macOS `CGVirtualDisplay` virtual display (Windows IDD virtual display driver distribution is pending).
 
 ## Workspace Layout (Monorepo)
 

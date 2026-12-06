@@ -161,44 +161,6 @@ pub unsafe extern "C" fn kfr_core_host_capabilities_json(
     .unwrap_or(null_mut())
 }
 
-/// Applies `config/kfr-policy.default.json` to the platform-probed capability mask and returns
-/// the resulting `HostMediaCapabilities` JSON, so the policy table really drives codec selection.
-///
-/// # Safety
-/// Non-null string pointers must be valid UTF-8. Free the result with `kfr_core_string_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn kfr_core_policy_capabilities_json(
-    role_code: u8,
-    platform: *const c_char,
-    gpu_name: *const c_char,
-    os_version: *const c_char,
-    codecs_mask: u8,
-    max_fps: u16,
-    static_fps: u16,
-) -> *mut c_char {
-    catch_unwind(AssertUnwindSafe(|| {
-        let role = match role_code {
-            1 => "client",
-            2 => "any",
-            _ => "host",
-        };
-        let platform_s = unsafe { cstr_to_str(platform) }.unwrap_or("");
-        let gpu_s = unsafe { cstr_to_str(gpu_name) }.unwrap_or("");
-        let os_s = unsafe { cstr_to_str(os_version) }.unwrap_or("");
-        let verdict = crate::policy::evaluate_default_policy_for_os(role, platform_s, gpu_s, os_s);
-        let caps = HostMediaCapabilities::from_mask(codecs_mask, max_fps, static_fps).apply_policy(
-            &verdict.disable_codecs,
-            verdict.disable_chroma_444,
-            verdict.disable_hdr,
-            verdict.max_fps,
-        );
-        serde_json::to_string(&caps)
-            .map(to_owned_c_string)
-            .unwrap_or(null_mut())
-    }))
-    .unwrap_or(null_mut())
-}
-
 /// # Safety
 /// `host` must be live; string pointers must be valid NUL-terminated UTF-8.
 #[unsafe(no_mangle)]

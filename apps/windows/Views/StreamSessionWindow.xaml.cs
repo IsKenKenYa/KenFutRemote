@@ -602,8 +602,14 @@ public sealed partial class StreamSessionWindow : Window
                         files.Select(f => f.Path).ToArray());
                     if (stageErr is not null || stagedFiles.Count == 0)
                     {
-                        System.Diagnostics.Trace.WriteLine($"[kfr-client] clipboard file stage failed: {stageErr}");
+                        string tip = string.IsNullOrWhiteSpace(stageErr) ? "文件超出 4 MiB 剪贴板快传上限，请使用双栏文件传输" : stageErr;
+                        System.Diagnostics.Trace.WriteLine($"[kfr-client] clipboard file stage failed: {tip}");
+                        DispatcherQueue.TryEnqueue(() => HudTelemetryText.Text = tip);
                         return;
+                    }
+                    if (stagedFiles.Count < files.Count)
+                    {
+                        DispatcherQueue.TryEnqueue(() => HudTelemetryText.Text = "部分文件超出 4 MiB 剪贴板快传上限，请使用双栏文件传输");
                     }
                     string offerPayload = JsonSerializer.Serialize(new
                     {

@@ -122,7 +122,7 @@ pub(super) async fn handle_fs_read_chunk(
 ) -> Result<()> {
     let has_file_transfer =
         authorize_sidecar_session(media, session_id, SessionPermissions::FILE_TRANSFER).is_ok();
-    let staging_scope = if has_file_transfer {
+    let clipboard_scope = if has_file_transfer {
         None
     } else {
         if let Err((code, msg)) =
@@ -130,8 +130,14 @@ pub(super) async fn handle_fs_read_chunk(
         {
             return send_error_and_finish(send, code, msg).await;
         }
-        // 仅持有剪贴板权限时，只允许读取本会话受控暂存目录内的文件，禁止读取宿主任意路径。
-        Some(media.sidecar_state.staging_root.join(format!("received-{session_id}")))
+        // 仅持有剪贴板权限时，只允许读取本会话受控暂存目录或被控端当前剪贴板白名单内的文件。
+        Some((
+            media
+                .sidecar_state
+                .staging_root
+                .join(format!("received-{session_id}")),
+            std::sync::Arc::clone(&media.sidecar_state),
+        ))
     };
     let chunk_len = length.clamp(1, MAX_READ_CHUNK_BYTES);
     let file_path = PathBuf::from(&path);
@@ -142,14 +148,16 @@ pub(super) async fn handle_fs_read_chunk(
                 "access to KenFutRemote identity key directory is forbidden".to_owned(),
             ));
         }
-        if let Some(scope_dir) = staging_scope {
+        if let Some((scope_dir, sidecar_state)) = clipboard_scope {
             let canon_scope = std::fs::canonicalize(&scope_dir).unwrap_or(scope_dir);
             let canon_file = std::fs::canonicalize(&file_path)
                 .map_err(|e| ("io_error", e.to_string()))?;
-            if !canon_file.starts_with(&canon_scope) {
+            if !canon_file.starts_with(&canon_scope) && !sidecar_state.is_offered_path(&canon_file)
+            {
                 return Err((
                     "permission_denied",
-                    "clipboard-only session may only read staged clipboard files".to_owned(),
+                    "clipboard-only session may only read staged or offered clipboard files"
+                        .to_owned(),
                 ));
             }
         }

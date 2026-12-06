@@ -98,9 +98,6 @@ public sealed class WindowsUnifiedHost : IDisposable
     // 只通过 Interlocked / Volatile 访问，不声明 volatile 是为了能按引用传给编码发送辅助方法。
     private int _forceIdrFlag;
     private readonly WindowsFileClipboardOfferController _fileClipboardOffer = new();
-
-    /// 可选的远端剪贴板文件按需拉取器（由会话上下文通过 Sidecar 注入）。
-    public Func<IReadOnlyList<(string Name, ulong Size, string RemotePath)>, Task<IReadOnlyList<string>>>? FileOfferMaterializer { get; set; }
     private readonly object _captureLock = new();
     private Thread? _captureThread;
     private Thread? _peripheralsThread;
@@ -449,12 +446,8 @@ public sealed class WindowsUnifiedHost : IDisposable
                 }
                 if (offerEntries.Count > 0)
                 {
-                    var materializer = FileOfferMaterializer;
-                    _fileClipboardOffer.Offer(offerEntries, async () =>
-                    {
-                        if (materializer is not null) return await materializer(items);
-                        return items.Select(x => x.RemotePath).Where(File.Exists).ToList();
-                    });
+                    _fileClipboardOffer.Offer(offerEntries, () =>
+                        Task.FromResult<IReadOnlyList<string>>(items.Select(x => x.RemotePath).Where(File.Exists).ToList()));
                 }
             }
             else if (type == "reconfigure_stream")
@@ -488,7 +481,7 @@ public sealed class WindowsUnifiedHost : IDisposable
                 VirtualDisplayToggleRequested?.Invoke(enabled, w, h, hz);
             }
         }
-        catch { /* ignore malformed control JSON */ }
+        catch (Exception ex) { Trace.WriteLine($"[kfr-host] ignored malformed control JSON: {ex.Message}"); }
     }
 
     private void StartCaptureThread(byte codec, uint targetW, uint targetH, ushort fps, uint bitrateKbps)

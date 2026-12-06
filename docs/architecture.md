@@ -2,16 +2,16 @@
 
 KenFutRemote 采用 **Shared Rust Core + Thin Native UI Shell**：认证、配对、会话状态机、媒体传输与权限仲裁全部在 `crates/kfr-core` 内实现，Windows（WinUI 3 + Win32/D3D11）、macOS（SwiftUI/AppKit + Metal/VideoToolbox）只做视图与平台编解码适配。
 
-当前数据面是 **单一 QUIC 端口 `:52888` + 单一内存 TLS 1.3 证书 + ALPN 复用**，承载认证引导（`kfr-lan-direct-v1`）、加密媒体流（`kfr-media-v1`）、Sidecar 文件/剪贴板/PTY 终端（`kfr-sidecar-v1`）与 TCP 端口映射（`kfr-portfwd-v1`）；`kfr-daemon`（`kfrd`）承担系统服务态 `:52888` 宿主、Session 0 桌面切换/SendSAS、虚拟显示器与防窥隐私屏控制，以及经调用者 UID/PID 校验的本地 IPC。
+当前数据面是 **单一 QUIC 端口 `:52888` + 单一内存 TLS 1.3 证书 + ALPN 复用**，由 `kfr-core` 统一宿主承载认证引导（`kfr-lan-direct-v1`）、加密媒体流（`kfr-media-v1`）、Sidecar 文件/剪贴板/PTY 终端（`kfr-sidecar-v1`）与 TCP 端口映射（`kfr-portfwd-v1`）；`kfr-daemon`（`kfrd`）承担系统服务态 `:52888` 认证与控制面、Session 0 桌面切换/SendSAS、隐私屏 helper 托管、macOS 虚拟显示器控制与经调用者 UID/PID 校验的本地 IPC。
 
 ## Cargo Workspace 与分层
 
 ~~~text
 crates/
   kfr-protocol/   # 认证、信令、串流参数、媒体扩展（MediaHello/MediaAccept/SessionPermissions）
-  kfr-core/       # 共享核心：状态库、身份、unified host/client、kfr-media-v1、C ABI (kfr_stream.h)
+  kfr-core/       # 共享核心：状态库、身份、unified `:52888` host/client（媒体/Sidecar/端口映射）、C ABI (kfr_stream.h)
   kfr-server/     # kfrs：axum 信令 + sqlx(SQLite) + quinn(BBR) 单端口 relay
-  kfr-daemon/     # kfrd：LAN Direct 引导 / Sidecar / 端口映射 / 本地 IPC（legacy attach 已移除）
+  kfr-daemon/     # kfrd：系统服务态 LAN Direct 引导 / Session 0 控制 / 本地 IPC（legacy attach 已移除）
   kfr-cli/        # 确定性 --json CLI 与 KFR_IN_MUX=1 守卫
 apps/
   macos/          # SwiftUI + AppKit + CAMetalLayer（VideoToolbox 编解码）
@@ -25,9 +25,9 @@ migrations/
 | 组件 | 职责 |
 | --- | --- |
 | `kfr-protocol` | 线协议与领域模型：多租户/设备 ACL、信令、票据、`ConnectOptions`/`CaptureSettingRequest`、媒体扩展与权限位图。 |
-| `kfr-core` | 单一状态根（`kfr-state.json` + `identity/`）、Ed25519/TLS 身份、unified `:52888` host、媒体 host/client、E2EE、仲裁与 C ABI。 |
+| `kfr-core` | 单一状态根（`kfr-state.json` + `identity/`）、Ed25519/TLS 身份、unified `:52888` host（含 Sidecar 与端口映射）、媒体 host/client、E2EE、仲裁与 C ABI。 |
 | `kfr-server` | REST 管理与信令、Ed25519 设备认证、ACL 门控、短时 relay 票据、QUIC relay（可靠流 + RFC 9221 DATAGRAM）。 |
-| `kfr-daemon` | LAN Direct（TCP/UDP `:52888` 引导）、Sidecar、端口映射与本地 IPC；M1 的 Apollo/Sunshine attach 已删除。 |
+| `kfr-daemon` | 系统服务态 LAN Direct 引导、Session 0 辅助控制与本地 IPC；M1 的 Apollo/Sunshine attach 已删除。 |
 | `kfr-cli` | 面向脚本/AI 的稳定 JSON 信封与嵌套会话护栏。 |
 | `apps/*` | 零业务逻辑：控制面经 C ABI / Swift 桥接，渲染面经 `kfr_stream.h` 与平台解码器。 |
 
@@ -45,7 +45,7 @@ migrations/
 | `ALPN "kfr-portfwd-v1"` 双向流 | JSON 握手 + 原始字节流 | 经会话鉴权与 `:47990` 管理端口护栏的 TCP 端口映射 |
 
 - **媒体端口**：认证响应字段为 `media_port`（旧对端的 `gamestream_port` 由 serde alias 兼容）；单端口架构下它恒等于 `:52888`。
-- **能力与策略**：`HostMediaCapabilities`（编码格式位）与 `config/kfr-policy.default.json` 的策略结论共同决定编码器选型；Windows 与 macOS 主机当前均编码并上报经实测通过的 4:2:0 8-bit SDR 硬件流（macOS 主控端具备 10-bit P010 Metal 渲染管线）；静态桌面按协商出的 `static_fps`（1–15）降频，首帧或输入立即恢复实时帧率。
+- **能力与策略**：`HostMediaCapabilities`（编码格式位）基于平台实时硬件编解码探测结果进行协商（`config/kfr-policy.default.json` 供诊断与客户端策略评估参考）；Windows 与 macOS 主机当前均编码并上报经实测通过的 4:2:0 8-bit SDR 硬件流（macOS 主控端具备 10-bit P010 Metal 渲染管线）；静态桌面按协商出的 `static_fps`（1–15）降频，首帧或输入立即恢复实时帧率。
 - **权限位图**：`SessionPermissions`（查看/键鼠/声音/剪贴板/文件/端口映射/隐私屏）由被控端唯一持有，握手时裁剪下发；每个入站 DATAGRAM 与控制消息都重新校验，撤销后下一个包即丢弃并向主控端推送 `permission_revoked`；丢弃计数经 `kfr_core_host_status_json` 的 `permission_denials` 暴露，热路径不写日志。
 - **音频**：Opus 48 kHz 立体声、10 ms 一帧、恒定码率、低延迟模式，一帧一个 DATAGRAM；主机侧对任意长度 PCM16 重新切帧并自行分配序号。
 
@@ -98,7 +98,7 @@ migrations/
 
 ## 遥测与卡顿归因
 
-协议与 C ABI 定义了 11 个单调时钟时间戳（`capture_start → capture_done → encode_start → encode_done → packetize_done → pacer_exit`；`recv_first_pkt → assembly_done → decode_start → decode_done → present_done`）与六段 `JankCause`（Capture/Encode/Transport/Decode/Render/FrameLoss），并提供 `kfr_core_telemetry_classify_jank`。媒体收发循环的逐帧埋点按里程碑推进；OSD 与 `kfr-cli status --json` 复用同一套字段。
+协议与 C ABI 定义了 11 个单调时钟时间戳（`capture_start → capture_done → encode_start → encode_done → packetize_done → pacer_exit`；`recv_first_pkt → assembly_done → decode_start → decode_done → present_done`）与六段 `JankCause`（Capture/Encode/Transport/Decode/Render/FrameLoss），并提供 `kfr_core_telemetry_classify_jank` 与媒体收发循环的逐帧 OSD 埋点展示。
 
 ## 平台壳与渲染边界
 
@@ -109,7 +109,7 @@ migrations/
 
 - **Sidecar**：双向剪贴板（文本 / PNG / 文件暂存物化）、双栏分块文件传输、本地到远端回环 TCP 端口映射（`kfr-portfwd-v1`，`:47990` 禁转护栏）、远程 PTY 终端；与实时媒体通道分离，独立背压。
 - **LAN Direct**：离线/专线场景 `kfr-daemon` 监听 `:52888` 提供认证与控制面本地 IPC（不直接承担桌面视频采集）；`--attach`、`--dry-run`、`--relay-addr` 等 M1 legacy attach 已移除，调用时显式返回 `legacy attach removed`（退出码 1）。
-- **CLI**：`kfr-cli` 通过本机 IPC 与客户端/守护进程通信，统一 `{"success","data","error","timestamp"}`；`KFR_IN_MUX=1` 防止远端会话内嵌套。
+- **CLI**：`kfr-cli` 提供确定性 `--json` 工具链（探测、脱敏、候选排序、端口校验与本地 PTY 命令执行），统一 `{"success","data","error","timestamp"}` 信封；`KFR_IN_MUX=1` 防止远端会话内嵌套。
 
 ## 平台能力与路线
 

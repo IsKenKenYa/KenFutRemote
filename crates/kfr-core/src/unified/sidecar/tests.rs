@@ -283,6 +283,31 @@ fn sidecar_clipboard_stage_c_abi_pushes_real_bytes_and_returns_host_paths() {
         "clipboard-only session must not read arbitrary host files"
     );
 
+    // 验证正向文件剪贴板白名单：被控端通过 send_control_json 发出 clipboard_file_offer 后，
+    // 仅持有 CLIPBOARD 权限的会话也可读取该已发布文件。
+    let offered_file = src_dir.join("host-offered.txt");
+    std::fs::write(&offered_file, b"host-offered-clipboard-bytes").unwrap();
+    let offer_json = serde_json::json!({
+        "type": "clipboard_file_offer",
+        "offer_id": "host-offer-1",
+        "entries": [{
+            "name": "host-offered.txt",
+            "size": 28,
+            "remote_path": offered_file.to_string_lossy()
+        }]
+    })
+    .to_string();
+    let _ = host.send_control_json(&offer_json);
+    let offered_dl = root.join("host-offered-dl.txt");
+    let offered_bytes =
+        sidecar_download_file(&addr, &spki, &sid, offered_file.to_str().unwrap(), &offered_dl)
+            .unwrap();
+    assert_eq!(offered_bytes, 28);
+    assert_eq!(
+        std::fs::read(&offered_dl).unwrap(),
+        b"host-offered-clipboard-bytes"
+    );
+
     host.stop();
     let _ = std::fs::remove_dir_all(&root);
 }

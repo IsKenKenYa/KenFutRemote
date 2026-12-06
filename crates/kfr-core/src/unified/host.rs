@@ -61,6 +61,7 @@ pub struct KfrCoreHostHandle {
     local_addr: SocketAddr,
     auth_state: Arc<Mutex<HostAuthState>>,
     authorized: Arc<Mutex<HashMap<String, AuthorizedSession>>>,
+    sidecar_state: Arc<super::sidecar::SidecarHostState>,
     active_sender: Arc<Mutex<Option<mpsc::Sender<OutgoingFrame>>>>,
     active_link: ActiveMediaLink,
     control_cb: ControlCallbackSlot,
@@ -150,7 +151,7 @@ impl KfrCoreHostHandle {
             MediaHostContext {
                 authorized: authorized.clone(),
                 sidecar_sessions: sidecar_sessions.clone(),
-                sidecar_state,
+                sidecar_state: sidecar_state.clone(),
                 identity: Some(identity.clone()),
                 sender: active_sender.clone(),
                 timing: timing.clone(),
@@ -181,6 +182,7 @@ impl KfrCoreHostHandle {
             local_addr,
             auth_state,
             authorized,
+            sidecar_state,
             active_sender,
             active_link,
             control_cb,
@@ -426,16 +428,26 @@ impl KfrCoreHostHandle {
         if json_utf8.is_empty() || json_utf8.len() > MAX_CONTROL_MSG_BYTES {
             return -6;
         }
-        if matches!(serde_json::from_str::<SessionControlMsg>(json_utf8),
+        let parsed = serde_json::from_str::<SessionControlMsg>(json_utf8);
+        if matches!(
+            parsed,
             Ok(
                 SessionControlMsg::ClipboardText { .. }
                 | SessionControlMsg::ClipboardImage { .. }
                 | SessionControlMsg::ClipboardFileOffer { .. },
-            ))
-            && !self.permissions.allows(SessionPermissions::CLIPBOARD)
+            )
+        ) && !self.permissions.allows(SessionPermissions::CLIPBOARD)
         {
             self.permissions.record_denial(DenialKind::Control);
             return -11;
+        }
+        if let Ok(SessionControlMsg::ClipboardFileOffer { files, .. }) = parsed {
+            let paths = files
+                .into_iter()
+                .filter(|f| !f.remote_path.is_empty())
+                .map(|f| std::path::PathBuf::from(f.remote_path))
+                .collect();
+            self.sidecar_state.set_offered_paths(paths);
         }
         let Ok(rt) = media_runtime() else {
             return -3;
