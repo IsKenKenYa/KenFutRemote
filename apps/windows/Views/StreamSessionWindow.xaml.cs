@@ -3,6 +3,7 @@
 // collapsible 6-stage Rust Telemetry OSD, and aspect-fit mouse/keyboard forwarding via `StreamInputRouter`.
 
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Diagnostics;
 using KenFutRemote.WinUI.Localization;
@@ -212,6 +213,7 @@ public sealed partial class StreamSessionWindow : Window
 
         try
         {
+            client.ControlMessageReceived += OnRemoteControlMessage;
             bool connected;
             if (decision.UseRelay && decision.RelayTicket is { } relay)
             {
@@ -490,6 +492,51 @@ public sealed partial class StreamSessionWindow : Window
 
     private void OnRetryCaptureClick(object sender, RoutedEventArgs e) { if (IsLocalPreview) StartPreview(); else StartRemoteClient(); }
     private void OnDisconnectClick(object sender, RoutedEventArgs e) => Close();
+
+    private void OnRemoteControlMessage(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("type", out var typeProp)) return;
+            string? type = typeProp.GetString();
+            if (type == "clipboard_file_offer"
+                && doc.RootElement.TryGetProperty("entries", out var entriesProp)
+                && entriesProp.ValueKind == JsonValueKind.Array)
+            {
+                string offerId = doc.RootElement.TryGetProperty("offer_id", out var oid) ? (oid.GetString() ?? Guid.NewGuid().ToString("N")) : Guid.NewGuid().ToString("N");
+                var list = new List<(string Name, ulong Size, string RemotePath)>();
+                foreach (var el in entriesProp.EnumerateArray())
+                {
+                    string name = el.TryGetProperty("name", out var np) ? (np.GetString() ?? "") : "";
+                    string remotePath = el.TryGetProperty("remote_path", out var rp) ? (rp.GetString() ?? "") : "";
+                    ulong size = el.TryGetProperty("size", out var sp) && sp.TryGetUInt64(out ulong s) ? s : 0;
+                    if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(remotePath))
+                        list.Add((name, size, remotePath));
+                }
+                if (list.Count > 0) OfferRemoteClipboardFiles(offerId, list);
+            }
+            else if (type == "clipboard_text" && doc.RootElement.TryGetProperty("text", out var txtProp))
+            {
+                string text = txtProp.GetString() ?? "";
+                if (!string.IsNullOrEmpty(text))
+                {
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+                        pkg.SetText(text);
+                        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+                    });
+                }
+            }
+            else if (type == "permission_revoked")
+            {
+                string reason = doc.RootElement.TryGetProperty("reason", out var rp) ? (rp.GetString() ?? "revoked") : "revoked";
+                DispatcherQueue.TryEnqueue(() => HudTelemetryText.Text = $"远端已撤销权限（{reason}）");
+            }
+        }
+        catch { /* 忽略畸形控制消息，避免中断渲染 */ }
+    }
 
     /// 将远端发来的文件剪贴板 offer 挂接到 Windows Explorer OLE 延迟剪贴板，用户按下 Ctrl+V 时通过 Sidecar 按需拉取。
     internal bool OfferRemoteClipboardFiles(string offerId, IReadOnlyList<(string Name, ulong Size, string RemotePath)> entries)

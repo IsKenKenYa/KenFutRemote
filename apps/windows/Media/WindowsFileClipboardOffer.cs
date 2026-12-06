@@ -39,7 +39,6 @@ public sealed class WindowsFileClipboardOfferController : IDisposable
     private const int OLE_E_ADVISENOTSUPPORTED = unchecked((int)0x80040003);
 
     private readonly object _lock = new();
-    private readonly AutoResetEvent _readyEvent = new(false);
     private readonly Thread _staThread;
     private uint _staThreadId;
     private FilePromiseDataObject? _pendingOffer;
@@ -54,7 +53,6 @@ public sealed class WindowsFileClipboardOfferController : IDisposable
         };
         _staThread.SetApartmentState(ApartmentState.STA);
         _staThread.Start();
-        _readyEvent.WaitOne(TimeSpan.FromSeconds(2));
     }
 
     public static string SanitizeWindowsFileName(string raw)
@@ -73,40 +71,57 @@ public sealed class WindowsFileClipboardOfferController : IDisposable
     /// 在专用 STA 线程上注册 OLE 延迟文件剪贴板 offer，立即返回不阻塞 WinUI 界面线程。
     public bool Offer(IReadOnlyList<WindowsClipboardFileEntry> entries, Func<Task<IReadOnlyList<string>>> materializeAsync)
     {
-        if (_disposed || entries.Count == 0 || _staThreadId == 0) return false;
+        if (_disposed || entries.Count == 0) return false;
+        uint tid;
         lock (_lock)
         {
             _pendingOffer = new FilePromiseDataObject(entries, materializeAsync);
+            tid = _staThreadId;
         }
-        return PostThreadMessageW(_staThreadId, WM_APP_SET_OFFER, IntPtr.Zero, IntPtr.Zero);
+        // STA 线程尚未完成消息队列初始化时，待其就绪后会自动消费 _pendingOffer。
+        return tid == 0 || PostThreadMessageW(tid, WM_APP_SET_OFFER, IntPtr.Zero, IntPtr.Zero);
     }
 
     public void Clear()
     {
-        if (_disposed || _staThreadId == 0) return;
-        lock (_lock) _pendingOffer = null;
-        PostThreadMessageW(_staThreadId, WM_APP_CLEAR_OFFER, IntPtr.Zero, IntPtr.Zero);
+        if (_disposed) return;
+        uint tid;
+        lock (_lock)
+        {
+            _pendingOffer = null;
+            tid = _staThreadId;
+        }
+        if (tid != 0) PostThreadMessageW(tid, WM_APP_CLEAR_OFFER, IntPtr.Zero, IntPtr.Zero);
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        if (_staThreadId != 0)
+        uint tid;
+        lock (_lock) tid = _staThreadId;
+        if (tid != 0)
         {
-            PostThreadMessageW(_staThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
-            _staThread.Join(TimeSpan.FromSeconds(2));
+            PostThreadMessageW(tid, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            _staThread.Join(TimeSpan.FromSeconds(1));
         }
-        _readyEvent.Dispose();
     }
 
     private void RunOleApartmentLoop()
     {
-        _staThreadId = GetCurrentThreadId();
         int hr = OleInitialize(IntPtr.Zero);
-        PeekMessageW(out _, IntPtr.Zero, 0, 0, 0);
-        _readyEvent.Set();
         if (hr < 0) return;
+        PeekMessageW(out _, IntPtr.Zero, 0, 0, 0);
+        FilePromiseDataObject? initialOffer;
+        lock (_lock)
+        {
+            _staThreadId = GetCurrentThreadId();
+            initialOffer = _pendingOffer;
+        }
+        if (initialOffer is not null)
+        {
+            _ = OleSetClipboard(initialOffer);
+        }
 
         try
         {

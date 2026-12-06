@@ -132,6 +132,9 @@ struct UpstreamPortedSubsystemTests {
             sourceInode: st.st_ino
         )
         #expect(matched?.path == pastedURL.path)
+        let watchPaths = MacFileClipboardOfferController.defaultWatchPaths()
+        #expect(!watchPaths.isEmpty)
+        #expect(!watchPaths.contains("/"))
     }
 
     @Test("VideoToolboxAnnexBEncoder detects malfunction errors and self-heals session")

@@ -71,6 +71,10 @@ public sealed class WindowsUnifiedHost : IDisposable
     [DllImport("user32.dll")] private static extern IntPtr GetClipboardData(uint uFormat);
     [DllImport("user32.dll")] private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
     [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterClipboardFormatW(string lpszFormat);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] private static extern uint DragQueryFileW(IntPtr hDrop, uint iFile, char[]? lpszFile, uint cch);
+    [DllImport("kernel32.dll")] private static extern nuint GlobalSize(IntPtr hMem);
+    private const uint CF_HDROP = 15;
     [DllImport("kernel32.dll")] private static extern IntPtr GlobalAlloc(uint uFlags, nuint dwBytes);
     [DllImport("kernel32.dll")] private static extern IntPtr GlobalLock(IntPtr hMem);
     [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(IntPtr hMem);
@@ -744,13 +748,41 @@ public sealed class WindowsUnifiedHost : IDisposable
             if (seq != _lastClipboardSeq)
             {
                 _lastClipboardSeq = seq;
-                string? clip = ReadLocalClipboardText();
-                if (!string.IsNullOrEmpty(clip) && clip != _lastSyncedClipboard && clip.Length <= 65536)
+                var files = ReadLocalClipboardFiles();
+                if (files.Count > 0)
                 {
-                    _lastSyncedClipboard = clip;
+                    string offerPayload = JsonSerializer.Serialize(new
+                    {
+                        type = "clipboard_file_offer",
+                        offer_id = Guid.NewGuid().ToString("N"),
+                        entries = files.Select(f => new { name = f.Name, size = f.Size, remote_path = f.Path }).ToArray(),
+                    });
+                    SendHostControlJson(offerPayload);
+                }
+                else if (ReadLocalClipboardPng() is byte[] pngBytes && pngBytes.Length is > 0 and <= 8 * 1024 * 1024)
+                {
                     _localClipMsgSeq++;
-                    string payload = JsonSerializer.Serialize(new { type = "clipboard_text", seq = _localClipMsgSeq, text = clip });
-                    SendHostControlJson(payload);
+                    string imgPayload = JsonSerializer.Serialize(new
+                    {
+                        type = "clipboard_image",
+                        seq = _localClipMsgSeq,
+                        mime = "image/png",
+                        width = 0,
+                        height = 0,
+                        data_base64 = Convert.ToBase64String(pngBytes),
+                    });
+                    SendHostControlJson(imgPayload);
+                }
+                else
+                {
+                    string? clip = ReadLocalClipboardText();
+                    if (!string.IsNullOrEmpty(clip) && clip != _lastSyncedClipboard && clip.Length <= 65536)
+                    {
+                        _lastSyncedClipboard = clip;
+                        _localClipMsgSeq++;
+                        string payload = JsonSerializer.Serialize(new { type = "clipboard_text", seq = _localClipMsgSeq, text = clip });
+                        SendHostControlJson(payload);
+                    }
                 }
             }
             Thread.Sleep(150);
@@ -762,6 +794,54 @@ public sealed class WindowsUnifiedHost : IDisposable
         IntPtr h;
         lock (_lock) h = _hostHandle;
         if (h != IntPtr.Zero) KfrStreamNative.CoreHostSendControlJson(h, json);
+    }
+
+    private List<(string Name, ulong Size, string Path)> ReadLocalClipboardFiles()
+    {
+        var result = new List<(string, ulong, string)>();
+        if (!OpenClipboard(IntPtr.Zero)) return result;
+        try
+        {
+            IntPtr hDrop = GetClipboardData(CF_HDROP);
+            if (hDrop == IntPtr.Zero) return result;
+            uint count = DragQueryFileW(hDrop, 0xFFFF_FFFF, null, 0);
+            for (uint i = 0; i < Math.Min(count, 64u); i++)
+            {
+                uint len = DragQueryFileW(hDrop, i, null, 0);
+                if (len == 0 || len > 4096) continue;
+                var buf = new char[len + 1];
+                if (DragQueryFileW(hDrop, i, buf, len + 1) == 0) continue;
+                string path = new(buf, 0, (int)len);
+                if (!File.Exists(path)) continue;
+                var fi = new FileInfo(path);
+                result.Add((fi.Name, (ulong)Math.Max(0L, fi.Length), path));
+            }
+            return result;
+        }
+        finally { CloseClipboard(); }
+    }
+
+    private byte[]? ReadLocalClipboardPng()
+    {
+        uint cfPng = RegisterClipboardFormatW("PNG");
+        if (cfPng == 0 || !OpenClipboard(IntPtr.Zero)) return null;
+        try
+        {
+            IntPtr hData = GetClipboardData(cfPng);
+            if (hData == IntPtr.Zero) return null;
+            nuint size = GlobalSize(hData);
+            if (size == 0 || size > 8 * 1024 * 1024) return null;
+            IntPtr ptr = GlobalLock(hData);
+            if (ptr == IntPtr.Zero) return null;
+            try
+            {
+                var bytes = new byte[(int)size];
+                Marshal.Copy(ptr, bytes, 0, bytes.Length);
+                return bytes;
+            }
+            finally { GlobalUnlock(hData); }
+        }
+        finally { CloseClipboard(); }
     }
 
     private string? ReadLocalClipboardText()
@@ -999,8 +1079,14 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void AudioCallbackDelegate(IntPtr ctx, uint seq, ulong timestampUs, IntPtr pcm16, uint sampleCount);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void ClientControlCallbackDelegate(IntPtr ctx, IntPtr jsonUtf8);
+
+    public event Action<string>? ControlMessageReceived;
+
     private readonly object _renderLock = new();
     private readonly object _handleLock = new();
+    private ClientControlCallbackDelegate? _controlCbKeepAlive;
     private readonly Action<byte, string> _onStateChange;
     private readonly Action<LoopbackTelemetry> _onTelemetry;
 
@@ -1099,10 +1185,20 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
             return false;
         }
         int audioRc = 0;
+        int controlRc = 0;
         lock (_handleLock)
         {
             _clientHandle = h;
             _audioPlayback = playback;
+            ClientControlCallbackDelegate controlCallback = (_, jsonUtf8) =>
+            {
+                if (jsonUtf8 == IntPtr.Zero) return;
+                string? json = Marshal.PtrToStringUTF8(jsonUtf8);
+                if (!string.IsNullOrWhiteSpace(json)) ControlMessageReceived?.Invoke(json);
+            };
+            controlRc = KfrStreamNative.MediaClientSetControlCallback(h, Marshal.GetFunctionPointerForDelegate(controlCallback), IntPtr.Zero);
+            if (controlRc == 0) _controlCbKeepAlive = controlCallback;
+
             if (!playback.IsStopRequested)
             {
                 AudioCallbackDelegate audioCallback = (_, _, _, pcm16, sampleCount) => playback.Enqueue(pcm16, sampleCount);
@@ -1113,6 +1209,10 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
                     playback.Start();
                 }
             }
+        }
+        if (controlRc != 0)
+        {
+            Trace.TraceWarning($"注册远端控制通道回调失败（返回码 {controlRc}）");
         }
         if (audioRc != 0)
         {
@@ -1161,6 +1261,7 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
         IntPtr h;
         WasapiAudioPlayback? playback;
         AudioCallbackDelegate? audioCallback;
+        ClientControlCallbackDelegate? controlCallback;
         lock (_handleLock)
         {
             h = _clientHandle;
@@ -1169,6 +1270,8 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
             _audioPlayback = null;
             audioCallback = _audioCbKeepAlive;
             _audioCbKeepAlive = null;
+            controlCallback = _controlCbKeepAlive;
+            _controlCbKeepAlive = null;
         }
         playback?.RequestStop();
         try
@@ -1177,6 +1280,10 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
             {
                 try
                 {
+                    if (controlCallback is not null)
+                    {
+                        _ = KfrStreamNative.MediaClientSetControlCallback(h, IntPtr.Zero, IntPtr.Zero);
+                    }
                     if (audioCallback is not null)
                     {
                         int rc = KfrStreamNative.MediaClientSetAudioCallback(h, IntPtr.Zero, IntPtr.Zero);
@@ -1189,6 +1296,7 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
         finally
         {
             // 注销并等待 Rust 工作任务退出后才能释放委托及播放器。
+            GC.KeepAlive(controlCallback);
             GC.KeepAlive(audioCallback);
             playback?.Dispose();
         }

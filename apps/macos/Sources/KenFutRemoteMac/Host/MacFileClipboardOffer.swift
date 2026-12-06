@@ -195,12 +195,34 @@ public final class MacFileClipboardOfferController: @unchecked Sendable {
         return url
     }
 
+    /// 默认仅监听用户高频粘贴目录（Desktop / Downloads / Documents 与临时目录），避免全盘 `/` 监听开销。
+    public static func defaultWatchPaths() -> [String] {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let candidates = [
+            home.appendingPathComponent("Desktop").path,
+            home.appendingPathComponent("Downloads").path,
+            home.appendingPathComponent("Documents").path,
+            fm.temporaryDirectory.path,
+        ]
+        var seen = Set<String>()
+        var existing: [String] = []
+        for path in candidates where seen.insert(path).inserted {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+                existing.append(path)
+            }
+        }
+        return existing.isEmpty ? [home.path] : existing
+    }
+
     /// 向 macOS 剪贴板发布远端文件 offer，并启动 FSEventStream 监听 Finder 粘贴动作。
     @MainActor
     @discardableResult
-    public func offer(_ promise: MacClipboardFilePromise, watchPaths: [String] = ["/"]) -> Bool {
+    public func offer(_ promise: MacClipboardFilePromise, watchPaths: [String]? = nil) -> Bool {
         clear()
         guard !promise.entries.isEmpty else { return false }
+        let resolvedWatchPaths = watchPaths ?? Self.defaultWatchPaths()
 
         let token = UUID().uuidString
         let markerName = ".kfr-paste-\(token)"
@@ -233,7 +255,7 @@ public final class MacFileClipboardOfferController: @unchecked Sendable {
                 release: nil,
                 copyDescription: nil
             )
-            let cfPaths = watchPaths as CFArray
+            let cfPaths = resolvedWatchPaths as CFArray
             let flags = FSEventStreamCreateFlags(
                 kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer
             )
