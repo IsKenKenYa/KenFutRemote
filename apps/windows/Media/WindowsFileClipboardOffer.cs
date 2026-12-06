@@ -206,12 +206,12 @@ public sealed class WindowsFileClipboardOfferController : IDisposable
                     STGM_READ | STGM_SHARE_DENY_WRITE,
                     FILE_ATTRIBUTE_NORMAL,
                     false,
-                    null,
-                    out IStream? stream);
-                if (streamHr < 0 || stream is null) Marshal.ThrowExceptionForHR(streamHr < 0 ? streamHr : E_ABORT);
+                    IntPtr.Zero,
+                    out IntPtr pStream);
+                if (streamHr < 0 || pStream == IntPtr.Zero) Marshal.ThrowExceptionForHR(streamHr < 0 ? streamHr : E_ABORT);
 
                 medium.tymed = TYMED.TYMED_ISTREAM;
-                medium.unionmember = Marshal.GetIUnknownForObject(stream);
+                medium.unionmember = pStream;
                 medium.pUnkForRelease = null;
                 return;
             }
@@ -281,17 +281,23 @@ public sealed class WindowsFileClipboardOfferController : IDisposable
         public int EnumDAdvise(out IEnumSTATDATA? enumAdvise) { enumAdvise = null; return OLE_E_ADVISENOTSUPPORTED; }
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    /// 严格匹配 Win32 `shlobj_core.h` 的 `FILEDESCRIPTORW` 592 字节布局（4 字节对齐，避免 long 字段引入 4 字节填充导致文件名错位）。
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 4)]
     private struct FILEDESCRIPTORW
     {
         public uint dwFlags;
         public Guid clsid;
-        public long sizel;
-        public long pointl;
+        public int sizelCx;
+        public int sizelCy;
+        public int pointlX;
+        public int pointlY;
         public uint dwFileAttributes;
-        public long ftCreationTime;
-        public long ftLastAccessTime;
-        public long ftLastWriteTime;
+        public uint ftCreationTimeLow;
+        public uint ftCreationTimeHigh;
+        public uint ftLastAccessTimeLow;
+        public uint ftLastAccessTimeHigh;
+        public uint ftLastWriteTimeLow;
+        public uint ftLastWriteTimeHigh;
         public uint nFileSizeHigh;
         public uint nFileSizeLow;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
@@ -325,7 +331,7 @@ public sealed class WindowsFileClipboardOfferController : IDisposable
     [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(IntPtr hMem);
     [DllImport("kernel32.dll")] private static extern IntPtr GlobalFree(IntPtr hMem);
     [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHCreateStreamOnFileEx(string pszFile, uint grfMode, uint dwAttributes, bool fCreate, IStream? pstmTemplate, out IStream? ppstm);
+    private static extern int SHCreateStreamOnFileEx(string pszFile, uint grfMode, uint dwAttributes, bool fCreate, IntPtr pstmTemplate, out IntPtr ppstm);
     [DllImport("shell32.dll")]
     private static extern int SHCreateStdEnumFmtEtc(uint cfmt, [In] FORMATETC[] afmt, out IEnumFORMATETC ppenumFormatEtc);
 }
