@@ -5,8 +5,10 @@
 
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Localization;
+using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Windows.System;
 
 namespace KenFutRemote.WinUI.Views;
 
@@ -32,13 +34,34 @@ internal static class DirectDevicesView
 
         var aliasBox = new TextBox { PlaceholderText = AppStrings.T("direct.alias_placeholder") };
         var addrBox = new TextBox { PlaceholderText = AppStrings.T("direct.addr_placeholder") };
-        var codeBox = new TextBox { PlaceholderText = AppStrings.T("assist.code_placeholder"), MaxLength = 6, Width = 140 };
+        var codeBox = new TextBox { PlaceholderText = AppStrings.T("assist.code_placeholder"), MaxLength = 64, Width = 140 };
         var statusText = UiFactory.Caption("", UiFactory.MutedText);
         statusText.Visibility = Visibility.Collapsed;
 
-        var pairBtn = UiFactory.PrimaryButton(AppStrings.T("direct.add_btn"), null!);
-        pairBtn.Click += async (_, _) =>
+        bool applyingSmartPaste = false;
+        void TryApplySmartPaste(string raw)
         {
+            if (applyingSmartPaste) return;
+            var parsed = ConnectionPasscodePack.ParseSmartPaste(raw);
+            if (!parsed.HasBoth || parsed.Endpoint is null || parsed.Passcode is null) return;
+            applyingSmartPaste = true;
+            try
+            {
+                addrBox.Text = parsed.Endpoint;
+                codeBox.Text = parsed.Passcode;
+            }
+            finally
+            {
+                applyingSmartPaste = false;
+            }
+        }
+        addrBox.TextChanged += (_, _) => TryApplySmartPaste(addrBox.Text);
+        codeBox.TextChanged += (_, _) => TryApplySmartPaste(codeBox.Text);
+
+        var pairBtn = UiFactory.PrimaryButton(AppStrings.T("direct.add_btn"), null!);
+        async Task SubmitPairAsync()
+        {
+            if (!pairBtn.IsEnabled) return;
             string addr = addrBox.Text.Trim();
             string code = codeBox.Text.Trim();
             if (string.IsNullOrEmpty(addr))
@@ -64,7 +87,10 @@ internal static class DirectDevicesView
             pairBtn.IsEnabled = true;
             statusText.Text = msg;
             statusText.Foreground = ok ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71);
-        };
+        }
+        pairBtn.Click += async (_, _) => await SubmitPairAsync();
+        addrBox.KeyDown += async (_, e) => { if (e.Key == VirtualKey.Enter) await SubmitPairAsync(); };
+        codeBox.KeyDown += async (_, e) => { if (e.Key == VirtualKey.Enter) await SubmitPairAsync(); };
 
         var inputRow = new Grid { ColumnSpacing = 10 };
         inputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });

@@ -1,40 +1,60 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
+// UU-style modern device card grid with OS badge, online status, paired badge,
+// direct quick actions (connect / file transfer / terminal), and more menu.
 
 import SwiftUI
 
 struct DeviceGridView: View {
     let devices: [DeviceItem]
+    let pairedEndpoints: Set<String>
+    let hasAccount: Bool
     let onRefresh: () -> Void
     let onConnect: (DeviceItem) -> Void
+    let onFileTransfer: (DeviceItem) -> Void
+    let onTerminal: (DeviceItem) -> Void
+    let onToggleFavorite: (DeviceItem) -> Void
+    let onEditAddressBook: (DeviceItem) -> Void
+    let onRevokeOrRemove: (DeviceItem) -> Void
 
     private let columns = [
-        GridItem(.adaptive(minimum: 260, maximum: 340), spacing: 16)
+        GridItem(.adaptive(minimum: 290, maximum: 380), spacing: 16),
     ]
 
     var body: some View {
         Group {
             if devices.isEmpty {
                 ContentUnavailableView(
-                    "No Devices Registered",
+                    "暂无已注册设备",
                     systemImage: "desktopcomputer",
-                    description: Text("Sign in or start kfr-daemon on a Windows or macOS host to list devices here.")
+                    description: Text("请前往「添加直连设备」完成一次配对，或登录账号同步名下设备。")
                 )
             } else {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 16) {
                         ForEach(devices) { device in
-                            DeviceCard(device: device, onConnect: { onConnect(device) })
+                            let isPaired = device.observedAddress.map { pairedEndpoints.contains($0) } ?? false
+                            DeviceCard(
+                                device: device,
+                                isPaired: isPaired,
+                                hasAccount: hasAccount,
+                                onConnect: { onConnect(device) },
+                                onFileTransfer: { onFileTransfer(device) },
+                                onTerminal: { onTerminal(device) },
+                                onToggleFavorite: { onToggleFavorite(device) },
+                                onEditAddressBook: { onEditAddressBook(device) },
+                                onRevokeOrRemove: { onRevokeOrRemove(device) }
+                            )
                         }
                     }
-                    .padding(20)
+                    .padding(24)
                 }
             }
         }
-        .navigationTitle("My Devices")
+        .navigationTitle("全部设备")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button(action: onRefresh) {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                    Label("刷新", systemImage: "arrow.clockwise")
                 }
             }
         }
@@ -43,47 +63,156 @@ struct DeviceGridView: View {
 
 private struct DeviceCard: View {
     let device: DeviceItem
+    let isPaired: Bool
+    let hasAccount: Bool
     let onConnect: () -> Void
+    let onFileTransfer: () -> Void
+    let onTerminal: () -> Void
+    let onToggleFavorite: () -> Void
+    let onEditAddressBook: () -> Void
+    let onRevokeOrRemove: () -> Void
+
+    private var isFavorite: Bool {
+        device.displayName.hasPrefix("★ ")
+    }
+
+    private var cleanDisplayName: String {
+        isFavorite ? String(device.displayName.dropFirst(2)) : device.displayName
+    }
+
+    private var isLocalMac: Bool {
+        device.id == "local-this-mac"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                Image(systemName: device.platform.symbolName)
-                    .font(.title2)
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(device.displayName)
-                        .font(.headline)
-                        .lineLimit(1)
-                    Text(device.platform.displayName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(device.isOnline ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.10))
+                        .frame(width: 38, height: 38)
+                    Image(systemName: device.platform.symbolName)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(device.isOnline ? Color.accentColor : Color.secondary)
                 }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        if isFavorite {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.yellow)
+                        }
+                        Text(cleanDisplayName)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    Text(device.observedAddress ?? device.resolutionHint)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
                 Spacer()
-                Circle()
-                    .fill(device.isOnline ? Color.green : Color.secondary.opacity(0.4))
-                    .frame(width: 8, height: 8)
+
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(device.isOnline ? Color.green : Color.secondary.opacity(0.4))
+                        .frame(width: 7, height: 7)
+                    Text(device.isOnline ? "在线" : "离线")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(device.isOnline ? Color.green : Color.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    (device.isOnline ? Color.green : Color.secondary).opacity(0.12),
+                    in: Capsule()
+                )
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Text(device.platform.displayName)
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+
                 Text(device.route.shortLabel)
                     .font(.caption2.weight(.medium))
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(.quaternary, in: Capsule())
-                Text(device.resolutionHint)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 2.5)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+
+                if isPaired {
+                    Text("免码已配对")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(Color.blue.opacity(0.12), in: Capsule())
+                } else if device.ownerUsername != nil {
+                    Text("共享设备")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.purple)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(Color.purple.opacity(0.12), in: Capsule())
+                }
             }
 
-            HStack {
+            Divider().opacity(0.35)
+
+            HStack(spacing: 6) {
+                Button(action: onConnect) {
+                    Text(isPaired ? "免码秒连" : "进入远控")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!device.isOnline)
+
+                Button(action: onFileTransfer) {
+                    Label("文件", systemImage: "folder")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!device.isOnline)
+
+                Button(action: onTerminal) {
+                    Label("终端", systemImage: "terminal")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!device.isOnline)
+
                 Spacer()
-                Button("Connect", action: onConnect)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!device.isOnline)
+
+                if !isLocalMac {
+                    Menu {
+                        if hasAccount {
+                            Button(isFavorite ? "取消收藏" : "收藏设备", action: onToggleFavorite)
+                            Button("修改别名与分组…", action: onEditAddressBook)
+                            Divider()
+                        }
+                        Button(device.observedAddress != nil ? "移除设备" : "吊销设备", role: .destructive, action: onRevokeOrRemove)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 24, height: 22)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
             }
         }
-        .padding(14)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+        .padding(16)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
+        )
     }
 }

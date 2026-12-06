@@ -176,7 +176,9 @@ internal static class DeviceStageView
         IReadOnlyList<DeviceItem> devices,
         HashSet<string> pairedEndpoints,
         Action<DeviceItem> onSelect,
-        Action<DeviceItem, SharePermission> onConnect)
+        Action<DeviceItem, SharePermission> onConnect,
+        Action<DeviceItem>? onFileTransfer = null,
+        Action<DeviceItem>? onTerminal = null)
     {
         var root = new StackPanel { Spacing = 14 };
         root.Children.Add(UiFactory.Title(AppStrings.T("nav.all_devices"), 18));
@@ -190,21 +192,39 @@ internal static class DeviceStageView
 
             var left = new StackPanel { Spacing = 4 };
             var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            head.Children.Add(UiFactory.Pill(
+                d.IsOnline ? (AppStrings.IsEnglish ? "Online" : "在线") : (AppStrings.IsEnglish ? "Offline" : "离线"),
+                d.IsOnline ? UiFactory.Brush(0x14, 0x53, 0x2D, 200) : UiFactory.Brush(0x3F, 0x3F, 0x46, 200),
+                d.IsOnline ? UiFactory.Brush(0x86, 0xEF, 0xAC) : UiFactory.MutedText));
             head.Children.Add(UiFactory.Title(d.DisplayName, 14.5));
+            head.Children.Add(UiFactory.Pill(
+                d.PlatformDisplayName,
+                UiFactory.Brush(0x27, 0x27, 0x2A, 220),
+                UiFactory.MutedText));
             if (paired)
             {
                 head.Children.Add(UiFactory.Pill(
                     AppStrings.IsEnglish ? "Paired" : "免码已配对",
-                    UiFactory.Brush(0x14, 0x53, 0x2D, 200),
-                    UiFactory.Brush(0x86, 0xEF, 0xAC)));
+                    UiFactory.Brush(0x1E, 0x3A, 0x8A, 200),
+                    UiFactory.Brush(0x93, 0xC5, 0xFD)));
             }
             left.Children.Add(head);
-            left.Children.Add(UiFactory.Caption($"{d.PlatformDisplayName} · {d.ObservedAddress ?? d.ResolutionHint}"));
+            left.Children.Add(UiFactory.Caption($"{d.ObservedAddress ?? d.ResolutionHint}"));
             row.Children.Add(left);
 
             var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+            btns.Children.Add(UiFactory.PrimaryButton(
+                paired ? (AppStrings.IsEnglish ? "Quick Connect" : "免码秒连") : AppStrings.T("action.enter_control"),
+                (_, _) => onConnect(d, SharePermission.Control)));
+            if (onFileTransfer is not null)
+            {
+                btns.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Files" : "文件传输", (_, _) => onFileTransfer(d)));
+            }
+            if (onTerminal is not null)
+            {
+                btns.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Terminal" : "远程终端", (_, _) => onTerminal(d)));
+            }
             btns.Children.Add(UiFactory.SecondaryButton(AppStrings.T("action.details"), (_, _) => onSelect(d)));
-            btns.Children.Add(UiFactory.PrimaryButton(AppStrings.T("action.enter_control"), (_, _) => onConnect(d, SharePermission.Control)));
             Grid.SetColumn(btns, 1);
             row.Children.Add(btns);
 

@@ -33,6 +33,8 @@ struct RemoteAssistView: View {
 
     @State private var assistEndpoint = ""
     @State private var assistPasscode = ""
+    @State private var recentEndpoints: [String] = []
+    @State private var smartPasteHint = false
     @State private var isConnecting = false
     @State private var statusBanner: (isError: Bool, title: String, detail: String)?
 
@@ -52,6 +54,7 @@ struct RemoteAssistView: View {
         }
         .onAppear {
             store.reloadUnifiedStateFromRust()
+            recentEndpoints = RecentAssistHistory.load()
             if assistEndpoint.isEmpty {
                 assistEndpoint = store.lastLanTargetAddress
             }
@@ -176,10 +179,10 @@ struct RemoteAssistView: View {
                 Button {
                     copyAssistInvite()
                 } label: {
-                    Text(copiedToast ? "已复制" : "复制并分享")
+                    Label(copiedToast ? "已复制" : "一键复制连接口令包", systemImage: copiedToast ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 12.5, weight: .medium))
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
             }
 
             Divider().opacity(0.35)
@@ -230,12 +233,28 @@ struct RemoteAssistView: View {
                 .foregroundStyle(.secondary)
 
             HStack(spacing: 10) {
-                TextField("对方主机 IP（如 192.168.5.10:52888）", text: $assistEndpoint)
+                TextField("粘贴口令包或输入对方 IP（如 192.168.5.10:52888）", text: $assistEndpoint)
                     .textFieldStyle(.roundedBorder)
+                    .onChange(of: assistEndpoint) { _, newValue in
+                        applySmartPasteIfMatched(newValue)
+                    }
+                    .onSubmit {
+                        if !isConnecting && !assistEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Task { await runTemporaryAssist() }
+                        }
+                    }
 
                 TextField("6 位验证码", text: $assistPasscode)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 132)
+                    .onChange(of: assistPasscode) { _, newValue in
+                        applySmartPasteIfMatched(newValue)
+                    }
+                    .onSubmit {
+                        if !isConnecting && !assistEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Task { await runTemporaryAssist() }
+                        }
+                    }
 
                 Button {
                     Task { await runTemporaryAssist() }
@@ -251,6 +270,36 @@ struct RemoteAssistView: View {
                     isConnecting
                         || assistEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 )
+            }
+
+            if smartPasteHint {
+                Label("已自动识别口令包中的连接地址与 6 位验证码", systemImage: "sparkles")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
+
+            if !recentEndpoints.isEmpty {
+                HStack(spacing: 6) {
+                    Text("最近连接：")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(recentEndpoints, id: \.self) { recent in
+                                Button {
+                                    assistEndpoint = recent
+                                } label: {
+                                    Text(recent)
+                                        .font(.caption2.monospacedDigit())
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Color.primary.opacity(0.07), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
             }
         }
         .padding(20)
@@ -325,6 +374,7 @@ struct RemoteAssistView: View {
 
         let outcome = await store.temporaryAssistConnect(endpoint: ep, passcode: code)
         if outcome.ok, let target = outcome.device {
+            recentEndpoints = RecentAssistHistory.record(ep)
             assistPasscode = ""
             statusBanner = (
                 false,
@@ -358,12 +408,24 @@ struct RemoteAssistView: View {
         return showCodePlaintext ? raw : "••••••"
     }
 
+    private func applySmartPasteIfMatched(_ raw: String) {
+        let parsed = ConnectionPasscodePack.parseSmartPaste(raw)
+        guard parsed.hasBoth, let ep = parsed.endpoint, let code = parsed.passcode else { return }
+        if assistEndpoint != ep { assistEndpoint = ep }
+        if assistPasscode != code { assistPasscode = code }
+        smartPasteHint = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.0))
+            smartPasteHint = false
+        }
+    }
+
     private func copyAssistInvite() {
         let codeToShare: String = switch currentPolicy {
         case .customOnly: store.customAssistPasscode.count == 6 ? store.customAssistPasscode : "未设置"
         case .tempOnly, .both: store.localTemporaryPasscode
         }
-        let text = "KenFutRemote 远程协助\n局域网地址：\(store.localLanEndpoint)\n设备 ID：\(formattedDeviceId)\n6 位验证码：\(codeToShare)"
+        let text = ConnectionPasscodePack.format(address: store.localLanEndpoint, passcode: codeToShare)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         copiedToast = true

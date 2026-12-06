@@ -68,6 +68,9 @@ struct StreamSessionView: View {
     @State private var activeBitrateKbps: UInt32
     @State private var remotePrivacyEnabled: Bool = false
     @State private var remoteVirtualDisplayEnabled: Bool = false
+    @State private var showFileTransferSheet: Bool = false
+    @State private var showTerminalSheet: Bool = false
+    @State private var showPortForwardSheet: Bool = false
 
     init(
         session: ActiveStreamSession,
@@ -104,111 +107,242 @@ struct StreamSessionView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            streamTopBar
-            Divider().opacity(0.35)
+        ZStack(alignment: .top) {
+            MetalStreamView(
+                configuration: MetalRenderConfiguration(
+                    targetFps: activeTargetFps,
+                    excludeWindowFromCapture: false
+                ),
+                controller: renderController,
+                onStatsUpdate: { stats in
+                    Task { @MainActor in
+                        measuredRenderFps = stats.fps
+                        measuredEncodeMs = stats.encodeMs
+                        measuredGpuMs = stats.gpuMs
+                        coalescedDrops = stats.coalescedDrops
+                        pixelFormatLabel = stats.pixelFormatLabel
+                        captureWidth = stats.width
+                        captureHeight = stats.height
+                        presentedFrames = stats.totalPresentedFrames
+                        showNoFrameTimeoutHint = false
+                        let cause = Self.inferLoopbackJankCause(
+                            rustCore: rustCore,
+                            captureFps: measuredCaptureFps,
+                            renderFps: stats.fps,
+                            gpuMs: stats.gpuMs,
+                            encodeMs: stats.encodeMs,
+                            coalescedDrops: stats.coalescedDrops
+                        )
+                        diagnostics.recordPerfSample(
+                            renderFps: stats.fps,
+                            captureFps: measuredCaptureFps,
+                            gpuMs: stats.gpuMs,
+                            encodeMs: stats.encodeMs,
+                            width: stats.width,
+                            height: stats.height,
+                            pixelFormat: stats.pixelFormatLabel,
+                            jankCause: cause
+                        )
+                    }
+                },
+                onError: { err in
+                    Task { @MainActor in
+                        captureError = err
+                        diagnostics.log(level: "ERROR", category: "metal", err)
+                    }
+                }
+            )
 
-            ZStack {
-                MetalStreamView(
-                    configuration: MetalRenderConfiguration(
-                        targetFps: activeTargetFps,
-                        excludeWindowFromCapture: false
-                    ),
-                    controller: renderController,
-                    onStatsUpdate: { stats in
-                        Task { @MainActor in
-                            measuredRenderFps = stats.fps
-                            measuredEncodeMs = stats.encodeMs
-                            measuredGpuMs = stats.gpuMs
-                            coalescedDrops = stats.coalescedDrops
-                            pixelFormatLabel = stats.pixelFormatLabel
-                            captureWidth = stats.width
-                            captureHeight = stats.height
-                            presentedFrames = stats.totalPresentedFrames
-                            showNoFrameTimeoutHint = false
-                            let cause = Self.inferLoopbackJankCause(
-                                rustCore: rustCore,
-                                captureFps: measuredCaptureFps,
-                                renderFps: stats.fps,
-                                gpuMs: stats.gpuMs,
-                                encodeMs: stats.encodeMs,
-                                coalescedDrops: stats.coalescedDrops
-                            )
-                            diagnostics.recordPerfSample(
-                                renderFps: stats.fps,
-                                captureFps: measuredCaptureFps,
-                                gpuMs: stats.gpuMs,
-                                encodeMs: stats.encodeMs,
-                                width: stats.width,
-                                height: stats.height,
-                                pixelFormat: stats.pixelFormatLabel,
-                                jankCause: cause
-                            )
-                        }
-                    },
-                    onError: { err in
-                        Task { @MainActor in
-                            captureError = err
-                            diagnostics.log(level: "ERROR", category: "metal", err)
+            // Transparent pointer/scroll capture layer active ONLY for remote control sessions
+            // (never interferes with local loopback, view-only mode, or window focus switching).
+            if !isLocalMacLoopback && session.effectivePermission != .viewOnly, let remote = remoteClient {
+                RemotePointerInputCaptureView(
+                    windowRef: streamWindowRef,
+                    videoWidth: captureWidth,
+                    videoHeight: captureHeight,
+                    cursorShape: syncRemoteCursorShape ? remoteCursorShape : "arrow",
+                    onMove: { nx, ny in remote.sendMouseAbs(normX: nx, normY: ny) },
+                    onButton: { btn, down in remote.sendMouseButton(button: btn, pressed: down) },
+                    onWheel: { dx, dy in remote.sendMouseWheel(dx: dx, dy: dy) },
+                    onFocusLost: {
+                        let swapFlag: UInt8 = swapCtrlCmd ? 0x10 : 0
+                        for modKey in [
+                            MacKeycodeMapper.set1LeftShift,
+                            MacKeycodeMapper.set1RightShift,
+                            MacKeycodeMapper.set1LeftCtrl,
+                            MacKeycodeMapper.set1RightCtrl,
+                            MacKeycodeMapper.set1LeftAlt,
+                            MacKeycodeMapper.set1RightAlt,
+                            MacKeycodeMapper.set1LeftWin,
+                            MacKeycodeMapper.set1RightWin,
+                        ] {
+                            remote.sendKey(keyCode: modKey, pressed: false, modifiers: swapFlag)
                         }
                     }
                 )
-
-                // Transparent pointer/scroll capture layer active ONLY for remote control sessions
-                // (never interferes with local loopback, view-only mode, or window focus switching).
-                if !isLocalMacLoopback && session.effectivePermission != .viewOnly, let remote = remoteClient {
-                    RemotePointerInputCaptureView(
-                        windowRef: streamWindowRef,
-                        videoWidth: captureWidth,
-                        videoHeight: captureHeight,
-                        cursorShape: syncRemoteCursorShape ? remoteCursorShape : "arrow",
-                        onMove: { nx, ny in remote.sendMouseAbs(normX: nx, normY: ny) },
-                        onButton: { btn, down in remote.sendMouseButton(button: btn, pressed: down) },
-                        onWheel: { dx, dy in remote.sendMouseWheel(dx: dx, dy: dy) },
-                        onFocusLost: {
-                            let swapFlag: UInt8 = swapCtrlCmd ? 0x10 : 0
-                            for modKey in [
-                                MacKeycodeMapper.set1LeftShift,
-                                MacKeycodeMapper.set1RightShift,
-                                MacKeycodeMapper.set1LeftCtrl,
-                                MacKeycodeMapper.set1RightCtrl,
-                                MacKeycodeMapper.set1LeftAlt,
-                                MacKeycodeMapper.set1RightAlt,
-                                MacKeycodeMapper.set1LeftWin,
-                                MacKeycodeMapper.set1RightWin,
-                            ] {
-                                remote.sendKey(keyCode: modKey, pressed: false, modifiers: swapFlag)
-                            }
-                        }
-                    )
-                }
-
-                if showTelemetryOsd {
-                    telemetryOsdPanel
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .padding(14)
-                        .allowsHitTesting(false)
-                }
-
-                if let captureError {
-                    diagnosticOverlay(
-                        title: isLocalMacLoopback ? "本地画面采集或渲染失败" : "远端媒体连接异常",
-                        message: captureError,
-                        icon: "exclamationmark.triangle",
-                        accent: .orange
-                    )
-                } else if isLocalMacLoopback && !permissions.isScreenCaptureGranted && presentedFrames == 0 {
-                    diagnosticOverlay(
-                        title: "需要系统录屏权限以显示画面",
-                        message: "当前系统预检显示未开启「录屏与系统录音」权限。若您已在系统设置勾选，请确认已移除旧签名条目、完全退出重开应用，或点击「强制重试采集」。",
-                        icon: "lock.shield",
-                        accent: .orange
-                    )
-                } else if presentedFrames == 0 {
-                    waitingForFirstFrameOverlay
-                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if showTelemetryOsd {
+                StreamTelemetryOsdPanel(
+                    rustCore: rustCore,
+                    liveTiming: liveTiming,
+                    measuredRenderFps: measuredRenderFps,
+                    measuredCaptureFps: measuredCaptureFps,
+                    displayRefreshHz: displayRefreshHz,
+                    activeTargetFps: activeTargetFps,
+                    measuredGpuMs: measuredGpuMs,
+                    measuredEncodeMs: measuredEncodeMs,
+                    coalescedDrops: coalescedDrops,
+                    idleCallbacksPerSec: idleCallbacksPerSec,
+                    captureWidth: captureWidth,
+                    captureHeight: captureHeight,
+                    pixelFormatLabel: pixelFormatLabel
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.top, 56)
+                .padding(.leading, 14)
+                .allowsHitTesting(false)
+            }
+
+            if let captureError {
+                StreamDiagnosticOverlay(
+                    isLocalMacLoopback: isLocalMacLoopback,
+                    title: isLocalMacLoopback ? "本地画面采集或渲染失败" : "远端媒体连接异常",
+                    message: captureError,
+                    icon: "exclamationmark.triangle",
+                    accent: .orange,
+                    onRequestPermission: { permissions.requestOrOpenSettings(for: .screenCapture) },
+                    onRetry: {
+                        permissions.refreshAllNoPrompt()
+                        self.captureError = nil
+                        Task { await retryStreamingSession() }
+                    }
+                )
+            } else if isLocalMacLoopback && !permissions.isScreenCaptureGranted && presentedFrames == 0 {
+                StreamDiagnosticOverlay(
+                    isLocalMacLoopback: true,
+                    title: "需要系统录屏权限以显示画面",
+                    message: "当前系统预检显示未开启「录屏与系统录音」权限。若您已在系统设置勾选，请确认已移除旧签名条目、完全退出重开应用，或点击「重试连接」。",
+                    icon: "lock.shield",
+                    accent: .orange,
+                    onRequestPermission: { permissions.requestOrOpenSettings(for: .screenCapture) },
+                    onRetry: {
+                        permissions.refreshAllNoPrompt()
+                        captureError = nil
+                        Task { await retryStreamingSession() }
+                    }
+                )
+            } else if presentedFrames == 0 {
+                StreamWaitingOverlay(
+                    isLocalMacLoopback: isLocalMacLoopback,
+                    deviceName: session.device.displayName,
+                    statusText: statusText,
+                    showNoFrameTimeoutHint: showNoFrameTimeoutHint,
+                    submittedFrameCount: renderController.submittedFrameCount,
+                    presentedFrames: presentedFrames,
+                    onRetry: { Task { await retryStreamingSession() } }
+                )
+            }
+
+            // UU 风格双态悬浮毛玻璃胶囊控制栏（顶部居中，默认收起不遮挡视频内容）
+            StreamFloatingCapsuleBar(
+                deviceName: session.device.displayName,
+                isLocalMacLoopback: isLocalMacLoopback,
+                activeRoute: activeRoute,
+                codecName: session.settings.codec.displayName,
+                measuredRenderFps: measuredRenderFps,
+                measuredCaptureFps: measuredCaptureFps,
+                displayRefreshHz: displayRefreshHz,
+                captureWidth: captureWidth,
+                captureHeight: captureHeight,
+                presentedFrames: presentedFrames,
+                liveTiming: liveTiming,
+                remoteGrantedPermissions: remoteGrantedPermissions,
+                statusText: statusText,
+                remoteDisplays: remoteDisplays,
+                activeDisplayIndex: activeDisplayIndex,
+                activeResolution: $activeResolution,
+                activeTargetFps: $activeTargetFps,
+                activeBitrateKbps: $activeBitrateKbps,
+                filterMode: $filterMode,
+                showTelemetryOsd: $showTelemetryOsd,
+                remotePrivacyEnabled: $remotePrivacyEnabled,
+                remoteVirtualDisplayEnabled: $remoteVirtualDisplayEnabled,
+                remoteAudioEnabled: $remoteAudioEnabled,
+                localAudioMuted: $localAudioMuted,
+                clipboardSyncEnabled: $clipboardSyncEnabled,
+                swapCtrlCmd: $swapCtrlCmd,
+                syncRemoteCursorShape: $syncRemoteCursorShape,
+                onSelectDisplay: { idx in sendLiveReconfigure(displayIndex: idx) },
+                onSelectPreset: { fps, kbps in sendLiveReconfigure(fps: fps, bitrateKbps: kbps) },
+                onTogglePrivacy: {
+                    remotePrivacyEnabled.toggle()
+                    remoteClient?.sendControl(.privacyMode(enabled: remotePrivacyEnabled))
+                },
+                onToggleVirtualDisplay: {
+                    remoteVirtualDisplayEnabled.toggle()
+                    let targetW = UInt32(max(1280, captureWidth > 0 ? captureWidth : 1920))
+                    let targetH = UInt32(max(720, captureHeight > 0 ? captureHeight : 1080))
+                    remoteClient?.sendControl(
+                        .virtualDisplayToggle(
+                            enabled: remoteVirtualDisplayEnabled,
+                            width: targetW - (targetW % 2),
+                            height: targetH - (targetH % 2),
+                            refreshHz: UInt16(max(30, min(120, activeTargetFps)))
+                        )
+                    )
+                },
+                onToggleRemoteAudio: {
+                    remoteAudioEnabled.toggle()
+                    remoteClient?.sendControl(.audioConfig(enabled: remoteAudioEnabled))
+                },
+                onToggleLocalMute: {
+                    localAudioMuted.toggle()
+                    remoteClient?.setAudioMuted(localAudioMuted)
+                },
+                onToggleClipboardSync: {
+                    clipboardSyncEnabled.toggle()
+                    clipboardSync.setEnabled(clipboardSyncEnabled)
+                },
+                onSendKeyChord: { chord in sendSystemKeyChord(chord) },
+                onRefreshKeyframe: { remoteClient?.requestKeyframeThrottled(reason: "manual_refresh") },
+                onOpenFileTransfer: { showFileTransferSheet = true },
+                onOpenTerminal: { showTerminalSheet = true },
+                onOpenPortForward: { showPortForwardSheet = true },
+                onToggleFullscreen: { streamWindowRef.window?.toggleFullScreen(nil) },
+                onDisconnect: { triggerDisconnect() }
+            )
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(isPresented: $showFileTransferSheet) {
+            FileTransferSplitView(
+                device: session.device,
+                isLocalDevice: isLocalMacLoopback,
+                unifiedCore: unifiedCore,
+                sidecar: SidecarClientBridge(rustCore: rustCore)
+            ) {
+                showFileTransferSheet = false
+            }
+        }
+        .sheet(isPresented: $showTerminalSheet) {
+            TerminalSessionView(
+                device: session.device,
+                isLocalDevice: isLocalMacLoopback,
+                unifiedCore: unifiedCore,
+                sidecar: SidecarClientBridge(rustCore: rustCore)
+            ) {
+                showTerminalSheet = false
+            }
+        }
+        .sheet(isPresented: $showPortForwardSheet) {
+            PortForwardPanelView(
+                device: session.device,
+                rustCore: rustCore,
+                unifiedCore: unifiedCore,
+                sidecar: SidecarClientBridge(rustCore: rustCore)
+            ) {
+                showPortForwardSheet = false
+            }
         }
         .task(id: session.id) {
             if isLocalMacLoopback {
@@ -238,108 +372,6 @@ struct StreamSessionView: View {
                 }
             }
         }
-    }
-
-    private var streamTopBar: some View {
-        HStack(spacing: 10) {
-            Text(session.device.displayName)
-                .font(.headline)
-            Text(activeRoute.shortLabel)
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(.quaternary, in: Capsule())
-
-            if measuredRenderFps > 0 || measuredCaptureFps > 0 {
-                Text(
-                    Self.formatTelemetrySummary(
-                        isLocalMacLoopback: isLocalMacLoopback,
-                        renderFps: measuredRenderFps,
-                        captureFps: measuredCaptureFps,
-                        displayRefreshHz: displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps),
-                        width: captureWidth,
-                        height: captureHeight,
-                        pixelFormatLabel: pixelFormatLabel,
-                        gpuMs: measuredGpuMs > 0 ? measuredGpuMs : measuredEncodeMs
-                    )
-                )
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(measuredRenderFps >= 55 ? .green : .mint)
-
-                if isLocalMacLoopback && idleCallbacksPerSec > 2 && measuredCaptureFps < Double(activeTargetFps) * 0.5 {
-                    Text("静止节能")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.quaternary, in: Capsule())
-                }
-            } else if presentedFrames > 0 {
-                Text("已出画 · \(captureWidth)×\(captureHeight) \(pixelFormatLabel)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.green)
-            } else {
-                Text("\(session.settings.codec.displayName) · 目标 \(activeTargetFps) FPS · \(Int(session.settings.bitrateMbps))M")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if !isLocalMacLoopback && remoteGrantedPermissions != 0 {
-                Text("对方授予：\(HostPermission.titles(for: remoteGrantedPermissions))")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(.quaternary, in: Capsule())
-            }
-
-            Spacer()
-
-            if !isLocalMacLoopback {
-                remoteControlCenterMenu
-            } else {
-                Button(showTelemetryOsd ? "隐藏 OSD" : "性能 OSD") {
-                    showTelemetryOsd.toggle()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button(filterMode.shortLabel) {
-                    filterMode = (filterMode == .fastDisplayDirect) ? .sckWindowFilter : .fastDisplayDirect
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Picker("", selection: $activeResolution) {
-                    ForEach(CaptureResolutionPreset.allCases) { preset in
-                        Text(preset.displayName).tag(preset)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 200)
-                .controlSize(.small)
-
-                Picker("", selection: $activeTargetFps) {
-                    ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
-                        Text("\(fps)").tag(fps)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 150)
-                .controlSize(.small)
-
-                Button("断开", role: .destructive) {
-                    triggerDisconnect()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private func triggerDisconnect() {
@@ -374,218 +406,37 @@ struct StreamSessionView: View {
         )
     }
 
-    private var remoteControlCenterMenu: some View {
-        Menu {
-            // Displays
-            if remoteDisplays.isEmpty {
-                Label("显示屏 1（\(captureWidth > 0 ? "\(captureWidth)×\(captureHeight)" : "主屏幕")）", systemImage: "display")
+    private func sendSystemKeyChord(_ chord: StreamKeyChord) {
+        guard let client = remoteClient else { return }
+        switch chord {
+        case .sas:
+            client.sendControl(.sendSas)
+        case .winOrCmd:
+            client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: true, modifiers: 0x08)
+            client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: false, modifiers: 0)
+        case .altTab:
+            client.sendKey(keyCode: MacKeycodeMapper.set1LeftAlt, pressed: true, modifiers: 0x04)
+            client.sendKey(keyCode: 0x000F, pressed: true, modifiers: 0x04)
+            client.sendKey(keyCode: 0x000F, pressed: false, modifiers: 0x04)
+            client.sendKey(keyCode: MacKeycodeMapper.set1LeftAlt, pressed: false, modifiers: 0)
+        case .lockScreen:
+            if session.device.platform == .macos {
+                client.sendKey(keyCode: MacKeycodeMapper.set1LeftCtrl, pressed: true, modifiers: 0x02)
+                client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: true, modifiers: 0x0A)
+                client.sendKey(keyCode: 0x0010, pressed: true, modifiers: 0x0A)
+                client.sendKey(keyCode: 0x0010, pressed: false, modifiers: 0x0A)
+                client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: false, modifiers: 0x02)
+                client.sendKey(keyCode: MacKeycodeMapper.set1LeftCtrl, pressed: false, modifiers: 0)
             } else {
-                ForEach(remoteDisplays) { disp in
-                    Button {
-                        sendLiveReconfigure(displayIndex: disp.index)
-                    } label: {
-                        if disp.index == activeDisplayIndex {
-                            Label(disp.label, systemImage: "checkmark")
-                        } else {
-                            Label(disp.label, systemImage: "display")
-                        }
-                    }
-                }
-                if remoteDisplays.count > 1 {
-                    Button("切换下一个屏幕") {
-                        let next = (Int(activeDisplayIndex) + 1) % remoteDisplays.count
-                        sendLiveReconfigure(displayIndex: remoteDisplays[next].index)
-                    }
-                    .keyboardShortcut("n", modifiers: [.option, .command])
-                }
-            }
-
-            Divider()
-
-            // 画质（码率 + 帧率）
-            Menu("画质") {
-                ForEach([
-                    ("自动（原画 30M）", UInt32(30_000)),
-                    ("极致 60M", UInt32(60_000)),
-                    ("原画 30M", UInt32(30_000)),
-                    ("超清 14M", UInt32(14_000)),
-                    ("高清 8M", UInt32(8_000)),
-                ], id: \.0) { label, kbps in
-                    Button {
-                        sendLiveReconfigure(bitrateKbps: kbps)
-                    } label: {
-                        if activeBitrateKbps == kbps && label != "自动（原画 30M）" {
-                            Label(label, systemImage: "checkmark")
-                        } else {
-                            Text(label)
-                        }
-                    }
-                }
-                Divider()
-                ForEach([144, 120, 90, 60, 30], id: \.self) { fps in
-                    Button {
-                        sendLiveReconfigure(fps: fps)
-                    } label: {
-                        if activeTargetFps == fps {
-                            Label("\(fps) 帧", systemImage: "checkmark")
-                        } else {
-                            Text("\(fps) 帧")
-                        }
-                    }
-                }
-            }
-
-            // 声音
-            Menu("声音") {
-                Button {
-                    remoteAudioEnabled.toggle()
-                    remoteClient?.sendControl(.audioConfig(enabled: remoteAudioEnabled))
-                } label: {
-                    Label("开启远端系统声音", systemImage: remoteAudioEnabled ? "checkmark" : "speaker.wave.2")
-                }
-                Button {
-                    localAudioMuted.toggle()
-                    remoteClient?.setAudioMuted(localAudioMuted)
-                } label: {
-                    Label(localAudioMuted ? "取消本地静音" : "本地静音", systemImage: localAudioMuted ? "speaker.slash.fill" : "speaker.slash")
-                }
-            }
-
-            // 外设（键盘、鼠标形态、双向剪贴板）
-            Menu("外设") {
-                Button {
-                    clipboardSyncEnabled.toggle()
-                    clipboardSync.setEnabled(clipboardSyncEnabled)
-                } label: {
-                    Label("双向剪贴板自动同步", systemImage: clipboardSyncEnabled ? "checkmark" : "doc.on.clipboard")
-                }
-                Button {
-                    swapCtrlCmd.toggle()
-                } label: {
-                    Label("Ctrl ↔ Cmd 跨平台互换", systemImage: swapCtrlCmd ? "checkmark" : "keyboard")
-                }
-                Button {
-                    syncRemoteCursorShape.toggle()
-                } label: {
-                    Label("智能鼠标（同步远端光标形态）", systemImage: syncRemoteCursorShape ? "checkmark" : "cursorarrow")
-                }
-            }
-
-            // 安全与系统控制
-            Menu("安全") {
-                Button {
-                    remotePrivacyEnabled.toggle()
-                    remoteClient?.sendControl(.privacyMode(enabled: remotePrivacyEnabled))
-                } label: {
-                    Label(remotePrivacyEnabled ? "关闭被控端隐私遮罩" : "开启被控端隐私遮罩", systemImage: "eye.slash")
-                }
-                Button {
-                    remoteVirtualDisplayEnabled.toggle()
-                    let targetW = UInt32(max(1280, captureWidth > 0 ? captureWidth : 1920))
-                    let targetH = UInt32(max(720, captureHeight > 0 ? captureHeight : 1080))
-                    remoteClient?.sendControl(
-                        .virtualDisplayToggle(
-                            enabled: remoteVirtualDisplayEnabled,
-                            width: targetW - (targetW % 2),
-                            height: targetH - (targetH % 2),
-                            refreshHz: UInt16(max(30, min(120, activeTargetFps)))
-                        )
-                    )
-                } label: {
-                    Label(
-                        remoteVirtualDisplayEnabled ? "卸载远端虚拟显示器" : "挂载远端虚拟显示器",
-                        systemImage: remoteVirtualDisplayEnabled ? "display.trianglebadge.exclamationmark" : "plus.rectangle.on.rectangle"
-                    )
-                }
-                Divider()
-                Button {
-                    remoteClient?.sendControl(.sendSas)
-                } label: {
-                    Label("发送 Ctrl+Alt+Del (SAS)", systemImage: "lock.shield")
-                }
-            }
-
-            // 工具
-            Menu("工具") {
-                Button {
-                    showTelemetryOsd.toggle()
-                } label: {
-                    Label(showTelemetryOsd ? "隐藏性能 OSD" : "显示性能 OSD", systemImage: "waveform.path.ecg")
-                }
-                Button {
-                    remoteClient?.requestKeyframeThrottled(reason: "manual_refresh")
-                } label: {
-                    Label("立即刷新画面 (发送 PLI 关键帧)", systemImage: "arrow.clockwise")
-                }
-            }
-
-            Divider()
-
-            Button {
-                streamWindowRef.window?.toggleFullScreen(nil)
-            } label: {
-                Label("进入 / 退出全屏幕", systemImage: "arrow.up.left.and.arrow.down.right")
-            }
-
-            Button(role: .destructive) {
-                triggerDisconnect()
-            } label: {
-                Label("退出远控", systemImage: "rectangle.portrait.and.arrow.right")
-            }
-        } label: {
-            Label("控制中心", systemImage: "slider.horizontal.3")
-                .font(.system(size: 12.5, weight: .medium))
-        }
-        .menuStyle(.borderedButton)
-        .controlSize(.small)
-        .fixedSize()
-    }
-
-    private var telemetryOsdPanel: some View {
-        let jank = liveTiming?.last_jank ?? Self.inferLoopbackJankCause(
-            rustCore: rustCore,
-            captureFps: measuredCaptureFps,
-            renderFps: measuredRenderFps,
-            gpuMs: measuredGpuMs,
-            encodeMs: measuredEncodeMs,
-            coalescedDrops: coalescedDrops
-        )
-        let verdict = rustCore?.evaluateLocalGpuPolicy(role: "client")
-        return VStack(alignment: .leading, spacing: 5) {
-            Text("KenFutRemote 性能归因 OSD")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.white)
-            Text(String(format: "Render %.1f FPS | Capture %.1f FPS | Display %.0f Hz", measuredRenderFps, measuredCaptureFps, displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps)))
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.green)
-            if let timing = liveTiming, timing.samples > 0 {
-                Text(
-                    "Recv p50/p90 \(MediaTimingSnapshotDTO.formatUsAsMs(timing.recv_to_assembly.p50))/\(MediaTimingSnapshotDTO.formatUsAsMs(timing.recv_to_assembly.p90))ms | Decode \(MediaTimingSnapshotDTO.formatUsAsMs(timing.decode.p50))/\(MediaTimingSnapshotDTO.formatUsAsMs(timing.decode.p90))ms | Render \(MediaTimingSnapshotDTO.formatUsAsMs(timing.render.p50))/\(MediaTimingSnapshotDTO.formatUsAsMs(timing.render.p90))ms"
-                )
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.92))
-                Text("Samples \(timing.samples) | Accepted \(timing.accepted) | Dropped \(timing.dropped) | JankCause: \(timing.last_jank)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.cyan)
-            } else {
-                Text(String(format: "GPU %.2f ms | CPU Submit %.2f ms | Coalesced Drops %d | Idle %.0f/s", measuredGpuMs, measuredEncodeMs, coalescedDrops, idleCallbacksPerSec))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.88))
-                Text("Surface: \(captureWidth)×\(captureHeight) \(pixelFormatLabel) | Primary Bottleneck: \(jank)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.cyan)
-            }
-            if let verdict {
-                Text("Rust Policy: \(verdict.matched_rule_id ?? "Default") (max \(verdict.max_fps) FPS)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.white.opacity(0.75))
+                client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: true, modifiers: 0x08)
+                client.sendKey(keyCode: 0x0026, pressed: true, modifiers: 0x08)
+                client.sendKey(keyCode: 0x0026, pressed: false, modifiers: 0x08)
+                client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: false, modifiers: 0)
             }
         }
-        .padding(10)
-        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private static func inferLoopbackJankCause(
+    static func inferLoopbackJankCause(
         rustCore: RustCoreDynamicClient?,
         captureFps: Double,
         renderFps: Double,
@@ -616,74 +467,6 @@ struct StreamSessionView: View {
         if gpuMs > 6.5 { return "render" }
         if captureFps > 0 && captureFps < 50 && renderFps >= captureFps * 0.9 { return "capture" }
         return "healthy"
-    }
-
-    private var waitingForFirstFrameOverlay: some View {
-        VStack(spacing: 12) {
-            ProgressView()
-                .controlSize(.regular)
-            Text(statusText)
-                .font(.callout.weight(.medium))
-            if showNoFrameTimeoutHint {
-                Text(
-                    isLocalMacLoopback
-                        ? "已收到采集帧：\(renderController.submittedFrameCount) · 已渲染帧：\(presentedFrames)。若桌面完全静止可移动鼠标触发刷新。"
-                        : "已建立信令/控制连接，正在等待远端 (\(session.device.displayName)) 推送单端口 :52888 kfr-media-v1 视频首帧。请确认对方已放行 UDP 52888 并启用画面推流。"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 460)
-                HStack(spacing: 10) {
-                    Button("重新连接画面") {
-                        Task { await retryStreamingSession() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-        }
-        .padding(24)
-        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func diagnosticOverlay(
-        title: String,
-        message: String,
-        icon: String,
-        accent: Color
-    ) -> some View {
-        VStack(spacing: 14) {
-            Image(systemName: icon)
-                .font(.system(size: 38, weight: .light))
-                .foregroundStyle(accent)
-            Text(title)
-                .font(.title3.weight(.semibold))
-            Text(message)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 480)
-
-            HStack(spacing: 10) {
-                if isLocalMacLoopback {
-                    Button("申请权限并打开系统设置") {
-                        permissions.requestOrOpenSettings(for: .screenCapture)
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-
-                Button("重试连接") {
-                    permissions.refreshAllNoPrompt()
-                    captureError = nil
-                    Task { await retryStreamingSession() }
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-        .padding(28)
-        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Remote Cross-Machine QUIC Media Client (:52888 `kfr-media-v1` ALPN)
@@ -1150,244 +933,5 @@ struct StreamSessionView: View {
             captureSource = nil
             await source.stop()
         }
-    }
-}
-
-@MainActor
-private final class StreamWindowRef {
-    weak var window: NSWindow?
-}
-
-/// Transparent AppKit pointer/scroll capture view forwarding aspect-fit normalized (0..1) mouse
-/// coordinates, clicks, and scroll wheel deltas to `MacRemoteMediaClient`.
-/// Automatically releases held remote buttons when window focus or app activation is lost.
-private struct RemotePointerInputCaptureView: NSViewRepresentable {
-    let windowRef: StreamWindowRef
-    let videoWidth: Int
-    let videoHeight: Int
-    let cursorShape: String
-    let onMove: (Double, Double) -> Void
-    let onButton: (Int32, Bool) -> Void
-    let onWheel: (Int32, Int32) -> Void
-    let onFocusLost: () -> Void
-
-    func makeNSView(context: Context) -> PointerCaptureNSView {
-        let v = PointerCaptureNSView()
-        v.windowRef = windowRef
-        v.videoWidth = videoWidth
-        v.videoHeight = videoHeight
-        v.updateCursorShape(cursorShape)
-        v.onMove = onMove
-        v.onButton = onButton
-        v.onWheel = onWheel
-        v.onFocusLost = onFocusLost
-        return v
-    }
-
-    func updateNSView(_ nsView: PointerCaptureNSView, context: Context) {
-        nsView.windowRef = windowRef
-        nsView.videoWidth = videoWidth
-        nsView.videoHeight = videoHeight
-        nsView.updateCursorShape(cursorShape)
-        nsView.onMove = onMove
-        nsView.onButton = onButton
-        nsView.onWheel = onWheel
-        nsView.onFocusLost = onFocusLost
-    }
-}
-
-private final class PointerCaptureNSView: NSView {
-    weak var windowRef: StreamWindowRef?
-    var videoWidth: Int = 0
-    var videoHeight: Int = 0
-    var onMove: ((Double, Double) -> Void)?
-    var onButton: ((Int32, Bool) -> Void)?
-    var onWheel: ((Int32, Int32) -> Void)?
-    var onFocusLost: (() -> Void)?
-
-    private var activeCursorShape: String = "arrow"
-    private var leftHeld = false
-    private var rightHeld = false
-    private var middleHeld = false
-    private var focusObservers: [NSObjectProtocol] = []
-
-    override var acceptsFirstResponder: Bool { true }
-
-    func updateCursorShape(_ shape: String) {
-        guard shape != activeCursorShape else { return }
-        activeCursorShape = shape
-        window?.invalidateCursorRects(for: self)
-    }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        if let cursor = MacCursorShapeHelper.nsCursor(for: activeCursorShape) {
-            addCursorRect(bounds, cursor: cursor)
-        }
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil {
-            releaseHeldButtons()
-            removeFocusObservers()
-            if windowRef?.window === window {
-                windowRef?.window = nil
-            }
-        }
-        super.viewWillMove(toWindow: newWindow)
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        removeFocusObservers()
-        windowRef?.window = window
-        guard let win = window else { return }
-        let nc = NotificationCenter.default
-        focusObservers.append(
-            nc.addObserver(forName: NSWindow.didResignKeyNotification, object: win, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.releaseHeldButtons() }
-            }
-        )
-        focusObservers.append(
-            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.releaseHeldButtons() }
-            }
-        )
-    }
-
-    private func removeFocusObservers() {
-        for obs in focusObservers {
-            NotificationCenter.default.removeObserver(obs)
-        }
-        focusObservers.removeAll()
-    }
-
-    private func releaseHeldButtons() {
-        if leftHeld { leftHeld = false; onButton?(0, false) }
-        if rightHeld { rightHeld = false; onButton?(1, false) }
-        if middleHeld { middleHeld = false; onButton?(2, false) }
-        onFocusLost?()
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        for area in trackingAreas { removeTrackingArea(area) }
-        addTrackingArea(
-            NSTrackingArea(
-                rect: bounds,
-                options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
-                owner: self,
-                userInfo: nil
-            )
-        )
-    }
-
-    private func mapNormalizedPos(_ event: NSEvent, isDragging: Bool) -> (Double, Double)? {
-        guard bounds.width > 1, bounds.height > 1 else { return nil }
-        let pt = convert(event.locationInWindow, from: nil)
-        let surfW = Double(bounds.width)
-        let surfH = Double(bounds.height)
-        let srcW = Double(videoWidth > 0 ? videoWidth : Int(surfW))
-        let srcH = Double(videoHeight > 0 ? videoHeight : Int(surfH))
-        let srcAspect = srcW / max(1.0, srcH)
-        let dstAspect = surfW / surfH
-
-        let vidW: Double
-        let vidH: Double
-        let vidLeft: Double
-        let vidBottom: Double
-        if dstAspect > srcAspect {
-            vidH = surfH
-            vidW = surfH * srcAspect
-            vidLeft = (surfW - vidW) * 0.5
-            vidBottom = 0
-        } else {
-            vidW = surfW
-            vidH = surfW / srcAspect
-            vidLeft = 0
-            vidBottom = (surfH - vidH) * 0.5
-        }
-
-        let rawX = (Double(pt.x) - vidLeft) / max(1.0, vidW)
-        let rawY = 1.0 - (Double(pt.y) - vidBottom) / max(1.0, vidH)
-        if !isDragging && (rawX < 0 || rawX > 1 || rawY < 0 || rawY > 1) {
-            return nil
-        }
-        let margin = isDragging ? 0.004 : 0.0
-        return (
-            max(margin, min(1.0 - margin, rawX)),
-            max(margin, min(1.0 - margin, rawY))
-        )
-    }
-
-    private func sendNormalizedPos(_ event: NSEvent, isDragging: Bool) {
-        if let (nx, ny) = mapNormalizedPos(event, isDragging: isDragging) {
-            onMove?(nx, ny)
-        }
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { return }
-        sendNormalizedPos(event, isDragging: leftHeld || rightHeld || middleHeld)
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { return }
-        sendNormalizedPos(event, isDragging: true)
-    }
-
-    override func rightMouseDragged(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { return }
-        sendNormalizedPos(event, isDragging: true)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { super.mouseDown(with: event); return }
-        sendNormalizedPos(event, isDragging: false)
-        leftHeld = true
-        onButton?(0, true)
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        if leftHeld {
-            sendNormalizedPos(event, isDragging: true)
-            leftHeld = false
-            onButton?(0, false)
-        }
-    }
-
-    override func rightMouseDown(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { super.rightMouseDown(with: event); return }
-        sendNormalizedPos(event, isDragging: false)
-        rightHeld = true
-        onButton?(1, true)
-    }
-
-    override func rightMouseUp(with event: NSEvent) {
-        if rightHeld {
-            sendNormalizedPos(event, isDragging: true)
-            rightHeld = false
-            onButton?(1, false)
-        }
-    }
-
-    override func otherMouseDown(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { super.otherMouseDown(with: event); return }
-        sendNormalizedPos(event, isDragging: false)
-        middleHeld = true
-        onButton?(2, true)
-    }
-
-    override func otherMouseUp(with event: NSEvent) {
-        if middleHeld {
-            sendNormalizedPos(event, isDragging: true)
-            middleHeld = false
-            onButton?(2, false)
-        }
-    }
-
-    override func scrollWheel(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { super.scrollWheel(with: event); return }
-        onWheel?(Int32(event.scrollingDeltaX.rounded()), Int32(event.scrollingDeltaY.rounded()))
     }
 }

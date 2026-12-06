@@ -379,6 +379,8 @@ struct MainSidebarView: View {
             case .allDevices:
                 DeviceGridView(
                     devices: store.allKnownDevices,
+                    pairedEndpoints: Set(store.savedHosts.filter(\.paired).map(\.endpoint)),
+                    hasAccount: store.signedInUser != nil,
                     onRefresh: {
                         Task {
                             await store.probeAllSavedHosts()
@@ -387,6 +389,57 @@ struct MainSidebarView: View {
                     },
                     onConnect: { device in
                         Task { await launchSession(device: device, viewOnly: false) }
+                    },
+                    onFileTransfer: { device in
+                        activeFileTransferDevice = device
+                    },
+                    onTerminal: { device in
+                        activeTerminalDevice = device
+                    },
+                    onToggleFavorite: { device in
+                        let isFav = device.displayName.hasPrefix("★ ")
+                        let cleanAlias = isFav ? String(device.displayName.dropFirst(2)) : device.displayName
+                        Task {
+                            do {
+                                let existing = try await store.accountAuth.listAddressBook().first { $0.device_id == device.id }
+                                let keptAlias = (existing?.alias.isEmpty == false) ? existing!.alias : cleanAlias
+                                _ = try await store.accountAuth.upsertAddressBookEntry(
+                                    deviceId: device.id,
+                                    alias: keptAlias,
+                                    groupName: existing?.group_name ?? "",
+                                    tags: existing?.tags ?? [],
+                                    notes: existing?.notes ?? "",
+                                    favorite: !isFav
+                                )
+                                applyDeviceDisplayName(device: device, displayName: isFav ? keptAlias : "★ \(keptAlias)")
+                            } catch {
+                                store.alertMessage = "更新地址簿收藏失败：\(error.localizedDescription)"
+                            }
+                        }
+                    },
+                    onEditAddressBook: { device in
+                        let isFav = device.displayName.hasPrefix("★ ")
+                        let cleanAlias = isFav ? String(device.displayName.dropFirst(2)) : device.displayName
+                        Task {
+                            do {
+                                let existing = try await store.accountAuth.listAddressBook().first { $0.device_id == device.id }
+                                addressBookAliasDraft = (existing?.alias.isEmpty == false) ? existing!.alias : cleanAlias
+                                addressBookGroupDraft = existing?.group_name ?? ""
+                                addressBookTagsDraft = existing?.tags ?? []
+                                addressBookNotesDraft = existing?.notes ?? ""
+                                addressBookFavDraft = existing?.favorite ?? isFav
+                                addressBookEditDevice = device
+                            } catch {
+                                store.alertMessage = "读取地址簿失败：\(error.localizedDescription)"
+                            }
+                        }
+                    },
+                    onRevokeOrRemove: { device in
+                        if let addr = device.observedAddress {
+                            store.removeSavedHost(addr)
+                        } else {
+                            Task { _ = await store.revokeAccountDevice(deviceId: device.id) }
+                        }
                     }
                 )
             case .remoteAssist:

@@ -52,17 +52,42 @@ struct DirectDevicesView: View {
 
             HStack(spacing: 10) {
                 TextField(
-                    "主机 IP 或 IP:52888（如 192.168.5.10）",
+                    "粘贴口令包或输入主机 IP（如 192.168.5.10）",
                     text: Binding(
                         get: { store.lastLanTargetAddress },
-                        set: { store.lastLanTargetAddress = $0 }
+                        set: { newValue in
+                            let parsed = ConnectionPasscodePack.parseSmartPaste(newValue)
+                            if parsed.hasBoth, let ep = parsed.endpoint, let code = parsed.passcode {
+                                store.lastLanTargetAddress = ep
+                                passcodeDraft = code
+                            } else {
+                                store.lastLanTargetAddress = newValue
+                            }
+                        }
                     )
                 )
                 .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    if !isPairing && !store.lastLanTargetAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Task { await runPairAndSave() }
+                    }
+                }
 
                 TextField("6 位验证码", text: $passcodeDraft)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 128)
+                    .onChange(of: passcodeDraft) { _, newValue in
+                        let parsed = ConnectionPasscodePack.parseSmartPaste(newValue)
+                        if parsed.hasBoth, let ep = parsed.endpoint, let code = parsed.passcode {
+                            store.lastLanTargetAddress = ep
+                            passcodeDraft = code
+                        }
+                    }
+                    .onSubmit {
+                        if !isPairing && !store.lastLanTargetAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Task { await runPairAndSave() }
+                        }
+                    }
 
                 Button {
                     Task { await runPairAndSave() }

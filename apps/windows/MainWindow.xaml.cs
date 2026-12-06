@@ -176,8 +176,30 @@ public sealed partial class MainWindow : Window
             case RouteKind.AllDevices:
                 HeaderLeftHost.Children.Add(UiFactory.Title(AppStrings.T("nav.all_devices"), 16));
                 var pairedSet = _ctrl.State.SavedHosts.Where(h => h.Paired).Select(h => h.Endpoint).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                MainStageHost.Children.Add(DeviceStageView.BuildAllDevices(allOwned, pairedSet, d => SelectDevice(d.Id),
-                    (d, p) => _ = MainWindowDialogs.ConnectDeviceAsync(Content.XamlRoot, _ctrl, d, p, RefreshAll, OpenStreamWindow)));
+                MainStageHost.Children.Add(DeviceStageView.BuildAllDevices(
+                    allOwned,
+                    pairedSet,
+                    d => SelectDevice(d.Id),
+                    (d, p) => _ = MainWindowDialogs.ConnectDeviceAsync(Content.XamlRoot, _ctrl, d, p, RefreshAll, OpenStreamWindow),
+                    d =>
+                    {
+                        bool isLocal = string.Equals(d.Id, "local-this-windows", StringComparison.Ordinal);
+                        SidecarSessionContext? ctx = !string.IsNullOrWhiteSpace(d.ObservedAddress) && !string.IsNullOrWhiteSpace(d.LanDirectSpkiPin)
+                            ? new SidecarSessionContext(d.ObservedAddress, d.LanDirectSpkiPin, d.LanDirectSessionId ?? d.Id)
+                            : null;
+                        var win = new Window { Title = $"双栏文件管理 · {d.DisplayName}", Content = new FileTransferSplitView(d.DisplayName, ctx, isLocal) };
+                        win.AppWindow.Resize(new SizeInt32(960, 620));
+                        win.Activate();
+                    },
+                    d =>
+                    {
+                        SidecarSessionContext? ctx = !string.IsNullOrWhiteSpace(d.ObservedAddress) && !string.IsNullOrWhiteSpace(d.LanDirectSpkiPin)
+                            ? new SidecarSessionContext(d.ObservedAddress, d.LanDirectSpkiPin, d.LanDirectSessionId ?? d.Id)
+                            : null;
+                        var win = new Window { Title = $"远程终端 · {d.DisplayName}", Content = new TerminalSessionView(d.DisplayName, ctx) };
+                        win.AppWindow.Resize(new SizeInt32(820, 540));
+                        win.Activate();
+                    }));
                 break;
 
             case RouteKind.RemoteAssist:

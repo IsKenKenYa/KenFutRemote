@@ -3,15 +3,28 @@
 
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Localization;
+using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.System;
 
 namespace KenFutRemote.WinUI.Views;
 
 internal static class RemoteAssistView
 {
+    private static readonly List<string> RecentAssistEndpoints = [];
+
+    private static void RecordRecentEndpoint(string endpoint)
+    {
+        string clean = endpoint.Trim();
+        if (string.IsNullOrEmpty(clean)) return;
+        RecentAssistEndpoints.RemoveAll(e => string.Equals(e, clean, StringComparison.OrdinalIgnoreCase));
+        RecentAssistEndpoints.Insert(0, clean);
+        if (RecentAssistEndpoints.Count > 6) RecentAssistEndpoints.RemoveRange(6, RecentAssistEndpoints.Count - 6);
+    }
+
     public static UIElement Build(
         KfrAppStateDto state,
         string lanAddress,
@@ -78,6 +91,7 @@ internal static class RemoteAssistView
             Foreground = UiFactory.WhiteText,
             IsTextSelectionEnabled = true,
         });
+        idCol.Children.Add(UiFactory.Caption($"直连地址：{lanAddress}"));
         codeGrid.Children.Add(idCol);
 
         var codeCol = new StackPanel { Spacing = 6 };
@@ -124,14 +138,14 @@ internal static class RemoteAssistView
         Grid.SetColumn(codeCol, 1);
         codeGrid.Children.Add(codeCol);
 
-        var copyBtn = UiFactory.SecondaryButton(AppStrings.T("assist.copy_share"), null!);
+        var copyBtn = UiFactory.PrimaryButton(AppStrings.IsEnglish ? "Copy Passcode Pack" : "一键复制连接口令包", null!);
         copyBtn.VerticalAlignment = VerticalAlignment.Bottom;
         copyBtn.IsEnabled = hasUsableCode;
         copyBtn.Click += (_, _) =>
         {
             if (!hasUsableCode) return;
             var dp = new DataPackage();
-            dp.SetText($"KenFutRemote\nAddress: {lanAddress}\nDevice ID: {formattedId}\nCode: {displayCode}");
+            dp.SetText(ConnectionPasscodePack.Format(lanAddress, displayCode));
             Clipboard.SetContent(dp);
             copyBtn.Content = AppStrings.T("assist.copied");
         };
@@ -161,23 +175,60 @@ internal static class RemoteAssistView
             ? "Temporary one-time assist: connects once using the partner's IP and 6-digit code without saving permanent unattended trust."
             : "临时一次性协助：输入对方 IP 和 6 位验证码立即协助一次，不会保存免码权限（长期设备请使用「添加直连设备」）。"));
 
-        var addrBox = new TextBox { PlaceholderText = AppStrings.T("assist.ip_placeholder") };
-        var codeBox = new TextBox { PlaceholderText = AppStrings.T("assist.code_placeholder"), MaxLength = 6, Width = 140 };
+        var addrBox = new TextBox
+        {
+            PlaceholderText = AppStrings.IsEnglish
+                ? "Paste passcode pack or host IP (e.g. 192.168.5.10:52888)"
+                : "粘贴口令包或输入对方 IP（如 192.168.5.10:52888）",
+        };
+        var codeBox = new TextBox { PlaceholderText = AppStrings.T("assist.code_placeholder"), MaxLength = 64, Width = 140 };
         var status = UiFactory.Caption("");
         status.Visibility = Visibility.Collapsed;
 
-        var goBtn = UiFactory.PrimaryButton(AppStrings.IsEnglish ? "Start Assist" : "开始临时协助", null!);
-        goBtn.Click += async (_, _) =>
+        bool applyingSmartPaste = false;
+        void TryApplySmartPaste(string raw)
         {
+            if (applyingSmartPaste) return;
+            var parsed = ConnectionPasscodePack.ParseSmartPaste(raw);
+            if (!parsed.HasBoth || parsed.Endpoint is null || parsed.Passcode is null) return;
+            applyingSmartPaste = true;
+            try
+            {
+                addrBox.Text = parsed.Endpoint;
+                codeBox.Text = parsed.Passcode;
+                status.Text = AppStrings.IsEnglish
+                    ? "Auto-parsed host address and 6-digit code."
+                    : "已自动识别口令包中的连接地址与 6 位验证码";
+                status.Foreground = UiFactory.SuccessGreen;
+                status.Visibility = Visibility.Visible;
+            }
+            finally
+            {
+                applyingSmartPaste = false;
+            }
+        }
+        addrBox.TextChanged += (_, _) => TryApplySmartPaste(addrBox.Text);
+        codeBox.TextChanged += (_, _) => TryApplySmartPaste(codeBox.Text);
+
+        var goBtn = UiFactory.PrimaryButton(AppStrings.IsEnglish ? "Start Assist" : "开始临时协助", null!);
+        async Task SubmitAssistAsync()
+        {
+            if (!goBtn.IsEnabled) return;
+            string ep = addrBox.Text.Trim();
+            string code = codeBox.Text.Trim();
             goBtn.IsEnabled = false;
             status.Text = AppStrings.T("assist.connecting");
             status.Foreground = UiFactory.MutedText;
             status.Visibility = Visibility.Visible;
-            var (ok, msg) = await onTemporaryConnect(addrBox.Text.Trim(), codeBox.Text.Trim());
+            var (ok, msg) = await onTemporaryConnect(ep, code);
+            if (ok) RecordRecentEndpoint(ep);
             goBtn.IsEnabled = true;
             status.Text = msg;
             status.Foreground = ok ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71);
-        };
+        }
+        goBtn.Click += async (_, _) => await SubmitAssistAsync();
+        addrBox.KeyDown += async (_, e) => { if (e.Key == VirtualKey.Enter) await SubmitAssistAsync(); };
+        codeBox.KeyDown += async (_, e) => { if (e.Key == VirtualKey.Enter) await SubmitAssistAsync(); };
 
         var row = new Grid { ColumnSpacing = 10 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -190,6 +241,17 @@ internal static class RemoteAssistView
         row.Children.Add(goBtn);
 
         partnerBody.Children.Add(row);
+        if (RecentAssistEndpoints.Count > 0)
+        {
+            var recentRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            recentRow.Children.Add(UiFactory.Caption(AppStrings.IsEnglish ? "Recent:" : "最近连接："));
+            foreach (string recent in RecentAssistEndpoints)
+            {
+                string captured = recent;
+                recentRow.Children.Add(UiFactory.SecondaryButton(captured, (_, _) => addrBox.Text = captured));
+            }
+            partnerBody.Children.Add(recentRow);
+        }
         partnerBody.Children.Add(status);
         root.Children.Add(UiFactory.Card(partnerBody));
 

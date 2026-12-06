@@ -5,222 +5,10 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="远控画面">
 
-    <!-- Keep the top control bar cleanly separated from SwapChainPanel (zero overlapping blur) -->
+    <!-- Full-bleed D3D11 SwapChainPanel with UU-style two-state floating glass capsule HUD at top center -->
     <Grid RequestedTheme="Dark" Background="#0A0D12" PreviewKeyDown="OnRootPreviewKeyDown" PreviewKeyUp="OnRootPreviewKeyUp">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-        </Grid.RowDefinitions>
-
-        <!-- Row 0: Dedicated Top Control Bar (mirrors macOS StreamSessionView.swift) -->
-        <Border
-            Grid.Row="0"
-            Background="#1B1B1D"
-            BorderBrush="#2E2E32"
-            BorderThickness="0,0,0,1"
-            Padding="14,8">
-            <Grid ColumnSpacing="10">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-
-                <TextBlock
-                    x:Name="HudDeviceName"
-                    Grid.Column="0"
-                    FontSize="14"
-                    FontWeight="Bold"
-                    Foreground="#F4F4F5"
-                    VerticalAlignment="Center" />
-
-                <Border
-                    Grid.Column="1"
-                    CornerRadius="10"
-                    Background="#26FFFFFF"
-                    Padding="8,3"
-                    VerticalAlignment="Center">
-                    <TextBlock
-                        x:Name="HudRouteLabel"
-                        FontSize="11.5"
-                        FontWeight="Medium"
-                        Foreground="#E4E4E7" />
-                </Border>
-
-                <TextBlock
-                    x:Name="HudTelemetryText"
-                    Grid.Column="2"
-                    FontSize="12"
-                    FontFamily="Cascadia Mono, Consolas"
-                    Foreground="#4ADE80"
-                    VerticalAlignment="Center"
-                    TextTrimming="CharacterEllipsis" />
-
-                <Button
-                    x:Name="PrivacyToggleButton"
-                    IsTabStop="False"
-                    Grid.Column="3"
-                    Click="OnTogglePrivacyClick"
-                    Content="隐私屏"
-                    ToolTipService.ToolTip="开启/关闭被控端防窥隐私屏遮罩"
-                    FontSize="12"
-                    Background="#26FFFFFF"
-                    Foreground="#E4E4E7"
-                    BorderThickness="0"
-                    CornerRadius="8"
-                    Padding="10,4"
-                    VerticalAlignment="Center" />
-
-                <Button
-                    x:Name="VirtualDisplayButton"
-                    IsTabStop="False"
-                    Grid.Column="4"
-                    Click="OnToggleVirtualDisplayClick"
-                    Content="虚拟屏"
-                    ToolTipService.ToolTip="挂载/卸载被控端虚拟显示器"
-                    FontSize="12"
-                    Background="#26FFFFFF"
-                    Foreground="#E4E4E7"
-                    BorderThickness="0"
-                    CornerRadius="8"
-                    Padding="10,4"
-                    VerticalAlignment="Center" />
-
-                <Button
-                    x:Name="SendSasButton"
-                    IsTabStop="False"
-                    Grid.Column="5"
-                    Click="OnSendSasClick"
-                    Content="Ctrl+Alt+Del"
-                    ToolTipService.ToolTip="向被控端发送安全注意序列 (SAS)"
-                    FontSize="12"
-                    Background="#26FFFFFF"
-                    Foreground="#E4E4E7"
-                    BorderThickness="0"
-                    CornerRadius="8"
-                    Padding="10,4"
-                    VerticalAlignment="Center" />
-
-                <Button
-                    x:Name="FileTransferButton"
-                    IsTabStop="False"
-                    Grid.Column="6"
-                    Click="OnOpenFileTransferClick"
-                    Content="文件"
-                    ToolTipService.ToolTip="打开双栏文件管理（kfr-sidecar-v1）"
-                    FontSize="12"
-                    Background="#26FFFFFF"
-                    Foreground="#E4E4E7"
-                    BorderThickness="0"
-                    CornerRadius="8"
-                    Padding="10,4"
-                    VerticalAlignment="Center" />
-
-                <Button
-                    x:Name="TerminalButton"
-                    IsTabStop="False"
-                    Grid.Column="7"
-                    Click="OnOpenTerminalClick"
-                    Content="终端"
-                    ToolTipService.ToolTip="打开远程 PTY 终端（kfr-sidecar-v1）"
-                    FontSize="12"
-                    Background="#26FFFFFF"
-                    Foreground="#E4E4E7"
-                    BorderThickness="0"
-                    CornerRadius="8"
-                    Padding="10,4"
-                    VerticalAlignment="Center" />
-
-                <Button
-                    x:Name="PortForwardButton"
-                    IsTabStop="False"
-                    Grid.Column="8"
-                    Click="OnOpenPortForwardClick"
-                    Content="端口"
-                    ToolTipService.ToolTip="打开 TCP 端口映射（kfr-portfwd-v1）"
-                    FontSize="12"
-                    Background="#26FFFFFF"
-                    Foreground="#E4E4E7"
-                    BorderThickness="0"
-                    CornerRadius="8"
-                    Padding="10,4"
-                    VerticalAlignment="Center" />
-
-                <Button
-                    x:Name="OsdToggleButton"
-                    IsTabStop="False"
-                    Grid.Column="9"
-                    Click="OnToggleOsdClick"
-                    Content="性能 OSD"
-                    ToolTipService.ToolTip="展开/收起 6 段性能归因面板（默认收起以保持无遮挡硬件直出）"
-                    FontSize="12"
-                    Background="#26FFFFFF"
-                    Foreground="#E4E4E7"
-                    BorderThickness="0"
-                    CornerRadius="8"
-                    Padding="10,4"
-                    VerticalAlignment="Center" />
-
-                <Button
-                    x:Name="ExcludeSelfButton"
-                    IsTabStop="False"
-                    Grid.Column="10"
-                    Click="OnToggleExcludeSelfClick"
-                    Content="防套娃: 开"
-                    FontSize="12"
-                    Background="#26FFFFFF"
-                    Foreground="#E4E4E7"
-                    BorderThickness="0"
-                    CornerRadius="8"
-                    Padding="10,4"
-                    VerticalAlignment="Center" />
-
-                <Button
-                    x:Name="DirectFlipButton"
-                    IsTabStop="False"
-                    Grid.Column="11"
-                    Click="OnOpenDirectFlipHwndClick"
-                    Content="独立 DirectFlip 窗"
-                    ToolTipService.ToolTip="启动纯 Win32 HWND + FLIP_DISCARD + Allow Tearing 独立串流窗口（绕过 XAML 合成；按 O 切换标题栏归因，F11 全屏）"
-                    FontSize="12"
-                    Background="#260A84FF"
-                    Foreground="#93C5FD"
-                    BorderBrush="#550A84FF"
-                    BorderThickness="1"
-                    CornerRadius="8"
-                    Padding="10,4"
-                    VerticalAlignment="Center" />
-
-                <Button
-                    Grid.Column="12"
-                    IsTabStop="False"
-                    Click="OnDisconnectClick"
-                    Content="断开"
-                    FontSize="12"
-                    FontWeight="SemiBold"
-                    Background="#DC2626"
-                    Foreground="White"
-                    BorderThickness="0"
-                    CornerRadius="8"
-                    Padding="14,4"
-                    VerticalAlignment="Center" />
-            </Grid>
-        </Border>
-
-        <!-- Row 1: Unobstructed Zero-Copy D3D11 Video Surface -->
         <Grid
             x:Name="VideoInputSurface"
-            Grid.Row="1"
             Background="Transparent"
             IsTabStop="True"
             PointerMoved="OnVideoPointerMoved"
@@ -244,7 +32,7 @@
                 IsHitTestVisible="False"
                 HorizontalAlignment="Left"
                 VerticalAlignment="Top"
-                Margin="14"
+                Margin="14,56,14,14"
                 CornerRadius="10"
                 Background="#C4000000"
                 BorderBrush="#33FFFFFF"
@@ -298,7 +86,7 @@
                         Foreground="#FB923C"
                         HorizontalAlignment="Center" />
                     <TextBlock
-                        Text="无法启动本机零拷贝画面采集"
+                        Text="无法启动画面采集或远端连接"
                         FontSize="17"
                         FontWeight="SemiBold"
                         Foreground="#F4F4F5"
@@ -310,7 +98,8 @@
                         TextWrapping="Wrap"
                         TextAlignment="Center" />
                     <Button
-                        Content="重试采集"
+                        Content="重试连接"
+                        IsTabStop="False"
                         Click="OnRetryCaptureClick"
                         HorizontalAlignment="Center"
                         Background="#0A84FF"
@@ -320,5 +109,12 @@
                 </StackPanel>
             </Border>
         </Grid>
+
+        <!-- UU-style Two-State Floating Glass Capsule HUD (top-center, collapsed by default) -->
+        <Grid
+            x:Name="FloatingCapsuleHost"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Top"
+            Margin="12,10,12,0" />
     </Grid>
 </Window>
