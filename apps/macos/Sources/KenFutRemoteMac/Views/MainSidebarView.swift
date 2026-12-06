@@ -153,7 +153,11 @@ struct MainSidebarView: View {
         VStack(spacing: 0) {
             // Breathing space for macOS traffic lights integrated into sidebar top.
             Spacer()
-                .frame(height: 44)
+                .frame(height: 40)
+
+            sidebarHostStatusCard
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -224,6 +228,72 @@ struct MainSidebarView: View {
                 .padding(.bottom, 20)
             }
         }
+    }
+
+    private var sidebarHostStatusCard: some View {
+        let isHostingActive = store.allowRemoteAssist || store.allowUnattendedPaired
+        let activeSession = store.activeSession
+        let title = activeSession != nil
+            ? "远控会话进行中"
+            : (isHostingActive ? "本机服务已就绪" : "本机远控已暂停")
+        let subtitle = activeSession != nil
+            ? "正在控制 \(activeSession!.device.displayName)"
+            : (isHostingActive ? "单端口 :52888 · 免码/协助待命" : "点击前往开启远程协助")
+
+        return Button {
+            if let session = activeSession {
+                openWindow(id: "stream-session", value: session.id)
+            } else {
+                store.selectedDestination = .remoteAssist
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(activeSession != nil || isHostingActive ? Color.white : Color.secondary)
+                            .frame(width: 6.5, height: 6.5)
+                        Text(title)
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundStyle(activeSession != nil || isHostingActive ? .white : .primary)
+                    }
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(activeSession != nil || isHostingActive ? .white.opacity(0.86) : .secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: activeSession != nil ? "arrow.up.forward.square" : "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(activeSession != nil || isHostingActive ? Color.white.opacity(0.85) : Color.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                (activeSession != nil || isHostingActive)
+                    ? AnyShapeStyle(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.14, green: 0.50, blue: 0.99),
+                                Color(red: 0.24, green: 0.62, blue: 1.0),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    : AnyShapeStyle(Color.primary.opacity(0.06)),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .shadow(
+                color: (activeSession != nil || isHostingActive) ? Color.blue.opacity(0.18) : .clear,
+                radius: 8,
+                y: 3
+            )
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .accessibilityLabel("\(title)，\(subtitle)")
     }
 
     private func sidebarSection<Content: View>(
@@ -579,7 +649,7 @@ struct MainSidebarView: View {
 
             Spacer()
 
-            // Floating pill utility group (matching clean native desktop top-right pill)
+            // Floating pill utility group (macOS 26+ native Liquid Glass with macOS 14/15 fallback)
             HStack(spacing: 2) {
                 headerPillButton(icon: "rectangle.stack", help: "全部设备") {
                     store.selectedDestination = .allDevices
@@ -604,15 +674,7 @@ struct MainSidebarView: View {
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
-            .background(
-                Capsule()
-                    .fill(Color(nsColor: .controlBackgroundColor))
-                    .shadow(color: .black.opacity(0.05), radius: 6, y: 2)
-            )
-            .overlay(
-                Capsule()
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
-            )
+            .modifier(ToolbarPillGlassModifier())
         }
         .padding(.horizontal, 24)
         .padding(.top, 14)
@@ -639,6 +701,7 @@ struct MainSidebarView: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .help(help)
+        .accessibilityLabel(help)
     }
 
     // MARK: - Single Device Workstation Stage (Original KenFutRemote Layout)
@@ -1109,6 +1172,26 @@ private struct PlatformBadgeIcon: View {
         case .linux: "terminal.fill"
         case .ios: "iphone"
         case .android: "smartphone"
+        }
+    }
+}
+
+/// 顶栏悬浮工具胶囊：macOS 26+ 使用原生 Liquid Glass，旧版 macOS 回退为系统控件背景与细边框。
+private struct ToolbarPillGlassModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content
+                .background(
+                    Capsule()
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .shadow(color: .black.opacity(0.05), radius: 6, y: 2)
+                )
+                .overlay(
+                    Capsule()
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
+                )
         }
     }
 }

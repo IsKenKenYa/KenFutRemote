@@ -28,7 +28,9 @@ internal static class DeviceStageView
         Action<DeviceItem> onRemoveHost,
         Action<DeviceItem>? onToggleFavorite = null,
         Action<DeviceItem>? onEditAddressBook = null,
-        Action<DeviceItem>? onRevokeAccountDevice = null)
+        Action<DeviceItem>? onRevokeAccountDevice = null,
+        Action<DeviceItem>? onFileTransfer = null,
+        Action<DeviceItem>? onTerminal = null)
     {
         var root = new StackPanel { Spacing = 16 };
         if (topBanner is not null) root.Children.Add(topBanner);
@@ -110,9 +112,18 @@ internal static class DeviceStageView
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var viewBtn = UiFactory.SecondaryButton(AppStrings.T("action.watch_mode"), (_, _) => onConnect(device, SharePermission.ViewOnly));
-        viewBtn.Margin = new Thickness(0, 0, 12, 0);
-        bar.Children.Add(viewBtn);
+        var leftTools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        leftTools.Children.Add(UiFactory.SecondaryButton(AppStrings.T("action.watch_mode"), (_, _) => onConnect(device, SharePermission.ViewOnly)));
+        if (onFileTransfer is not null)
+        {
+            leftTools.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Files" : "文件传输", (_, _) => onFileTransfer(device)));
+        }
+        if (onTerminal is not null)
+        {
+            leftTools.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Terminal" : "远程终端", (_, _) => onTerminal(device)));
+        }
+        leftTools.Margin = new Thickness(0, 0, 12, 0);
+        bar.Children.Add(leftTools);
 
         var modeHint = new TextBlock
         {

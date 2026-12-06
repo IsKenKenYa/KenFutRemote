@@ -67,6 +67,17 @@ public sealed partial class MainWindow : Window
 
     private void RebuildSidebar()
     {
+        SidebarHostStatusHost.Children.Clear();
+        bool hostActive = _ctrl.UnifiedHost.IsRunning && (_ctrl.State.Preferences.AllowRemoteAssist || _ctrl.State.Preferences.AllowUnattendedPaired);
+        SidebarHostStatusHost.Children.Add(SidebarRenderer.BuildHostStatusCard(
+            hostActive,
+            _activeSession?.Device.DisplayName,
+            () =>
+            {
+                if (_activeSession is not null) _streamWindow?.Activate();
+                else Navigate(RouteKind.RemoteAssist);
+            }));
+
         OwnedDevicesPanel.Children.Clear();
         if (_ownedExpanded)
         {
@@ -161,7 +172,9 @@ public sealed partial class MainWindow : Window
                                 DispatcherQueue.TryEnqueue(() => _ = UiFactory.ShowMessageAsync(Content.XamlRoot, "吊销失败", ex.Message, AppStrings.T("action.ok")));
                             }
                         });
-                    } : null));
+                    } : null,
+                    onFileTransfer: d => _ = OpenSidecarToolForDeviceAsync(d, openTerminal: false),
+                    onTerminal: d => _ = OpenSidecarToolForDeviceAsync(d, openTerminal: true)));
                 break;
 
             case RouteKind.DirectDevices:

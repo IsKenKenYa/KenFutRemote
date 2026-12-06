@@ -156,6 +156,7 @@ struct RemoteAssistView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(showCodePlaintext ? "隐藏验证码" : "显示验证码")
 
                         Button {
                             store.rotateTemporaryPasscode()
@@ -165,6 +166,7 @@ struct RemoteAssistView: View {
                         }
                         .buttonStyle(.plain)
                         .help("立即刷新 6 位临时验证码")
+                        .accessibilityLabel("刷新 6 位临时验证码")
                     }
 
                     if let spki = store.storeInfo?.spki_sha256_hex, !spki.isEmpty {

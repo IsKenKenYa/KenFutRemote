@@ -4,13 +4,88 @@
 using KenFutRemote.WinUI.Localization;
 using KenFutRemote.WinUI.Models;
 using KenFutRemote.WinUI.SystemSetup;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.Foundation;
+using Windows.UI;
 
 namespace KenFutRemote.WinUI.Views;
 
 internal static class SidebarRenderer
 {
+    public static Button BuildHostStatusCard(
+        bool isHostingActive,
+        string? activeSessionDeviceName,
+        Action onClick)
+    {
+        bool highlight = isHostingActive || !string.IsNullOrWhiteSpace(activeSessionDeviceName);
+        string title = !string.IsNullOrWhiteSpace(activeSessionDeviceName)
+            ? (AppStrings.IsEnglish ? "Active Remote Session" : "远控会话进行中")
+            : (isHostingActive
+                ? (AppStrings.IsEnglish ? "Host Ready · :52888" : "本机服务已就绪")
+                : (AppStrings.IsEnglish ? "Remote Assist Paused" : "本机远控已暂停"));
+        string subtitle = !string.IsNullOrWhiteSpace(activeSessionDeviceName)
+            ? (AppStrings.IsEnglish ? $"Controlling {activeSessionDeviceName}" : $"正在控制 {activeSessionDeviceName}")
+            : (isHostingActive
+                ? (AppStrings.IsEnglish ? "Single-port :52888 listening" : "单端口 :52888 · 免码/协助待命")
+                : (AppStrings.IsEnglish ? "Click to enable Remote Assist" : "点击前往开启远程协助"));
+
+        Brush bg;
+        if (highlight)
+        {
+            var grad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+            grad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0x24, 0x80, 0xFC), Offset = 0 });
+            grad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0x3D, 0x9E, 0xFF), Offset = 1 });
+            bg = grad;
+        }
+        else
+        {
+            bg = UiFactory.Brush(0x2B, 0x2B, 0x30);
+        }
+
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        titleRow.Children.Add(new Border
+        {
+            Width = 6,
+            Height = 6,
+            CornerRadius = new CornerRadius(3),
+            Background = highlight ? UiFactory.WhiteText : UiFactory.MutedText,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        titleRow.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 13,
+            FontWeight = FontWeights.Bold,
+            Foreground = highlight ? UiFactory.WhiteText : UiFactory.SubtleText,
+        });
+
+        var stack = new StackPanel { Spacing = 3 };
+        stack.Children.Add(titleRow);
+        stack.Children.Add(new TextBlock
+        {
+            Text = subtitle,
+            FontSize = 11,
+            Foreground = highlight ? UiFactory.Brush(0xE8, 0xF1, 0xFF) : UiFactory.MutedText,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+
+        var btn = new Button
+        {
+            Content = stack,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Left,
+            Background = bg,
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(12, 10, 12, 10),
+        };
+        btn.Click += (_, _) => onClick();
+        return btn;
+    }
+
     public static Button NavButton(string label, string glyph, bool active, bool showOnlineDot, Action onClick)
     {
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };

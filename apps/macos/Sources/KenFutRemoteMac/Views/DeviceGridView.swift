@@ -76,6 +76,8 @@ private struct DeviceCard: View {
     let onEditAddressBook: () -> Void
     let onRevokeOrRemove: () -> Void
 
+    @State private var isHovered = false
+
     private var isFavorite: Bool {
         device.displayName.hasPrefix("★ ")
     }
@@ -211,6 +213,7 @@ private struct DeviceCard: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
+                    .accessibilityLabel("更多设备操作")
                 }
             }
         }
@@ -218,7 +221,11 @@ private struct DeviceCard: View {
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
+                .stroke(isHovered ? Color.accentColor.opacity(0.42) : Color.primary.opacity(0.08), lineWidth: isHovered ? 1.1 : 0.8)
         )
+        .shadow(color: .black.opacity(isHovered ? 0.08 : 0.03), radius: isHovered ? 10 : 4, y: isHovered ? 4 : 2)
+        .onHover { hovering in
+            isHovered = hovering
+        }
     }
 }

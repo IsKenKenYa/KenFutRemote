@@ -49,7 +49,10 @@
             </Grid>
 
             <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
-                <StackPanel Spacing="18" Margin="12,4,12,20">
+                <StackPanel Spacing="14" Margin="12,4,12,20">
+
+                    <!-- UU-style Live Host / Active Session Status Card -->
+                    <Grid x:Name="SidebarHostStatusHost" />
 
                     <!-- Section 1: 我的设备 -->
                     <StackPanel Spacing="4">

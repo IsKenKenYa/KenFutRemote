@@ -70,6 +70,8 @@ struct StreamFloatingCapsuleBar: View {
     let onToggleFullscreen: () -> Void
     let onDisconnect: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var capsuleGlassNamespace
     @State private var isExpanded = false
     @State private var isHovering = false
     @State private var collapseTask: Task<Void, Never>?
@@ -100,34 +102,51 @@ struct StreamFloatingCapsuleBar: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if isExpanded {
-                expandedDock
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-            } else {
-                collapsedPill
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+        capsuleContainer
+            .padding(.top, 10)
+            .padding(.horizontal, 12)
+            .onHover { hovering in
+                isHovering = hovering
+                if hovering {
+                    collapseTask?.cancel()
+                    collapseTask = nil
+                    if !isExpanded {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.16)) {
+                            isExpanded = true
+                        }
+                    }
+                } else {
+                    scheduleAutoCollapse()
+                }
             }
-        }
-        .padding(.top, 10)
-        .padding(.horizontal, 12)
-        .onHover { hovering in
-            isHovering = hovering
-            if hovering {
+            .onDisappear {
                 collapseTask?.cancel()
                 collapseTask = nil
-                if !isExpanded {
-                    withAnimation(.snappy(duration: 0.14)) {
-                        isExpanded = true
-                    }
-                }
-            } else {
-                scheduleAutoCollapse()
             }
-        }
-        .onDisappear {
-            collapseTask?.cancel()
-            collapseTask = nil
+    }
+
+    @ViewBuilder
+    private var capsuleContainer: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: 12) {
+                if isExpanded {
+                    expandedDock
+                        .glassEffectID("stream-capsule", in: capsuleGlassNamespace)
+                } else {
+                    collapsedPill
+                        .glassEffectID("stream-capsule", in: capsuleGlassNamespace)
+                }
+            }
+        } else {
+            VStack(spacing: 0) {
+                if isExpanded {
+                    expandedDock
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                } else {
+                    collapsedPill
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                }
+            }
         }
     }
 
@@ -136,7 +155,7 @@ struct StreamFloatingCapsuleBar: View {
         collapseTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(2500))
             guard !Task.isCancelled, !isHovering else { return }
-            withAnimation(.snappy(duration: 0.14)) {
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.16)) {
                 isExpanded = false
             }
         }
@@ -145,7 +164,7 @@ struct StreamFloatingCapsuleBar: View {
     private var collapsedPill: some View {
         Button {
             collapseTask?.cancel()
-            withAnimation(.snappy(duration: 0.14)) {
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.16)) {
                 isExpanded = true
             }
         } label: {
@@ -159,16 +178,14 @@ struct StreamFloatingCapsuleBar: View {
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .foregroundStyle(.white.opacity(0.72))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color.black.opacity(0.68), in: Capsule())
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.8))
-            .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 6.5)
+            .modifier(StreamGlassSurfaceModifier(cornerRadius: nil, tintOpacity: 0.34, interactive: true))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("展开远控悬浮控制栏")
     }
 
     private var expandedDock: some View {
@@ -222,6 +239,7 @@ struct StreamFloatingCapsuleBar: View {
             }
             .buttonStyle(.plain)
             .help("进入 / 退出全屏")
+            .accessibilityLabel("进入或退出全屏")
 
             Button(action: onDisconnect) {
                 Text("断开")
@@ -235,13 +253,7 @@ struct StreamFloatingCapsuleBar: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(.white.opacity(0.18), lineWidth: 0.8)
-        )
-        .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
+        .modifier(StreamGlassSurfaceModifier(cornerRadius: 18, tintOpacity: 0.44, interactive: false))
     }
 
     @ViewBuilder
@@ -393,6 +405,7 @@ struct StreamFloatingCapsuleBar: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
+        .accessibilityLabel("更多远控选项")
     }
 
     @ViewBuilder
@@ -605,5 +618,42 @@ struct StreamDiagnosticOverlay: View {
         .padding(28)
         .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 统一封装 macOS 26+ 原生 Liquid Glass 与 macOS 14/15 `.ultraThinMaterial` 表面。
+private struct StreamGlassSurfaceModifier: ViewModifier {
+    let cornerRadius: CGFloat?
+    let tintOpacity: Double
+    let interactive: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            let glass: Glass = interactive
+                ? .regular.tint(.black.opacity(tintOpacity)).interactive()
+                : .regular.tint(.black.opacity(tintOpacity))
+            if let cornerRadius {
+                content.glassEffect(glass, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            } else {
+                content.glassEffect(glass, in: Capsule())
+            }
+        } else {
+            if let cornerRadius {
+                content
+                    .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .strokeBorder(.white.opacity(0.18), lineWidth: 0.8)
+                    )
+                    .shadow(color: .black.opacity(0.36), radius: 14, y: 6)
+            } else {
+                content
+                    .background(Color.black.opacity(0.68), in: Capsule())
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.8))
+                    .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
+            }
+        }
     }
 }
