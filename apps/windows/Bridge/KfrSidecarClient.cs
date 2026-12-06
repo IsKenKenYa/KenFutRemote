@@ -84,6 +84,13 @@ public static class KfrSidecarClient
         [MarshalAs(UnmanagedType.LPUTF8Str)] string remotePath);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr kfr_core_sidecar_clipboard_stage(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string endpoint,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string spkiHex,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string sessionId,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string offerJson);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr kfr_core_sidecar_pty_open(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string endpoint,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string spkiHex,
@@ -155,6 +162,18 @@ public static class KfrSidecarClient
         }
         var entries = JsonSerializer.Deserialize<List<SidecarFsEntryDto>>(doc.RootElement.GetProperty("entries").GetRawText()) ?? new();
         return (entries, null);
+    }
+
+    public static (bool Ok, string? Error) StageClipboardOffer(SidecarSessionContext ctx, string offerJson)
+    {
+        string? json = TakeString(kfr_core_sidecar_clipboard_stage(ctx.Endpoint, ctx.SpkiSha256Hex, ctx.SessionId, offerJson));
+        if (string.IsNullOrEmpty(json)) return (false, "空响应");
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.GetProperty("ok").GetBoolean())
+        {
+            return (false, doc.RootElement.TryGetProperty("error", out var err) ? err.GetString() : "暂存文件剪贴板失败");
+        }
+        return (true, null);
     }
 
     public static (ulong Bytes, string? Error) DownloadFile(SidecarSessionContext ctx, string remotePath, string localPath)

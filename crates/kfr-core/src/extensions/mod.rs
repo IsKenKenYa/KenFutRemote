@@ -2,7 +2,6 @@
 
 pub mod clipboard;
 pub mod file_transfer;
-pub mod obfuscation;
 pub mod p2p;
 pub mod port_forward;
 pub mod telemetry;

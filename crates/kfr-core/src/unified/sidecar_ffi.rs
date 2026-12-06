@@ -9,8 +9,8 @@ use kfr_protocol::extensions::sidecar::PortForwardRule;
 use serde_json::json;
 
 use super::sidecar::{
-    RemotePortForwardClient, RemotePtyClient, sidecar_download_file, sidecar_list_dir,
-    sidecar_list_roots, sidecar_upload_file,
+    RemotePortForwardClient, RemotePtyClient, sidecar_clipboard_stage, sidecar_download_file,
+    sidecar_list_dir, sidecar_list_roots, sidecar_upload_file,
 };
 
 fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
@@ -144,6 +144,43 @@ pub unsafe extern "C" fn kfr_core_sidecar_upload_file(
         }
     }))
     .unwrap_or_else(|_| err_json("panic in kfr_core_sidecar_upload_file"))
+}
+
+/// Stages a clipboard file offer on the remote host via `kfr-sidecar-v1`.
+///
+/// # Safety
+/// All string pointers must be valid NUL-terminated UTF-8 C strings. Free result with `kfr_core_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_sidecar_clipboard_stage(
+    endpoint_utf8: *const c_char,
+    spki_hex_utf8: *const c_char,
+    session_id_utf8: *const c_char,
+    offer_json_utf8: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(ep), Some(spki), Some(sid), Some(offer_raw)) = (
+            cstr_to_str(endpoint_utf8),
+            cstr_to_str(spki_hex_utf8),
+            cstr_to_str(session_id_utf8),
+            cstr_to_str(offer_json_utf8),
+        ) else {
+            return err_json("invalid arguments");
+        };
+        let offer: kfr_protocol::extensions::sidecar::FileOfferList =
+            match serde_json::from_str(offer_raw) {
+                Ok(v) => v,
+                Err(err) => return err_json(&format!("invalid offer json: {err}")),
+            };
+        match sidecar_clipboard_stage(ep, spki, sid, offer) {
+            Ok((revision, marker_path)) => to_owned_c_json(json!({
+                "ok": true,
+                "revision": revision,
+                "marker_path": marker_path,
+            })),
+            Err(err) => err_json(&err.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| err_json("panic in kfr_core_sidecar_clipboard_stage"))
 }
 
 /// Opens a live remote PTY over `kfr-sidecar-v1`. Returns null on failure.

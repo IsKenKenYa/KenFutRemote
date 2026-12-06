@@ -118,22 +118,47 @@ public sealed partial class MainWindow : Window
                     onToggleFavorite: _ctrl.AccountAuth.IsSignedIn ? d =>
                     {
                         bool isFav = d.DisplayName.StartsWith("★ ", StringComparison.Ordinal);
-                        string alias = isFav ? d.DisplayName[2..] : d.DisplayName;
+                        string fallbackAlias = isFav ? d.DisplayName[2..] : d.DisplayName;
                         _ = Task.Run(async () =>
                         {
-                            await _ctrl.AccountAuth.UpsertAddressBookEntryAsync(d.Id, alias, "默认分组", favorite: !isFav);
-                            await _ctrl.SyncAccountDevicesAsync();
-                            DispatcherQueue.TryEnqueue(RefreshAll);
+                            try
+                            {
+                                var entries = await _ctrl.AccountAuth.ListAddressBookAsync();
+                                var existing = entries.FirstOrDefault(e => string.Equals(e.DeviceId, d.Id, StringComparison.Ordinal));
+                                string alias = !string.IsNullOrWhiteSpace(existing?.Alias) ? existing.Alias : fallbackAlias;
+                                string group = existing?.GroupName ?? "";
+                                var res = await _ctrl.AccountAuth.UpsertAddressBookEntryAsync(
+                                    d.Id, alias, group, tags: existing?.Tags, notes: existing?.Notes ?? "", favorite: !isFav);
+                                if (res is null) throw new InvalidOperationException("服务端拒绝更新地址簿收藏。");
+                                await _ctrl.SyncAccountDevicesAsync();
+                                DispatcherQueue.TryEnqueue(RefreshAll);
+                            }
+                            catch (Exception ex)
+                            {
+                                DispatcherQueue.TryEnqueue(() => _ = UiFactory.ShowMessageAsync(Content.XamlRoot, "收藏失败", ex.Message, AppStrings.T("action.ok")));
+                            }
                         });
                     } : null,
+                    onEditAddressBook: _ctrl.AccountAuth.IsSignedIn ? d => _ = EditAddressBookDialogAsync(d) : null,
                     onRevokeAccountDevice: _ctrl.AccountAuth.IsSignedIn ? d =>
                     {
                         _ = Task.Run(async () =>
                         {
-                            bool ok = await _ctrl.RevokeAccountDeviceAsync(d.Id);
-                            if (ok)
+                            try
                             {
-                                DispatcherQueue.TryEnqueue(() => { _selectedDeviceId = AppShellController.LocalSelfId; RefreshAll(); });
+                                bool ok = await _ctrl.RevokeAccountDeviceAsync(d.Id);
+                                if (ok)
+                                {
+                                    DispatcherQueue.TryEnqueue(() => { _selectedDeviceId = AppShellController.LocalSelfId; RefreshAll(); });
+                                }
+                                else
+                                {
+                                    DispatcherQueue.TryEnqueue(() => _ = UiFactory.ShowMessageAsync(Content.XamlRoot, "吊销失败", "服务端拒绝吊销该设备（仅账号自有设备可吊销）。", AppStrings.T("action.ok")));
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                DispatcherQueue.TryEnqueue(() => _ = UiFactory.ShowMessageAsync(Content.XamlRoot, "吊销失败", ex.Message, AppStrings.T("action.ok")));
                             }
                         });
                     } : null));
@@ -247,5 +272,53 @@ public sealed partial class MainWindow : Window
     private void OnAllDevicesClick(object sender, RoutedEventArgs e) => Navigate(RouteKind.AllDevices);
     private void OnGpuDiagnosticsClick(object sender, RoutedEventArgs e) { _settingsTab = 4; Navigate(RouteKind.Settings); }
     private void OnSettingsClick(object sender, RoutedEventArgs e) => Navigate(RouteKind.Settings);
+    private async Task EditAddressBookDialogAsync(DeviceItem d)
+    {
+        try
+        {
+            bool isFav = d.DisplayName.StartsWith("★ ", StringComparison.Ordinal);
+            string fallbackAlias = isFav ? d.DisplayName[2..] : d.DisplayName;
+            var entries = await _ctrl.AccountAuth.ListAddressBookAsync();
+            var existing = entries.FirstOrDefault(e => string.Equals(e.DeviceId, d.Id, StringComparison.Ordinal));
+            var aliasBox = new TextBox
+            {
+                Header = AppStrings.IsEnglish ? "Device Alias" : "设备别名",
+                Text = !string.IsNullOrWhiteSpace(existing?.Alias) ? existing.Alias : fallbackAlias,
+            };
+            var groupBox = new TextBox
+            {
+                Header = AppStrings.IsEnglish ? "Group Name" : "所属分组",
+                Text = existing?.GroupName ?? "",
+            };
+            var panel = new StackPanel { Spacing = 10 };
+            panel.Children.Add(aliasBox);
+            panel.Children.Add(groupBox);
+            var dlg = new ContentDialog
+            {
+                XamlRoot = Content.XamlRoot,
+                Title = AppStrings.IsEnglish ? "Edit Address Book Entry" : "编辑地址簿备注与分组",
+                Content = panel,
+                PrimaryButtonText = AppStrings.T("action.save"),
+                CloseButtonText = AppStrings.T("action.cancel"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            if (await dlg.ShowAsync() != ContentDialogResult.Primary) return;
+            var res = await _ctrl.AccountAuth.UpsertAddressBookEntryAsync(
+                d.Id,
+                aliasBox.Text.Trim(),
+                groupBox.Text.Trim(),
+                tags: existing?.Tags,
+                notes: existing?.Notes ?? "",
+                favorite: existing?.Favorite ?? isFav);
+            if (res is null) throw new InvalidOperationException("服务端拒绝更新地址簿条目。");
+            await _ctrl.SyncAccountDevicesAsync();
+            RefreshAll();
+        }
+        catch (Exception ex)
+        {
+            await UiFactory.ShowMessageAsync(Content.XamlRoot, "更新地址簿失败", ex.Message, AppStrings.T("action.ok"));
+        }
+    }
+
     private async void OnSyncClick(object sender, RoutedEventArgs e) { AppShellController.InvalidateLanIpCache(); try { await _ctrl.SyncAccountDevicesAsync(); } catch { } _ctrl.SystemSetup.RefreshFast(); _ctrl.StartHostIfStopped(); RefreshAll(); }
 }

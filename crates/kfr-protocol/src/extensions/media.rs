@@ -143,6 +143,8 @@ pub enum CursorShapeKind {
 pub struct ClipboardFileOfferEntry {
     pub name: String,
     pub size: u64,
+    #[serde(default)]
+    pub remote_path: String,
 }
 
 /// Reliable E2EE control-channel messages exchanged over the dedicated `kfr-media-v1` control stream.
@@ -164,6 +166,9 @@ pub enum SessionControlMsg {
     ClipboardFileOffer {
         #[serde(default)]
         seq: u64,
+        #[serde(default)]
+        offer_id: String,
+        #[serde(alias = "entries")]
         files: Vec<ClipboardFileOfferEntry>,
     },
     /// Host -> Client: current authoritative session capability bitmap.
@@ -993,6 +998,22 @@ mod tests {
         );
         assert_eq!(impossible.codecs.len(), 3);
         assert_eq!(impossible.max_fps, base.max_fps, "max_fps 0 means keep the current cap");
+    }
+
+    #[test]
+    fn clipboard_file_offer_accepts_entries_alias_and_preserves_remote_path() {
+        let raw = r#"{ "type": "clipboard_file_offer", "offer_id": "offer-42", "entries": [{ "name": "a.txt", "size": 10, "remote_path": "/tmp/a.txt" }] }"#;
+        let msg: SessionControlMsg = serde_json::from_str(raw).expect("deserialize clipboard_file_offer");
+        match msg {
+            SessionControlMsg::ClipboardFileOffer { offer_id, files, .. } => {
+                assert_eq!(offer_id, "offer-42");
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].name, "a.txt");
+                assert_eq!(files[0].size, 10);
+                assert_eq!(files[0].remote_path, "/tmp/a.txt");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 
     #[test]

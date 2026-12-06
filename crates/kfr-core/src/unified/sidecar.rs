@@ -177,6 +177,14 @@ async fn handle_sidecar_stream(
                 return send_error_and_finish(&mut send, code, msg).await;
             }
             let dir_path = PathBuf::from(&path);
+            if is_forbidden_identity_path(&dir_path) {
+                return send_error_and_finish(
+                    &mut send,
+                    "permission_denied",
+                    "listing KenFutRemote identity key directory is forbidden",
+                )
+                .await;
+            }
             let res = tokio::task::spawn_blocking(move || {
                 browser::list_directory(&dir_path, include_hidden)
             })
@@ -186,6 +194,7 @@ async fn handle_sidecar_stream(
                 Ok(entries) => {
                     let wire = entries
                         .into_iter()
+                        .filter(|e| !is_forbidden_identity_path(Path::new(&e.path)))
                         .map(|e| SidecarFsEntry {
                             name: e.name,
                             path: e.path,
@@ -1025,6 +1034,49 @@ pub fn sidecar_upload_file(
         conn.close(0u8.into(), b"done");
         ep.wait_idle().await;
         Ok(offset)
+    })
+}
+
+/// Stages a remote clipboard file offer on the peer via `kfr-sidecar-v1`.
+pub fn sidecar_clipboard_stage(
+    endpoint: &str,
+    spki_hex: &str,
+    session_id: &str,
+    offer: kfr_protocol::extensions::sidecar::FileOfferList,
+) -> Result<(u64, Option<String>)> {
+    let rt = media_runtime().map_err(|e| anyhow!(e))?;
+    let ep_str = endpoint.to_owned();
+    let spki = spki_hex.to_owned();
+    let sid = session_id.to_owned();
+    rt.block_on(async move {
+        let (ep, conn) = dial_alpn(&ep_str, &spki, SIDECAR_ALPN).await?;
+        let (mut send, recv) = conn.open_bi().await.context("open clipboard_stage stream")?;
+        let mut reader = BufReader::new(recv);
+        write_json_line(
+            &mut send,
+            &SidecarRequest::ClipboardStage {
+                session_id: sid,
+                offer,
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        let resp: SidecarResponse = timeout(
+            STREAM_IO_TIMEOUT,
+            read_json_line(&mut reader, MAX_SIDECAR_LINE_BYTES),
+        )
+        .await
+        .context("clipboard_stage timed out")??;
+        conn.close(0u8.into(), b"done");
+        ep.wait_idle().await;
+        match resp {
+            SidecarResponse::ClipboardStaged {
+                revision,
+                marker_path,
+            } => Ok((revision, marker_path)),
+            SidecarResponse::Error { code, message } => bail!("{code}: {message}"),
+            other => bail!("unexpected clipboard_stage response: {other:?}"),
+        }
     })
 }
 

@@ -796,7 +796,9 @@ public sealed class WindowsUnifiedHost : IDisposable
         if (h != IntPtr.Zero) KfrStreamNative.CoreHostSendControlJson(h, json);
     }
 
-    private List<(string Name, ulong Size, string Path)> ReadLocalClipboardFiles()
+    internal static uint CurrentClipboardSequenceNumber() => GetClipboardSequenceNumber();
+
+    internal static List<(string Name, ulong Size, string Path)> ReadLocalClipboardFiles()
     {
         var result = new List<(string, ulong, string)>();
         if (!OpenClipboard(IntPtr.Zero)) return result;
@@ -826,7 +828,7 @@ public sealed class WindowsUnifiedHost : IDisposable
         finally { CloseClipboard(); }
     }
 
-    private byte[]? ReadLocalClipboardPng()
+    internal static byte[]? ReadLocalClipboardPng()
     {
         uint cfPng = RegisterClipboardFormatW("PNG");
         if (cfPng == 0 || !OpenClipboard(IntPtr.Zero)) return null;
@@ -849,7 +851,7 @@ public sealed class WindowsUnifiedHost : IDisposable
         finally { CloseClipboard(); }
     }
 
-    private string? ReadLocalClipboardText()
+    internal static string? ReadLocalClipboardText()
     {
         if (!OpenClipboard(IntPtr.Zero)) return null;
         try
@@ -860,6 +862,25 @@ public sealed class WindowsUnifiedHost : IDisposable
             if (ptr == IntPtr.Zero) return null;
             try { return Marshal.PtrToStringUni(ptr); }
             finally { GlobalUnlock(hData); }
+        }
+        finally { CloseClipboard(); }
+    }
+
+    internal static bool WriteLocalClipboardPng(byte[] pngBytes)
+    {
+        if (pngBytes.Length == 0 || pngBytes.Length > 8 * 1024 * 1024) return false;
+        uint cfPng = RegisterClipboardFormatW("PNG");
+        if (cfPng == 0 || !OpenClipboard(IntPtr.Zero)) return false;
+        try
+        {
+            EmptyClipboard();
+            IntPtr hMem = GlobalAlloc(GMEM_MOVEABLE, (nuint)pngBytes.Length);
+            if (hMem == IntPtr.Zero) return false;
+            IntPtr ptr = GlobalLock(hMem);
+            if (ptr == IntPtr.Zero) return false;
+            try { Marshal.Copy(pngBytes, 0, ptr, pngBytes.Length); }
+            finally { GlobalUnlock(hMem); }
+            return SetClipboardData(cfPng, hMem) != IntPtr.Zero;
         }
         finally { CloseClipboard(); }
     }

@@ -435,18 +435,6 @@ public sealed class AccountAuthClient
             throw new InvalidOperationException($"关闭 2FA 失败（HTTP {(int)resp.StatusCode}）：{await resp.Content.ReadAsStringAsync(ct)}");
     }
 
-    public async Task<List<RelayNodeDescriptorDto>> ListRelayNodesAsync(CancellationToken ct = default)
-    {
-        if (CurrentSession is null) return [];
-        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
-        using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/v1/relay/nodes");
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        using var resp = await Http.SendAsync(req, ct);
-        if (!resp.IsSuccessStatusCode) return [];
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-        return await JsonSerializer.DeserializeAsync<List<RelayNodeDescriptorDto>>(stream, cancellationToken: ct) ?? [];
-    }
-
     public async Task<RelayTicketPairResponseDto> RequestRelayTicketsAsync(
         string sessionId,
         string hostDeviceId,

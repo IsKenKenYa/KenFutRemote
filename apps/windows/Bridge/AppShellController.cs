@@ -80,6 +80,10 @@ internal sealed class AppShellController : IDisposable
 
     private void WireHostControlEvents()
     {
+        UnifiedHost.ClipboardImageReceived += pngBytes =>
+        {
+            WindowsRemoteMediaHost.WriteLocalClipboardPng(pngBytes);
+        };
         UnifiedHost.SendSasRequested += () => EnqueueHostControl(() =>
         {
             string resp = KfrSidecarClient.CallLocalIpc("{\"op\":\"send_sas\"}");

@@ -55,6 +55,10 @@ public sealed partial class StreamSessionWindow : Window
     private bool _remoteVirtualDisplayEnabled;
     private bool _disconnectNotified;
     private bool _started;
+    private uint _lastLocalClipboardSeq;
+    private string _lastSyncedClientClipboard = "";
+    private ulong _clientClipMsgSeq;
+    private int _clipSyncBusy;
 
     private bool IsLocalPreview => string.Equals(_session.Device.Id, "local-this-windows", StringComparison.Ordinal);
     private bool AllowRemoteInput => !IsLocalPreview && _session.EffectivePermission != SharePermission.ViewOnly;
@@ -277,6 +281,7 @@ public sealed partial class StreamSessionWindow : Window
             if (connected)
             {
                 _remoteClient = client;
+                _lastLocalClipboardSeq = WindowsRemoteMediaHost.CurrentClipboardSequenceNumber();
                 _timingPollTimer.Start();
             }
             else client.Dispose();
@@ -292,6 +297,7 @@ public sealed partial class StreamSessionWindow : Window
     private void OnTimingPollTick(object? sender, object e)
     {
         if (_remoteClient is null) return;
+        PollLocalClipboardToRemote();
         var snap = _remoteClient.GetTimingSnapshot();
         if (snap is null) return;
         _lastTimingSnapshot = snap;
@@ -540,12 +546,26 @@ public sealed partial class StreamSessionWindow : Window
                 string text = txtProp.GetString() ?? "";
                 if (!string.IsNullOrEmpty(text))
                 {
+                    _lastSyncedClientClipboard = text;
                     DispatcherQueue.TryEnqueue(() =>
                     {
                         var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
                         pkg.SetText(text);
                         Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+                        _lastLocalClipboardSeq = WindowsRemoteMediaHost.CurrentClipboardSequenceNumber();
                     });
+                }
+            }
+            else if (type == "clipboard_image" && doc.RootElement.TryGetProperty("data_base64", out var b64Prop))
+            {
+                string b64 = b64Prop.GetString() ?? "";
+                if (b64.Length is > 0 and <= 11_000_000)
+                {
+                    byte[] pngBytes = Convert.FromBase64String(b64);
+                    if (WindowsRemoteMediaHost.WriteLocalClipboardPng(pngBytes))
+                    {
+                        _lastLocalClipboardSeq = WindowsRemoteMediaHost.CurrentClipboardSequenceNumber();
+                    }
                 }
             }
             else if (type == "permission_revoked")
@@ -555,6 +575,91 @@ public sealed partial class StreamSessionWindow : Window
             }
         }
         catch { /* 忽略畸形控制消息，避免中断渲染 */ }
+    }
+
+    private void PollLocalClipboardToRemote()
+    {
+        var client = _remoteClient;
+        if (client is null || !AllowRemoteInput) return;
+        uint seq = WindowsRemoteMediaHost.CurrentClipboardSequenceNumber();
+        if (seq == _lastLocalClipboardSeq) return;
+        _lastLocalClipboardSeq = seq;
+        if (Interlocked.Exchange(ref _clipSyncBusy, 1) != 0) return;
+
+        SidecarSessionContext? sidecarCtx = CurrentSidecarContext();
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var files = WindowsRemoteMediaHost.ReadLocalClipboardFiles();
+                if (files.Count > 0)
+                {
+                    string offerId = Guid.NewGuid().ToString("N");
+                    var stagedEntries = new List<object>(files.Count);
+                    if (sidecarCtx is not null)
+                    {
+                        ulong rev = ++_clientClipMsgSeq;
+                        string stageJson = JsonSerializer.Serialize(new
+                        {
+                            revision = rev,
+                            source_device_id = _store?.Info.LocalDeviceId ?? Environment.MachineName,
+                            files = files.Select((f, idx) => new
+                            {
+                                file_id = (ulong)(idx + 1),
+                                relative_path = f.Name,
+                                size_bytes = f.Size,
+                            }).ToArray(),
+                        });
+                        KfrSidecarClient.StageClipboardOffer(sidecarCtx, stageJson);
+                    }
+                    foreach (var f in files)
+                    {
+                        stagedEntries.Add(new { name = f.Name, size = f.Size, remote_path = f.Path });
+                    }
+                    string offerPayload = JsonSerializer.Serialize(new
+                    {
+                        type = "clipboard_file_offer",
+                        offer_id = offerId,
+                        entries = stagedEntries,
+                    });
+                    client.SendControlJson(offerPayload);
+                    return;
+                }
+
+                if (WindowsRemoteMediaHost.ReadLocalClipboardPng() is byte[] pngBytes
+                    && pngBytes.Length is > 0 and <= 8 * 1024 * 1024)
+                {
+                    ulong msgSeq = ++_clientClipMsgSeq;
+                    string imgPayload = JsonSerializer.Serialize(new
+                    {
+                        type = "clipboard_image",
+                        seq = msgSeq,
+                        mime = "image/png",
+                        width = 0,
+                        height = 0,
+                        data_base64 = Convert.ToBase64String(pngBytes),
+                    });
+                    client.SendControlJson(imgPayload);
+                    return;
+                }
+
+                string? text = WindowsRemoteMediaHost.ReadLocalClipboardText();
+                if (!string.IsNullOrEmpty(text) && text != _lastSyncedClientClipboard && text.Length <= 65536)
+                {
+                    _lastSyncedClientClipboard = text;
+                    ulong msgSeq = ++_clientClipMsgSeq;
+                    string textPayload = JsonSerializer.Serialize(new
+                    {
+                        type = "clipboard_text",
+                        seq = msgSeq,
+                        text,
+                    });
+                    client.SendControlJson(textPayload);
+                }
+            }
+            catch { /* 剪贴板瞬态占用时不中断主控会话 */ }
+            finally { Interlocked.Exchange(ref _clipSyncBusy, 0); }
+        });
     }
 
     /// 将远端发来的文件剪贴板 offer 挂接到 Windows Explorer OLE 延迟剪贴板，用户按下 Ctrl+V 时通过 Sidecar 按需拉取。

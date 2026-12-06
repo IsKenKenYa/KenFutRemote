@@ -430,18 +430,6 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         }
     }
 
-    public func listRelayNodes() async throws -> [RelayNodeDescriptorDTO] {
-        let (base, accessToken) = try await validAccessSession()
-        var req = URLRequest(url: base.appendingPathComponent("api/v1/relay/nodes"))
-        req.timeoutInterval = 3.0
-        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            return []
-        }
-        return (try? JSONDecoder().decode([RelayNodeDescriptorDTO].self, from: data)) ?? []
-    }
-
     public func requestRelayTickets(
         sessionId: String,
         hostDeviceId: String,

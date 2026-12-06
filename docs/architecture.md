@@ -72,19 +72,25 @@ migrations/
 
 ## 传输与 Relay
 
-- **L1 直连**：同一局域网/可达路径直接拨 `:52888`（QUIC + TLS 1.3 + SPKI 校验）。
-- **L2 Relay**：`kfr-server` 单端口 QUIC 中转，凭一次性 64 字节票据配对（`session_tag` 相同、role 相反），内置单会话令牌桶限流（`--relay-max-kbps-per-session`）、半开等待与空闲会话自动回收、多中转节点健康/延迟选路（`GET /api/v1/relay/nodes`）以及内嵌零依赖 `/admin` 管理控制台（`web-admin/index.html`，支持实时遥测、一键踢出会话与吊销设备）。
+当前客户端生产主路径为 **L1 局域网/组网直连 (`:52888`) + L2 BBR QUIC Relay**：
+
+- **L1 直连**：同一局域网或组网可达路径直接拨 `:52888`（QUIC + TLS 1.3 + SPKI 校验）。
+- **L2 Relay**：`kfr-server` 单端口 QUIC 中转，凭一次性 64 字节票据配对（`session_tag` 相同、role 相反），内置单会话令牌桶限流（`--relay-max-kbps-per-session`）、半开等待与空闲会话自动回收，以及内嵌零依赖 `/admin` 管理控制台（`web-admin/index.html`，支持实时遥测、一键踢出会话与吊销设备）。
   - **DATAGRAM**：转发前校验 9 字节头（`tag` + `channel`，输入=1、音频=2）；不改变内层 E2EE。
   - **单向流（视频）**：`accept_uni() → open_uni()` 8 KiB 分块转发，传播 FIN/RESET/STOP；每方向 256 并发放行，超限拒绝新流。
   - **双向流**：控制面与 Sidecar/端口映射独立桥接。
   - **BBR**：relay 默认 `BbrConfig`，避免随机丢包导致窗口坍缩。
 - **E2EE**：X25519 + HKDF + ChaCha20-Poly1305；直连路径已有 TLS 1.3，内层加密可按策略关闭；Relay 路径强制开启，中转节点仅转发密文。
-- **L3 TCP/TLS 443 回退**：已实现并共享于 `kfr-protocol::extensions::tls_fallback`、`kfr-core::extensions::tls_fallback`（含 `connect_relay_with_l3_fallback` 自动调度器）与 `kfr-server`（`--tls-fallback-bind`），基于 `tokio-rustls` TLS 1.3 与 SPKI SHA-256 指纹校验（复用中转服务端 TLS 证书），并复用一次性中转票据、ACL 复检、单会话限流与双向独立帧转发，适用于 UDP 被严格拦截的网络环境。
+- **核心库已就绪、待后续版本接入生产路径的能力**：
+  - **跨网 STUN UDP 打洞**：`kfr-core::extensions::p2p` 已实现 STUN 探测与并发打洞原语，待与服务端实时候选交换完整联动。
+  - **L3 TCP/TLS 443 回退**：`kfr-protocol` / `kfr-core` / `kfr-server`（`--tls-fallback-bind`）已实现基于 `tokio-rustls` TLS 1.3 + SPKI SHA-256 指纹校验的帧隧道与单元测试，待接入桌面端媒体主连接器。
+  - **多中转节点选路**：服务端已提供经鉴权的 `GET /api/v1/relay/nodes` 列表接口，当前客户端严格以服务端签发票据中的 `relay_addr` / `relay_spki_pin_hex` 为唯一权威。
+  - **Windows IDD 虚拟显示器**：动态加载框架已就绪，驱动签名与分发将在后续版本接入。
 - **用户地址簿、2FA 与审计**：`migrations/0002_address_book_totp_audit.sql` 持久化云端地址簿（别名、分组、标签、备注、收藏）、RFC 6238 TOTP 双因素认证（登录令牌签发强校验）与可信设备一键吊销/审计日志，macOS 与 Windows 客户端均已异步非阻塞接入。
 
 ## C ABI 边界
 
-`crates/kfr-core/native/include/kfr_stream.h` 是唯一 ABI：
+`crates/kfr-core/native/include/kfr_stream.h` 是客户端与共享 Rust 核心的主要 C ABI 头文件：
 
 - 状态与身份：`kfr_core_store_*`、`kfr_core_direct_connect_json`、`kfr_core_host_start/set_assist_config/status_json/stop`。
 - 媒体：`kfr_core_media_host_*`（`start/authorize_session/send_frame/stop`）、`kfr_core_media_client_*`（`connect/granted_permissions/send_input/set_control_callback/set_audio_callback/send_control_json/disconnect`）、`kfr_core_media_client_connect_relay` 与 `kfr_core_host_attach_relay`（host attach 与 client connect 必须并发调用，host 等待上限 10s → `relay_timeout`）。

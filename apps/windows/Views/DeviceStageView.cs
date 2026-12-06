@@ -27,6 +27,7 @@ internal static class DeviceStageView
         Action onDisconnect,
         Action<DeviceItem> onRemoveHost,
         Action<DeviceItem>? onToggleFavorite = null,
+        Action<DeviceItem>? onEditAddressBook = null,
         Action<DeviceItem>? onRevokeAccountDevice = null)
     {
         var root = new StackPanel { Spacing = 16 };
@@ -137,6 +138,12 @@ internal static class DeviceStageView
                 rightBtns.Children.Add(UiFactory.SecondaryButton(
                     isFav ? (AppStrings.IsEnglish ? "Unfavorite" : "取消收藏") : (AppStrings.IsEnglish ? "Favorite" : "收藏"),
                     (_, _) => onToggleFavorite(device)));
+            }
+            if (onEditAddressBook is not null)
+            {
+                rightBtns.Children.Add(UiFactory.SecondaryButton(
+                    AppStrings.IsEnglish ? "Alias/Group" : "备注/分组",
+                    (_, _) => onEditAddressBook(device)));
             }
             if (onRevokeAccountDevice is not null)
             {

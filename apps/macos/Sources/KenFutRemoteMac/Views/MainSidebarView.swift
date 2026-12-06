@@ -26,6 +26,12 @@ struct MainSidebarView: View {
     @State private var activeFileTransferDevice: DeviceItem?
     @State private var activeTerminalDevice: DeviceItem?
     @State private var activePortForwardDevice: DeviceItem?
+    @State private var addressBookEditDevice: DeviceItem?
+    @State private var addressBookAliasDraft = ""
+    @State private var addressBookGroupDraft = ""
+    @State private var addressBookTagsDraft: [String] = []
+    @State private var addressBookNotesDraft = ""
+    @State private var addressBookFavDraft = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -85,6 +91,48 @@ struct MainSidebarView: View {
             ) {
                 activePortForwardDevice = nil
             }
+        }
+        .sheet(item: $addressBookEditDevice) { device in
+            VStack(alignment: .leading, spacing: 14) {
+                Text("编辑地址簿备注与分组")
+                    .font(.headline)
+                TextField("设备别名", text: $addressBookAliasDraft)
+                    .textFieldStyle(.roundedBorder)
+                TextField("所属分组", text: $addressBookGroupDraft)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Spacer()
+                    Button("取消") { addressBookEditDevice = nil }
+                    Button("保存") {
+                        let target = device
+                        let alias = addressBookAliasDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let group = addressBookGroupDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let tags = addressBookTagsDraft
+                        let notes = addressBookNotesDraft
+                        let fav = addressBookFavDraft
+                        addressBookEditDevice = nil
+                        Task {
+                            do {
+                                _ = try await store.accountAuth.upsertAddressBookEntry(
+                                    deviceId: target.id,
+                                    alias: alias,
+                                    groupName: group,
+                                    tags: tags,
+                                    notes: notes,
+                                    favorite: fav
+                                )
+                                let finalAlias = alias.isEmpty ? target.displayName.replacingOccurrences(of: "★ ", with: "") : alias
+                                applyDeviceDisplayName(device: target, displayName: fav ? "★ \(finalAlias)" : finalAlias)
+                            } catch {
+                                store.alertMessage = "更新地址簿失败：\(error.localizedDescription)"
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(20)
+            .frame(width: 340)
         }
         .alert(
             "提示",
@@ -405,35 +453,43 @@ struct MainSidebarView: View {
                         Button(isFav ? "取消地址簿收藏" : "收藏到地址簿") {
                             Task {
                                 do {
+                                    let existing = (try? await store.accountAuth.listAddressBook())?.first { $0.device_id == device.id }
+                                    let keptAlias = (existing?.alias.isEmpty == false) ? existing!.alias : cleanAlias
+                                    let keptGroup = existing?.group_name ?? ""
+                                    let keptTags = existing?.tags ?? []
+                                    let keptNotes = existing?.notes ?? ""
                                     _ = try await store.accountAuth.upsertAddressBookEntry(
                                         deviceId: device.id,
-                                        alias: cleanAlias,
-                                        groupName: "默认分组",
+                                        alias: keptAlias,
+                                        groupName: keptGroup,
+                                        tags: keptTags,
+                                        notes: keptNotes,
                                         favorite: !isFav
                                     )
-                                    let updatedName = isFav ? cleanAlias : "★ \(cleanAlias)"
-                                    store.upsertInMemoryDevice(DeviceItem(
-                                        id: device.id,
-                                        displayName: updatedName,
-                                        platform: device.platform,
-                                        isOnline: device.isOnline,
-                                        route: device.route,
-                                        observedAddress: device.observedAddress,
-                                        resolutionHint: device.resolutionHint,
-                                        lanSessionId: device.lanSessionId,
-                                        lanSpkiPin: device.lanSpkiPin,
-                                        mediaPort: device.mediaPort
-                                    ))
+                                    applyDeviceDisplayName(device: device, displayName: isFav ? keptAlias : "★ \(keptAlias)")
                                 } catch {
-                                    store.accountAuthStatus = error.localizedDescription
+                                    store.alertMessage = "更新地址簿收藏失败：\(error.localizedDescription)"
                                 }
                             }
                         }
-                        Button("从账号吊销设备", role: .destructive) {
+                        Button("编辑备注与分组…") {
                             Task {
-                                let revoked = await store.revokeAccountDevice(deviceId: device.id)
-                                if revoked, let first = store.ownedDevices.first {
-                                    store.selectedDestination = .device(first.id)
+                                let existing = (try? await store.accountAuth.listAddressBook())?.first { $0.device_id == device.id }
+                                addressBookAliasDraft = (existing?.alias.isEmpty == false) ? existing!.alias : cleanAlias
+                                addressBookGroupDraft = existing?.group_name ?? ""
+                                addressBookTagsDraft = existing?.tags ?? []
+                                addressBookNotesDraft = existing?.notes ?? ""
+                                addressBookFavDraft = existing?.favorite ?? isFav
+                                addressBookEditDevice = device
+                            }
+                        }
+                        if device.ownerUsername == nil {
+                            Button("从账号吊销设备", role: .destructive) {
+                                Task {
+                                    let revoked = await store.revokeAccountDevice(deviceId: device.id)
+                                    if revoked, let first = store.ownedDevices.first {
+                                        store.selectedDestination = .device(first.id)
+                                    }
                                 }
                             }
                         }
@@ -930,6 +986,29 @@ struct MainSidebarView: View {
     private func launchSession(device: DeviceItem, viewOnly: Bool) async {
         if let session = await store.connect(device: device, viewOnly: viewOnly) {
             openWindow(id: "stream-session", value: session.id)
+        }
+    }
+
+    private func applyDeviceDisplayName(device: DeviceItem, displayName: String) {
+        let updated = DeviceItem(
+            id: device.id,
+            displayName: displayName,
+            platform: device.platform,
+            isOnline: device.isOnline,
+            route: device.route,
+            observedAddress: device.observedAddress,
+            resolutionHint: device.resolutionHint,
+            ownerUsername: device.ownerUsername,
+            sharePermission: device.sharePermission,
+            maxRelayBitrateKbps: device.maxRelayBitrateKbps,
+            lanSessionId: device.lanSessionId,
+            lanSpkiPin: device.lanSpkiPin,
+            mediaPort: device.mediaPort
+        )
+        if let idx = store.sharedDevices.firstIndex(where: { $0.id == device.id }) {
+            store.sharedDevices[idx] = updated
+        } else {
+            store.upsertInMemoryDevice(updated)
         }
     }
 }

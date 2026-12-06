@@ -260,7 +260,9 @@ async fn main() -> Result<()> {
         let block = args.block_input && !args.overlay_only;
         ctrl.enable(block)
             .map_err(|e| anyhow::anyhow!("privacy helper enable failed: {e}"))?;
-        let _ = tokio::signal::ctrl_c().await;
+        // `--privacy-helper` 以 DETACHED_PROCESS 无控制台模式启动，严禁依赖 `ctrl_c()` 否则会立即返回 Err 退出。
+        // 后台隐私屏窗口与紧急热键线程已在 `ctrl.enable()` 中运行，这里持续挂起保活直到被父进程终止。
+        std::future::pending::<()>().await;
         let _ = ctrl.recover(
             kfr_daemon::modules::privacy_screen::PrivacyRecoveryTrigger::DaemonShutdown,
         );
