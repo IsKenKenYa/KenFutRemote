@@ -114,7 +114,26 @@ public sealed partial class MainWindow : Window
                     dev, _activeSession?.Device.Id == dev.Id ? _activeSession : null, _ctrl.CurrentStreamSettings(), paired, dev.Id == AppShellController.LocalSelfId, banner,
                     (d, p) => _ = MainWindowDialogs.ConnectDeviceAsync(Content.XamlRoot, _ctrl, d, p, RefreshAll, OpenStreamWindow),
                     () => _streamWindow?.Activate(), DisconnectActiveSession,
-                    d => { if (d.ObservedAddress is not null) _ctrl.Store.RemoveHost(d.ObservedAddress); _selectedDeviceId = AppShellController.LocalSelfId; RefreshAll(); }));
+                    d => { if (d.ObservedAddress is not null) _ctrl.Store.RemoveHost(d.ObservedAddress); _selectedDeviceId = AppShellController.LocalSelfId; RefreshAll(); },
+                    onToggleFavorite: _ctrl.AccountAuth.IsSignedIn ? d =>
+                    {
+                        bool isFav = d.DisplayName.StartsWith("★ ", StringComparison.Ordinal);
+                        string alias = isFav ? d.DisplayName[2..] : d.DisplayName;
+                        _ = Task.Run(async () =>
+                        {
+                            await _ctrl.AccountAuth.UpsertAddressBookEntryAsync(d.Id, alias, "默认分组", favorite: !isFav);
+                            await _ctrl.SyncAccountDevicesAsync();
+                            DispatcherQueue.TryEnqueue(RefreshAll);
+                        });
+                    } : null,
+                    onRevokeAccountDevice: _ctrl.AccountAuth.IsSignedIn ? d =>
+                    {
+                        _ = Task.Run(async () =>
+                        {
+                            await _ctrl.RevokeAccountDeviceAsync(d.Id);
+                            DispatcherQueue.TryEnqueue(() => { _selectedDeviceId = AppShellController.LocalSelfId; RefreshAll(); });
+                        });
+                    } : null));
                 break;
 
             case RouteKind.DirectDevices:

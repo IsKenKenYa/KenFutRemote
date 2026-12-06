@@ -393,11 +393,55 @@ public sealed class AccountAuthClient
         return resp.IsSuccessStatusCode;
     }
 
+    public sealed class TotpSetupResponseDto
+    {
+        [JsonPropertyName("secret_base32")] public string SecretBase32 { get; set; } = "";
+        [JsonPropertyName("otpauth_uri")] public string OtpauthUri { get; set; } = "";
+        [JsonPropertyName("enabled")] public bool Enabled { get; set; }
+    }
+
+    public async Task<TotpSetupResponseDto> SetupTotpAsync(CancellationToken ct = default)
+    {
+        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/me/totp/setup");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using var resp = await Http.SendAsync(req, ct);
+        string body = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"初始化 2FA 失败（HTTP {(int)resp.StatusCode}）：{body}");
+        return JsonSerializer.Deserialize<TotpSetupResponseDto>(body)
+            ?? throw new InvalidOperationException("服务端返回的 2FA 密钥无效。");
+    }
+
+    public async Task EnableTotpAsync(string code, CancellationToken ct = default)
+    {
+        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/me/totp/enable");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        req.Content = new StringContent(JsonSerializer.Serialize(new { code = code.Trim() }), Encoding.UTF8, "application/json");
+        using var resp = await Http.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"启用 2FA 失败（HTTP {(int)resp.StatusCode}）：{await resp.Content.ReadAsStringAsync(ct)}");
+    }
+
+    public async Task DisableTotpAsync(string code, CancellationToken ct = default)
+    {
+        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Delete, $"{baseUrl}/api/v1/me/totp");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        req.Content = new StringContent(JsonSerializer.Serialize(new { code = code.Trim() }), Encoding.UTF8, "application/json");
+        using var resp = await Http.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"关闭 2FA 失败（HTTP {(int)resp.StatusCode}）：{await resp.Content.ReadAsStringAsync(ct)}");
+    }
+
     public async Task<List<RelayNodeDescriptorDto>> ListRelayNodesAsync(CancellationToken ct = default)
     {
         if (CurrentSession is null) return [];
-        string baseUrl = ValidateServerUrl(CurrentSession.ServerUrl);
-        using var resp = await Http.GetAsync($"{baseUrl}/api/v1/relay/nodes", ct);
+        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/v1/relay/nodes");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using var resp = await Http.SendAsync(req, ct);
         if (!resp.IsSuccessStatusCode) return [];
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
         return await JsonSerializer.DeserializeAsync<List<RelayNodeDescriptorDto>>(stream, cancellationToken: ct) ?? [];
@@ -425,24 +469,9 @@ public sealed class AccountAuthClient
         string body = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"申请中转票据失败（HTTP {(int)resp.StatusCode}）：{body}");
-        var ticketResp = JsonSerializer.Deserialize<RelayTicketPairResponseDto>(body)
+        // 严格以服务端签发票据中的 RelayAddr 与 RelaySpkiPinHex 为唯一权威，避免被额外节点列表覆盖。
+        return JsonSerializer.Deserialize<RelayTicketPairResponseDto>(body)
             ?? throw new InvalidOperationException("服务端返回的中转票据响应无效。");
-        try
-        {
-            var nodes = await ListRelayNodesAsync(ct);
-            var best = nodes
-                .Where(n => n.Healthy && !string.IsNullOrWhiteSpace(n.RelayAddr) && !string.IsNullOrWhiteSpace(n.RelaySpkiPinHex))
-                .OrderBy(n => n.LatencyHintMs)
-                .ThenBy(n => n.ActiveSessions)
-                .FirstOrDefault();
-            if (best is not null)
-            {
-                ticketResp.RelayAddr = best.RelayAddr;
-                ticketResp.RelaySpkiPinHex = best.RelaySpkiPinHex;
-            }
-        }
-        catch { /* 候选节点查询失败时沿用票据自带中转地址 */ }
-        return ticketResp;
     }
 
     public async Task RegisterMyDeviceAsync(

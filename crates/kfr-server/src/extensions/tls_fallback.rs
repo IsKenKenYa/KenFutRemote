@@ -16,11 +16,12 @@ pub use kfr_protocol::extensions::tls_fallback::{
     decode_frame_header, encode_frame_header,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     net::{TcpListener, TcpStream},
     sync::oneshot,
     time::{Instant, sleep_until, timeout},
 };
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use crate::{
     relay::{RelayConfig, RelayRegistry, TokenBucket},
@@ -31,6 +32,7 @@ use crate::{
 
 pub struct TlsFallbackServer {
     listener: TcpListener,
+    tls_acceptor: TlsAcceptor,
     tickets: RelayTickets,
     storage: Option<Arc<dyn ServerStorage>>,
     relay_cfg: RelayConfig,
@@ -40,6 +42,7 @@ pub struct TlsFallbackServer {
 impl TlsFallbackServer {
     pub async fn bind(
         addr: SocketAddr,
+        tls_config: Arc<rustls::ServerConfig>,
         tickets: RelayTickets,
         storage: Option<Arc<dyn ServerStorage>>,
         relay_cfg: RelayConfig,
@@ -47,9 +50,10 @@ impl TlsFallbackServer {
     ) -> Result<Self> {
         let listener = TcpListener::bind(addr)
             .await
-            .with_context(|| format!("binding L3 TLS/TCP fallback relay on {addr}"))?;
+            .with_context(|| format!("binding L3 TLS 1.3 fallback relay on {addr}"))?;
         Ok(Self {
             listener,
+            tls_acceptor: TlsAcceptor::from(tls_config),
             tickets,
             storage,
             relay_cfg,
@@ -62,11 +66,12 @@ impl TlsFallbackServer {
     }
 
     pub async fn serve(self) -> Result<()> {
-        tracing::info!(addr = %self.listener.local_addr()?, "L3 TCP/TLS fallback relay listening");
+        tracing::info!(addr = %self.listener.local_addr()?, "L3 TLS 1.3 fallback relay listening");
         let waiting: WaitingMap = Arc::default();
         loop {
-            let (stream, _) = self.listener.accept().await?;
-            let _ = stream.set_nodelay(true);
+            let (tcp, _) = self.listener.accept().await?;
+            let _ = tcp.set_nodelay(true);
+            let acceptor = self.tls_acceptor.clone();
             let tickets = self.tickets.clone();
             let storage = self.storage.clone();
             let waiting = waiting.clone();
@@ -74,7 +79,7 @@ impl TlsFallbackServer {
             let registry = self.registry.clone();
             tokio::spawn(async move {
                 if let Err(err) =
-                    handle_peer(stream, tickets, storage, waiting, relay_cfg, registry).await
+                    handle_peer(tcp, acceptor, tickets, storage, waiting, relay_cfg, registry).await
                 {
                     tracing::trace!(%err, "L3 fallback peer ended");
                 }
@@ -84,20 +89,25 @@ impl TlsFallbackServer {
 }
 
 struct FallbackPeer {
-    stream: TcpStream,
+    stream: TlsStream<TcpStream>,
     grant: RelayGrant,
 }
 
 type WaitingMap = Arc<Mutex<HashMap<u64, (RelayGrant, oneshot::Sender<FallbackPeer>)>>>;
 
 async fn handle_peer(
-    mut stream: TcpStream,
+    tcp: TcpStream,
+    acceptor: TlsAcceptor,
     tickets: RelayTickets,
     storage: Option<Arc<dyn ServerStorage>>,
     waiting: WaitingMap,
     relay_cfg: RelayConfig,
     registry: RelayRegistry,
 ) -> Result<()> {
+    let mut stream = timeout(Duration::from_secs(5), acceptor.accept(tcp))
+        .await
+        .context("L3 fallback TLS 1.3 accept timed out")?
+        .context("L3 fallback TLS 1.3 handshake failed")?;
     let grant = timeout(Duration::from_secs(5), async {
         let mut ticket_buf = [0u8; TICKET_HEX_LEN];
         stream.read_exact(&mut ticket_buf).await?;
@@ -230,8 +240,8 @@ async fn write_raw_frame<W: AsyncWriteExt + Unpin>(
 }
 
 async fn pump_direction(
-    mut reader: tokio::net::tcp::OwnedReadHalf,
-    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    mut reader: ReadHalf<TlsStream<TcpStream>>,
+    mut writer: WriteHalf<TlsStream<TcpStream>>,
     allow_input_frames: bool,
     limiter: Option<Arc<Mutex<TokenBucket>>>,
     guard: Arc<crate::relay::guard::ActiveSessionGuard>,
@@ -259,16 +269,16 @@ async fn pump_direction(
 }
 
 async fn bridge_framed_streams(
-    a: TcpStream,
-    b: TcpStream,
+    a: TlsStream<TcpStream>,
+    b: TlsStream<TcpStream>,
     a_allow_input: bool,
     b_allow_input: bool,
     idle_timeout: Duration,
     max_kbps: u64,
     guard: Arc<crate::relay::guard::ActiveSessionGuard>,
 ) -> Result<()> {
-    let (a_read, a_write) = a.into_split();
-    let (b_read, b_write) = b.into_split();
+    let (a_read, a_write) = tokio::io::split(a);
+    let (b_read, b_write) = tokio::io::split(b);
     let limiter = TokenBucket::from_kbps(max_kbps).map(|b| Arc::new(Mutex::new(b)));
     let mut kick_rx = guard.kick_receiver();
 
@@ -325,11 +335,42 @@ mod tests {
         RelayTransportOutcome, TlsFallbackTunnel, connect_relay_with_l3_fallback,
     };
     use kfr_protocol::signal::{RelayPeerRole, RelayTicket};
+    use rustls::{
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        server::ParsedCertificate,
+    };
 
     use super::*;
 
+    fn test_tls_config() -> (Arc<rustls::ServerConfig>, String) {
+        let cert = CertificateDer::from_pem_slice(include_bytes!(
+            "../../tests/fixtures/localhost-test-cert.pem"
+        ))
+        .unwrap();
+        let parsed = ParsedCertificate::try_from(&cert).unwrap();
+        let digest = ring::digest::digest(
+            &ring::digest::SHA256,
+            parsed.subject_public_key_info().as_ref(),
+        );
+        let spki_hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let key = PrivateKeyDer::from_pem_slice(include_bytes!(
+            "../../tests/fixtures/localhost-test-key.pem"
+        ))
+        .unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+        (Arc::new(cfg), spki_hex)
+    }
+
     #[tokio::test]
     async fn kfr_core_l3_fallback_scheduler_connects_forwards_frames_and_honors_kick() {
+        let (tls_cfg, spki_hex) = test_tls_config();
         let tickets = RelayTickets::new(true);
         let registry = RelayRegistry::new();
         let host_ticket = RelayTicket {
@@ -356,6 +397,7 @@ mod tests {
 
         let server = TlsFallbackServer::bind(
             "127.0.0.1:0".parse().unwrap(),
+            tls_cfg,
             tickets,
             None,
             RelayConfig::default(),
@@ -366,14 +408,22 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let srv_task = tokio::spawn(server.serve());
 
-        // 模拟 UDP QUIC Relay 不可达，验证 kfr-core 自动无缝回退至 L3 TCP/TLS 隧道
+        // 错误 SPKI 指纹必须被 TLS 1.3 握手拒绝
+        assert!(
+            TlsFallbackTunnel::connect(addr, &"00".repeat(32), &host_ticket.ticket_id)
+                .await
+                .is_err()
+        );
+
+        // 模拟 UDP QUIC Relay 不可达，验证 kfr-core 自动无缝回退至真 TLS 1.3 L3 隧道
         let host_fut = connect_relay_with_l3_fallback(
             Duration::from_millis(20),
             || async { Err::<(), _>(anyhow::anyhow!("udp blocked")) },
             Some(addr),
+            &spki_hex,
             &host_ticket.ticket_id,
         );
-        let client_fut = TlsFallbackTunnel::connect(addr, &client_ticket.ticket_id);
+        let client_fut = TlsFallbackTunnel::connect(addr, &spki_hex, &client_ticket.ticket_id);
         let (host_outcome, mut client) = tokio::try_join!(host_fut, client_fut).unwrap();
         let mut host = match host_outcome {
             RelayTransportOutcome::L3Fallback(t) => t,

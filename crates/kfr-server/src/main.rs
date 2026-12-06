@@ -114,7 +114,7 @@ fn parse_relay_nodes(raw: &[String]) -> Result<Vec<RelayNodeDescriptor>> {
     Ok(out)
 }
 
-fn relay_config(args: &Args) -> Result<(quinn::ServerConfig, RelayEndpointInfo)> {
+fn relay_config(args: &Args) -> Result<(quinn::ServerConfig, Arc<rustls::ServerConfig>, RelayEndpointInfo)> {
     let cert = args
         .relay_cert
         .as_ref()
@@ -168,12 +168,14 @@ fn relay_config(args: &Args) -> Result<(quinn::ServerConfig, RelayEndpointInfo)>
     .with_no_client_auth()
     .with_single_cert(cert, key)
     .context("configuring relay TLS identity")?;
+    let fallback_tls = Arc::new(tls.clone());
     tls.alpn_protocols = vec![MEDIA_ALPN.to_vec()];
     let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
     ));
     Ok((
         server_cfg,
+        fallback_tls,
         RelayEndpointInfo {
             relay_addr,
             relay_spki_pin_hex,
@@ -251,7 +253,7 @@ async fn main() -> Result<()> {
     };
     match args.mode {
         Mode::All => {
-            let (config, relay_info) = relay_config(&args)?;
+            let (config, fallback_tls, relay_info) = relay_config(&args)?;
             let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
             storage.ensure_default_tenant().await?;
             let storage_dyn: Arc<dyn ServerStorage> = storage;
@@ -263,6 +265,7 @@ async fn main() -> Result<()> {
                 if let Some(addr) = fallback_bind {
                     let server = kfr_server::extensions::tls_fallback::TlsFallbackServer::bind(
                         addr,
+                        fallback_tls,
                         fallback_tickets,
                         Some(fallback_storage),
                         relay_cfg,
@@ -308,7 +311,7 @@ async fn main() -> Result<()> {
             .await?;
         }
         Mode::Relay => {
-            let (config, _) = relay_config(&args)?;
+            let (config, _, _) = relay_config(&args)?;
             tracing::warn!(
                 "standalone relay has no ticket issuer; use --mode all to relay sessions"
             );

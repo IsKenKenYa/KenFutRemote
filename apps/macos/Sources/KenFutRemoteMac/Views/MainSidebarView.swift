@@ -399,6 +399,45 @@ struct MainSidebarView: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(device.id, forType: .string)
                     }
+                    if store.signedInUser != nil, device.id != "local-this-mac" {
+                        let isFav = device.displayName.hasPrefix("★ ")
+                        let cleanAlias = isFav ? String(device.displayName.dropFirst(2)) : device.displayName
+                        Button(isFav ? "取消地址簿收藏" : "收藏到地址簿") {
+                            Task {
+                                do {
+                                    _ = try await store.accountAuth.upsertAddressBookEntry(
+                                        deviceId: device.id,
+                                        alias: cleanAlias,
+                                        groupName: "默认分组",
+                                        favorite: !isFav
+                                    )
+                                    let updatedName = isFav ? cleanAlias : "★ \(cleanAlias)"
+                                    store.upsertInMemoryDevice(DeviceItem(
+                                        id: device.id,
+                                        displayName: updatedName,
+                                        platform: device.platform,
+                                        isOnline: device.isOnline,
+                                        route: device.route,
+                                        observedAddress: device.observedAddress,
+                                        resolutionHint: device.resolutionHint,
+                                        lanSessionId: device.lanSessionId,
+                                        lanSpkiPin: device.lanSpkiPin,
+                                        mediaPort: device.mediaPort
+                                    ))
+                                } catch {
+                                    store.accountAuthStatus = error.localizedDescription
+                                }
+                            }
+                        }
+                        Button("从账号吊销设备", role: .destructive) {
+                            Task {
+                                _ = await store.revokeAccountDevice(deviceId: device.id)
+                                if let first = store.ownedDevices.first {
+                                    store.selectedDestination = .device(first.id)
+                                }
+                            }
+                        }
+                    }
                     if device.id != "local-this-mac", let addr = device.observedAddress {
                         Divider()
                         Button("移除设备", role: .destructive) {

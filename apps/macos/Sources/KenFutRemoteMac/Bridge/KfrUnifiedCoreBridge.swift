@@ -276,6 +276,11 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
         UInt8, UnsafePointer<CChar>?, UInt8, UInt32
     ) -> UnsafeMutablePointer<CChar>?
+    private typealias FnDirectConnectWithCandidatesJson = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?, UnsafePointer<CChar>?, UInt8, UnsafePointer<CChar>?,
+        UInt8, UInt32
+    ) -> UnsafeMutablePointer<CChar>?
     private typealias FnProbeHostJson = @convention(c) (
         UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UInt32
     ) -> UnsafeMutablePointer<CChar>?
@@ -311,6 +316,7 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
     private let fnHostStatusJson: FnHostStatusJson?
     private let fnHostStop: FnHostStop?
     private let fnDirectConnectJson: FnDirectConnectJson?
+    private let fnDirectConnectWithCandidatesJson: FnDirectConnectWithCandidatesJson?
     private let fnProbeHostJson: FnProbeHostJson?
     private let fnStringFree: FnStringFree?
 
@@ -349,6 +355,7 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
             self.fnHostStatusJson = nil
             self.fnHostStop = nil
             self.fnDirectConnectJson = nil
+            self.fnDirectConnectWithCandidatesJson = nil
             self.fnProbeHostJson = nil
             self.fnStringFree = nil
             self.isOpen = false
@@ -390,6 +397,7 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
         self.fnHostStatusJson = sym("kfr_core_host_status_json", as: FnHostStatusJson.self)
         self.fnHostStop = sym("kfr_core_host_stop", as: FnHostStop.self)
         self.fnDirectConnectJson = sym("kfr_core_direct_connect_json", as: FnDirectConnectJson.self)
+        self.fnDirectConnectWithCandidatesJson = sym("kfr_core_direct_connect_with_candidates_json", as: FnDirectConnectWithCandidatesJson.self)
         self.fnProbeHostJson = sym("kfr_core_probe_host_json", as: FnProbeHostJson.self)
         self.fnStringFree = sym("kfr_core_string_free", as: FnStringFree.self)
 
@@ -768,6 +776,53 @@ public final class KfrUnifiedCoreBridge: @unchecked Sendable {
             }
             return HostProbeResultDTO(
                 endpoint: endpointAddr, online: false, rtt_ms: nil, spki_match: false, error: "探测响应解析失败"
+            )
+        }.value
+    }
+
+    /// Runs `kfr_core_direct_connect_with_candidates_json` (LAN + STUN UDP hole-punch candidates) off the caller thread.
+    public func directConnectWithCandidates(
+        endpointAddr: String,
+        stunCandidates: [String],
+        sessionTokenHex: String = "0000000000000000",
+        passcode: String? = nil,
+        pairPermanently: Bool = false,
+        clientDisplayName: String = Host.current().localizedName ?? "Mac",
+        timeoutMs: UInt32 = 3000
+    ) async -> DirectConnectResultDTO {
+        await Task.detached(priority: .userInitiated) {
+            let store = self.lock.withLock { self.storeHandle }
+            guard let store, let fn = self.fnDirectConnectWithCandidatesJson else {
+                return DirectConnectResultDTO(
+                    ok: false, accepted: false, paired: false, needs_passcode: false,
+                    endpoint: endpointAddr, media_endpoint: "", host_display_name: "",
+                    host_platform: "", spki_sha256_hex: "", session_id: nil, reason: nil,
+                    error: self.openError ?? "统一状态库缺少 STUN 候选直连符号"
+                )
+            }
+            let candidatesJson = (try? String(data: JSONEncoder().encode(stunCandidates), encoding: .utf8)) ?? "[]"
+            let ptr: UnsafeMutablePointer<CChar>? = endpointAddr.withCString { epPtr in
+                candidatesJson.withCString { candPtr in
+                    sessionTokenHex.withCString { tokPtr in
+                        clientDisplayName.withCString { namePtr in
+                            if let code = passcode, !code.isEmpty {
+                                return code.withCString { cPtr in
+                                    fn(store, epPtr, candPtr, tokPtr, cPtr, pairPermanently ? 1 : 0, namePtr, 2, timeoutMs)
+                                }
+                            }
+                            return fn(store, epPtr, candPtr, tokPtr, nil, pairPermanently ? 1 : 0, namePtr, 2, timeoutMs)
+                        }
+                    }
+                }
+            }
+            if let dto: DirectConnectResultDTO = Self.decodeAndFree(ptr, free: self.fnStringFree) {
+                return dto
+            }
+            return DirectConnectResultDTO(
+                ok: false, accepted: false, paired: false, needs_passcode: false,
+                endpoint: endpointAddr, media_endpoint: "", host_display_name: "",
+                host_platform: "", spki_sha256_hex: "", session_id: nil, reason: nil,
+                error: "STUN 候选直连响应解析失败"
             )
         }.value
     }

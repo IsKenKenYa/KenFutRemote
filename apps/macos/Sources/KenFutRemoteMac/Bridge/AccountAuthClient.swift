@@ -380,11 +380,61 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         return reply.kicked_sessions ?? 0
     }
 
+    public struct TotpSetupResponseDTO: Codable, Sendable, Equatable {
+        public let secret_base32: String
+        public let otpauth_uri: String
+        public let enabled: Bool
+    }
+
+    public func setupTotp() async throws -> TotpSetupResponseDTO {
+        let (base, accessToken) = try await validAccessSession()
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/me/totp/setup"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
+        }
+        return try JSONDecoder().decode(TotpSetupResponseDTO.self, from: data)
+    }
+
+    public func enableTotp(code: String) async throws {
+        let (base, accessToken) = try await validAccessSession()
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/me/totp/enable"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["code": code.trimmingCharacters(in: .whitespacesAndNewlines)])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            throw AccountAuthError.serverError(statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+    }
+
+    public func disableTotp(code: String) async throws {
+        let (base, accessToken) = try await validAccessSession()
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/me/totp"))
+        req.httpMethod = "DELETE"
+        req.timeoutInterval = 4.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["code": code.trimmingCharacters(in: .whitespacesAndNewlines)])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            throw AccountAuthError.serverError(statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+    }
+
     public func listRelayNodes() async throws -> [RelayNodeDescriptorDTO] {
-        guard let stored = loadStoredSession() else { return [] }
-        let base = try Self.validateServerUrl(stored.serverUrl)
+        let (base, accessToken) = try await validAccessSession()
         var req = URLRequest(url: base.appendingPathComponent("api/v1/relay/nodes"))
         req.timeoutInterval = 3.0
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             return []
@@ -413,19 +463,8 @@ public final class MacAccountAuthClient: @unchecked Sendable {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
         }
-        let ticketResp = try JSONDecoder().decode(RelayTicketPairResponseDTO.self, from: data)
-        if let nodes = try? await listRelayNodes(),
-           let best = Self.selectBestRelayNode(from: nodes)
-        {
-            return RelayTicketPairResponseDTO(
-                session_id: ticketResp.session_id,
-                relay_addr: best.relay_addr,
-                relay_spki_pin_hex: best.relay_spki_pin_hex,
-                host_public_key_ed25519: ticketResp.host_public_key_ed25519,
-                client_ticket: ticketResp.client_ticket
-            )
-        }
-        return ticketResp
+        // 严格以服务端签发票据中的 relay_addr 与 relay_spki_pin_hex 为唯一权威，避免被额外节点列表覆盖。
+        return try JSONDecoder().decode(RelayTicketPairResponseDTO.self, from: data)
     }
 
     public func registerMyDevice(

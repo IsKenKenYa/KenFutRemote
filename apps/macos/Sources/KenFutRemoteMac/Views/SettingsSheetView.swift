@@ -34,6 +34,9 @@ struct SettingsSheetView: View {
     @State private var authTotpCode = ""
     @State private var authInviteCode = ""
     @State private var authBusy = false
+    @State private var totpSetupSecret = ""
+    @State private var totpSetupUri = ""
+    @State private var totpManageCode = ""
 
     init(store: AppStore) {
         self.store = store
@@ -605,12 +608,93 @@ struct SettingsSheetView: View {
                                     store.stopSignalRelayPoller()
                                     await store.accountAuth.logout()
                                     store.signedInUser = nil
+                                    totpSetupSecret = ""
+                                    totpSetupUri = ""
+                                    totpManageCode = ""
                                     store.accountAuthStatus = "已退出并吊销刷新令牌"
                                     authBusy = false
                                 }
                             }
                             .controlSize(.small)
                             .disabled(authBusy)
+                        }
+
+                        Divider().opacity(0.4)
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("两步验证（2FA / TOTP）")
+                                .font(.system(size: 12.5, weight: .semibold))
+                            HStack(spacing: 8) {
+                                Button("生成 2FA 密钥") {
+                                    Task {
+                                        authBusy = true
+                                        defer { authBusy = false }
+                                        do {
+                                            let setup = try await store.accountAuth.setupTotp()
+                                            totpSetupSecret = setup.secret_base32
+                                            totpSetupUri = setup.otpauth_uri
+                                            store.accountAuthStatus = "已生成 2FA 密钥，请添加到验证器后输入 6 位码启用"
+                                        } catch {
+                                            store.accountAuthStatus = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(authBusy)
+
+                                TextField("6 位动态码", text: $totpManageCode)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 110)
+
+                                Button("启用 2FA") {
+                                    Task {
+                                        authBusy = true
+                                        defer { authBusy = false }
+                                        do {
+                                            try await store.accountAuth.enableTotp(code: totpManageCode)
+                                            totpManageCode = ""
+                                            totpSetupSecret = ""
+                                            totpSetupUri = ""
+                                            store.accountAuthStatus = "已启用 2FA 两步验证"
+                                        } catch {
+                                            store.accountAuthStatus = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(authBusy || totpManageCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                Button("关闭 2FA", role: .destructive) {
+                                    Task {
+                                        authBusy = true
+                                        defer { authBusy = false }
+                                        do {
+                                            try await store.accountAuth.disableTotp(code: totpManageCode)
+                                            totpManageCode = ""
+                                            store.accountAuthStatus = "已关闭 2FA 两步验证"
+                                        } catch {
+                                            store.accountAuthStatus = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(authBusy || totpManageCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                            if !totpSetupSecret.isEmpty {
+                                HStack(spacing: 8) {
+                                    Text("密钥：\(totpSetupSecret)")
+                                        .font(.caption.monospaced())
+                                        .textSelection(.enabled)
+                                    Button("复制 URI") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(totpSetupUri, forType: .string)
+                                    }
+                                    .controlSize(.mini)
+                                }
+                            }
                         }
                     } else {
                         HStack(spacing: 8) {

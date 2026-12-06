@@ -25,7 +25,9 @@ internal static class DeviceStageView
         Action<DeviceItem, SharePermission> onConnect,
         Action onFocusWindow,
         Action onDisconnect,
-        Action<DeviceItem> onRemoveHost)
+        Action<DeviceItem> onRemoveHost,
+        Action<DeviceItem>? onToggleFavorite = null,
+        Action<DeviceItem>? onRevokeAccountDevice = null)
     {
         var root = new StackPanel { Spacing = 16 };
         if (topBanner is not null) root.Children.Add(topBanner);
@@ -128,9 +130,24 @@ internal static class DeviceStageView
 
         if (!isSelfHost && !device.IsShared)
         {
-            var rmBtn = UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Remove" : "移除设备", (_, _) => onRemoveHost(device));
-            Grid.SetColumn(rmBtn, 2);
-            bar.Children.Add(rmBtn);
+            var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            if (onToggleFavorite is not null)
+            {
+                bool isFav = device.DisplayName.StartsWith("★ ", StringComparison.Ordinal);
+                rightBtns.Children.Add(UiFactory.SecondaryButton(
+                    isFav ? (AppStrings.IsEnglish ? "Unfavorite" : "取消收藏") : (AppStrings.IsEnglish ? "Favorite" : "收藏"),
+                    (_, _) => onToggleFavorite(device)));
+            }
+            if (onRevokeAccountDevice is not null)
+            {
+                rightBtns.Children.Add(UiFactory.SecondaryButton(
+                    AppStrings.IsEnglish ? "Revoke" : "吊销设备",
+                    (_, _) => onRevokeAccountDevice(device),
+                    UiFactory.DangerRed));
+            }
+            rightBtns.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Remove" : "移除设备", (_, _) => onRemoveHost(device)));
+            Grid.SetColumn(rightBtns, 2);
+            bar.Children.Add(rightBtns);
         }
 
         var heroCard = new StackPanel { Spacing = 0 };

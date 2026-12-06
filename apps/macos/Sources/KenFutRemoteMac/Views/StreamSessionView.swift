@@ -757,6 +757,15 @@ struct StreamSessionView: View {
                     let res = await unified.probeHost(endpointAddr: mediaEndpoint, timeoutMs: timeoutMs)
                     return res.online
                 },
+                attemptStunPunch: {
+                    guard let unified, !mediaEndpoint.isEmpty else { return nil }
+                    let res = await unified.directConnectWithCandidates(
+                        endpointAddr: mediaEndpoint,
+                        stunCandidates: [mediaEndpoint],
+                        timeoutMs: 2_500
+                    )
+                    return (res.ok && res.accepted && !res.media_endpoint.isEmpty) ? res.media_endpoint : nil
+                },
                 requestRelayTicket: {
                     guard let reqTicket else {
                         throw AccountAuthError.serverError(401, "未配置中转取票回调")

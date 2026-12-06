@@ -157,6 +157,21 @@ public sealed class KfrUnifiedStoreClient : IDisposable
                 ?? new DirectConnectResultDto { Ok = false, Error = "核心返回空响应" };
         });
 
+    public Task<DirectConnectResultDto> DirectConnectWithCandidatesAsync(
+        string endpointAddr, IReadOnlyList<string> stunCandidates, string sessionTokenHex,
+        string? passcodeOrNull, bool pairPermanently, string clientDisplayName, uint timeoutMs = 3000) =>
+        Task.Run(() =>
+        {
+            if (_handle == IntPtr.Zero)
+                return new DirectConnectResultDto { Ok = false, Error = OpenError ?? "统一状态库未打开" };
+            string candJson = JsonSerializer.Serialize(stunCandidates);
+            IntPtr ptr = KfrStreamNative.CoreDirectConnectWithCandidatesJson(
+                _handle, endpointAddr, candJson, sessionTokenHex, passcodeOrNull,
+                pairPermanently ? (byte)1 : (byte)0, clientDisplayName, (byte)DevicePlatform.Windows, timeoutMs);
+            return ReadJson<DirectConnectResultDto>(ptr)
+                ?? new DirectConnectResultDto { Ok = false, Error = "核心返回空响应" };
+        });
+
     public Task<HostProbeResultDto> ProbeHostAsync(string endpointAddr, uint timeoutMs = 900) =>
         Task.Run(() =>
         {

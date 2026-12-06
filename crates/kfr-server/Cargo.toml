@@ -25,6 +25,7 @@ kfr-protocol.workspace = true
 quinn.workspace = true
 ring = "0.17"
 rustls.workspace = true
+tokio-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

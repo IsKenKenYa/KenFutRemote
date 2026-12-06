@@ -165,7 +165,22 @@ public sealed partial class StreamSessionWindow : Window
             () => _accountAuth!.RequestRelayTicketsAsync(
                 relaySessionId,
                 _session.Device.Id,
-                _store!.Info.LocalDeviceId));
+                _store!.Info.LocalDeviceId),
+            attemptStunPunchAsync: async () =>
+            {
+                if (_store is null || string.IsNullOrWhiteSpace(endpoint)) return null;
+                var res = await _store.DirectConnectWithCandidatesAsync(
+                    endpoint,
+                    [endpoint],
+                    "0000000000000000",
+                    null,
+                    false,
+                    Environment.MachineName,
+                    2500);
+                return res.Ok && res.Accepted && !string.IsNullOrWhiteSpace(res.MediaEndpoint)
+                    ? res.MediaEndpoint
+                    : null;
+            });
 
         if (_disconnectNotified) return;
         if (!string.IsNullOrWhiteSpace(decision.ErrorMessage))
@@ -236,23 +251,27 @@ public sealed partial class StreamSessionWindow : Window
             }
             else
             {
-                if (!hasDirect)
+                string targetEndpoint = !string.IsNullOrWhiteSpace(decision.StunDirectEndpoint)
+                    ? decision.StunDirectEndpoint
+                    : endpoint;
+                bool isStunDirect = !string.IsNullOrWhiteSpace(decision.StunDirectEndpoint);
+                if (!hasDirect && !isStunDirect)
                 {
                     client.Dispose();
                     ErrorDetailText.Text = "缺少远端地址或安全指纹，请重新发起连接。";
                     ErrorOverlay.Visibility = Visibility.Visible;
                     return;
                 }
-                HudRouteLabel.Text = "L1 Direct";
-                // 局域网直连默认 enableE2ee = false（TLS 1.3 + TOFU 指纹已提供传输加密）。
+                HudRouteLabel.Text = isStunDirect ? "L1 STUN Direct" : "L1 Direct";
+                // 局域网直连默认 enableE2ee = false（TLS 1.3 + TOFU 指纹已提供传输加密）；STUN 跨网直连强制开启 E2EE。
                 connected = client.StartAndConnect(
                     StreamSwapChainPanel, pxW, pxH,
                     StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY,
-                    endpoint, spkiPin, sid, 0, 0,
+                    targetEndpoint, spkiPin, sid, 0, 0,
                     (ushort)Math.Clamp(_session.Settings.TargetFps, 30, 240),
                     (uint)Math.Clamp(_session.Settings.BitrateKbps, 2000, 500_000),
                     _session.Settings.StaticFps,
-                    enableE2ee: false);
+                    enableE2ee: isStunDirect);
             }
 
             if (connected)

@@ -2,6 +2,7 @@
 #ifndef KFR_STREAM_H
 #define KFR_STREAM_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -296,8 +297,45 @@ char *kfr_core_direct_connect_json(
     KfrCoreStoreHandle *store, const char *endpoint_addr, const char *passcode_or_null,
     uint8_t pair_permanently, const char *client_display_name, uint8_t client_platform_code,
     uint32_t timeout_ms);
+char *kfr_core_direct_connect_with_candidates_json(
+    KfrCoreStoreHandle *store, const char *endpoint_addr, const char *passcode_or_null,
+    uint8_t pair_permanently, const char *client_display_name, uint8_t client_platform_code,
+    uint32_t timeout_ms, const char *candidates_json);
 char *kfr_core_probe_host_json(
     KfrCoreStoreHandle *store, const char *endpoint_addr, uint32_t timeout_ms);
+
+/* Unified `:52888` Sidecar (`kfr-sidecar-v1`) and Port Forward (`kfr-portfwd-v1`) C ABI */
+typedef struct KfrCorePtyHandle KfrCorePtyHandle;
+typedef struct KfrCorePortFwdHandle KfrCorePortFwdHandle;
+
+char *kfr_core_sidecar_list_roots_json(
+    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id);
+char *kfr_core_sidecar_list_dir_json(
+    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id,
+    const char *dir_path, uint8_t include_hidden);
+char *kfr_core_sidecar_download_file_json(
+    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id,
+    const char *remote_path, const char *local_path);
+char *kfr_core_sidecar_upload_file_json(
+    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id,
+    const char *local_path, const char *remote_path);
+KfrCorePtyHandle *kfr_core_sidecar_pty_open(
+    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id,
+    uint16_t cols, uint16_t rows);
+int32_t kfr_core_sidecar_pty_write(
+    KfrCorePtyHandle *handle, const uint8_t *bytes, size_t len);
+int32_t kfr_core_sidecar_pty_resize(
+    KfrCorePtyHandle *handle, uint16_t cols, uint16_t rows);
+char *kfr_core_sidecar_pty_poll_json(KfrCorePtyHandle *handle, uint32_t timeout_ms);
+void kfr_core_sidecar_pty_close(KfrCorePtyHandle *handle);
+KfrCorePortFwdHandle *kfr_core_portfwd_start(
+    const char *endpoint_addr, const char *expected_spki_hex, const char *session_id,
+    const char *rule_id, const char *local_bind, const char *remote_host, uint16_t remote_port);
+char *kfr_core_portfwd_status_json(KfrCorePortFwdHandle *handle);
+void kfr_core_portfwd_stop(KfrCorePortFwdHandle *handle);
+char *kfr_core_local_ipc_call_json(const char *endpoint_or_null, const char *req_json);
+char *kfr_core_macos_virtual_display_toggle_json(
+    uint8_t enabled, uint32_t width, uint32_t height, uint16_t refresh_hz);
 
 #ifdef __cplusplus
 }

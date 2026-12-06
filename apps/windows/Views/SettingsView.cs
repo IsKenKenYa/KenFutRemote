@@ -335,6 +335,65 @@ internal static class SettingsView
             body.Children.Add(UiFactory.KeyValueRow("服务器", sess.ServerUrl));
             body.Children.Add(UiFactory.KeyValueRow("账号", $"{sess.User.Username} ({sess.User.Role})"));
             body.Children.Add(UiFactory.SecondaryButton("退出登录", async (_, _) => await onLogout()));
+
+            body.Children.Add(UiFactory.Title(AppStrings.IsEnglish ? "Two-Factor Authentication (2FA / TOTP)" : "两步验证（2FA / TOTP）", 13.5));
+            var totpStatus = UiFactory.Caption("");
+            totpStatus.Visibility = Visibility.Collapsed;
+            var totpCodeInput = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "6-digit TOTP code" : "输入 6 位动态码" };
+            var totpBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            totpBtnRow.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Generate Secret" : "生成 2FA 密钥", async (_, _) =>
+            {
+                try
+                {
+                    var setup = await auth.SetupTotpAsync();
+                    totpStatus.Text = $"密钥：{setup.SecretBase32}\nURI：{setup.OtpauthUri}";
+                    totpStatus.Foreground = UiFactory.SubtleText;
+                    totpStatus.Visibility = Visibility.Visible;
+                }
+                catch (Exception ex)
+                {
+                    totpStatus.Text = ex.Message;
+                    totpStatus.Foreground = UiFactory.Brush(0xF8, 0x71, 0x71);
+                    totpStatus.Visibility = Visibility.Visible;
+                }
+            }));
+            totpBtnRow.Children.Add(UiFactory.PrimaryButton(AppStrings.IsEnglish ? "Enable 2FA" : "启用 2FA", async (_, _) =>
+            {
+                try
+                {
+                    await auth.EnableTotpAsync(totpCodeInput.Text);
+                    totpCodeInput.Text = "";
+                    totpStatus.Text = "已启用 2FA 两步验证";
+                    totpStatus.Foreground = UiFactory.SuccessGreen;
+                    totpStatus.Visibility = Visibility.Visible;
+                }
+                catch (Exception ex)
+                {
+                    totpStatus.Text = ex.Message;
+                    totpStatus.Foreground = UiFactory.Brush(0xF8, 0x71, 0x71);
+                    totpStatus.Visibility = Visibility.Visible;
+                }
+            }));
+            totpBtnRow.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Disable 2FA" : "关闭 2FA", async (_, _) =>
+            {
+                try
+                {
+                    await auth.DisableTotpAsync(totpCodeInput.Text);
+                    totpCodeInput.Text = "";
+                    totpStatus.Text = "已关闭 2FA 两步验证";
+                    totpStatus.Foreground = UiFactory.SuccessGreen;
+                    totpStatus.Visibility = Visibility.Visible;
+                }
+                catch (Exception ex)
+                {
+                    totpStatus.Text = ex.Message;
+                    totpStatus.Foreground = UiFactory.Brush(0xF8, 0x71, 0x71);
+                    totpStatus.Visibility = Visibility.Visible;
+                }
+            }, UiFactory.DangerRed));
+            body.Children.Add(totpCodeInput);
+            body.Children.Add(totpBtnRow);
+            body.Children.Add(totpStatus);
         }
         else
         {

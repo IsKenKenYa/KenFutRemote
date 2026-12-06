@@ -157,7 +157,11 @@ pub fn router_with_relay_registry(
         })
 }
 
-async fn list_relay_nodes(State(state): State<ApiState>) -> Json<Vec<RelayNodeDescriptor>> {
+async fn list_relay_nodes(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RelayNodeDescriptor>>> {
+    let _claims = require_user_claims(&state, &headers)?;
     let mut nodes = state.relay_nodes.clone();
     if !state.relay_info.relay_addr.is_empty() {
         nodes.push(RelayNodeDescriptor {
@@ -172,7 +176,7 @@ async fn list_relay_nodes(State(state): State<ApiState>) -> Json<Vec<RelayNodeDe
         });
     }
     RelayNodeDescriptor::sort_candidates(&mut nodes);
-    Json(nodes)
+    Ok(Json(nodes))
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
