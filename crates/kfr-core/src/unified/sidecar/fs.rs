@@ -18,9 +18,9 @@ use crate::extensions::file_transfer::browser;
 use crate::unified::media::{MediaHostContext, media_runtime};
 
 use super::{
-    MAX_READ_CHUNK_BYTES, MAX_SIDECAR_LINE_BYTES, STREAM_IO_TIMEOUT, authorize_sidecar_any,
-    authorize_sidecar_session, dial_alpn, is_forbidden_identity_path, read_json_line,
-    send_error_and_finish, sidecar_round_trip, write_json_line,
+    MAX_READ_CHUNK_BYTES, MAX_SIDECAR_LINE_BYTES, STREAM_IO_TIMEOUT, authorize_sidecar_session,
+    dial_alpn, is_forbidden_identity_path, read_json_line, send_error_and_finish,
+    sidecar_round_trip, write_json_line,
 };
 
 pub(super) async fn handle_fs_list_roots(
@@ -120,14 +120,19 @@ pub(super) async fn handle_fs_read_chunk(
     offset: u64,
     length: u32,
 ) -> Result<()> {
-    // 同时允许剪贴板（延迟物化拉取）或文件传输权限读取块数据。
-    if let Err((code, msg)) = authorize_sidecar_any(
-        media,
-        session_id,
-        &[SessionPermissions::FILE_TRANSFER, SessionPermissions::CLIPBOARD],
-    ) {
-        return send_error_and_finish(send, code, msg).await;
-    }
+    let has_file_transfer =
+        authorize_sidecar_session(media, session_id, SessionPermissions::FILE_TRANSFER).is_ok();
+    let staging_scope = if has_file_transfer {
+        None
+    } else {
+        if let Err((code, msg)) =
+            authorize_sidecar_session(media, session_id, SessionPermissions::CLIPBOARD)
+        {
+            return send_error_and_finish(send, code, msg).await;
+        }
+        // 仅持有剪贴板权限时，只允许读取本会话受控暂存目录内的文件，禁止读取宿主任意路径。
+        Some(media.sidecar_state.staging_root.join(format!("received-{session_id}")))
+    };
     let chunk_len = length.clamp(1, MAX_READ_CHUNK_BYTES);
     let file_path = PathBuf::from(&path);
     let res = tokio::task::spawn_blocking(move || -> std::result::Result<_, (&'static str, String)> {
@@ -136,6 +141,17 @@ pub(super) async fn handle_fs_read_chunk(
                 "permission_denied",
                 "access to KenFutRemote identity key directory is forbidden".to_owned(),
             ));
+        }
+        if let Some(scope_dir) = staging_scope {
+            let canon_scope = std::fs::canonicalize(&scope_dir).unwrap_or(scope_dir);
+            let canon_file = std::fs::canonicalize(&file_path)
+                .map_err(|e| ("io_error", e.to_string()))?;
+            if !canon_file.starts_with(&canon_scope) {
+                return Err((
+                    "permission_denied",
+                    "clipboard-only session may only read staged clipboard files".to_owned(),
+                ));
+            }
         }
         let total_bytes = std::fs::metadata(&file_path)
             .map_err(|e| ("io_error", e.to_string()))?

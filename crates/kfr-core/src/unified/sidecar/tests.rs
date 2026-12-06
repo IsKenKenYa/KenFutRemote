@@ -268,13 +268,19 @@ fn sidecar_clipboard_stage_c_abi_pushes_real_bytes_and_returns_host_paths() {
         b"real-controller-file-bytes-12345"
     );
 
-    // 验证仅持有 CLIPBOARD 权限的会话也可通过 FsReadChunk 读取暂存文件。
+    // 验证仅持有 CLIPBOARD 权限的会话可读取本会话暂存文件，但不得读取宿主任意其他路径。
     let dl_dest = root.join("clip-verify-dl.txt");
     let dl_bytes = sidecar_download_file(&addr, &spki, &sid, host_staged_path, &dl_dest).unwrap();
     assert_eq!(dl_bytes, 32);
     assert_eq!(
         std::fs::read(&dl_dest).unwrap(),
         b"real-controller-file-bytes-12345"
+    );
+    let denied_arbitrary =
+        sidecar_download_file(&addr, &spki, &sid, src_file.to_str().unwrap(), &root.join("should-fail.txt"));
+    assert!(
+        denied_arbitrary.is_err(),
+        "clipboard-only session must not read arbitrary host files"
     );
 
     host.stop();

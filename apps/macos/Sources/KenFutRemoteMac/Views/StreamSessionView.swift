@@ -956,7 +956,10 @@ struct StreamSessionView: View {
                         if case .success(let staged) = bridge.stageClipboardFiles(ctx: ctx, localPaths: localPaths),
                            !staged.isEmpty
                         {
-                            client.sendControl(.clipboardFileOffer(offerId: offerId, entries: staged))
+                            await MainActor.run {
+                                guard remoteClient === client, clipboardSyncEnabled else { return }
+                                client.sendControl(.clipboardFileOffer(offerId: offerId, entries: staged))
+                            }
                         }
                     }
                 }

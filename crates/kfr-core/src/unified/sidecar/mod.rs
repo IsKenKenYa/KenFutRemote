@@ -59,6 +59,7 @@ impl SidecarHostState {
         if let Ok(mut map) = self.materializers.lock() {
             map.remove(session_id);
         }
+        let _ = std::fs::remove_dir_all(self.staging_root.join(format!("received-{session_id}")));
     }
 }
 

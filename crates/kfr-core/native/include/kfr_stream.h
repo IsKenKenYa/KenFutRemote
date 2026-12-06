@@ -321,7 +321,7 @@ char *kfr_core_sidecar_upload_file(
     const char *local_path_utf8, const char *remote_path_utf8);
 char *kfr_core_sidecar_clipboard_stage(
     const char *endpoint_utf8, const char *spki_hex_utf8, const char *session_id_utf8,
-    const char *offer_json_utf8);
+    const char *paths_json_utf8);
 KfrCorePtyHandle *kfr_core_sidecar_pty_open(
     const char *endpoint_utf8, const char *spki_hex_utf8, const char *session_id_utf8,
     uint16_t cols, uint16_t rows);
