@@ -27,8 +27,9 @@ struct DirectDevicesView: View {
                 savedDirectHostsCard
                 pairedControllersCard
             }
-            .padding(28)
-            .frame(maxWidth: 780)
+            .padding(.horizontal, 40)
+            .padding(.vertical, 28)
+            .frame(maxWidth: 680)
             .frame(maxWidth: .infinity)
         }
         .onAppear {
@@ -106,11 +107,7 @@ struct DirectDevicesView: View {
             }
         }
         .padding(20)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
-        )
+        .modifier(CcCardModifier(pureBackground: true, radius: 8, shadowOpacity: 0.03))
     }
 
     // MARK: - Card 2: 已保存的直连设备

@@ -68,15 +68,13 @@ public sealed partial class MainWindow : Window
     private void RebuildSidebar()
     {
         SidebarHostStatusHost.Children.Clear();
-        bool hostActive = _ctrl.UnifiedHost.IsRunning && (_ctrl.State.Preferences.AllowRemoteAssist || _ctrl.State.Preferences.AllowUnattendedPaired);
-        SidebarHostStatusHost.Children.Add(SidebarRenderer.BuildHostStatusCard(
-            hostActive,
-            _activeSession?.Device.DisplayName,
-            () =>
-            {
-                if (_activeSession is not null) _streamWindow?.Activate();
-                else Navigate(RouteKind.RemoteAssist);
-            }));
+        if (_activeSession is not null)
+        {
+            SidebarHostStatusHost.Children.Add(SidebarRenderer.BuildHostStatusCard(
+                true,
+                _activeSession.Device.DisplayName,
+                () => _streamWindow?.Activate()));
+        }
 
         OwnedDevicesPanel.Children.Clear();
         if (_ownedExpanded)

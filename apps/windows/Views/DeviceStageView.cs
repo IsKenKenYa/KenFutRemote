@@ -168,17 +168,10 @@ internal static class DeviceStageView
             bar.Children.Add(rightBtns);
         }
 
-        var heroCard = new StackPanel { Spacing = 0 };
+        var heroCard = new StackPanel { Spacing = 0, MaxWidth = 640 };
         heroCard.Children.Add(heroGrid);
         heroCard.Children.Add(bar);
         root.Children.Add(heroCard);
-
-        // Clean compact connection info card
-        var infoBody = new StackPanel { Spacing = 6 };
-        infoBody.Children.Add(UiFactory.Title(AppStrings.T("stage.connection_info"), 13.5));
-        infoBody.Children.Add(UiFactory.Caption(
-            $"{(isPairedUnattended ? (AppStrings.IsEnglish ? "Paired Unattended" : "免码无人值守直连") : AppStrings.T("stage.lan_direct"))} · {streamSettings.CodecDisplayName} {streamSettings.TargetFps} FPS · {streamSettings.BitrateMbps} Mbps"));
-        root.Children.Add(UiFactory.Card(infoBody, new Thickness(18, 14, 18, 14)));
 
         return root;
     }
