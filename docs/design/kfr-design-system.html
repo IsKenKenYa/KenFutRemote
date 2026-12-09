@@ -1,0 +1,672 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-os="mac">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KenFutRemote 设计规范 v1</title>
+<script src="https://code.iconify.design/iconify-icon/2.1.0/iconify-icon.min.js"></script>
+<style>
+/* ===== 设计令牌（与 CcTheme.swift / App.xaml 一一对应） ===== */
+:root {
+  --font-ui: -apple-system, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "SF Mono", "Cascadia Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  --fs-caption: 11px; --fs-footnote: 12px; --fs-body: 13px; --fs-callout: 14px;
+  --fs-title3: 15px; --fs-title2: 17px; --fs-title1: 22px; --fs-display: 28px;
+
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 20px; --sp-6: 24px; --sp-8: 32px; --sp-10: 40px;
+
+  --r-control: 6px; --r-row: 8px; --r-card: 12px; --r-panel: 16px; --r-pill: 999px;
+
+  --dur-fast: 120ms; --dur-base: 180ms; --dur-slow: 260ms;
+  --ease: cubic-bezier(.2, 0, 0, 1);
+
+  --brand-blue-1: #668DFF; --brand-blue-2: #2346CD; --brand-gold: #FCA106;
+
+  /* 串流叠层：与系统主题无关，始终为深色玻璃 */
+  --overlay-bg: rgba(20, 20, 24, .72); --overlay-border: rgba(255, 255, 255, .12);
+  --overlay-text: #F4F4F5; --overlay-muted: rgba(244, 244, 245, .68); --overlay-btn: rgba(255, 255, 255, .10);
+}
+[data-theme="light"] {
+  --bg-window: #F5F6F8; --bg-sidebar: #EEF0F3; --bg-content: #FFFFFF; --bg-elevated: #FFFFFF;
+  --bg-subtle: #F0F1F4; --bg-hover: rgba(0, 0, 0, .05); --bg-selected: rgba(53, 99, 233, .10);
+  --border-hairline: rgba(0, 0, 0, .08); --border-strong: rgba(0, 0, 0, .14);
+  --text-primary: #1A1B1F; --text-secondary: #5B5F68; --text-tertiary: #8A8E97;
+  --accent: #3563E9; --accent-hover: #2B55D6; --accent-text: #3563E9; --on-accent: #FFFFFF;
+  --success: #16A34A; --success-text: #15803D; --warning: #D97706; --warning-bg: rgba(217, 119, 6, .10);
+  --danger: #DC2626; --danger-bg: rgba(220, 38, 38, .08);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, .06); --shadow-2: 0 8px 24px rgba(0, 0, 0, .12);
+  --hero-a: #2D3E6E; --hero-b: #18213D;
+}
+[data-theme="dark"] {
+  --bg-window: #161618; --bg-sidebar: #1C1C1F; --bg-content: #1E1E21; --bg-elevated: #26262A;
+  --bg-subtle: #2C2C31; --bg-hover: rgba(255, 255, 255, .06); --bg-selected: rgba(112, 150, 255, .18);
+  --border-hairline: rgba(255, 255, 255, .08); --border-strong: rgba(255, 255, 255, .16);
+  --text-primary: #F2F3F5; --text-secondary: #A4A8B2; --text-tertiary: #767A84;
+  --accent: #3D6CF0; --accent-hover: #5580F5; --accent-text: #8AA8FF; --on-accent: #FFFFFF;
+  --success: #34C759; --success-text: #4ADE80; --warning: #FBBF24; --warning-bg: rgba(251, 191, 36, .12);
+  --danger: #F87171; --danger-bg: rgba(248, 113, 113, .12);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, .4); --shadow-2: 0 8px 24px rgba(0, 0, 0, .45);
+  --hero-a: #2A3A66; --hero-b: #121829;
+}
+
+/* ===== 文档页面骨架 ===== */
+* { box-sizing: border-box; }
+body { margin: 0; font-family: var(--font-ui); font-size: var(--fs-body); line-height: 1.5;
+  color: var(--text-primary); background: var(--bg-window); transition: background var(--dur-base) var(--ease); }
+iconify-icon { display: inline-block; vertical-align: middle; }
+.doc { max-width: 1160px; margin: 0 auto; padding: 0 var(--sp-6) 96px; }
+.topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-6); background: color-mix(in srgb, var(--bg-window) 82%, transparent);
+  backdrop-filter: blur(20px); border-bottom: 1px solid var(--border-hairline); }
+.topbar nav { display: flex; gap: var(--sp-1); margin-left: var(--sp-4); flex-wrap: wrap; }
+.topbar nav a { color: var(--text-secondary); text-decoration: none; padding: 4px 10px; border-radius: var(--r-control); font-size: var(--fs-footnote); }
+.topbar nav a:hover { background: var(--bg-hover); color: var(--text-primary); }
+.topbar .spacer { flex: 1; }
+h1 { font-size: 34px; letter-spacing: -.02em; margin: 56px 0 8px; }
+h2 { font-size: var(--fs-title1); margin: 72px 0 4px; letter-spacing: -.01em; }
+h2 + .lead { margin-top: 0; }
+h3 { font-size: var(--fs-title3); margin: 32px 0 12px; }
+.lead { color: var(--text-secondary); font-size: var(--fs-callout); max-width: 760px; }
+.grid { display: grid; gap: var(--sp-4); }
+.g2 { grid-template-columns: repeat(2, 1fr); } .g3 { grid-template-columns: repeat(3, 1fr); } .g4 { grid-template-columns: repeat(4, 1fr); }
+@media (max-width: 860px) { .g2, .g3, .g4 { grid-template-columns: 1fr; } }
+.panel { background: var(--bg-elevated); border: 1px solid var(--border-hairline); border-radius: var(--r-panel); padding: var(--sp-5); box-shadow: var(--shadow-1); }
+.panel h4 { margin: 0 0 6px; font-size: var(--fs-callout); display: flex; align-items: center; gap: 8px; }
+.panel p { margin: 0; color: var(--text-secondary); }
+table { width: 100%; border-collapse: collapse; font-size: var(--fs-footnote); }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border-hairline); vertical-align: middle; }
+th { color: var(--text-secondary); font-weight: 600; }
+code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-subtle); padding: 1px 5px; border-radius: 4px; }
+.tag { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-caption); padding: 1px 8px; border-radius: var(--r-pill); background: var(--bg-subtle); color: var(--text-secondary); }
+
+/* ===== 组件 ===== */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 28px; padding: 0 12px;
+  border-radius: var(--r-control); border: 1px solid transparent; font: 500 var(--fs-body)/1 var(--font-ui); cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease); }
+.btn:active { transform: scale(.97); }
+.btn:focus-visible, .icon-btn:focus-visible, .row:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn-lg { height: 34px; padding: 0 18px; font-size: var(--fs-callout); }
+.btn-primary { background: var(--accent); color: var(--on-accent); }
+.btn-primary:hover { background: var(--accent-hover); }
+.btn-secondary { background: var(--bg-subtle); color: var(--text-primary); border-color: var(--border-hairline); }
+.btn-secondary:hover { background: var(--bg-hover); }
+.btn-ghost { background: transparent; color: var(--text-primary); }
+.btn-ghost:hover { background: var(--bg-hover); }
+.btn-danger { background: var(--danger-bg); color: var(--danger); }
+.btn[disabled] { opacity: .4; cursor: not-allowed; }
+.icon-btn { width: 28px; height: 28px; display: inline-grid; place-items: center; border-radius: var(--r-control);
+  border: 0; background: transparent; color: var(--text-secondary); cursor: pointer; font-size: 16px; transition: background var(--dur-fast) var(--ease); }
+.icon-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+.pill { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 10px; border-radius: var(--r-pill);
+  font-size: var(--fs-footnote); font-weight: 500; font-variant-numeric: tabular-nums; border: 1px solid var(--border-hairline); background: var(--bg-subtle); color: var(--text-secondary); }
+.pill.online { color: var(--success-text); background: color-mix(in srgb, var(--success) 12%, transparent); border-color: transparent; }
+.pill.connecting { color: var(--accent-text); background: var(--bg-selected); border-color: transparent; }
+.pill.warn { color: var(--warning); background: var(--warning-bg); border-color: transparent; }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.pill.connecting .dot { animation: pulse 1.2s infinite; }
+@keyframes pulse { 50% { opacity: .3; } }
+
+.seg { display: inline-flex; padding: 2px; border-radius: 7px; background: var(--bg-subtle); border: 1px solid var(--border-hairline); }
+.seg button { border: 0; background: transparent; height: 24px; padding: 0 12px; border-radius: 5px; font: 500 var(--fs-footnote) var(--font-ui); color: var(--text-secondary); cursor: pointer; font-variant-numeric: tabular-nums; }
+.seg button.on { background: var(--bg-elevated); color: var(--text-primary); box-shadow: var(--shadow-1); }
+
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field label { font-size: var(--fs-footnote); font-weight: 500; }
+.field input { height: 30px; padding: 0 10px; border-radius: var(--r-control); border: 1px solid var(--border-strong);
+  background: var(--bg-content); color: var(--text-primary); font: var(--fs-body) var(--font-ui); }
+.field input:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 3px var(--bg-selected); }
+.field .help { font-size: var(--fs-caption); color: var(--text-secondary); }
+.field .err { font-size: var(--fs-caption); color: var(--danger); display: flex; gap: 4px; align-items: center; }
+
+.notice { display: flex; gap: 10px; padding: 12px; border-radius: var(--r-row); font-size: var(--fs-footnote); }
+.notice.warn { background: var(--warning-bg); }
+.notice.warn > iconify-icon { color: var(--warning); font-size: 16px; }
+.notice b { display: block; font-size: var(--fs-body); margin-bottom: 2px; }
+.notice p { margin: 0 0 8px; color: var(--text-secondary); }
+
+.row { display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: var(--r-row); cursor: pointer; color: var(--text-primary); font-size: var(--fs-body); }
+.row:hover { background: var(--bg-hover); }
+.row.sel { background: var(--bg-selected); }
+.row.sel .ri { color: var(--accent-text); }
+.row .ri { font-size: 16px; color: var(--text-secondary); width: 16px; }
+.row .name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .s-on { width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
+.row .s-off { width: 6px; height: 6px; border-radius: 50%; border: 1.5px solid var(--text-tertiary); }
+.row.offline .name { color: var(--text-secondary); }
+.sec-title { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; margin-top: 12px; font-size: var(--fs-caption); font-weight: 600; color: var(--text-tertiary); letter-spacing: .02em; }
+.sec-title .chev { margin-left: auto; font-size: 12px; }
+
+.menu { width: 220px; padding: 5px; border-radius: 10px; background: var(--bg-elevated); border: 1px solid var(--border-hairline); box-shadow: var(--shadow-2); }
+.menu .mi { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 5px; font-size: var(--fs-body); }
+.menu .mi:hover { background: var(--accent); color: #fff; }
+.menu .mi iconify-icon { font-size: 15px; width: 16px; }
+.menu .mi kbd { margin-left: auto; font: var(--fs-caption) var(--font-ui); color: var(--text-tertiary); }
+.menu .mi.danger { color: var(--danger); }
+.menu .mi.danger:hover { background: var(--danger); color: #fff; }
+.menu hr { border: 0; border-top: 1px solid var(--border-hairline); margin: 4px 6px; }
+
+.toast { display: inline-flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: var(--r-card); background: var(--bg-elevated); border: 1px solid var(--border-hairline); box-shadow: var(--shadow-2); font-size: var(--fs-body); }
+.toast iconify-icon { font-size: 18px; color: var(--success); }
+
+/* 设备卡片 */
+.dcard { border-radius: var(--r-card); overflow: hidden; background: var(--bg-elevated); border: 1px solid var(--border-hairline); box-shadow: var(--shadow-1); transition: box-shadow var(--dur-base) var(--ease), transform var(--dur-base) var(--ease); cursor: pointer; }
+.dcard:hover { box-shadow: var(--shadow-2); transform: translateY(-1px); }
+.dthumb { aspect-ratio: 16 / 9; position: relative; display: grid; place-items: center; background: linear-gradient(135deg, var(--hero-a), var(--hero-b)); color: rgba(255, 255, 255, .38); font-size: 34px; }
+.dthumb.shot { background: linear-gradient(160deg, #6b8fd6 0%, #3b5aa8 45%, #1d2a52 100%); }
+.dthumb.shot::after { content: ""; position: absolute; inset: 14% 10% 22% 10%; border-radius: 6px; background: rgba(255, 255, 255, .14); box-shadow: inset 0 14px 0 rgba(255, 255, 255, .12); }
+.dcard.off .dthumb { filter: grayscale(1); opacity: .55; }
+.dthumb .badge { position: absolute; top: 8px; left: 8px; z-index: 1; }
+.dthumb .fav { position: absolute; top: 8px; right: 10px; color: var(--brand-gold); font-size: 15px; z-index: 1; }
+.dmeta { display: flex; align-items: center; gap: 8px; padding: 10px 12px; }
+.dmeta .brand { font-size: 15px; color: var(--text-secondary); }
+.dmeta .nm { font-weight: 600; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dmeta .sub { font-size: var(--fs-caption); color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+
+/* ===== 窗口样机 ===== */
+.win { border-radius: 12px; overflow: hidden; border: 1px solid var(--border-strong); box-shadow: 0 24px 64px rgba(0, 0, 0, .22); background: var(--bg-content); display: grid; grid-template-columns: 232px 1fr; height: 620px; }
+.side { background: var(--bg-sidebar); border-right: 1px solid var(--border-hairline); padding: 0 8px; display: flex; flex-direction: column; }
+.chrome { height: 44px; display: flex; align-items: center; gap: 8px; padding: 0 6px; }
+.lights { display: flex; gap: 8px; } .lights i { width: 12px; height: 12px; border-radius: 50%; display: block; }
+.lights i:nth-child(1) { background: #FF5F57; } .lights i:nth-child(2) { background: #FEBC2E; } .lights i:nth-child(3) { background: #28C840; }
+.wbrand { display: none; align-items: center; gap: 8px; font-size: var(--fs-footnote); font-weight: 600; }
+.wbrand img { width: 18px; }
+[data-os="win"] .lights { display: none; } [data-os="win"] .wbrand { display: flex; }
+.caps { display: none; margin-left: auto; } .caps span { width: 40px; height: 32px; display: grid; place-items: center; color: var(--text-secondary); font-size: 14px; }
+[data-os="win"] .caps { display: flex; }
+[data-os="win"] .win { border-radius: 8px; }
+.side .foot { margin-top: auto; padding: 10px 2px; border-top: 1px solid var(--border-hairline); display: flex; align-items: center; gap: 8px; font-size: var(--fs-footnote); }
+.avatar { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: var(--bg-selected); color: var(--accent-text); font-size: 13px; }
+.stage { display: flex; flex-direction: column; min-width: 0; }
+.head { height: 52px; display: flex; align-items: center; gap: 10px; padding: 0 12px 0 24px; border-bottom: 1px solid var(--border-hairline); }
+.head .title { font-size: var(--fs-title3); font-weight: 600; }
+.head .tools { margin-left: auto; display: flex; gap: 2px; }
+.body { flex: 1; overflow: auto; padding: var(--sp-8) var(--sp-6); }
+
+.hero { max-width: 600px; margin: 0 auto; border-radius: var(--r-panel); overflow: hidden; border: 1px solid var(--border-hairline); box-shadow: var(--shadow-2); background: var(--bg-elevated); }
+.hero .shot { aspect-ratio: 2.2; position: relative; display: grid; place-items: center; cursor: pointer; }
+.hero .shot .go { position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); }
+.hero .shot .bl { position: absolute; font-size: 56px; color: rgba(255, 255, 255, .22); }
+.hero .info { display: flex; align-items: center; gap: 16px; padding: 12px 16px; border-bottom: 1px solid var(--border-hairline); font-size: var(--fs-footnote); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.hero .info span { display: inline-flex; align-items: center; gap: 5px; }
+.hero .strip { display: grid; grid-template-columns: repeat(4, 1fr); }
+.hero .strip button { height: 44px; border: 0; background: transparent; color: var(--text-primary); font: 500 var(--fs-body) var(--font-ui); display: flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; }
+.hero .strip button + button { border-left: 1px solid var(--border-hairline); }
+.hero .strip button:hover { background: var(--bg-hover); }
+.hero .strip iconify-icon { font-size: 16px; color: var(--text-secondary); }
+
+.code6 { display: flex; gap: 8px; justify-content: center; }
+.code6 span { width: 44px; height: 56px; border-radius: var(--r-row); background: var(--bg-subtle); border: 1px solid var(--border-hairline); display: grid; place-items: center; font: 600 var(--fs-display) var(--font-mono); }
+.code6 .gap { width: 12px; background: none; border: 0; }
+
+/* 串流窗口 */
+.stream { position: relative; height: 560px; border-radius: 12px; overflow: hidden; background: radial-gradient(120% 90% at 30% 20%, #3E5FA8 0%, #1E2C55 45%, #0B1022 100%); border: 1px solid rgba(0, 0, 0, .4); }
+.stream .remote-win { position: absolute; left: 12%; top: 20%; width: 56%; height: 52%; border-radius: 10px; background: rgba(255, 255, 255, .9); box-shadow: 0 20px 60px rgba(0, 0, 0, .4); }
+.stream .remote-win::before { content: ""; display: block; height: 28px; border-bottom: 1px solid rgba(0, 0, 0, .08); background: rgba(240, 240, 243, .95); border-radius: 10px 10px 0 0; }
+.capsule { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; padding: 5px; border-radius: var(--r-pill);
+  background: var(--overlay-bg); backdrop-filter: blur(24px) saturate(1.6); border: 1px solid var(--overlay-border); box-shadow: 0 12px 32px rgba(0, 0, 0, .35); color: var(--overlay-text); font-size: var(--fs-footnote); }
+.capsule .cb { height: 28px; min-width: 28px; padding: 0 9px; border-radius: var(--r-pill); display: inline-flex; align-items: center; gap: 6px; background: transparent; border: 0; color: var(--overlay-text); font: 500 var(--fs-footnote) var(--font-ui); cursor: pointer; font-variant-numeric: tabular-nums; }
+.capsule .cb:hover { background: var(--overlay-btn); }
+.capsule .cb.on { background: var(--accent); }
+.capsule .cb.end { background: #DC2626; padding: 0 12px; }
+.capsule .cb iconify-icon { font-size: 15px; }
+.capsule .div { width: 1px; height: 16px; background: rgba(255, 255, 255, .18); margin: 0 3px; }
+.capsule .m { color: var(--overlay-muted); }
+.capsule .live { width: 6px; height: 6px; border-radius: 50%; background: #4ADE80; }
+.osd { position: absolute; left: 14px; bottom: 14px; padding: 8px 10px; border-radius: var(--r-row); background: var(--overlay-bg); border: 1px solid var(--overlay-border); color: var(--overlay-muted); font: var(--fs-caption) / 1.6 var(--font-mono); backdrop-filter: blur(16px); }
+.osd b { color: var(--overlay-text); font-weight: 500; }
+
+/* 令牌展示 */
+.sw { border-radius: var(--r-card); overflow: hidden; border: 1px solid var(--border-hairline); background: var(--bg-elevated); }
+.sw .c { height: 56px; border-bottom: 1px solid var(--border-hairline); }
+.sw .t { padding: 8px 10px; font-size: var(--fs-caption); }
+.sw .t b { display: block; font-size: var(--fs-footnote); }
+.sw .t code { font-size: 10.5px; }
+.type-row { display: flex; align-items: baseline; gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--border-hairline); }
+.type-row .k { width: 150px; color: var(--text-secondary); font-size: var(--fs-caption); font-family: var(--font-mono); flex-shrink: 0; }
+.space-bar { height: 12px; background: var(--accent); border-radius: 3px; opacity: .8; }
+.radius-demo { height: 56px; background: var(--bg-selected); border: 1.5px solid var(--accent); }
+.icon-cell { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 14px 6px; border-radius: var(--r-row); background: var(--bg-elevated); border: 1px solid var(--border-hairline); font-size: var(--fs-caption); color: var(--text-secondary); text-align: center; }
+.icon-cell iconify-icon { font-size: 22px; color: var(--text-primary); }
+.icons { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
+.dodont { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-4); }
+.do, .dont { border-radius: var(--r-card); padding: var(--sp-4); border: 1px solid var(--border-hairline); background: var(--bg-elevated); }
+.do h5, .dont h5 { margin: 0 0 8px; font-size: var(--fs-body); display: flex; gap: 6px; align-items: center; }
+.do h5 { color: var(--success-text); } .dont h5 { color: var(--danger); }
+.do ul, .dont ul { margin: 0; padding-left: 18px; color: var(--text-secondary); }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <img src="../../assets/branding/logo.svg" alt="" width="22">
+  <b>KenFutRemote 设计规范</b>
+  <nav>
+    <a href="#principles">设计理念</a><a href="#tokens">设计令牌</a><a href="#icons">图标</a>
+    <a href="#components">组件</a><a href="#screens">界面样机</a><a href="#mapping">代码映射</a>
+  </nav>
+  <span class="spacer"></span>
+  <div class="seg" role="group" aria-label="平台">
+    <button class="on" data-os-btn="mac">macOS</button><button data-os-btn="win">Windows</button>
+  </div>
+  <div class="seg" role="group" aria-label="外观">
+    <button class="on" data-theme-btn="light"><iconify-icon icon="lucide:sun"></iconify-icon> 浅色</button>
+    <button data-theme-btn="dark"><iconify-icon icon="lucide:moon"></iconify-icon> 深色</button>
+  </div>
+</header>
+
+<main class="doc">
+<h1>安静的工具，清楚的连接</h1>
+<p class="lead">KenFutRemote 的界面服务于一件事：让用户尽快看到远端画面，并随时知道连接是否安全、是否流畅。界面外壳尽量后退，状态信息始终可见。本规范覆盖 macOS（SwiftUI）与 Windows（WinUI 3）两个原生薄壳，两端共用同一套语义令牌，各自遵守平台习惯。</p>
+
+<!-- ================= 设计理念 ================= -->
+<h2 id="principles">设计理念</h2>
+<p class="lead">五条原则，按冲突时的优先顺序排列。</p>
+<div class="grid g3" style="margin-top:20px">
+  <div class="panel"><h4><iconify-icon icon="lucide:monitor-play"></iconify-icon>1 · 画面为主</h4><p>串流画面是唯一主角。工具栏收在悬浮胶囊里，默认折叠；外壳不用彩色渐变和装饰图形抢视线。</p></div>
+  <div class="panel"><h4><iconify-icon icon="lucide:activity"></iconify-icon>2 · 状态可见</h4><p>在线、延迟、加密、控制权四类状态随时可见。状态同时用颜色、图标、文字三种方式表达，不单靠颜色。</p></div>
+  <div class="panel"><h4><iconify-icon icon="lucide:zap"></iconify-icon>3 · 单帧响应</h4><p>点击、切换、展开在 16ms 内给出视觉反馈。耗时操作先显示「连接中」状态，结果回来再更新。</p></div>
+  <div class="panel"><h4><iconify-icon icon="lucide:app-window"></iconify-icon>4 · 原生一致</h4><p>macOS 用 SF Symbols、侧栏材质与 Liquid Glass；Windows 用 Segoe Fluent Icons 与 Mica。两端共用语义令牌，控件外观交给系统。</p></div>
+  <div class="panel"><h4><iconify-icon icon="lucide:circle-dot"></iconify-icon>5 · 一个强调色</h4><p>品牌蓝只用于主操作、选中项与焦点环。品牌金只出现在标志与收藏星标。危险红只用于断开与删除。</p></div>
+  <div class="panel"><h4><iconify-icon icon="lucide:shapes"></iconify-icon>6 · 图标来自图标库</h4><p>界面图标全部来自系统图标库；品牌标志（Apple、Windows、Linux、Android）统一来自 Font Awesome Brands，禁止手绘或用近似图形代替。</p></div>
+</div>
+
+<h3>现状问题（来自当前代码）</h3>
+<table>
+  <tr><th>问题</th><th>位置</th><th>规范处理</th></tr>
+  <tr><td>两端强调色不一致：<code>#3A7BFC</code> 与 <code>#0A84FF</code></td><td><code>CcTheme.swift</code> · <code>App.xaml</code></td><td>统一为 <code>accent</code> 令牌</td></tr>
+  <tr><td>在线绿不一致：<code>#33DD36</code>、<code>#22C55E</code>、<code>#4ADE80</code></td><td>同上 · <code>StreamFloatingCapsuleBar.cs</code></td><td>统一为 <code>success</code> 令牌</td></tr>
+  <tr><td>Windows 设备用 <code>square.grid.2x2.fill</code> 近似，Linux 用 <code>terminal.fill</code> 代替</td><td><code>MainSidebarView.swift</code> <code>platformSymbol</code></td><td>使用 Font Awesome Brands 品牌标志</td></tr>
+  <tr><td>Hero 卡片按平台使用不同的多色渐变，两端颜色也不同</td><td><code>heroGradient</code> · <code>DeviceStageView.cs</code></td><td>显示最后一帧缩略图；无缩略图时用统一的 <code>hero</code> 渐变 + 品牌标志</td></tr>
+  <tr><td>字号散落：11.5 / 12.5 / 13.5 / 14 / 16 等</td><td>多个 SwiftUI 视图</td><td>收敛到 8 级字号</td></tr>
+  <tr><td>Segoe 字形码点直接写在 8 个文件里</td><td><code>MainWindow.xaml</code>、<code>DeviceStageView.cs</code> 等</td><td>集中到 <code>KfrGlyph</code> 语义常量</td></tr>
+  <tr><td>悬浮栏颜色在代码里用 <code>FromArgb</code> 直接写死；诊断按钮单独使用 <code>#60A5FA</code></td><td><code>StreamFloatingCapsuleBar.cs</code> · <code>MainWindow.xaml</code></td><td>使用 <code>overlay-*</code> 令牌；工具按钮统一单色</td></tr>
+</table>
+
+<!-- ================= 设计令牌 ================= -->
+<h2 id="tokens">设计令牌</h2>
+<p class="lead">所有颜色、字号、间距、圆角、动效都通过语义令牌引用。切换右上角「浅色 / 深色」查看两套取值。</p>
+
+<h3>品牌色</h3>
+<div class="grid g4">
+  <div class="sw"><div class="c" style="background:linear-gradient(135deg,var(--brand-blue-1),var(--brand-blue-2))"></div><div class="t"><b>brand-blue</b><code>#668DFF → #2346CD</code><br>只用于标志与启动图</div></div>
+  <div class="sw"><div class="c" style="background:linear-gradient(135deg,#FED71A,#FCA106)"></div><div class="t"><b>brand-gold</b><code>#FED71A → #FCA106</code><br>标志与收藏星标</div></div>
+  <div class="sw"><div class="c" style="background:var(--accent)"></div><div class="t"><b>accent</b><code>#3563E9 / #3D6CF0</code><br>主按钮、选中、焦点；白字对比 ≥ 4.5</div></div>
+  <div class="sw"><div class="c" style="background:linear-gradient(135deg,var(--hero-a),var(--hero-b))"></div><div class="t"><b>hero</b><code>#2D3E6E → #18213D</code><br>无缩略图时的设备画面底色</div></div>
+</div>
+
+<h3>界面语义色</h3>
+<div class="grid g4" id="semantic-swatches"></div>
+
+<h3>串流叠层（与外观无关）</h3>
+<div class="grid g4">
+  <div class="sw"><div class="c" style="background:var(--overlay-bg);backdrop-filter:blur(8px)"></div><div class="t"><b>overlay-bg</b><code>rgba(20,20,24,.72)</code> + blur 24</div></div>
+  <div class="sw"><div class="c" style="background:#141418;box-shadow:inset 0 0 0 1px var(--overlay-border)"></div><div class="t"><b>overlay-border</b><code>rgba(255,255,255,.12)</code></div></div>
+  <div class="sw"><div class="c" style="background:#141418;color:var(--overlay-text);display:grid;place-items:center">Aa</div><div class="t"><b>overlay-text</b><code>#F4F4F5</code></div></div>
+  <div class="sw"><div class="c" style="background:#141418;color:var(--overlay-muted);display:grid;place-items:center">Aa</div><div class="t"><b>overlay-muted</b><code>rgba(244,244,245,.68)</code></div></div>
+</div>
+
+<h3>字体与字号</h3>
+<p class="lead" style="font-size:var(--fs-body)">只用系统字体：macOS 为 SF Pro / 苹方，Windows 为 Segoe UI Variable / 微软雅黑 UI。数字（延迟、码率、帧率、口令）一律使用等宽数字 <code>monospacedDigit()</code> / <code>tabular-nums</code>。</p>
+<div class="panel" style="padding:8px 20px">
+  <div class="type-row"><span class="k">display · 28 / 600 mono</span><span style="font:600 28px var(--font-mono)">482 913</span><span class="tag">6 位口令</span></div>
+  <div class="type-row"><span class="k">title1 · 22 / 700</span><span style="font-size:22px;font-weight:700">远程协助</span><span class="tag">页面标题</span></div>
+  <div class="type-row"><span class="k">title2 · 17 / 600</span><span style="font-size:17px;font-weight:600">设置</span><span class="tag">弹窗标题</span></div>
+  <div class="type-row"><span class="k">title3 · 15 / 600</span><span style="font-size:15px;font-weight:600">Studio MacBook Pro</span><span class="tag">顶栏设备名、卡片标题</span></div>
+  <div class="type-row"><span class="k">callout · 14 / 500</span><span style="font-size:14px;font-weight:500">进入桌面</span><span class="tag">大按钮</span></div>
+  <div class="type-row"><span class="k">body · 13 / 400</span><span>侧栏行、正文、普通按钮、菜单项</span><span class="tag">默认</span></div>
+  <div class="type-row"><span class="k">footnote · 12 / 400</span><span style="font-size:12px;color:var(--text-secondary)">在线 · 12 ms · 1920×1080 · 60 Hz</span><span class="tag">状态、辅助说明</span></div>
+  <div class="type-row" style="border:0"><span class="k">caption · 11 / 600</span><span style="font-size:11px;font-weight:600;color:var(--text-tertiary)">我的设备</span><span class="tag">分组标题、徽标</span></div>
+</div>
+
+<div class="grid g2" style="margin-top:16px">
+  <div class="panel">
+    <h4>间距（4pt 网格）</h4>
+    <table id="space-table"></table>
+  </div>
+  <div class="panel">
+    <h4>圆角（同心规则：内圆角 = 外圆角 − 内边距）</h4>
+    <div class="grid g3" style="gap:10px;margin-top:10px">
+      <div><div class="radius-demo" style="border-radius:6px"></div><p style="font-size:11px;margin-top:6px"><b>control 6</b> 按钮、输入框</p></div>
+      <div><div class="radius-demo" style="border-radius:8px"></div><p style="font-size:11px;margin-top:6px"><b>row 8</b> 侧栏行、提示条</p></div>
+      <div><div class="radius-demo" style="border-radius:12px"></div><p style="font-size:11px;margin-top:6px"><b>card 12</b> 设备卡片</p></div>
+      <div><div class="radius-demo" style="border-radius:16px"></div><p style="font-size:11px;margin-top:6px"><b>panel 16</b> Hero 卡、面板</p></div>
+      <div><div class="radius-demo" style="border-radius:999px"></div><p style="font-size:11px;margin-top:6px"><b>pill</b> 状态胶囊、悬浮栏</p></div>
+    </div>
+    <h4 style="margin-top:18px">动效</h4>
+    <table>
+      <tr><td><code>fast 120ms</code></td><td>悬停、按下</td></tr>
+      <tr><td><code>base 180ms</code></td><td>分组展开、胶囊展开</td></tr>
+      <tr><td><code>slow 260ms</code></td><td>弹窗、面板进出</td></tr>
+      <tr><td><code>ease</code></td><td><code>cubic-bezier(.2,0,0,1)</code>；SwiftUI <code>.snappy</code></td></tr>
+      <tr><td>减弱动态效果</td><td>只保留透明度变化</td></tr>
+    </table>
+  </div>
+</div>
+
+<h3>层级与材质</h3>
+<table>
+  <tr><th>层级</th><th>macOS</th><th>Windows</th><th>用途</th></tr>
+  <tr><td>窗口底层</td><td>侧栏：系统 sidebar 材质；macOS 26 起 Liquid Glass</td><td><code>MicaBackdrop BaseAlt</code></td><td>侧栏、窗口背景</td></tr>
+  <tr><td>内容层</td><td><code>bg-content</code> 纯色</td><td><code>bg-content</code> 纯色</td><td>主区域</td></tr>
+  <tr><td>卡片 e1</td><td colspan="2"><code>bg-elevated</code> + 1px hairline + <code>shadow-1</code></td><td>设备卡片、Hero 卡</td></tr>
+  <tr><td>浮层 e2</td><td>系统菜单 / popover</td><td>系统 MenuFlyout / Flyout</td><td>菜单、气泡</td></tr>
+  <tr><td>串流叠层 e3</td><td><code>.glassEffect</code> 或 <code>.ultraThinMaterial</code> + 深色着色</td><td>Acrylic 或 <code>overlay-bg</code></td><td>悬浮胶囊、OSD</td></tr>
+</table>
+
+<!-- ================= 图标 ================= -->
+<h2 id="icons">图标</h2>
+<p class="lead">图标只从图标库取用，并按语义名统一登记。同一个语义名在两端映射到各自的系统图标；HTML 样机和文档使用 Lucide 预览。</p>
+
+<div class="grid g3" style="margin-top:20px">
+  <div class="panel"><h4><iconify-icon icon="fa6-brands:apple"></iconify-icon>macOS · SF Symbols</h4><p>系统自带，随字重、字号、强调色自动适配。默认 <code>.regular</code>，工具栏 15pt，侧栏 14pt。</p></div>
+  <div class="panel"><h4><iconify-icon icon="fa6-brands:windows"></iconify-icon>Windows · Segoe Fluent Icons</h4><p>Windows 11 系统字体。码点只允许出现在 <code>KfrGlyph</code> 常量类里，视图通过语义名引用。</p></div>
+  <div class="panel"><h4><iconify-icon icon="fa6-brands:font-awesome"></iconify-icon>品牌标志 · Font Awesome Brands</h4><p>Apple / Windows / Linux / Android 使用同一套 SVG（CC BY 4.0），以单色模板图打包，颜色跟随文字色。</p></div>
+</div>
+
+<h3>品牌标志</h3>
+<div class="icons" style="grid-template-columns:repeat(5,1fr)">
+  <div class="icon-cell"><iconify-icon icon="fa6-brands:apple"></iconify-icon>macos<br><code>fa6-brands:apple</code></div>
+  <div class="icon-cell"><iconify-icon icon="fa6-brands:windows"></iconify-icon>windows<br><code>fa6-brands:windows</code></div>
+  <div class="icon-cell"><iconify-icon icon="fa6-brands:linux"></iconify-icon>linux<br><code>fa6-brands:linux</code></div>
+  <div class="icon-cell"><iconify-icon icon="fa6-brands:android"></iconify-icon>android<br><code>fa6-brands:android</code></div>
+  <div class="icon-cell"><iconify-icon icon="fa6-brands:apple"></iconify-icon>ios<br><code>fa6-brands:apple</code></div>
+</div>
+
+<h3>语义图标登记表</h3>
+<table id="icon-table">
+  <tr><th style="width:40px"></th><th>语义名</th><th>用途</th><th>SF Symbol</th><th>Segoe Fluent</th><th>Lucide（样机）</th></tr>
+</table>
+
+<div class="dodont" style="margin-top:20px">
+  <div class="do"><h5><iconify-icon icon="lucide:circle-check"></iconify-icon>这样做</h5><ul>
+    <li>新图标先在登记表加语义名，再在两端映射</li>
+    <li>纯图标按钮必须带 tooltip 与无障碍标签</li>
+    <li>图标颜色默认 <code>text-secondary</code>，选中时 <code>accent</code></li>
+    <li>线性图标为主，填充图标只用于选中态或状态徽标</li>
+  </ul></div>
+  <div class="dont"><h5><iconify-icon icon="lucide:circle-x"></iconify-icon>不要这样做</h5><ul>
+    <li>用方块网格代替 Windows 标志、用终端图标代替 Linux</li>
+    <li>手写 SVG path 或 Canvas 绘制标志</li>
+    <li>emoji 当图标</li>
+    <li>给单个工具按钮单独上色</li>
+  </ul></div>
+</div>
+
+<!-- ================= 组件 ================= -->
+<h2 id="components">组件</h2>
+<p class="lead">桌面端以指针操作为主：按钮高 28，大按钮 34，图标按钮点击区 28×28；侧栏行高 32。</p>
+
+<div class="grid g2" style="margin-top:20px">
+  <div class="panel">
+    <h4>按钮</h4>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px">
+      <button class="btn btn-primary">连接</button>
+      <button class="btn btn-secondary">仅观看</button>
+      <button class="btn btn-ghost"><iconify-icon icon="lucide:copy"></iconify-icon>复制地址</button>
+      <button class="btn btn-danger"><iconify-icon icon="lucide:unplug"></iconify-icon>断开</button>
+      <button class="btn btn-primary" disabled>连接</button>
+    </div>
+    <div style="display:flex;gap:8px;margin-top:12px;align-items:center">
+      <button class="btn btn-primary btn-lg">进入桌面 <iconify-icon icon="lucide:arrow-right"></iconify-icon></button>
+      <button class="icon-btn" title="刷新" aria-label="刷新"><iconify-icon icon="lucide:refresh-cw"></iconify-icon></button>
+      <button class="icon-btn" title="更多" aria-label="更多"><iconify-icon icon="lucide:ellipsis"></iconify-icon></button>
+    </div>
+    <p style="margin-top:12px;font-size:12px">每个视图最多一个主按钮。危险操作用浅红底，确认弹窗里才用实心红。</p>
+  </div>
+
+  <div class="panel">
+    <h4>状态胶囊</h4>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px">
+      <span class="pill online"><span class="dot"></span>在线 · 12 ms</span>
+      <span class="pill connecting"><span class="dot"></span>连接中</span>
+      <span class="pill"><iconify-icon icon="lucide:wifi-off"></iconify-icon>离线</span>
+      <span class="pill warn"><iconify-icon icon="lucide:triangle-alert"></iconify-icon>中转 · 86 ms</span>
+      <span class="pill online"><iconify-icon icon="lucide:shield-check"></iconify-icon>直连加密</span>
+    </div>
+    <h4 style="margin-top:20px">分段控件</h4>
+    <div class="seg" style="margin-top:8px"><button>30</button><button class="on">60</button><button>120</button><button>144</button></div>
+    <span style="font-size:12px;color:var(--text-secondary);margin-left:6px">Hz</span>
+  </div>
+
+  <div class="panel">
+    <h4>输入框</h4>
+    <div class="grid g2" style="margin-top:12px">
+      <div class="field"><label for="f1">设备地址</label><input id="f1" placeholder="192.168.1.20:52888"><span class="help">局域网 IP 或域名</span></div>
+      <div class="field"><label for="f2">6 位连接码</label><input id="f2" value="48291" style="border-color:var(--danger)"><span class="err"><iconify-icon icon="lucide:circle-alert"></iconify-icon>还差 1 位数字</span></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h4>提示条与轻提示</h4>
+    <div class="notice warn" style="margin-top:12px"><iconify-icon icon="lucide:shield-alert"></iconify-icon><div><b>缺少 2 项被控权限</b><p>授予「屏幕录制」与「辅助功能」后才能接收连接。</p><button class="btn btn-secondary" style="height:24px">前往设置</button></div></div>
+    <div style="margin-top:12px"><span class="toast"><iconify-icon icon="lucide:circle-check"></iconify-icon>已复制设备地址</span></div>
+  </div>
+
+  <div class="panel">
+    <h4>侧栏行</h4>
+    <div style="margin-top:8px;width:232px">
+      <div class="sec-title">我的设备<iconify-icon class="chev" icon="lucide:chevron-down"></iconify-icon></div>
+      <div class="row sel" tabindex="0"><iconify-icon class="ri" icon="fa6-brands:apple"></iconify-icon><span class="name">Studio MacBook Pro</span><span class="s-on" title="在线"></span></div>
+      <div class="row" tabindex="0"><iconify-icon class="ri" icon="fa6-brands:windows"></iconify-icon><span class="name">Office-PC</span><span class="s-on" title="在线"></span></div>
+      <div class="row offline" tabindex="0"><iconify-icon class="ri" icon="fa6-brands:linux"></iconify-icon><span class="name">homelab-ubuntu</span><span class="s-off" title="离线"></span></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h4>菜单</h4>
+    <div class="menu" style="margin-top:8px">
+      <div class="mi"><iconify-icon icon="lucide:refresh-cw"></iconify-icon>刷新在线状态</div>
+      <div class="mi"><iconify-icon icon="lucide:copy"></iconify-icon>复制设备地址</div>
+      <div class="mi"><iconify-icon icon="lucide:star"></iconify-icon>收藏设备</div>
+      <div class="mi"><iconify-icon icon="lucide:pencil"></iconify-icon>编辑别名与分组…</div>
+      <hr>
+      <div class="mi danger"><iconify-icon icon="lucide:trash-2"></iconify-icon>移除设备</div>
+    </div>
+  </div>
+</div>
+
+<h3>设备卡片</h3>
+<div class="grid g4">
+  <div class="dcard"><div class="dthumb shot"><span class="pill online badge" style="background:rgba(0,0,0,.55);color:#fff"><span class="dot" style="background:#4ADE80"></span>12 ms</span><iconify-icon class="fav" icon="lucide:star"></iconify-icon></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:apple"></iconify-icon><span class="nm">Studio MacBook Pro</span><span class="sub">直连</span></div></div>
+  <div class="dcard"><div class="dthumb"><iconify-icon icon="fa6-brands:windows"></iconify-icon><span class="pill online badge" style="background:rgba(0,0,0,.55);color:#fff"><span class="dot" style="background:#4ADE80"></span>24 ms</span></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:windows"></iconify-icon><span class="nm">Office-PC</span><span class="sub">中转</span></div></div>
+  <div class="dcard off"><div class="dthumb"><iconify-icon icon="fa6-brands:linux"></iconify-icon></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:linux"></iconify-icon><span class="nm" style="color:var(--text-secondary)">homelab-ubuntu</span><span class="sub">3 天前</span></div></div>
+  <div class="dcard"><div class="dthumb"><iconify-icon icon="fa6-brands:android"></iconify-icon><span class="pill online badge" style="background:rgba(0,0,0,.55);color:#fff"><span class="dot" style="background:#4ADE80"></span>41 ms</span></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:android"></iconify-icon><span class="nm">Pixel 9</span><span class="sub">好友共享</span></div></div>
+</div>
+
+<!-- ================= 界面样机 ================= -->
+<h2 id="screens">界面样机</h2>
+<p class="lead">切换右上角「macOS / Windows」查看窗口标题栏差异。两端布局一致：240 侧栏 + 顶栏 52 + 内容区。</p>
+
+<h3>主窗口 · 设备详情</h3>
+<div class="win">
+  <aside class="side">
+    <div class="chrome"><div class="lights"><i></i><i></i><i></i></div><div class="wbrand"><img src="../../assets/branding/logo.svg" alt="">KenFutRemote</div></div>
+    <div class="sec-title">我的设备<iconify-icon class="chev" icon="lucide:chevron-down"></iconify-icon></div>
+    <div class="row sel"><iconify-icon class="ri" icon="fa6-brands:apple"></iconify-icon><span class="name">Studio MacBook Pro</span><span class="s-on"></span></div>
+    <div class="row"><iconify-icon class="ri" icon="fa6-brands:windows"></iconify-icon><span class="name">Office-PC</span><span class="s-on"></span></div>
+    <div class="row offline"><iconify-icon class="ri" icon="fa6-brands:linux"></iconify-icon><span class="name">homelab-ubuntu</span><span class="s-off"></span></div>
+    <div class="row"><iconify-icon class="ri" icon="lucide:plus"></iconify-icon><span class="name">添加直连设备</span></div>
+    <div class="row"><iconify-icon class="ri" icon="lucide:layout-grid"></iconify-icon><span class="name">全部设备</span></div>
+    <div class="sec-title">好友共享<iconify-icon class="chev" icon="lucide:chevron-down"></iconify-icon></div>
+    <div class="row"><iconify-icon class="ri" icon="fa6-brands:android"></iconify-icon><span class="name">Pixel 9</span><span class="s-on"></span></div>
+    <div class="sec-title">远程协助<iconify-icon class="chev" icon="lucide:chevron-down"></iconify-icon></div>
+    <div class="row"><iconify-icon class="ri" icon="lucide:hand-helping"></iconify-icon><span class="name">开始协助</span></div>
+    <div class="foot"><span class="avatar"><iconify-icon icon="lucide:user"></iconify-icon></span><span style="flex:1">kenken</span><button class="icon-btn" aria-label="设置" title="设置 (⌘,)"><iconify-icon icon="lucide:settings"></iconify-icon></button></div>
+  </aside>
+  <section class="stage">
+    <div class="head">
+      <span class="pill online"><span class="dot"></span>在线 · 12 ms</span>
+      <span class="title">Studio MacBook Pro</span>
+      <button class="icon-btn" aria-label="设备更多操作"><iconify-icon icon="lucide:ellipsis"></iconify-icon></button>
+      <div class="tools">
+        <button class="icon-btn" title="刷新设备状态" aria-label="刷新设备状态"><iconify-icon icon="lucide:refresh-cw"></iconify-icon></button>
+        <button class="icon-btn" title="诊断" aria-label="诊断"><iconify-icon icon="lucide:stethoscope"></iconify-icon></button>
+      </div>
+      <div class="caps"><span><iconify-icon icon="lucide:minus"></iconify-icon></span><span><iconify-icon icon="lucide:square"></iconify-icon></span><span><iconify-icon icon="lucide:x"></iconify-icon></span></div>
+    </div>
+    <div class="body">
+      <div class="hero">
+        <div class="shot dthumb shot" style="aspect-ratio:2.2">
+          <button class="btn btn-primary btn-lg go">进入桌面 <iconify-icon icon="lucide:arrow-right"></iconify-icon></button>
+        </div>
+        <div class="info">
+          <span><iconify-icon icon="lucide:shield-check" style="color:var(--success)"></iconify-icon>直连 · 加密</span>
+          <span><iconify-icon icon="lucide:monitor"></iconify-icon>3024×1964 · 120 Hz</span>
+          <span><iconify-icon icon="lucide:key-round"></iconify-icon>已永久配对</span>
+          <span style="margin-left:auto">192.168.1.20</span>
+        </div>
+        <div class="strip">
+          <button><iconify-icon icon="lucide:eye"></iconify-icon>仅观看</button>
+          <button><iconify-icon icon="lucide:folder-up"></iconify-icon>文件传输</button>
+          <button><iconify-icon icon="lucide:square-terminal"></iconify-icon>终端</button>
+          <button><iconify-icon icon="lucide:network"></iconify-icon>端口映射</button>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="grid g2" style="margin-top:32px">
+  <div>
+    <h3>全部设备</h3>
+    <div class="win" style="grid-template-columns:1fr;height:420px">
+      <section class="stage">
+        <div class="head"><span class="title">全部设备</span><span class="tag">4 台 · 3 台在线</span>
+          <div class="tools"><button class="icon-btn" aria-label="搜索"><iconify-icon icon="lucide:search"></iconify-icon></button><button class="icon-btn" aria-label="刷新"><iconify-icon icon="lucide:refresh-cw"></iconify-icon></button></div></div>
+        <div class="body" style="padding:20px">
+          <div class="grid g2" style="gap:12px">
+            <div class="dcard"><div class="dthumb shot"></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:apple"></iconify-icon><span class="nm">Studio MacBook Pro</span><span class="s-on" style="width:6px;height:6px;border-radius:50%;background:var(--success)"></span></div></div>
+            <div class="dcard"><div class="dthumb"><iconify-icon icon="fa6-brands:windows"></iconify-icon></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:windows"></iconify-icon><span class="nm">Office-PC</span><span style="width:6px;height:6px;border-radius:50%;background:var(--success)"></span></div></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+  <div>
+    <h3>远程协助</h3>
+    <div class="win" style="grid-template-columns:1fr;height:420px">
+      <section class="stage">
+        <div class="head"><span class="title">远程协助</span></div>
+        <div class="body" style="display:flex;flex-direction:column;gap:24px;align-items:center;justify-content:center">
+          <div style="text-align:center">
+            <div style="font-size:12px;color:var(--text-secondary);margin-bottom:10px">本机连接码 · 10 分钟后刷新</div>
+            <div class="code6"><span>4</span><span>8</span><span>2</span><span class="gap"></span><span>9</span><span>1</span><span>3</span></div>
+            <div style="margin-top:12px;display:flex;gap:8px;justify-content:center"><button class="btn btn-secondary"><iconify-icon icon="lucide:copy"></iconify-icon>复制</button><button class="btn btn-ghost"><iconify-icon icon="lucide:refresh-cw"></iconify-icon>换一个</button></div>
+          </div>
+          <div style="width:100%;max-width:320px;border-top:1px solid var(--border-hairline);padding-top:20px;display:flex;gap:8px;align-items:flex-end">
+            <div class="field" style="flex:1"><label for="f3">对方连接码</label><input id="f3" placeholder="6 位数字"></div>
+            <button class="btn btn-primary" style="height:30px">连接</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<h3>串流窗口 · 悬浮胶囊</h3>
+<div class="stream">
+  <div class="remote-win"></div>
+  <div class="capsule" role="toolbar" aria-label="远控控制栏">
+    <span class="cb"><span class="live"></span>Studio MacBook Pro</span>
+    <span class="cb m">12 ms · 60 Hz · 18 Mbps</span>
+    <span class="div"></span>
+    <button class="cb" title="显示器" aria-label="显示器"><iconify-icon icon="lucide:monitor"></iconify-icon>屏 1</button>
+    <button class="cb on" title="键盘映射" aria-label="键盘映射"><iconify-icon icon="lucide:keyboard"></iconify-icon></button>
+    <button class="cb" title="剪贴板同步" aria-label="剪贴板同步"><iconify-icon icon="lucide:clipboard"></iconify-icon></button>
+    <button class="cb" title="文件传输" aria-label="文件传输"><iconify-icon icon="lucide:folder-up"></iconify-icon></button>
+    <button class="cb" title="全屏" aria-label="全屏"><iconify-icon icon="lucide:maximize-2"></iconify-icon></button>
+    <button class="cb" title="更多" aria-label="更多"><iconify-icon icon="lucide:ellipsis"></iconify-icon></button>
+    <span class="div"></span>
+    <button class="cb end"><iconify-icon icon="lucide:unplug"></iconify-icon>断开</button>
+  </div>
+  <div class="osd"><b>H.265 · VideoToolbox</b><br>RTT 12 ms · 抖动 1.4 ms · 丢帧 0<br>解码 2.1 ms · 呈现 4.3 ms</div>
+</div>
+<p class="lead" style="font-size:12px;margin-top:10px">胶囊默认折叠为「状态点 + 设备名」，鼠标移到顶部 24px 区域展开；开关类按钮用 <code>accent</code> 底色表示开启；断开按钮固定在最右侧。</p>
+
+<!-- ================= 代码映射 ================= -->
+<h2 id="mapping">代码映射</h2>
+<p class="lead">实施时每类令牌在两端各只有一个权威位置。</p>
+<table>
+  <tr><th>规范项</th><th>macOS</th><th>Windows</th></tr>
+  <tr><td>颜色令牌</td><td><code>CcTheme.swift</code> → <code>CcPalette</code></td><td><code>App.xaml</code> → <code>ThemeDictionaries</code></td></tr>
+  <tr><td>字号、间距、圆角、动效</td><td><code>CcTheme.swift</code> → <code>CcType</code> / <code>CcSpace</code> / <code>CcRadius</code> / <code>CcMotion</code></td><td><code>App.xaml</code> 资源键 <code>Kfr*</code></td></tr>
+  <tr><td>语义图标</td><td><code>KfrIcon</code> 枚举 → SF Symbol 名</td><td><code>KfrGlyph</code> 静态类 → Segoe 码点</td></tr>
+  <tr><td>品牌标志</td><td colspan="2"><code>assets/icons/brands/{apple,windows,linux,android}.svg</code>（Font Awesome Free 6，CC BY 4.0）；macOS 作为模板图打包进 SwiftPM 资源，Windows 用 <code>SvgImageSource</code> 或转为 <code>PathIcon</code>；许可证写入 <code>THIRD_PARTY_NOTICES.md</code></td></tr>
+  <tr><td>串流叠层</td><td><code>StreamFloatingCapsuleBar.swift</code> 引用 <code>CcPalette.overlay*</code></td><td><code>StreamFloatingCapsuleBar.cs</code> 引用 <code>KfrOverlay*</code> 资源</td></tr>
+</table>
+</main>
+
+<script>
+const ICONS = [
+  ["device", "设备（通用）", "desktopcomputer", "E7F4 TVMonitor", "monitor"],
+  ["laptop", "笔记本设备", "laptopcomputer", "E7F8 DeviceLaptopNoPic", "laptop"],
+  ["phone", "手机设备", "iphone", "E8EA CellPhone", "smartphone"],
+  ["add", "添加直连设备", "plus", "E710 Add", "plus"],
+  ["allDevices", "全部设备", "square.grid.2x2", "F0E2 GridView", "layout-grid"],
+  ["shared", "好友共享", "person.2", "E716 People", "users"],
+  ["assist", "远程协助", "hand.raised", "—（用 People 或品牌图）", "hand-helping"],
+  ["refresh", "刷新", "arrow.clockwise", "E72C Refresh", "refresh-cw"],
+  ["settings", "设置", "gearshape", "E713 Setting", "settings"],
+  ["more", "更多", "ellipsis", "E712 More", "ellipsis"],
+  ["account", "账户", "person.crop.circle", "E77B Contact", "circle-user"],
+  ["diagnostics", "诊断", "stethoscope", "E950 Diagnostic", "stethoscope"],
+  ["enter", "进入桌面", "arrow.right", "E72A Forward", "arrow-right"],
+  ["viewOnly", "仅观看", "eye", "E7B3 RedEye", "eye"],
+  ["fileTransfer", "文件传输", "folder", "E8B7 Folder", "folder-up"],
+  ["terminal", "终端", "terminal", "E756 CommandPrompt", "square-terminal"],
+  ["portForward", "端口映射", "point.3.connected.trianglepath.dotted", "E968 Network", "network"],
+  ["secure", "加密 / 已配对", "lock.shield", "E72E Lock", "shield-check"],
+  ["online", "在线", "wifi", "E701 Wifi", "wifi"],
+  ["offline", "离线", "wifi.slash", "—（Wifi + 灰色）", "wifi-off"],
+  ["power", "唤醒 / 重新检测", "power", "E7E8 PowerButton", "power"],
+  ["keyboard", "键盘映射", "keyboard", "E765 KeyboardClassic", "keyboard"],
+  ["clipboard", "剪贴板同步", "doc.on.clipboard", "E77F Paste", "clipboard"],
+  ["fullscreen", "全屏", "arrow.up.left.and.arrow.down.right", "E740 FullScreen", "maximize-2"],
+  ["exitFullscreen", "退出全屏", "arrow.down.right.and.arrow.up.left", "E73F BackToWindow", "minimize-2"],
+  ["disconnect", "断开", "xmark.circle", "E711 Cancel", "unplug"],
+  ["copy", "复制", "doc.on.doc", "E8C8 Copy", "copy"],
+  ["favorite", "收藏", "star", "E734 FavoriteStar", "star"],
+  ["delete", "移除 / 吊销", "trash", "E74D Delete", "trash-2"],
+  ["warning", "警告", "exclamationmark.triangle", "E7BA Warning", "triangle-alert"],
+  ["info", "信息", "info.circle", "E946 Info", "info"],
+  ["upload", "上传", "arrow.up", "E898 Upload", "arrow-up"],
+];
+const table = document.getElementById("icon-table");
+for (const [name, use, sf, seg, lu] of ICONS) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td><iconify-icon icon="lucide:${lu}" style="font-size:18px"></iconify-icon></td><td><code>${name}</code></td><td>${use}</td><td><code>${sf}</code></td><td>${seg.includes("—") ? seg : `<code>${seg}</code>`}</td><td><code>${lu}</code></td>`;
+  table.appendChild(tr);
+}
+
+const SEMANTIC = [
+  ["bg-window", "#F5F6F8", "#161618", "窗口底色"], ["bg-sidebar", "#EEF0F3", "#1C1C1F", "侧栏（材质不可用时）"],
+  ["bg-content", "#FFFFFF", "#1E1E21", "主内容区"], ["bg-elevated", "#FFFFFF", "#26262A", "卡片、菜单"],
+  ["bg-subtle", "#F0F1F4", "#2C2C31", "次要按钮、输入框底"], ["bg-selected", "accent 10%", "accent 18%", "选中行"],
+  ["text-primary", "#1A1B1F", "#F2F3F5", "正文、标题"], ["text-secondary", "#5B5F68", "#A4A8B2", "说明、图标"],
+  ["text-tertiary", "#8A8E97", "#767A84", "分组标题、时间（非关键信息）"], ["border-hairline", "黑 8%", "白 8%", "分隔线、卡片描边"],
+  ["accent-text", "#3563E9", "#8AA8FF", "链接、选中图标"], ["success", "#16A34A", "#34C759", "在线、直连"],
+  ["warning", "#D97706", "#FBBF24", "中转、缺权限"], ["danger", "#DC2626", "#F87171", "断开、删除、错误"],
+];
+const swHost = document.getElementById("semantic-swatches");
+for (const [k, l, d, use] of SEMANTIC) {
+  const isText = k.startsWith("text") || k === "accent-text";
+  const box = isText ? `background:var(--bg-content);color:var(--${k});display:grid;place-items:center;font-size:20px;font-weight:600` : `background:var(--${k})`;
+  swHost.insertAdjacentHTML("beforeend", `<div class="sw"><div class="c" style="${box}">${isText ? "Aa" : ""}</div><div class="t"><b>${k}</b><code>${l} / ${d}</code><br>${use}</div></div>`);
+}
+
+const SPACE = [[4, "图标与文字"], [8, "同组控件"], [12, "卡片内边距（小）"], [16, "卡片内边距"], [20, "面板内边距"], [24, "内容区左右边距"], [32, "区块间距"], [40, "页面顶部留白"]];
+document.getElementById("space-table").innerHTML = SPACE.map(([v, u]) => `<tr><td style="width:60px"><code>${v}</code></td><td style="width:45%"><div class="space-bar" style="width:${v * 2}px"></div></td><td>${u}</td></tr>`).join("");
+
+const setGroup = (attr, val) => {
+  document.documentElement.setAttribute(attr === "theme" ? "data-theme" : "data-os", val);
+  document.querySelectorAll(`[data-${attr}-btn]`).forEach(b => b.classList.toggle("on", b.dataset[attr + "Btn"] === val));
+};
+document.querySelectorAll("[data-theme-btn]").forEach(b => b.onclick = () => setGroup("theme", b.dataset.themeBtn));
+document.querySelectorAll("[data-os-btn]").forEach(b => b.onclick = () => setGroup("os", b.dataset.osBtn));
+if (matchMedia("(prefers-color-scheme: dark)").matches) setGroup("theme", "dark");
+</script>
+</body>
+</html>
