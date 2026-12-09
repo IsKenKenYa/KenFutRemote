@@ -26,13 +26,14 @@ use kfr_core::{
             KfrMediaClientHandle, kfr_core_host_attach_relay,
             kfr_core_media_client_connect_relay, kfr_core_media_client_disconnect,
             kfr_core_media_client_report_present, kfr_core_media_client_send_input,
-            kfr_core_media_client_timing_json, kfr_core_media_timing_now_us,
+            kfr_core_media_client_route_tag, kfr_core_media_client_timing_json, kfr_core_media_timing_now_us,
             kfr_core_prepare_relay_identity,
         },
     },
 };
 use kfr_protocol::{
     extensions::media::{FRAME_FLAG_ENCRYPTED, MEDIA_ALPN, SessionPermissions},
+    extensions::stun,
     signal::SignalMessage,
 };
 use kfr_server::{
@@ -235,19 +236,30 @@ async fn post_json(router: &Router, path: &str, body: Value, bearer: Option<&str
 
 #[test]
 fn relay_ticket_endpoint_notifies_host_and_streams_without_direct_connection() {
+    stream_relay_media(false);
+}
+
+#[test]
+fn relay_ticket_streams_media_over_pinned_websocket_without_udp() {
+    stream_relay_media(true);
+}
+
+fn stream_relay_media(websocket: bool) {
     let cert = CertificateDer::from_pem_slice(include_bytes!("fixtures/localhost-test-cert.pem"))
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(include_bytes!("fixtures/localhost-test-key.pem"))
         .unwrap();
     let relay_pin_hex = encode_hex(&spki_sha256(&cert).unwrap());
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()
     .with_no_client_auth()
     .with_single_cert(vec![cert], key)
     .unwrap();
+    let mut websocket_tls = tls.clone();
+    websocket_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     tls.alpn_protocols = vec![MEDIA_ALPN.to_vec()];
     let server_cfg =
         ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
@@ -261,10 +273,23 @@ fn relay_ticket_endpoint_notifies_host_and_streams_without_direct_connection() {
         let _guard = rt.enter();
         relay::bind("127.0.0.1:0".parse().unwrap(), server_cfg).unwrap()
     };
-    let relay_addr_str = endpoint.local_addr().unwrap().to_string();
     let tickets = RelayTickets::new(true);
 
-    let (router, relay_worker) = rt.block_on(async {
+    let (router, relay_worker, websocket_worker) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = endpoint.local_addr().unwrap();
+        let relay_addr_str = if websocket {
+            format!("wss://{}", listener.local_addr().unwrap())
+        } else {
+            relay_addr.to_string()
+        };
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let id = [0x19; 12];
+        udp.send_to(&stun::binding_request(id).unwrap(), relay_addr).await.unwrap();
+        let mut data = [0; stun::MAX_BINDING_BYTES];
+        let (len, source) = tokio::time::timeout(WAIT, udp.recv_from(&mut data)).await.unwrap().unwrap();
+        assert_eq!(source, relay_addr);
+        assert_eq!(stun::mapped_address(&data[..len], id), Some(udp.local_addr().unwrap()));
         let storage = Arc::new(SqliteStorage::connect("sqlite::memory:").await.unwrap());
         storage.ensure_default_tenant().await.unwrap();
         let storage_dyn: Arc<dyn ServerStorage> = storage;
@@ -287,7 +312,8 @@ fn relay_ticket_endpoint_notifies_host_and_streams_without_direct_connection() {
             tickets.clone(),
             Some(storage_dyn),
         ));
-        (router, worker)
+        let websocket_worker = tokio::spawn(relay::derp::serve_tls(listener, Arc::new(websocket_tls), router.clone()));
+        (router, worker, websocket_worker)
     });
 
     let host_store = Store::open("host");
@@ -383,7 +409,7 @@ fn relay_ticket_endpoint_notifies_host_and_streams_without_direct_connection() {
             &router,
             "/api/v1/relay/tickets",
             json!({
-                "session_id": "sess-relay-only-1",
+                "session_id": if websocket { "sess-derp-only" } else { "sess-quic-only" },
                 "host_device_id": "dev-host",
                 "client_device_id": "dev-client"
             }),
@@ -488,6 +514,9 @@ fn relay_ticket_endpoint_notifies_host_and_streams_without_direct_connection() {
         host_events.recv_timeout(WAIT).unwrap(),
         HostEvent::Session(1)
     );
+    if websocket {
+        assert_eq!(owned_string(unsafe { kfr_core_media_client_route_tag(client.handle) }), "DERP-Relay-PQ");
+    }
 
     // 验证带时间戳视频帧通过 Relay + 内层 E2EE 完整送达，并回报客户端呈现时间戳
     let cap_start = kfr_core_media_timing_now_us();
@@ -557,6 +586,7 @@ fn relay_ticket_endpoint_notifies_host_and_streams_without_direct_connection() {
     drop(host);
     drop(client);
     endpoint.close(0u8.into(), b"test finished");
+    websocket_worker.abort();
     rt.block_on(endpoint.wait_idle());
     rt.block_on(relay_worker).unwrap().unwrap();
 }

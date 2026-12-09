@@ -7,14 +7,14 @@ use std::{
 
 use anyhow::Result;
 use kfr_protocol::extensions::media::{
-    DatagramPacket, MEDIA_ALPN, MediaAccept, MediaHello,
+    DatagramPacket, MediaAccept, MediaHello,
     SessionControlMsg, SessionPermissions, status_code,
 };
-use quinn::{ConnectionError, Endpoint, crypto::rustls::QuicClientConfig};
-use rustls::client::Resumption;
+use quinn::{ConnectionError, Endpoint};
 use tokio::sync::Notify;
 
-use crate::e2ee::{E2eeKeyExchange, E2eeRole, parse_x25519_hex};
+use crate::e2ee::{HybridClientExchange, parse_x25519_hex};
+use crate::extensions::magicsock::{MagicSock, Route};
 use crate::media_control::{
     ActiveMediaLink, AudioCallbackSlot, ControlCallbackSlot,
     read_control_stream_json,
@@ -22,11 +22,11 @@ use crate::media_control::{
 
 use super::{
     E2EE_DATAGRAM_AAD, KfrMediaClientStateCb, KfrMediaFrameCb, MAX_CONTROL_JSON_BYTES,
-    OpusAudioDecoder, PinnedSpkiVerifier, RELAY_ATTACH_TIMEOUT, SendCtx,
+    OpusAudioDecoder, RELAY_ATTACH_TIMEOUT, SendCtx,
     codecs_from_mask,
-    identity::{sign_media_identity, take_media_identity, verify_accept_identity},
+    identity::{HYBRID_MARKER, sign_media_identity, take_media_identity, verify_accept_identity},
     media_runtime, media_transport_config,
-    relay::{AUDIO_CHANNEL, RelayParams, attach_relay, media_datagram_payload},
+    relay::{AUDIO_CHANNEL, RelayParams, media_datagram_payload, pinned_media_config},
     telemetry::ClientTiming,
     video_receive::receive_video,
 };
@@ -69,9 +69,23 @@ pub struct KfrMediaClientHandle {
     pub(super) timing: Arc<Mutex<ClientTiming>>,
     pub(super) shutdown: Arc<Notify>,
     pub(super) worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    overlay: Arc<Mutex<Option<Arc<MagicSock>>>>,
+    initial_route: Option<Route>,
 }
 
 impl KfrMediaClientHandle {
+    pub(crate) fn route_tag(&self) -> Option<&'static str> {
+        let (hybrid, relay) = {
+            let active = self.conn.lock().ok()?;
+            let (_, cipher, relay_tag) = active.as_ref()?;
+            (cipher.as_ref().is_some_and(|cipher| cipher.uses_hybrid_key_exchange()), relay_tag.is_some())
+        };
+        let route = self.overlay.lock().ok()?.as_ref()
+            .map(|socket| socket.route()).or(self.initial_route)
+            .or(relay.then_some(Route::QuicRelay));
+        Some(route.map_or("QUIC", |route| route.tag(hybrid)))
+    }
+
     pub(crate) fn granted_permissions(&self) -> SessionPermissions {
         SessionPermissions(
             self.permissions
@@ -104,21 +118,7 @@ impl KfrMediaClientHandle {
         let rt = media_runtime()?;
         let _guard = rt.enter();
         let endpoint = if relay.is_none() {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let verifier = Arc::new(PinnedSpkiVerifier {
-                expected_ip: endpoint_addr.ip(),
-                expected_pin: spki_pin,
-                provider: Arc::clone(&provider),
-            });
-            let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
-            tls.resumption = Resumption::disabled();
-            tls.alpn_protocols = vec![MEDIA_ALPN.to_vec()];
-            let mut quic_cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-            quic_cfg.transport_config(media_transport_config());
+            let quic_cfg = pinned_media_config(endpoint_addr.ip().into(), spki_pin, media_transport_config())?;
             let local_addr = match endpoint_addr {
                 SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
                 SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
@@ -144,6 +144,9 @@ impl KfrMediaClientHandle {
 
         let timing = Arc::new(Mutex::new(ClientTiming::default()));
         let timing_clone = Arc::clone(&timing);
+        let overlay = Arc::new(Mutex::new(None));
+        let overlay_worker = overlay.clone();
+        let initial_route = relay.is_none().then(|| Route::direct(endpoint_addr.ip())).flatten();
         let worker = rt.spawn(async move {
             notify_client_state(on_state, user_ctx, 1, status_code::MEDIA_SESSION_CONNECTING);
 
@@ -158,13 +161,13 @@ impl KfrMediaClientHandle {
                 notify_client_state(on_state, user_ctx, 4, status_code::IDENTITY_MISMATCH);
                 return;
             }
-            let (connection, relay_tag) = if let Some(relay) = relay {
+            let (connection, relay_tag, path) = if let Some(relay) = relay {
                 let attached = tokio::select! {
                     _ = shut_clone.notified() => return,
-                    result = tokio::time::timeout(RELAY_ATTACH_TIMEOUT, attach_relay(relay.addr, &relay.ticket_id, relay.trust)) => result.map_err(anyhow::Error::from).and_then(|r| r),
+                    result = tokio::time::timeout(RELAY_ATTACH_TIMEOUT, relay.connect_media(trusted_host, None)) => result.map_err(anyhow::Error::from).and_then(|r| r),
                 };
                 match attached {
-                    Ok((connection, tag)) => (connection, Some(tag)),
+                    Ok(link) => (link.connection, link.relay_tag, link.path),
                     Err(err) => {
                         let code = match err.downcast_ref::<ConnectionError>() {
                             Some(ConnectionError::TimedOut) => status_code::RELAY_TIMEOUT,
@@ -192,7 +195,7 @@ impl KfrMediaClientHandle {
                     result = tokio::time::timeout(Duration::from_secs(5), connecting) => result,
                 };
                 match connected {
-                    Ok(Ok(c)) => (c, None),
+                    Ok(Ok(c)) => (c, None, None),
                     Ok(Err(err)) => {
                         let code = match err {
                             // PinnedSpkiVerifier 的 ApplicationVerificationFailure 对应 TLS AccessDenied。
@@ -211,11 +214,12 @@ impl KfrMediaClientHandle {
                 }
             };
 
-            let (client_kx, pub_hex) = if enable_e2ee || is_relay {
-                match E2eeKeyExchange::generate() {
-                    Ok(kx) => {
-                        let h = kx.public_key_hex();
-                        (Some(kx), Some(h))
+            let (client_kx, pub_hex, kem_key) = if enable_e2ee || is_relay {
+                match HybridClientExchange::generate() {
+                    Ok((kx, kem_key)) => {
+                        let mut public = kx.public_key_hex();
+                        public.push(HYBRID_MARKER);
+                        (Some(kx), Some(public), Some(kem_key))
                     }
                     Err(_) => {
                         notify_client_state(on_state, user_ctx, 4, status_code::E2EE_NEGOTIATION_FAILED);
@@ -223,12 +227,12 @@ impl KfrMediaClientHandle {
                     }
                 }
             } else {
-                (None, None)
+                (None, None, None)
             };
 
-            let (identity_pub_hex, identity_sig_hex) = match (&identity, &pub_hex) {
-                (Some(id), Some(exchange)) => sign_media_identity(&id.local, &session_id, exchange),
-                _ => (None, None),
+            let (identity_pub_hex, identity_sig_hex, kem_sig) = match (&identity, &pub_hex) {
+                (Some(id), Some(exchange)) => sign_media_identity(&id.local, &session_id, exchange, kem_key.as_deref()),
+                _ => (None, None, None),
             };
             let hello = MediaHello {
                 session_id: session_id.clone(),
@@ -242,6 +246,8 @@ impl KfrMediaClientHandle {
                 bitrate_kbps: prefs.bitrate_kbps,
                 audio_opus_48k_stereo: true,
                 e2ee_x25519_pub_hex: pub_hex,
+                e2ee_mlkem768_ek_hex: kem_key,
+                e2ee_mlkem768_sig_hex: kem_sig,
                 identity_pub_hex,
                 identity_sig_hex,
             };
@@ -290,7 +296,7 @@ impl KfrMediaClientHandle {
             let e2ee = match (client_kx, &accept.e2ee_x25519_pub_hex) {
                 (Some(kx), Some(host_hex)) => {
                     match parse_x25519_hex(host_hex)
-                        .and_then(|pub_key| kx.complete(E2eeRole::Client, &pub_key, &session_id))
+                        .and_then(|pub_key| kx.complete(&pub_key, accept.e2ee_mlkem768_ct_hex.as_deref(), &session_id))
                     {
                         Ok(c) => Some(Arc::new(c)),
                         Err(_) => {
@@ -325,6 +331,20 @@ impl KfrMediaClientHandle {
                 }
             }
             permissions_clone.store(accept.permissions.0, std::sync::atomic::Ordering::Release);
+            if let Some(path) = path {
+                *overlay_worker.lock().expect("media route lock poisoned") = Some(path.socket.clone());
+                let conn = connection.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = conn.closed() => {}
+                        result = path.upgrade(&conn) => {
+                            if let Err(error) = result {
+                                tracing::trace!(%error, "media WireGuard exchange ended");
+                            }
+                        }
+                    }
+                });
+            }
             notify_client_state(on_state, user_ctx, 2, status_code::MEDIA_SESSION_READY);
 
             // Concurrent client control bi-stream & audio DATAGRAM receivers (zero video HOL blocking).
@@ -405,6 +425,8 @@ impl KfrMediaClientHandle {
             timing,
             shutdown,
             worker: Mutex::new(Some(worker)),
+            overlay,
+            initial_route,
         })
     }
 }

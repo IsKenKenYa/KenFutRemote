@@ -159,7 +159,7 @@ impl FileTransfer {
         chunk: &FileTransferChunk,
     ) -> Result<ChunkStatus, TransferError> {
         let chunk_size = u64::from(self.descriptor.chunk_size);
-        if chunk.offset >= self.descriptor.size_bytes || chunk.offset % chunk_size != 0 {
+        if chunk.offset >= self.descriptor.size_bytes || !chunk.offset.is_multiple_of(chunk_size) {
             return Err(TransferError::InvalidOffset(chunk.offset));
         }
         let expected = chunk_size.min(self.descriptor.size_bytes - chunk.offset);
@@ -258,7 +258,7 @@ mod tests {
             [2, 4, 6, 8, 10, 12, 14]
         );
         assert!(!transfer.is_complete());
-        for (index, data) in b"cdefghklmnopqr".chunks_exact(2).enumerate() {
+        for (index, data) in b"cdefghklmnopqr".as_chunks::<2>().0.iter().enumerate() {
             transfer
                 .write_chunk(&mut output, &chunk((index as u64 + 1) * 2, data))
                 .unwrap();

@@ -11,6 +11,8 @@ use crate::store::{PersistentIdentity, encode_hex, verify_ed25519_signature};
 
 const MEDIA_IDENTITY_TTL: Duration = Duration::from_secs(120);
 const MAX_MEDIA_IDENTITIES: usize = 128;
+// 旧客户端会去掉末尾空格解析公钥，身份签名仍覆盖原始字符串。
+pub(super) const HYBRID_MARKER: char = ' ';
 
 type IdentityMap = HashMap<String, (Instant, MediaIdentity)>;
 static IDENTITIES: OnceLock<Mutex<IdentityMap>> = OnceLock::new();
@@ -55,12 +57,22 @@ pub(super) fn sign_media_identity(
     identity: &PersistentIdentity,
     session_id: &str,
     exchange_pub: &str,
-) -> (Option<String>, Option<String>) {
+    kem: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
     let msg = transcript(session_id, &identity.ed25519_pub_hex, exchange_pub);
+    let kem_sig = kem.map(|kem| {
+        let msg = hybrid_transcript(session_id, &identity.ed25519_pub_hex, exchange_pub, kem);
+        encode_hex(identity.ed25519_keypair.sign(&msg).as_ref())
+    });
     (
         Some(identity.ed25519_pub_hex.clone()),
         Some(encode_hex(identity.ed25519_keypair.sign(&msg).as_ref())),
+        kem_sig,
     )
+}
+
+fn hybrid_transcript(session_id: &str, public: &str, exchange: &str, kem: &str) -> Vec<u8> {
+    format!("kfr-media-mlkem768-v1\n{session_id}\n{public}\n{exchange}\n{kem}").into_bytes()
 }
 
 fn verify_identity(
@@ -68,14 +80,28 @@ fn verify_identity(
     session_id: &str,
     pub_hex: Option<&str>,
     sig: Option<&str>,
-    exchange: Option<&str>,
+    keys: (Option<&str>, Option<&str>, Option<&str>),
     required: bool,
 ) -> bool {
+    let (exchange, kem, kem_sig) = keys;
+    if exchange.is_some_and(|key| key.ends_with(HYBRID_MARKER)) != kem.is_some() {
+        return false;
+    }
     match (pub_hex, sig, exchange) {
-        (None, None, _) => !required,
+        (None, None, _) => !required && kem_sig.is_none(),
         (Some(pub_hex), Some(sig), Some(exchange)) => {
-            expected.is_some_and(|expected| expected == pub_hex)
-                && verify_ed25519_signature(pub_hex, &transcript(session_id, pub_hex, exchange), sig)
+            if expected != Some(pub_hex)
+                || !verify_ed25519_signature(pub_hex, &transcript(session_id, pub_hex, exchange), sig)
+            {
+                return false;
+            }
+            match (kem, kem_sig) {
+                (None, None) => true,
+                (Some(kem), Some(sig)) => verify_ed25519_signature(
+                    pub_hex, &hybrid_transcript(session_id, pub_hex, exchange, kem), sig,
+                ),
+                _ => false,
+            }
         }
         _ => false,
     }
@@ -85,7 +111,8 @@ pub(super) fn verify_hello_identity(hello: &MediaHello, expected: Option<&str>, 
     verify_identity(
         expected, &hello.session_id,
         hello.identity_pub_hex.as_deref(), hello.identity_sig_hex.as_deref(),
-        hello.e2ee_x25519_pub_hex.as_deref(), relay,
+        (hello.e2ee_x25519_pub_hex.as_deref(), hello.e2ee_mlkem768_ek_hex.as_deref(),
+            hello.e2ee_mlkem768_sig_hex.as_deref()), relay,
     )
 }
 
@@ -98,7 +125,8 @@ pub(super) fn verify_accept_identity(
     verify_identity(
         expected, session_id,
         accept.identity_pub_hex.as_deref(), accept.identity_sig_hex.as_deref(),
-        accept.e2ee_x25519_pub_hex.as_deref(), relay,
+        (accept.e2ee_x25519_pub_hex.as_deref(), accept.e2ee_mlkem768_ct_hex.as_deref(),
+            accept.e2ee_mlkem768_sig_hex.as_deref()), relay,
     )
 }
 
@@ -113,7 +141,7 @@ mod tests {
         let (dir, store) = crate::unified::tests::tmp_store("media-identity");
         let identity = store.identity();
         let exchange = E2eeKeyExchange::generate().unwrap().public_key_hex();
-        let (pub_hex, sig_hex) = sign_media_identity(&identity, "session", &exchange);
+        let (pub_hex, sig_hex, _) = sign_media_identity(&identity, "session", &exchange, None);
         let expected_transcript = format!("kfr-media-identity-v1\nsession\n{}\n{}", identity.ed25519_pub_hex, exchange);
         assert!(verify_ed25519_signature(&identity.ed25519_pub_hex, expected_transcript.as_bytes(), sig_hex.as_deref().unwrap()));
         let mut hello: MediaHello = serde_json::from_value(serde_json::json!({
@@ -136,13 +164,27 @@ mod tests {
         let mut accept = MediaAccept::reject(MediaRejectReason::InvalidAuth, &HostMediaCapabilities::from_mask(1, 60, 5), 1280, 720);
         accept.accepted = true;
         accept.reason = None;
-        let (pub_hex, sig_hex) = sign_media_identity(&identity, "session", &exchange);
+        let (pub_hex, sig_hex, _) = sign_media_identity(&identity, "session", &exchange, None);
         accept.e2ee_x25519_pub_hex = Some(exchange);
         accept.identity_pub_hex = pub_hex;
         accept.identity_sig_hex = sig_hex;
         assert!(verify_accept_identity(&accept, "session", expected, true));
         assert!(!verify_accept_identity(&accept, "session", None, true));
         accept.identity_sig_hex = Some("00".repeat(64));
+        assert!(!verify_accept_identity(&accept, "session", expected, true));
+
+        let hybrid = format!("{}{HYBRID_MARKER}", accept.e2ee_x25519_pub_hex.as_deref().unwrap());
+        let ciphertext = "12".repeat(1088);
+        let (_, signature, kem_sig) = sign_media_identity(&identity, "session", &hybrid, Some(&ciphertext));
+        accept.e2ee_x25519_pub_hex = Some(hybrid);
+        accept.identity_sig_hex = signature;
+        accept.e2ee_mlkem768_sig_hex = kem_sig;
+        accept.e2ee_mlkem768_ct_hex = Some(ciphertext);
+        assert!(verify_accept_identity(&accept, "session", expected, true));
+        accept.e2ee_mlkem768_ct_hex = Some("34".repeat(1088));
+        assert!(!verify_accept_identity(&accept, "session", expected, true));
+        accept.e2ee_mlkem768_ct_hex = None;
+        accept.e2ee_mlkem768_sig_hex = None;
         assert!(!verify_accept_identity(&accept, "session", expected, true));
         std::fs::remove_dir_all(dir).unwrap();
     }

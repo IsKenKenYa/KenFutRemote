@@ -45,7 +45,7 @@ impl AssistCodePolicy {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse_setting(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "custom_only" | "custom" => Self::CustomOnly,
             "both" => Self::Both,

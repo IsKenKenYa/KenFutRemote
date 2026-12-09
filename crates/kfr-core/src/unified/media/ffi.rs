@@ -1,5 +1,5 @@
 use std::{
-    ffi::{CStr, c_char, c_void},
+    ffi::{CStr, CString, c_char, c_void},
     net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
@@ -21,7 +21,7 @@ use super::{
     MAX_AUTHORIZED_SESSIONS, MediaIdentity, SESSION_TOKEN_TTL, SendCtx,
     ffi_timing::kfr_core_media_host_send_frame_timed, media_runtime, parse_spki_hex,
     record_media_identity,
-    relay::{INPUT_CHANNEL, RelayParams, RelayTrust, wrap_relay_datagram},
+    relay::{INPUT_CHANNEL, RelayAddress, RelayParams, RelayTrust, wrap_relay_datagram},
 };
 
 unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
@@ -60,13 +60,9 @@ pub unsafe extern "C" fn kfr_core_media_host_start(
         };
         match KfrMediaHostHandle::start(
             addr,
-            Path::new(cert_s),
-            Path::new(key_s),
-            native_w,
-            native_h,
-            max_fps,
+            (Path::new(cert_s), Path::new(key_s)),
+            (native_w, native_h, max_fps),
             HostMediaCapabilities::from_mask(codecs_mask, max_fps, 5),
-            SessionPermissions::ALL,
             on_input,
             on_session,
             SendCtx(user_ctx),
@@ -243,11 +239,19 @@ unsafe fn relay_params(
     ticket: *const c_char,
     pin: *const c_char,
 ) -> Option<RelayParams> {
-    let addr: SocketAddr = unsafe { cstr_to_str(addr) }?.parse().ok()?;
+    let address = unsafe { cstr_to_str(addr) }?;
+    let addr = if address.starts_with("wss://") {
+        RelayAddress::Derp(address.to_owned())
+    } else {
+        let addr: SocketAddr = address.parse().ok()?;
+        if addr.port() == 0 || addr.ip().is_unspecified() {
+            return None;
+        }
+        RelayAddress::Quic(addr)
+    };
     let ticket = unsafe { cstr_to_str(ticket) }?;
     let pin = parse_spki_hex(unsafe { cstr_to_str(pin) }?).ok()?;
-    if addr.port() == 0 || addr.ip().is_unspecified()
-        || ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit())
+    if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return None;
     }
@@ -351,8 +355,12 @@ pub unsafe extern "C" fn kfr_core_media_client_connect_relay(
             allow_hdr10: (codecs_mask & 0x10) != 0,
         };
         let RelayTrust::PinnedSpki(pin) = relay.trust else { return null_mut() };
+        let endpoint = match &relay.addr {
+            RelayAddress::Quic(addr) => *addr,
+            RelayAddress::Derp(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+        };
         match KfrMediaClientHandle::connect(
-            relay.addr,
+            endpoint,
             pin,
             Some(relay),
             sid.to_owned(),
@@ -367,6 +375,17 @@ pub unsafe extern "C" fn kfr_core_media_client_connect_relay(
         }
     }))
     .unwrap_or(null_mut())
+}
+
+/// # Safety
+/// `handle` must remain live during the call. Free the result with `kfr_core_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_media_client_route_tag(handle: *mut KfrMediaClientHandle) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(client) = (unsafe { handle.as_ref() }) else { return null_mut() };
+        let Some(route) = client.route_tag() else { return null_mut() };
+        CString::new(route).map_or(null_mut(), CString::into_raw)
+    }).unwrap_or(null_mut())
 }
 
 /// # Safety

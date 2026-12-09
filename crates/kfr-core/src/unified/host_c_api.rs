@@ -401,7 +401,7 @@ pub unsafe extern "C" fn kfr_core_host_set_audio_bitrate(
         let Some(h) = (unsafe { host.as_ref() }) else {
             return -1;
         };
-        if bitrate_bps < 6_000 || bitrate_bps > 510_000 {
+        if !(6_000..=510_000).contains(&bitrate_bps) {
             return -2;
         }
         match h.set_audio_bitrate(bitrate_bps) {

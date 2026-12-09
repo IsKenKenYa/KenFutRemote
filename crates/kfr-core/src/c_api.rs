@@ -124,7 +124,7 @@ pub extern "C" fn kfr_core_controller_create() -> *mut KfrCoreControllerHandle {
             inner: Mutex::new(CoreController::new()),
         }))
     })
-    .unwrap_or_else(|_| null_mut())
+    .unwrap_or(null_mut())
 }
 
 /// # Safety
@@ -442,7 +442,7 @@ pub unsafe extern "C" fn kfr_core_controller_snapshot_json(
             .map(to_owned_c_string)
             .unwrap_or_else(|_| null_mut())
     }))
-    .unwrap_or_else(|_| null_mut())
+    .unwrap_or(null_mut())
 }
 
 /// Returns 0 on error. The checked variant returns a signed error code.
@@ -498,7 +498,7 @@ pub unsafe extern "C" fn kfr_core_evaluate_gpu_policy_json(
             .map(to_owned_c_string)
             .unwrap_or_else(|_| null_mut())
     }))
-    .unwrap_or_else(|_| null_mut())
+    .unwrap_or(null_mut())
 }
 
 /// Returns redacted UTF-8 text or JSON. Free the result with kfr_core_string_free.
@@ -516,7 +516,7 @@ pub unsafe extern "C" fn kfr_core_diagnostics_redact_json(
             .map(redact_secrets)
             .map_or_else(null_mut, to_owned_c_string)
     })
-    .unwrap_or_else(|_| null_mut())
+    .unwrap_or(null_mut())
 }
 
 #[unsafe(no_mangle)]
@@ -568,7 +568,7 @@ pub unsafe extern "C" fn kfr_core_rank_candidates_json(
         rank_candidates(&mut candidates);
         serde_json::to_string(&candidates).map_or_else(|_| null_mut(), to_owned_c_string)
     })
-    .unwrap_or_else(|_| null_mut())
+    .unwrap_or(null_mut())
 }
 
 /// Returns 0 for a valid port, -1 for zero and -2 for Apollo admin HTTPS.

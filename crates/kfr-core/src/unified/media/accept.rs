@@ -31,6 +31,7 @@ use super::{
     HostPermissionGate, KfrMediaHostSessionCb, KfrMediaInputCb, OutgoingFrame, SendCtx,
     arbitration::MediaArbitrator,
     handshake::{reject_connection, serve_relay_connection},
+    relay::MediaRelayLink,
     run_host_connection,
 };
 
@@ -71,7 +72,7 @@ pub(crate) async fn accept_connections(
     shutdown: Arc<Notify>,
     media: MediaHostContext,
     bootstrap: Option<BootstrapContext>,
-    mut relay_rx: Option<mpsc::Receiver<(Connection, u64)>>,
+    mut relay_rx: Option<mpsc::Receiver<MediaRelayLink>>,
 ) {
     let media = Arc::new(media);
     let bootstrap = bootstrap.map(Arc::new);
@@ -124,7 +125,7 @@ pub(crate) async fn accept_connections(
                     None => std::future::pending().await,
                 }
             } => {
-                let Some((conn, tag)) = relay else { relay_rx = None; continue };
+                let Some(MediaRelayLink { connection: conn, relay_tag, path }) = relay else { relay_rx = None; continue };
                 relay_connections.retain(|conn| conn.close_reason().is_none());
                 relay_connections.push(conn.clone());
                 let media = media.clone();
@@ -132,7 +133,7 @@ pub(crate) async fn accept_connections(
                 let permit = media_slots.clone().try_acquire_owned();
                 tasks.spawn(async move {
                     if let Ok(permit) = permit {
-                        serve_relay_connection(conn.clone(), Some(tag), &media, &arbitrator, permit).await;
+                        serve_relay_connection(conn.clone(), relay_tag, path, &media, &arbitrator, permit).await;
                     } else {
                         reject_connection(conn.clone(), &media.caps, media.native_w, media.native_h, MediaRejectReason::QueueFull).await;
                     }

@@ -61,7 +61,7 @@ impl LanDirect {
             endpoint,
             pin: Mutex::new(stored_pin),
             mismatch: OnceLock::new(),
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         }
     }
 

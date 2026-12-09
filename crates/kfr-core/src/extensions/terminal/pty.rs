@@ -9,7 +9,7 @@ use std::io;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver, TryRecvError},
+    mpsc::{self, Receiver},
 };
 use std::time::{Duration, Instant};
 
@@ -221,14 +221,9 @@ impl PtySession {
     /// 非阻塞读取当前已到达的所有 PTY 输出块。
     pub fn drain_output(&mut self) -> Vec<u8> {
         let mut combined = Vec::new();
-        loop {
-            match self.output_rx.try_recv() {
-                Ok(chunk) => {
-                    self.last_activity = Instant::now();
-                    combined.extend_from_slice(&chunk);
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
+        while let Ok(chunk) = self.output_rx.try_recv() {
+            self.last_activity = Instant::now();
+            combined.extend_from_slice(&chunk);
         }
         combined
     }

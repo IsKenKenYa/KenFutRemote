@@ -1,17 +1,26 @@
 //! End-to-End Encryption (E2EE) inner envelope for media & input traffic traversing untrusted relays.
-//! Key exchange: ephemeral X25519 ECDH + HKDF-SHA256 -> directional ChaCha20-Poly1305 AEAD keys.
+//! X25519 and optional ML-KEM-768 feed HKDF-SHA256 and directional ChaCha20-Poly1305 keys.
 //! Nonce layout: 4-byte direction tag + 8-byte monotonic counter (strictly non-repeating).
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
-use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
-use ring::hkdf::{self, HKDF_SHA256};
-use ring::rand::SystemRandom;
+use ml_kem::{
+    B32, Decapsulate, DecapsulationKey768, EncapsulationKey768, KeyExport, Seed,
+    ml_kem_768::Ciphertext,
+};
+use ring::{
+    aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
+    agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519},
+    hkdf::{self, HKDF_SHA256},
+    rand::{SecureRandom, SystemRandom},
+};
 use thiserror::Error;
 
 const DOMAIN_SALT: &[u8] = b"KenFutRemote-E2EE-v1";
+const HYBRID_SALT: &[u8] = b"KenFutRemote-E2EE-X25519-MLKEM768-v1";
 const INFO_CLIENT_TO_HOST: &[u8] = b"kfr-e2ee-c2h";
 const INFO_HOST_TO_CLIENT: &[u8] = b"kfr-e2ee-h2c";
 
@@ -27,6 +36,8 @@ pub enum E2eeError {
     RngFailed,
     #[error("invalid X25519 peer public key")]
     InvalidPeerKey,
+    #[error("invalid ML-KEM-768 key or ciphertext")]
+    InvalidKemMaterial,
     #[error("key derivation failed")]
     KeyDerivationFailed,
     #[error("AEAD encryption failed")]
@@ -62,7 +73,7 @@ impl E2eeKeyExchange {
     }
 
     pub fn public_key_hex(&self) -> String {
-        self.public.iter().map(|b| format!("{b:02x}")).collect()
+        hex::encode(self.public)
     }
 
     pub fn complete(
@@ -71,78 +82,134 @@ impl E2eeKeyExchange {
         peer_public: &[u8; 32],
         session_id: &str,
     ) -> Result<E2eeSessionCipher, E2eeError> {
+        self.complete_with_kem(role, peer_public, session_id, None)
+    }
+
+    pub fn accept_hybrid(
+        self,
+        peer_public: &[u8; 32],
+        encapsulation_key_hex: &str,
+        session_id: &str,
+    ) -> Result<(E2eeSessionCipher, String), E2eeError> {
+        let mut key = ml_kem::Key::<EncapsulationKey768>::default();
+        hex::decode_to_slice(encapsulation_key_hex, key.as_mut_slice())
+            .map_err(|_| E2eeError::InvalidKemMaterial)?;
+        let key = EncapsulationKey768::new(&key).map_err(|_| E2eeError::InvalidKemMaterial)?;
+        let mut entropy = B32::default();
+        SystemRandom::new()
+            .fill(entropy.as_mut_slice())
+            .map_err(|_| E2eeError::RngFailed)?;
+        let (ct, secret) = key.encapsulate_deterministic(&entropy);
+        let cipher =
+            self.complete_with_kem(E2eeRole::Host, peer_public, session_id, Some(&secret))?;
+        Ok((cipher, hex::encode(ct)))
+    }
+
+    fn complete_with_kem(
+        self,
+        role: E2eeRole,
+        peer_public: &[u8; 32],
+        session_id: &str,
+        kem: Option<&ml_kem::SharedKey>,
+    ) -> Result<E2eeSessionCipher, E2eeError> {
         let peer = UnparsedPublicKey::new(&X25519, peer_public);
         agreement::agree_ephemeral(self.private, &peer, |shared| {
-            derive_session_cipher(role, shared, session_id)
+            if let Some(kem) = kem {
+                let mut combined = [0; 64];
+                combined[..32].copy_from_slice(shared);
+                combined[32..].copy_from_slice(kem.as_slice());
+                derive_session_cipher(role, &combined, session_id, HYBRID_SALT)
+            } else {
+                derive_session_cipher(role, shared, session_id, DOMAIN_SALT)
+            }
         })
         .map_err(|_| E2eeError::InvalidPeerKey)?
     }
 }
 
+pub struct HybridClientExchange {
+    x25519: E2eeKeyExchange,
+    mlkem: DecapsulationKey768,
+}
+
+impl HybridClientExchange {
+    pub fn generate() -> Result<(Self, String), E2eeError> {
+        let mut seed = Seed::default();
+        SystemRandom::new()
+            .fill(seed.as_mut_slice())
+            .map_err(|_| E2eeError::RngFailed)?;
+        let mlkem = DecapsulationKey768::from_seed(seed);
+        let ek_hex = hex::encode(mlkem.encapsulation_key().to_bytes());
+        Ok((
+            Self {
+                x25519: E2eeKeyExchange::generate()?,
+                mlkem,
+            },
+            ek_hex,
+        ))
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.x25519.public_key_bytes()
+    }
+
+    pub fn public_key_hex(&self) -> String {
+        self.x25519.public_key_hex()
+    }
+
+    pub fn complete(
+        self,
+        peer_public: &[u8; 32],
+        ciphertext_hex: Option<&str>,
+        session_id: &str,
+    ) -> Result<E2eeSessionCipher, E2eeError> {
+        let Some(ciphertext_hex) = ciphertext_hex else {
+            return self
+                .x25519
+                .complete(E2eeRole::Client, peer_public, session_id);
+        };
+        let mut ciphertext = Ciphertext::default();
+        hex::decode_to_slice(ciphertext_hex, ciphertext.as_mut_slice())
+            .map_err(|_| E2eeError::InvalidKemMaterial)?;
+        let secret = self.mlkem.decapsulate(&ciphertext);
+        self.x25519
+            .complete_with_kem(E2eeRole::Client, peer_public, session_id, Some(&secret))
+    }
+}
+
 pub fn parse_x25519_hex(hex: &str) -> Result<[u8; 32], E2eeError> {
-    let trimmed = hex.trim();
-    if trimmed.len() != 64 {
-        return Err(E2eeError::InvalidPeerKey);
-    }
     let mut out = [0u8; 32];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = trimmed.as_bytes()[idx * 2];
-        let lo = trimmed.as_bytes()[idx * 2 + 1];
-        let byte = (hex_nibble(hi)? << 4) | hex_nibble(lo)?;
-        *slot = byte;
-    }
+    hex::decode_to_slice(hex.trim(), &mut out).map_err(|_| E2eeError::InvalidPeerKey)?;
     Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Result<u8, E2eeError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(E2eeError::InvalidPeerKey),
-    }
-}
-
-struct KeyBytes([u8; 32]);
-
-impl hkdf::KeyType for KeyBytes {
-    fn len(&self) -> usize {
-        32
-    }
-}
-
-impl From<hkdf::Okm<'_, KeyBytes>> for KeyBytes {
-    fn from(okm: hkdf::Okm<'_, KeyBytes>) -> Self {
-        let mut out = [0u8; 32];
-        okm.fill(&mut out).expect("32-byte HKDF output");
-        Self(out)
-    }
 }
 
 fn derive_session_cipher(
     role: E2eeRole,
     shared_secret: &[u8],
     session_id: &str,
+    domain: &[u8],
 ) -> Result<E2eeSessionCipher, E2eeError> {
-    let mut salt_bytes = Vec::with_capacity(DOMAIN_SALT.len() + session_id.len());
-    salt_bytes.extend_from_slice(DOMAIN_SALT);
+    let mut salt_bytes = Vec::with_capacity(domain.len() + session_id.len());
+    salt_bytes.extend_from_slice(domain);
     salt_bytes.extend_from_slice(session_id.as_bytes());
 
     let salt = hkdf::Salt::new(HKDF_SHA256, &salt_bytes);
     let prk = salt.extract(shared_secret);
 
-    let c2h: KeyBytes = prk
-        .expand(&[INFO_CLIENT_TO_HOST], KeyBytes([0u8; 32]))
-        .map_err(|_| E2eeError::KeyDerivationFailed)?
-        .into();
-    let h2c: KeyBytes = prk
-        .expand(&[INFO_HOST_TO_CLIENT], KeyBytes([0u8; 32]))
-        .map_err(|_| E2eeError::KeyDerivationFailed)?
-        .into();
+    let mut c2h = [0; 32];
+    let mut h2c = [0; 32];
+    for (info, out) in [
+        (INFO_CLIENT_TO_HOST, &mut c2h),
+        (INFO_HOST_TO_CLIENT, &mut h2c),
+    ] {
+        prk.expand(&[info], &aead::CHACHA20_POLY1305)
+            .and_then(|okm| okm.fill(out))
+            .map_err(|_| E2eeError::KeyDerivationFailed)?;
+    }
 
     let (send_raw, recv_raw, send_dir, recv_dir) = match role {
-        E2eeRole::Client => (c2h.0, h2c.0, [0x43, 0x32, 0x48, 0x01], [0x48, 0x32, 0x43, 0x01]),
-        E2eeRole::Host => (h2c.0, c2h.0, [0x48, 0x32, 0x43, 0x01], [0x43, 0x32, 0x48, 0x01]),
+        E2eeRole::Client => (c2h, h2c, [0x43, 0x32, 0x48, 0x01], [0x48, 0x32, 0x43, 0x01]),
+        E2eeRole::Host => (h2c, c2h, [0x48, 0x32, 0x43, 0x01], [0x43, 0x32, 0x48, 0x01]),
     };
 
     let send_key = LessSafeKey::new(
@@ -161,6 +228,7 @@ fn derive_session_cipher(
         recv_dir,
         send_seq: AtomicU64::new(1),
         replay: Mutex::new(ReplayWindow::default()),
+        hybrid: domain == HYBRID_SALT,
     })
 }
 
@@ -204,14 +272,21 @@ pub struct E2eeSessionCipher {
     recv_dir: [u8; 4],
     send_seq: AtomicU64,
     replay: Mutex<ReplayWindow>,
+    hybrid: bool,
 }
 
 impl E2eeSessionCipher {
+    pub fn uses_hybrid_key_exchange(&self) -> bool {
+        self.hybrid
+    }
+
     pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, E2eeError> {
-        let seq = self.send_seq.fetch_add(1, Ordering::Relaxed);
-        if seq == u64::MAX {
-            return Err(E2eeError::NonceExhausted);
-        }
+        let seq = self
+            .send_seq
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |seq| {
+                seq.checked_add(1)
+            })
+            .map_err(|_| E2eeError::NonceExhausted)?;
         let nonce = build_nonce(self.send_dir, seq);
         let mut out = Vec::with_capacity(8 + plaintext.len() + aead::CHACHA20_POLY1305.tag_len());
         out.extend_from_slice(&seq.to_be_bytes());
@@ -229,7 +304,11 @@ impl E2eeSessionCipher {
         if sealed.len() < min_len {
             return Err(E2eeError::DecryptFailed);
         }
-        let seq = u64::from_be_bytes(sealed[0..8].try_into().map_err(|_| E2eeError::DecryptFailed)?);
+        let seq = u64::from_be_bytes(
+            sealed[0..8]
+                .try_into()
+                .map_err(|_| E2eeError::DecryptFailed)?,
+        );
         let nonce = build_nonce(self.recv_dir, seq);
         let mut buf = sealed[8..].to_vec();
         let plain = self
@@ -257,14 +336,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hybrid_offer_can_complete_with_a_classical_peer() {
+        let (client, _) = HybridClientExchange::generate().unwrap();
+        let host = E2eeKeyExchange::generate().unwrap();
+        let host_key = host.public_key_bytes();
+        let client_key = parse_x25519_hex(&format!("{} ", client.public_key_hex())).unwrap();
+        let host = host
+            .complete(E2eeRole::Host, &client_key, "session")
+            .unwrap();
+        let client = client.complete(&host_key, None, "session").unwrap();
+        let frame = host.seal(b"video", b"classical peer").unwrap();
+        assert_eq!(client.open(b"video", &frame).unwrap(), b"classical peer");
+    }
+
+    #[test]
+    fn hybrid_exchange_authenticates_in_both_directions() {
+        let (client, ek) = HybridClientExchange::generate().unwrap();
+        let host = E2eeKeyExchange::generate().unwrap();
+        let host_public = host.public_key_bytes();
+        let (host, ct) = host
+            .accept_hybrid(&client.public_key_bytes(), &ek, "session")
+            .unwrap();
+        let client = client.complete(&host_public, Some(&ct), "session").unwrap();
+        let sealed = host.seal(b"video", b"frame").unwrap();
+        let mut corrupted = sealed.clone();
+        corrupted[8] ^= 1;
+        assert_eq!(
+            client.open(b"video", &corrupted),
+            Err(E2eeError::DecryptFailed)
+        );
+        assert_eq!(client.open(b"video", &sealed).unwrap(), b"frame");
+        assert_eq!(
+            client.open(b"video", &sealed),
+            Err(E2eeError::ReplayedPacket)
+        );
+        assert_eq!(
+            host.open(b"input", &client.seal(b"input", b"event").unwrap())
+                .unwrap(),
+            b"event"
+        );
+    }
+
+    #[test]
+    fn modifying_mlkem_ciphertext_changes_the_media_key() {
+        let (client, ek) = HybridClientExchange::generate().unwrap();
+        let host = E2eeKeyExchange::generate().unwrap();
+        let host_public = host.public_key_bytes();
+        let (host, ct) = host
+            .accept_hybrid(&client.public_key_bytes(), &ek, "session")
+            .unwrap();
+        let mut bytes = hex::decode(ct).unwrap();
+        bytes[0] ^= 1;
+        let client = client
+            .complete(&host_public, Some(&hex::encode(bytes)), "session")
+            .unwrap();
+        let sealed = host.seal(b"video", b"frame").unwrap();
+        assert_eq!(
+            client.open(b"video", &sealed),
+            Err(E2eeError::DecryptFailed)
+        );
+    }
+
+    #[test]
     fn e2ee_round_trip_blocks_tampering_and_hides_plaintext_from_relay() {
         let client_kx = E2eeKeyExchange::generate().unwrap();
         let host_kx = E2eeKeyExchange::generate().unwrap();
         let client_pub = client_kx.public_key_bytes();
         let host_pub = host_kx.public_key_bytes();
 
-        let client = client_kx.complete(E2eeRole::Client, &host_pub, "sess-42").unwrap();
-        let host = host_kx.complete(E2eeRole::Host, &client_pub, "sess-42").unwrap();
+        let client = client_kx
+            .complete(E2eeRole::Client, &host_pub, "sess-42")
+            .unwrap();
+        let host = host_kx
+            .complete(E2eeRole::Host, &client_pub, "sess-42")
+            .unwrap();
 
         let secret_frame = b"NALU-SENSITIVE-DESKTOP-FRAME-CONTENT";
         let sealed = host.seal(b"frame-1", secret_frame).unwrap();
@@ -272,18 +417,30 @@ mod tests {
         assert_eq!(client.open(b"frame-1", &sealed).unwrap(), secret_frame);
 
         // Replay of an already-accepted packet must be rejected
-        assert_eq!(client.open(b"frame-1", &sealed), Err(E2eeError::ReplayedPacket));
+        assert_eq!(
+            client.open(b"frame-1", &sealed),
+            Err(E2eeError::ReplayedPacket)
+        );
 
         // Wrong AAD or bit-flip must fail authentication
-        assert_eq!(client.open(b"frame-2", &sealed), Err(E2eeError::DecryptFailed));
+        assert_eq!(
+            client.open(b"frame-2", &sealed),
+            Err(E2eeError::DecryptFailed)
+        );
         let mut tampered = sealed.clone();
         tampered[10] ^= 0xFF;
-        assert_eq!(client.open(b"frame-1", &tampered), Err(E2eeError::DecryptFailed));
+        assert_eq!(
+            client.open(b"frame-1", &tampered),
+            Err(E2eeError::DecryptFailed)
+        );
 
         // Client -> Host direction uses independent key
         let input_pkt = b"KEY-PASSWORD-STROKE";
         let sealed_in = client.seal(b"input", input_pkt).unwrap();
         assert_eq!(host.open(b"input", &sealed_in).unwrap(), input_pkt);
-        assert_eq!(client.open(b"input", &sealed_in), Err(E2eeError::DecryptFailed));
+        assert_eq!(
+            client.open(b"input", &sealed_in),
+            Err(E2eeError::DecryptFailed)
+        );
     }
 }

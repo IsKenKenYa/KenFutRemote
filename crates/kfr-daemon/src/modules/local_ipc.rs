@@ -1,6 +1,7 @@
 //! Cross-platform OS-native local IPC server & client for `kfrd`:
 //! - Windows: Named Pipe (`\\.\pipe\kfr-daemon`)
 //! - macOS / Linux: Unix Domain Socket (`$XDG_RUNTIME_DIR/kfr-daemon.sock` or `$TMPDIR/kfr-daemon.sock`)
+//!
 //! Wire framing: 4-byte big-endian length prefix (`<= 64 KiB`) + UTF-8 JSON-RPC request/response.
 
 use std::collections::VecDeque;
@@ -102,7 +103,7 @@ pub struct DaemonIpcState {
 
 pub enum DaemonHost {
     Bootstrap(Arc<Mutex<BootstrapVerifier>>),
-    Unified(Mutex<Option<KfrCoreHostHandle>>),
+    Unified(Box<Mutex<Option<KfrCoreHostHandle>>>),
     PortOwnedByDesktop,
 }
 

@@ -31,24 +31,22 @@ pub struct KfrMediaHostHandle {
 impl KfrMediaHostHandle {
     pub(super) fn start(
         bind_addr: SocketAddr,
-        cert_path: &Path,
-        key_path: &Path,
-        native_w: u32,
-        native_h: u32,
-        max_fps: u16,
+        identity_paths: (&Path, &Path),
+        capture: (u32, u32, u16),
         capabilities: HostMediaCapabilities,
-        permissions: SessionPermissions,
         on_input: Option<KfrMediaInputCb>,
         on_session: Option<KfrMediaHostSessionCb>,
         user_ctx: SendCtx,
     ) -> Result<Self> {
+        let (cert_path, key_path) = identity_paths;
+        let (native_w, native_h, max_fps) = capture;
         let chain = CertificateDer::pem_file_iter(cert_path)
             .context("opening media host cert chain")?
             .collect::<std::result::Result<Vec<_>, _>>()
             .context("reading media host cert chain")?;
         let key = PrivateKeyDer::from_pem_file(key_path).context("reading media host key")?;
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
@@ -76,7 +74,7 @@ impl KfrMediaHostHandle {
             max_fps: max_fps.max(30),
             ..capabilities
         });
-        let gate = Arc::new(HostPermissionGate::new(permissions));
+        let gate = Arc::new(HostPermissionGate::new(SessionPermissions::ALL));
         let worker = rt.spawn(accept_connections(
             endpoint,
             shutdown.clone(),

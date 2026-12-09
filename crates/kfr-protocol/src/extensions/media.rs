@@ -416,6 +416,10 @@ pub struct MediaHello {
     /// Optional 32-byte X25519 ephemeral public key (hex) for inner E2EE over untrusted relays.
     pub e2ee_x25519_pub_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_mlkem768_ek_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_mlkem768_sig_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_pub_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_sig_hex: Option<String>,
@@ -498,6 +502,10 @@ pub struct MediaAccept {
     pub permissions: SessionPermissions,
     pub e2ee_x25519_pub_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_mlkem768_ct_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_mlkem768_sig_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_pub_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_sig_hex: Option<String>,
@@ -525,6 +533,8 @@ impl MediaAccept {
             audio_codec: AUDIO_CODEC_OPUS,
             permissions: SessionPermissions::NONE,
             e2ee_x25519_pub_hex: None,
+            e2ee_mlkem768_ct_hex: None,
+            e2ee_mlkem768_sig_hex: None,
             identity_pub_hex: None,
             identity_sig_hex: None,
             reason: Some(reason.as_str().into()),

@@ -33,7 +33,7 @@ pub fn decode_hex_fixed<const N: usize>(hex: &str) -> Result<[u8; N]> {
         trimmed.len()
     );
     let mut out = [0u8; N];
-    for (slot, pair) in out.iter_mut().zip(trimmed.as_bytes().chunks_exact(2)) {
+    for (slot, pair) in out.iter_mut().zip(trimmed.as_bytes().as_chunks::<2>().0) {
         let hi = char::from(pair[0]).to_digit(16).context("invalid hex char")?;
         let lo = char::from(pair[1]).to_digit(16).context("invalid hex char")?;
         *slot = ((hi << 4) | lo) as u8;

@@ -50,7 +50,7 @@ impl TestRelay {
             .unwrap();
         let pin = CString::new(encode_hex(&spki_sha256(&cert).unwrap())).unwrap();
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

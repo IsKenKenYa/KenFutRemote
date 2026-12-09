@@ -21,9 +21,9 @@ use super::{
 };
 
 fn connect_endpoint(addr: std::net::SocketAddr, pin: &str, alpn: &[u8]) -> Endpoint {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(PinnedSpkiVerifier {
-        expected_ip: addr.ip(),
+        expected_name: addr.ip().into(),
         expected_pin: parse_spki_hex(pin).unwrap(),
         provider: provider.clone(),
     });
@@ -58,6 +58,8 @@ fn media_hello(sid: &str) -> MediaHello {
         bitrate_kbps: 8_000,
         audio_opus_48k_stereo: false,
         e2ee_x25519_pub_hex: None,
+        e2ee_mlkem768_ek_hex: None,
+        e2ee_mlkem768_sig_hex: None,
         identity_pub_hex: None,
         identity_sig_hex: None,
     }
