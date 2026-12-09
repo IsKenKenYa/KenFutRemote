@@ -11,7 +11,7 @@ use kfr_protocol::{
     signal::{PACKET_RELAY_ALPN, PathCandidates, RelayPeerRole, RelayReady},
 };
 use quinn::{
-    Connection, Endpoint, RecvStream, SendStream, TransportConfig, crypto::rustls::QuicClientConfig,
+    Connection, ConnectionError, RecvStream, SendStream, TransportConfig, crypto::rustls::QuicClientConfig,
 };
 use rustls::{client::Resumption, pki_types::ServerName};
 use spki::{
@@ -55,36 +55,49 @@ pub(crate) struct MediaRelayLink {
 
 pub(crate) struct OverlayPath {
     pub socket: Arc<MagicSock>,
-    stun_host: String,
+    relay_addr: RelayAddress,
     streams: (SendStream, RecvStream),
 }
 
 const PATH_MARKER: &[u8; 1] = b"P";
 const MAX_PATH_OFFER_BYTES: usize = 2_048;
 const STUN_AND_QUIC_RELAY_PORT: u16 = 4_433;
-const OUTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DERP_PORT: u16 = 8_443;
+const OUTER_CONNECT_TIMEOUT: Duration = Duration::from_millis(450);
+const OUTER_PATH_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl OverlayPath {
     pub(crate) async fn upgrade(self, connection: &Connection) -> Result<()> {
+        let socket = self.socket.clone();
+        let result = self.exchange(connection).await;
+        if result.is_err() {
+            socket.record_exchange_failure();
+        }
+        result
+    }
+
+    async fn exchange(self, connection: &Connection) -> Result<()> {
         let (mut send, mut recv) = self.streams;
         let mut psk = [0; 32];
         connection
             .export_keying_material(&mut psk, b"kfr-magicsock-wireguard-psk-v1", b"")
             .map_err(|_| anyhow::anyhow!("deriving WireGuard session key from QUIC"))?;
-        let addresses =
-            tokio::net::lookup_host((self.stun_host.as_str(), STUN_AND_QUIC_RELAY_PORT))
-                .await?
-                .take(4)
-                .collect::<Vec<_>>();
+        let addresses = match self.relay_addr {
+            RelayAddress::Quic(address) => vec![address],
+            RelayAddress::Derp(origin) => {
+                let (hostname, _) = origin_host(&origin)?;
+                tokio::net::lookup_host((hostname.as_str(), STUN_AND_QUIC_RELAY_PORT))
+                    .await?.take(4).collect()
+            }
+        };
         let local = LocalPath::discover(&addresses).await?;
+        self.socket.record_candidates(&local);
         send.write_all(&serde_json::to_vec(&local.offer())?).await?;
         send.finish()?;
-        let remote: PathCandidates =
-            serde_json::from_slice(&recv.read_to_end(MAX_PATH_OFFER_BYTES).await?)?;
-        if !remote.candidate_addrs.is_empty() {
-            self.socket.upgrade(local, remote, Some(psk))?;
-        }
-        Ok(())
+        let bytes = tokio::time::timeout(OUTER_PATH_TIMEOUT, recv.read_to_end(MAX_PATH_OFFER_BYTES)).await??;
+        let remote: PathCandidates = serde_json::from_slice(&bytes)?;
+        ensure!(!remote.candidate_addrs.is_empty(), "peer has no WireGuard candidates");
+        self.socket.upgrade(local, remote, Some(psk))
     }
 }
 
@@ -114,35 +127,31 @@ impl RelayParams {
         host_ed25519: Option<&str>,
         host_config: Option<quinn::ServerConfig>,
     ) -> Result<MediaRelayLink> {
-        let origin = match self.addr {
-            RelayAddress::Quic(addr) => {
-                let (connection, tag) = attach_relay(addr, &self.ticket_id, self.trust).await?;
-                return Ok(MediaRelayLink {
-                    connection,
-                    relay_tag: Some(tag),
-                    path: None,
-                });
-            }
-            RelayAddress::Derp(origin) => origin,
+        let relay = match &self.addr {
+            RelayAddress::Quic(addr) => match connect_quic_or_derp(*addr, self.trust, &self.ticket_id).await? {
+                QuicAttachment::Packet(relay) => relay,
+                QuicAttachment::Legacy(connection, tag) => return Ok(MediaRelayLink {
+                    connection, relay_tag: Some(tag), path: None,
+                }),
+            },
+            RelayAddress::Derp(origin) => connect_origin_relay(origin, self.trust, &self.ticket_id).await?,
         };
-        let (stun_host, _) = origin_host(&origin)?;
         let role = if host_config.is_some() {
             RelayPeerRole::Host
         } else {
             RelayPeerRole::Client
         };
-        let relay = connect_packet_relay(&origin, &stun_host, self.trust, &self.ticket_id).await?;
         let socket = MagicSock::start(relay, role);
         let mut endpoint = socket.endpoint(host_config)?;
         let connection = if role == RelayPeerRole::Host {
             endpoint
                 .accept()
                 .await
-                .ok_or_else(|| anyhow::anyhow!("DERP media endpoint closed"))?
+                .ok_or_else(|| anyhow::anyhow!("packet relay media endpoint closed"))?
                 .await?
         } else {
             let expected_host =
-                host_ed25519.ok_or_else(|| anyhow::anyhow!("missing DERP host identity"))?;
+                host_ed25519.ok_or_else(|| anyhow::anyhow!("missing packet relay host identity"))?;
             let ip = socket.peer_addr().ip();
             endpoint.set_default_client_config(pinned_media_config(
                 ip.into(),
@@ -159,60 +168,101 @@ impl RelayParams {
             relay_tag: None,
             path: Some(OverlayPath {
                 socket,
-                stun_host,
+                relay_addr: self.addr,
                 streams,
             }),
         })
     }
 }
 
-async fn connect_packet_relay(
-    origin: &str,
-    hostname: &str,
-    trust: RelayTrust,
-    ticket: &str,
-) -> Result<PacketRelay> {
-    let quic = async {
-        let relay = tokio::net::lookup_host((hostname, STUN_AND_QUIC_RELAY_PORT))
+enum QuicAttachment {
+    Packet(PacketRelay),
+    Legacy(Connection, u64),
+}
+
+async fn connect_origin_relay(origin: &str, trust: RelayTrust, ticket: &str) -> Result<PacketRelay> {
+    let (name, _) = origin_host(origin)?;
+    let quic = tokio::time::timeout(OUTER_PATH_TIMEOUT, async {
+        let address = tokio::net::lookup_host((name.as_str(), STUN_AND_QUIC_RELAY_PORT))
             .await?
             .next()
             .ok_or_else(|| anyhow::anyhow!("relay host has no UDP address"))?;
-        connect_relay_quic(relay, hostname, trust.clone(), PACKET_RELAY_ALPN).await
-    };
-    let quic = tokio::time::timeout(OUTER_CONNECT_TIMEOUT, quic);
+        connect_relay_quic(address, &name, trust.clone(), PACKET_RELAY_ALPN).await
+    });
     let tcp = dial_origin(origin, trust.clone());
     tokio::pin!(quic, tcp);
     tokio::select! {
         biased;
-        result = &mut quic => match result {
-            Ok(Ok(connection)) => {
-                redeem_packet_ticket(connection, ticket).await
+        result = &mut quic => {
+            if let Ok(Ok(connection)) = result {
+                return redeem_packet_ticket(connection, ticket).await;
             }
-            _ => Ok(DerpSocket::redeem(origin, tcp.await?, ticket).await?.into()),
-        },
-        result = &mut tcp => match result {
-            Ok(tls) => match DerpSocket::redeem(origin, tls, ticket).await {
-                Ok(socket) => Ok(socket.into()),
-                Err(error) if websocket_route_missing(&error) => {
-                    // 此状态由路由返回，服务端没有兑换票据。
-                    redeem_packet_ticket(quic.await??, ticket).await
+            Ok(DerpSocket::redeem(origin, tcp.await?, ticket).await?.into())
+        }
+        result = &mut tcp => {
+            if let Ok(tls) = result {
+                match DerpSocket::redeem(origin, tls, ticket).await {
+                    Ok(socket) => return Ok(socket.into()),
+                    Err(error) if derp_route_missing(&error) => {}
+                    Err(error) => return Err(error),
                 }
-                Err(error) => Err(error),
-            },
-            Err(tcp_error) => {
-                let connection = quic.await?.map_err(|quic_error| {
-                    quic_error.context(format!("TCP relay handshake failed: {tcp_error}"))
-                })?;
-                redeem_packet_ticket(connection, ticket).await
             }
-        },
+            redeem_packet_ticket(quic.await??, ticket).await
+        }
     }
 }
 
-fn websocket_route_missing(error: &anyhow::Error) -> bool {
+fn derp_route_missing(error: &anyhow::Error) -> bool {
     use tokio_tungstenite::tungstenite::{Error, http::StatusCode};
+    // 路由未命中时，服务端尚未兑换票据。
     matches!(error.downcast_ref::<Error>(), Some(Error::Http(response))
         if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED))
+}
+
+async fn connect_quic_or_derp(
+    address: SocketAddr,
+    trust: RelayTrust,
+    ticket: &str,
+) -> Result<QuicAttachment> {
+    let name = relay_server_name(address, &trust);
+    let origin = format!("wss://{}", SocketAddr::new(address.ip(), DERP_PORT));
+    let quic = tokio::time::timeout(
+        OUTER_CONNECT_TIMEOUT,
+        connect_relay_quic(address, &name, trust.clone(), PACKET_RELAY_ALPN),
+    );
+    let tcp = dial_origin(&origin, trust.clone());
+    tokio::pin!(quic, tcp);
+    // 可以并行建立 TLS。只有选定的传输能兑换一次性票据。
+    let (result, tls) = tokio::select! {
+        biased;
+        result = &mut quic => (result, None),
+        tls = &mut tcp => (quic.await, Some(tls)),
+    };
+    let failure = match result {
+        Ok(Ok(connection)) => return Ok(QuicAttachment::Packet(redeem_packet_ticket(connection, ticket).await?)),
+        Ok(Err(error)) if matches!(error.downcast_ref::<ConnectionError>(),
+            Some(ConnectionError::TransportError(error))
+                if error.code == quinn::TransportErrorCode::crypto(rustls::AlertDescription::NoApplicationProtocol.into())) =>
+        {
+            // 支持只启用了旧 ALPN 的服务器。此次 TLS 未发送票据。
+            let (connection, tag) = attach_relay(address, ticket, trust).await?;
+            return Ok(QuicAttachment::Legacy(connection, tag));
+        }
+        Ok(Err(error)) => error,
+        Err(error) => error.into(),
+    };
+    let tls = match tls {
+        Some(tls) => tls,
+        None => tcp.await,
+    }.map_err(|error| error.context(format!("QUIC packet relay unavailable: {failure}")))?;
+    Ok(QuicAttachment::Packet(DerpSocket::redeem(&origin, tls, ticket).await?.into()))
+}
+
+fn relay_server_name(address: SocketAddr, trust: &RelayTrust) -> String {
+    match trust {
+        RelayTrust::Roots(_) if address.ip().is_loopback() => "localhost".to_owned(),
+        _ => address.ip().to_string(),
+    }
 }
 
 fn ed25519_spki_pin(public: &str) -> Result<[u8; 32]> {
@@ -265,11 +315,7 @@ pub async fn attach_relay(
     ticket_id_hex: &str,
     trust: RelayTrust,
 ) -> Result<(Connection, u64)> {
-    let server_name = match &trust {
-        // 本地测试证书的 SAN 为 localhost；IP pin 路径使用实际地址。
-        RelayTrust::Roots(_) if relay.ip().is_loopback() => "localhost".to_owned(),
-        _ => relay.ip().to_string(),
-    };
+    let server_name = relay_server_name(relay, &trust);
     let conn = connect_relay_quic(relay, &server_name, trust, MEDIA_ALPN).await?;
     let tag = redeem_quic_ticket(&conn, ticket_id_hex).await?;
     Ok((conn, tag))
@@ -303,7 +349,7 @@ async fn connect_relay_quic(
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     };
-    let mut endpoint = Endpoint::client(local)?;
+    let mut endpoint = crate::udp::bind_quic_endpoint(local, None)?;
     endpoint.set_default_client_config(config);
     Ok(endpoint.connect(relay, server_name)?.await?)
 }

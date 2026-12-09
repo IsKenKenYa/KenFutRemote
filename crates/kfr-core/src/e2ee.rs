@@ -1,6 +1,6 @@
 //! End-to-End Encryption (E2EE) inner envelope for media & input traffic traversing untrusted relays.
 //! X25519 and optional ML-KEM-768 feed HKDF-SHA256 and directional ChaCha20-Poly1305 keys.
-//! Nonce layout: 4-byte direction tag + 8-byte monotonic counter (strictly non-repeating).
+//! Nonce layout: 4-byte direction and channel tag + 8-byte monotonic counter.
 
 use std::sync::{
     Mutex,
@@ -23,11 +23,22 @@ const DOMAIN_SALT: &[u8] = b"KenFutRemote-E2EE-v1";
 const HYBRID_SALT: &[u8] = b"KenFutRemote-E2EE-X25519-MLKEM768-v1";
 const INFO_CLIENT_TO_HOST: &[u8] = b"kfr-e2ee-c2h";
 const INFO_HOST_TO_CLIENT: &[u8] = b"kfr-e2ee-h2c";
+const REPLAY_WINDOW_PACKETS: u64 = 2_048;
+const CHANNEL_COUNT: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum E2eeRole {
     Client,
     Host,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum E2eeChannel {
+    Video = 1,
+    Audio = 2,
+    Input = 3,
+    Control = 4,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -226,52 +237,66 @@ fn derive_session_cipher(
         recv_key,
         send_dir,
         recv_dir,
-        send_seq: AtomicU64::new(1),
-        replay: Mutex::new(ReplayWindow::default()),
+        send_seq: std::array::from_fn(|_| AtomicU64::new(1)),
+        replay: Default::default(),
+        legacy_channels: false,
         hybrid: domain == HYBRID_SALT,
     })
 }
 
-#[derive(Default)]
+const REPLAY_WORDS: usize = (REPLAY_WINDOW_PACKETS / u64::BITS as u64) as usize + 1;
+
+#[derive(Clone, Copy, Default)]
+struct ReplayWord {
+    index: u64,
+    bits: u64,
+}
+
 struct ReplayWindow {
     highest_seq: u64,
-    bitmap: u64,
+    words: [ReplayWord; REPLAY_WORDS],
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self {
+            highest_seq: 0,
+            words: [ReplayWord::default(); REPLAY_WORDS],
+        }
+    }
 }
 
 impl ReplayWindow {
     fn check_and_record(&mut self, seq: u64) -> Result<(), E2eeError> {
-        if seq == 0 {
+        if seq == 0 || self.highest_seq.saturating_sub(seq) >= REPLAY_WINDOW_PACKETS {
             return Err(E2eeError::ReplayedPacket);
         }
-        if seq > self.highest_seq {
-            let shift = seq - self.highest_seq;
-            self.bitmap = if shift >= 64 { 0 } else { self.bitmap << shift };
-            self.bitmap |= 1;
-            self.highest_seq = seq;
-            return Ok(());
+        let index = seq / u64::from(u64::BITS);
+        let word = &mut self.words[(index % REPLAY_WORDS as u64) as usize];
+        // 窗口跨过字边界时需要多一个字。用编号区分环中旧字，无需整体移动位图。
+        if word.index != index {
+            *word = ReplayWord { index, bits: 0 };
         }
-        let diff = self.highest_seq - seq;
-        if diff >= 64 {
+        let mask = 1u64 << (seq % u64::from(u64::BITS));
+        if (word.bits & mask) != 0 {
             return Err(E2eeError::ReplayedPacket);
         }
-        let mask = 1u64 << diff;
-        if (self.bitmap & mask) != 0 {
-            return Err(E2eeError::ReplayedPacket);
-        }
-        self.bitmap |= mask;
+        word.bits |= mask;
+        self.highest_seq = self.highest_seq.max(seq);
         Ok(())
     }
 }
 
-/// Thread-safe bidirectional E2EE ChaCha20-Poly1305 session cipher with 64-packet replay protection.
+/// Thread-safe ChaCha20-Poly1305 session cipher with a 2048-packet replay window per channel.
 /// Wire format: `seq: u64 (BE)` + `ciphertext` + `16-byte Poly1305 tag`.
 pub struct E2eeSessionCipher {
     send_key: LessSafeKey,
     recv_key: LessSafeKey,
     send_dir: [u8; 4],
     recv_dir: [u8; 4],
-    send_seq: AtomicU64,
-    replay: Mutex<ReplayWindow>,
+    send_seq: [AtomicU64; CHANNEL_COUNT],
+    replay: [Mutex<ReplayWindow>; CHANNEL_COUNT],
+    legacy_channels: bool,
     hybrid: bool,
 }
 
@@ -281,13 +306,56 @@ impl E2eeSessionCipher {
     }
 
     pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, E2eeError> {
-        let seq = self
-            .send_seq
+        self.seal_in_channel(0, aad, plaintext)
+    }
+
+    pub fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, E2eeError> {
+        self.open_in_channel(0, aad, sealed)
+    }
+
+    pub fn seal_channel(
+        &self,
+        channel: E2eeChannel,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, E2eeError> {
+        self.seal_in_channel(self.channel_index(channel), aad, plaintext)
+    }
+
+    pub fn open_channel(
+        &self,
+        channel: E2eeChannel,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, E2eeError> {
+        self.open_in_channel(self.channel_index(channel), aad, sealed)
+    }
+
+    pub(crate) fn with_channel_separation(mut self, enabled: bool) -> Self {
+        self.legacy_channels = !enabled;
+        self
+    }
+
+    fn channel_index(&self, channel: E2eeChannel) -> usize {
+        if self.legacy_channels {
+            0
+        } else {
+            channel as usize
+        }
+    }
+
+    fn seal_in_channel(
+        &self,
+        index: usize,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, E2eeError> {
+        let seq = self.send_seq[index]
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |seq| {
                 seq.checked_add(1)
             })
             .map_err(|_| E2eeError::NonceExhausted)?;
-        let nonce = build_nonce(self.send_dir, seq);
+        let nonce = build_nonce(self.send_dir, index, seq);
         let mut out = Vec::with_capacity(8 + plaintext.len() + aead::CHACHA20_POLY1305.tag_len());
         out.extend_from_slice(&seq.to_be_bytes());
         out.extend_from_slice(plaintext);
@@ -299,7 +367,12 @@ impl E2eeSessionCipher {
         Ok(out)
     }
 
-    pub fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, E2eeError> {
+    fn open_in_channel(
+        &self,
+        index: usize,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, E2eeError> {
         let min_len = 8 + aead::CHACHA20_POLY1305.tag_len();
         if sealed.len() < min_len {
             return Err(E2eeError::DecryptFailed);
@@ -309,24 +382,27 @@ impl E2eeSessionCipher {
                 .try_into()
                 .map_err(|_| E2eeError::DecryptFailed)?,
         );
-        let nonce = build_nonce(self.recv_dir, seq);
+        let nonce = build_nonce(self.recv_dir, index, seq);
         let mut buf = sealed[8..].to_vec();
-        let plain = self
+        let plain_len = self
             .recv_key
             .open_in_place(nonce, Aad::from(aad), &mut buf)
-            .map_err(|_| E2eeError::DecryptFailed)?;
+            .map_err(|_| E2eeError::DecryptFailed)?
+            .len();
         // Record sequence only AFTER cryptographic authentication succeeds (prevents DoS window shifting).
-        self.replay
+        self.replay[index]
             .lock()
             .map_err(|_| E2eeError::DecryptFailed)?
             .check_and_record(seq)?;
-        Ok(plain.to_vec())
+        buf.truncate(plain_len);
+        Ok(buf)
     }
 }
 
-fn build_nonce(dir: [u8; 4], seq: u64) -> Nonce {
+fn build_nonce(dir: [u8; 4], index: usize, seq: u64) -> Nonce {
     let mut raw = [0u8; 12];
     raw[0..4].copy_from_slice(&dir);
+    raw[3] += index as u8;
     raw[4..12].copy_from_slice(&seq.to_be_bytes());
     Nonce::assume_unique_for_key(raw)
 }
@@ -334,6 +410,88 @@ fn build_nonce(dir: [u8; 4], seq: u64) -> Nonce {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channels_keep_independent_sequences_and_replay_windows() {
+        let (host, client) = paired_ciphers();
+        let aad = b"test";
+        let low_rate = [E2eeChannel::Audio, E2eeChannel::Input, E2eeChannel::Control]
+            .map(|channel| (channel, host.seal_channel(channel, aad, b"event").unwrap()));
+        let video: Vec<_> = (0..2_115)
+            .map(|_| {
+                host.seal_channel(E2eeChannel::Video, aad, b"frame")
+                    .unwrap()
+            })
+            .collect();
+
+        assert_eq!(
+            client
+                .open_channel(E2eeChannel::Video, aad, &video[2])
+                .unwrap(),
+            b"frame"
+        );
+        assert_eq!(
+            client
+                .open_channel(E2eeChannel::Video, aad, &video[2_114])
+                .unwrap(),
+            b"frame"
+        );
+        assert_eq!(
+            client
+                .open_channel(E2eeChannel::Video, aad, &video[67])
+                .unwrap(),
+            b"frame"
+        );
+        assert_eq!(
+            client.open_channel(E2eeChannel::Video, aad, &video[67]),
+            Err(E2eeError::ReplayedPacket)
+        );
+        assert_eq!(
+            client.open_channel(E2eeChannel::Video, aad, &video[66]),
+            Err(E2eeError::ReplayedPacket)
+        );
+        for (channel, packet) in low_rate {
+            assert_eq!(&packet[..8], &video[0][..8]);
+            assert_eq!(
+                client.open_channel(E2eeChannel::Video, aad, &packet),
+                Err(E2eeError::DecryptFailed)
+            );
+            assert_eq!(
+                client.open_channel(channel, aad, &packet).unwrap(),
+                b"event"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_channel_negotiation_keeps_the_existing_wire_format() {
+        let (host, client) = paired_ciphers();
+        let host = host.with_channel_separation(false);
+        let sealed = host
+            .seal_channel(E2eeChannel::Video, b"aad", b"frame")
+            .unwrap();
+        assert_eq!(client.open(b"aad", &sealed).unwrap(), b"frame");
+        let sealed = client.seal(b"aad", b"input").unwrap();
+        assert_eq!(
+            host.open_channel(E2eeChannel::Input, b"aad", &sealed)
+                .unwrap(),
+            b"input"
+        );
+    }
+
+    fn paired_ciphers() -> (E2eeSessionCipher, E2eeSessionCipher) {
+        let host = E2eeKeyExchange::generate().unwrap();
+        let client = E2eeKeyExchange::generate().unwrap();
+        let host_public = host.public_key_bytes();
+        let client_public = client.public_key_bytes();
+        (
+            host.complete(E2eeRole::Host, &client_public, "session")
+                .unwrap(),
+            client
+                .complete(E2eeRole::Client, &host_public, "session")
+                .unwrap(),
+        )
+    }
 
     #[test]
     fn hybrid_offer_can_complete_with_a_classical_peer() {

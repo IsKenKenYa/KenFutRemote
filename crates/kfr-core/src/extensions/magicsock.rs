@@ -21,6 +21,7 @@ use quinn::{
     AsyncUdpSocket, Connection, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
+use serde::Serialize;
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
@@ -28,6 +29,8 @@ use tokio::{
     time::{MissedTickBehavior, interval, timeout},
 };
 use tokio_tungstenite::tungstenite::Message;
+
+use crate::udp::{UDP_SOCKET_BUFFER_BYTES, bind_udp_with_buffers};
 
 use super::{
     p2p::{
@@ -39,14 +42,15 @@ use super::{
 };
 
 const QUEUE_CAPACITY: usize = 128;
-const PROBE_INTERVAL: Duration = Duration::from_millis(25);
+const PROBE_INTERVAL: Duration = Duration::from_millis(10);
 const STUN_TIMEOUT: Duration = Duration::from_millis(300);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_KEEPALIVE: Duration = Duration::from_secs(2);
 const PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 const PORTS_PER_TICK: usize = 16;
 const PROBE_COUNT: u8 = 64;
-const PROBE_GRACE_TICKS: u8 = 10;
+const PROBE_GRACE_TICKS: u8 = 30;
+const MAX_PATH_CANDIDATES: usize = 16;
 const MEDIA: u8 = 0;
 const PROBE: u8 = 1;
 const ACK: u8 = 2;
@@ -133,15 +137,7 @@ pub struct LocalPath {
 
 impl LocalPath {
     pub fn bind(bind: SocketAddr) -> Result<Self> {
-        use socket2::{Domain, Protocol, Socket, Type};
-
-        let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
-        if bind.is_ipv6() {
-            socket.set_only_v6(false)?;
-        }
-        socket.set_nonblocking(true)?;
-        socket.bind(&bind.into())?;
-        let socket = UdpSocket::from_std(socket.into())?;
+        let socket = UdpSocket::from_std(bind_udp_with_buffers(bind, UDP_SOCKET_BUFFER_BYTES)?)?;
         let addr = socket.local_addr()?;
         let candidates = if addr.ip().is_unspecified() {
             Vec::new()
@@ -168,15 +164,15 @@ impl LocalPath {
         local
             .candidates
             .extend(interfaces??.into_iter().map(|candidate| candidate.address));
-        if let Ok(candidate) = mapped {
-            local.candidates.push(candidate.address);
-        }
-        for candidate in stun.candidates {
+        let mapping = mapped.inspect_err(|_| tracing::trace!("UDP mapping unavailable")).ok();
+        let wan_candidates = mapping.into_iter().chain(stun.candidates);
+        // 为公网映射留出位置，即使本机有很多网络接口。
+        local.candidates.truncate(MAX_PATH_CANDIDATES.saturating_sub(wan_candidates.size_hint().0));
+        for candidate in wan_candidates {
             if !local.candidates.contains(&candidate.address) {
                 local.candidates.push(candidate.address);
             }
         }
-        local.candidates.truncate(16);
         local.nat = stun.nat_type;
         local.mapped = stun.mapped_addresses;
         Ok(local)
@@ -203,10 +199,39 @@ pub struct MagicSock {
     direct_tx: mpsc::Sender<Bytes>,
     incoming: Mutex<mpsc::Receiver<Bytes>>,
     active: Arc<AtomicU8>,
+    diagnostics: Arc<Mutex<PunchDiagnostics>>,
     relay: Route,
     peer_ip: Option<IpAddr>,
     upgrade: Mutex<Option<oneshot::Sender<Path>>>,
     workers: [AbortHandle; 2],
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct PunchDiagnostics {
+    pub local_nat: NatType,
+    pub local_candidate_count: usize,
+    pub peer_candidate_count: usize,
+    pub status: PunchStatus,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PunchStatus {
+    Discovering,
+    Exchanging,
+    Probing,
+    Connected,
+    ProbeTimeout,
+    Degraded,
+    ExchangeFailed,
+    DirectPathFailed,
+    RelayClosed,
+}
+
+impl PunchDiagnostics {
+    fn set_status(state: &Mutex<Self>, status: PunchStatus) {
+        state.lock().expect("punch diagnostics lock poisoned").status = status;
+    }
 }
 
 pub enum PacketRelay {
@@ -241,20 +266,29 @@ impl MagicSock {
         let (incoming_tx, incoming_rx) = mpsc::channel(QUEUE_CAPACITY);
         let (path_tx, path_rx) = oneshot::channel::<Path>();
         let active = Arc::new(AtomicU8::new(relay as u8));
+        let diagnostics = Arc::new(Mutex::new(PunchDiagnostics {
+            local_nat: NatType::Unknown,
+            local_candidate_count: 0,
+            peer_candidate_count: 0,
+            status: PunchStatus::Discovering,
+        }));
         let direct_task = tokio::spawn({
             let active = active.clone();
             let incoming_tx = incoming_tx.clone();
+            let diagnostics = diagnostics.clone();
             async move {
                 if let Ok(path) = path_rx.await {
-                    let result = path.run(direct_rx, incoming_tx, &active, relay).await;
+                    let result = path.run(direct_rx, incoming_tx, &active, relay, &diagnostics).await;
                     active.store(relay as u8, Ordering::Release);
                     if let Err(error) = result {
+                        PunchDiagnostics::set_status(&diagnostics, PunchStatus::DirectPathFailed);
                         tracing::trace!(%error, "WireGuard path ended");
                     }
                 }
             }
         });
         let stop_direct = direct_task.abort_handle();
+        let relay_diagnostics = diagnostics.clone();
         let relay_task = tokio::spawn(async move {
             let result = match transport {
                 PacketRelay::Derp(derp) => relay_packets(*derp, relay_rx, incoming_tx).await,
@@ -263,6 +297,7 @@ impl MagicSock {
                 }
             };
             stop_direct.abort();
+            PunchDiagnostics::set_status(&relay_diagnostics, PunchStatus::RelayClosed);
             if let Err(error) = result {
                 tracing::trace!(%error, "MagicSock relay path ended");
             }
@@ -274,6 +309,7 @@ impl MagicSock {
             direct_tx,
             incoming: Mutex::new(incoming_rx),
             active,
+            diagnostics,
             relay,
             peer_ip,
             upgrade: Mutex::new(Some(path_tx)),
@@ -300,6 +336,21 @@ impl MagicSock {
         Route::read(self.active.load(Ordering::Acquire))
     }
 
+    pub fn diagnostics(&self) -> PunchDiagnostics {
+        *self.diagnostics.lock().expect("punch diagnostics lock poisoned")
+    }
+
+    pub(crate) fn record_candidates(&self, local: &LocalPath) {
+        let mut state = self.diagnostics.lock().expect("punch diagnostics lock poisoned");
+        state.local_nat = local.nat;
+        state.local_candidate_count = local.candidates.len();
+        state.status = PunchStatus::Exchanging;
+    }
+
+    pub(crate) fn record_exchange_failure(&self) {
+        PunchDiagnostics::set_status(&self.diagnostics, PunchStatus::ExchangeFailed);
+    }
+
     pub fn upgrade(
         &self,
         local: LocalPath,
@@ -313,7 +364,7 @@ impl MagicSock {
             mapped,
         } = remote;
         ensure!(
-            !candidates.is_empty() && candidates.len() <= 16,
+            !candidates.is_empty() && candidates.len() <= MAX_PATH_CANDIDATES,
             "invalid WireGuard candidate count"
         );
         ensure!(
@@ -339,6 +390,13 @@ impl MagicSock {
             peer_nat
         };
         let tunnel = WireGuardTunnel::new(local.key, wireguard_public_key, preshared)?;
+        {
+            let mut state = self.diagnostics.lock().expect("punch diagnostics lock poisoned");
+            state.local_nat = local.nat;
+            state.local_candidate_count = local.candidates.len();
+            state.peer_candidate_count = candidates.len();
+            state.status = PunchStatus::Probing;
+        }
         self.upgrade
             .lock()
             .expect("MagicSock upgrade lock poisoned")
@@ -561,6 +619,7 @@ impl Path {
         incoming: mpsc::Sender<Bytes>,
         active: &AtomicU8,
         fallback: Route,
+        diagnostics: &Mutex<PunchDiagnostics>,
     ) -> Result<()> {
         let mut schedule = interval(PROBE_INTERVAL);
         schedule.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -577,17 +636,21 @@ impl Path {
             tokio::select! {
                 _ = schedule.tick() => {
                     if !path_confirmed && tokio::time::Instant::now() >= punch_deadline {
+                        PunchDiagnostics::set_status(diagnostics, PunchStatus::ProbeTimeout);
                         return Ok(());
                     }
+                    let tick = ticks;
                     ticks = ticks.wrapping_add(1);
-                    if ticks % 40 == 1 && let Ok(TunnelOutput::Network(bytes)) = self.tunnel.tick(&mut encrypted) {
+                    if tick.is_multiple_of(100)
+                        && let TunnelOutput::Network(bytes) = self.tunnel.tick(&mut encrypted)?
+                    {
                         self.send_network(bytes, peer).await;
                     }
                     if !self.tunnel.ready() {
                         if let TunnelOutput::Network(bytes) = self.tunnel.initiate(&mut encrypted)? {
                             initiation = Bytes::copy_from_slice(bytes);
                         }
-                        if !initiation.is_empty() && ticks.is_multiple_of(8) {
+                        if !initiation.is_empty() && tick.is_multiple_of(8) {
                             self.send_network(&initiation, None).await;
                         }
                         if !initiation.is_empty() {
@@ -602,6 +665,9 @@ impl Path {
                         let route = peer.filter(|_| result).map_or(fallback, |address| Route::wireguard(address, self.route_nat));
                         active.store(route as u8, Ordering::Release);
                         if !result {
+                            if peer.is_some() {
+                                PunchDiagnostics::set_status(diagnostics, PunchStatus::Degraded);
+                            }
                             peer = None;
                         }
                     }
@@ -638,6 +704,11 @@ impl Path {
                         Ok(TunnelOutput::Payload([ACK, round, sequence]))
                             if peer.is_none_or(|current| current == source) && window.ack(*round, *sequence) =>
                         {
+                            if peer.is_none() {
+                                let route = Route::wireguard(source, self.route_nat);
+                                active.store(route as u8, Ordering::Release);
+                                PunchDiagnostics::set_status(diagnostics, PunchStatus::Connected);
+                            }
                             peer = Some(source);
                             path_confirmed = true;
                         }

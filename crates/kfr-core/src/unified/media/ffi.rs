@@ -11,6 +11,7 @@ use bytes::Bytes;
 use kfr_protocol::extensions::media::{DatagramPacket, HostMediaCapabilities, SessionPermissions};
 
 use crate::{
+    e2ee::E2eeChannel,
     store::decode_hex_fixed,
     unified::{auth::AuthorizedSession, c_api::KfrCoreStoreHandle, host::KfrCoreHostHandle},
 };
@@ -389,6 +390,22 @@ pub unsafe extern "C" fn kfr_core_media_client_route_tag(handle: *mut KfrMediaCl
 }
 
 /// # Safety
+/// `handle` must be live. Free the result with `kfr_core_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_core_media_client_punch_json(
+    handle: *mut KfrMediaClientHandle,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let client = unsafe { handle.as_ref() }?;
+        let diagnostics = serde_json::json!({
+            "route": client.route_tag(),
+            "punch": client.punch_diagnostics(),
+        });
+        CString::new(diagnostics.to_string()).ok().map(CString::into_raw)
+    }).ok().flatten().unwrap_or(null_mut())
+}
+
+/// # Safety
 /// `handle` must be a live media client handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_core_media_client_granted_permissions(
@@ -448,7 +465,7 @@ pub unsafe extern "C" fn kfr_core_media_client_send_input(
         };
         let encoded = pkt.encode();
         let wire = if let Some(cipher) = e2ee.as_deref() {
-            match cipher.seal(E2EE_DATAGRAM_AAD, &encoded) {
+            match cipher.seal_channel(E2eeChannel::Input, E2EE_DATAGRAM_AAD, &encoded) {
                 Ok(ct) => ct,
                 Err(_) => return -7,
             }

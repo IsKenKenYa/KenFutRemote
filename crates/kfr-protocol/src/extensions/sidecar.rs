@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const SIDECAR_ALPN: &[u8] = b"kfr-sidecar-v1";
+pub const SIDECAR_ALPN: &[u8] = b"kfr-sidecar-v2";
 pub const PORT_FORWARD_ALPN: &[u8] = b"kfr-portfwd-v1";
 
 /// The first frame on each Sidecar bidirectional stream.
@@ -28,7 +28,8 @@ pub enum SidecarRequest {
         session_id: String,
         path: String,
         offset: u64,
-        data: Vec<u8>,
+        /// JSON 行后紧跟这么多原始字节，最后是 QUIC FIN。
+        byte_len: u32,
         #[serde(default)]
         truncate: bool,
     },
@@ -39,13 +40,28 @@ pub enum SidecarRequest {
     ClipboardMaterialize {
         session_id: String,
         pull: FilePullRequest,
-        data: Vec<u8>,
+        /// JSON 行后紧跟这么多原始字节，最后是 QUIC FIN。
+        byte_len: u32,
         target_dir: String,
     },
     TerminalOpen {
         session_id: String,
         request: TerminalOpenRequest,
     },
+}
+
+impl SidecarRequest {
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::FsListRoots { session_id }
+            | Self::FsListDir { session_id, .. }
+            | Self::FsReadChunk { session_id, .. }
+            | Self::FsWriteChunk { session_id, .. }
+            | Self::ClipboardStage { session_id, .. }
+            | Self::ClipboardMaterialize { session_id, .. }
+            | Self::TerminalOpen { session_id, .. } => session_id,
+        }
+    }
 }
 
 /// File or directory entry returned by `FsListDir`.
@@ -78,7 +94,9 @@ pub enum SidecarResponse {
         entries: Vec<SidecarFsEntry>,
     },
     FileChunk {
-        chunk: FileTransferChunk,
+        offset: u64,
+        /// JSON 行后紧跟这么多原始字节，最后是 QUIC FIN。
+        byte_len: u32,
         total_bytes: u64,
         eof: bool,
     },

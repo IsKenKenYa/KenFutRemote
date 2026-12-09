@@ -19,10 +19,10 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::extensions::port_forward::{PortForwardRegistry, validate_rule};
-use crate::unified::media::{MediaHostContext, media_runtime};
+use crate::unified::media::MediaHostContext;
 
 use super::{
-    STREAM_IO_TIMEOUT, authorize_sidecar_session, dial_alpn, read_json_line, write_json_line,
+    STREAM_IO_TIMEOUT, SidecarTransport, authorize_sidecar_session, read_json_line, sidecar_runtime, write_json_line,
 };
 
 /// Host handler for `PORT_FORWARD_ALPN` (`kfr-portfwd-v1`) on the unified `:52888` endpoint.
@@ -38,16 +38,19 @@ pub(crate) async fn handle_port_forward_connection(conn: Connection, media: Arc<
         let media = Arc::clone(&media);
         let conn_clone = conn.clone();
         tokio::spawn(async move {
-            let _ = handle_port_forward_stream(conn_clone, stream.0, stream.1, &media).await;
+            if let Err(error) = handle_port_forward_stream(conn_clone, stream.0, stream.1, &media, None).await {
+                tracing::trace!(%error, "port forward stream failed");
+            }
         });
     }
 }
 
-async fn handle_port_forward_stream(
+pub(super) async fn handle_port_forward_stream(
     conn: Connection,
     mut send: SendStream,
     recv: RecvStream,
     media: &MediaHostContext,
+    bound_session: Option<&str>,
 ) -> Result<()> {
     let mut reader = BufReader::new(recv);
     let open: PortForwardOpen = timeout(
@@ -57,9 +60,12 @@ async fn handle_port_forward_stream(
     .await
     .context("port forward open timed out")??;
 
-    if let Err((_, msg)) =
+    let authorization = if bound_session.is_some_and(|id| id != open.session_id) {
+        Err(("unauthorized", "port forward session mismatch"))
+    } else {
         authorize_sidecar_session(media, &open.session_id, SessionPermissions::PORT_FORWARD)
-    {
+    };
+    if let Err((_, msg)) = authorization {
         let status = PortForwardStatus {
             id: open.rule.id,
             active: false,
@@ -74,7 +80,11 @@ async fn handle_port_forward_stream(
 
     let mut registry = PortForwardRegistry::default();
     let id = open.rule.id.clone();
-    let mut tcp = match open_loopback_target(&mut registry, open.rule).await {
+    let target = tokio::select! {
+        _ = conn.closed() => return Ok(()),
+        result = open_loopback_target(&mut registry, open.rule) => result,
+    };
+    let mut tcp = match target {
         Ok(tcp) => tcp,
         Err(err) => {
             let status = PortForwardStatus {
@@ -101,7 +111,7 @@ async fn handle_port_forward_stream(
     let mut perm_tick = tokio::time::interval(Duration::from_millis(100));
     let session_id = open.session_id;
     tokio::select! {
-        res = io::copy_bidirectional(&mut tunnel, &mut tcp) => { let _ = res; }
+        res = io::copy_bidirectional(&mut tunnel, &mut tcp) => { res?; }
         _ = conn.closed() => {}
         _ = async {
             loop {
@@ -157,13 +167,13 @@ impl RemotePortForwardClient {
         rule: PortForwardRule,
     ) -> Result<Self> {
         let bind_addr = validate_rule(&rule)?;
-        let rt = media_runtime()?;
-        let (ep, conn, listener) = rt.block_on(async {
-            let (ep, conn) = dial_alpn(endpoint, spki_hex, PORT_FORWARD_ALPN).await?;
+        let rt = sidecar_runtime()?;
+        let (transport, listener) = rt.block_on(async {
+            let transport = SidecarTransport::connect(endpoint, spki_hex, session_id, PORT_FORWARD_ALPN).await?;
             let listener = TcpListener::bind(bind_addr)
                 .await
                 .with_context(|| format!("failed to bind local port forward listener {bind_addr}"))?;
-            Ok::<_, anyhow::Error>((ep, conn, listener))
+            Ok::<_, anyhow::Error>((Arc::new(transport), listener))
         })?;
 
         let rule_id = rule.id.clone();
@@ -180,20 +190,22 @@ impl RemotePortForwardClient {
         let session_owned = session_id.to_owned();
 
         let worker = rt.spawn(async move {
+            let mut tunnels = tokio::task::JoinSet::new();
             loop {
                 if *shutdown_rx.borrow() {
                     break;
                 }
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
-                    _ = conn.closed() => break,
+                    _ = transport.connection.closed() => break,
+                    _ = tunnels.join_next(), if !tunnels.is_empty() => {}
                     accepted = listener.accept() => {
                         let Ok((mut tcp, _)) = accepted else { break };
-                        let conn_t = conn.clone();
+                        let transport = transport.clone();
                         let open = PortForwardOpen {
                             session_id: session_owned.clone(),
                             rule: rule.clone(),
@@ -201,9 +213,9 @@ impl RemotePortForwardClient {
                         let tx_t = Arc::clone(&tx_c);
                         let rx_t = Arc::clone(&rx_c);
                         let err_t = Arc::clone(&err_c);
-                        tokio::spawn(async move {
+                        tunnels.spawn(async move {
                             let res: Result<()> = async {
-                                let (mut send, recv) = conn_t.open_bi().await?;
+                                let (mut send, recv) = transport.open().await?;
                                 let mut reader = BufReader::new(recv);
                                 write_json_line(&mut send, &open).await?;
                                 let status: PortForwardStatus = timeout(
@@ -233,8 +245,7 @@ impl RemotePortForwardClient {
                 }
             }
             active_c.store(false, Ordering::Release);
-            conn.close(0u8.into(), b"port forward stopped");
-            ep.wait_idle().await;
+            tunnels.shutdown().await;
         });
 
         Ok(Self {
@@ -260,7 +271,7 @@ impl RemotePortForwardClient {
 
     pub fn stop(self) {
         let _ = self.shutdown_tx.send(true);
-        if let Ok(rt) = media_runtime()
+        if let Ok(rt) = sidecar_runtime()
             && let Ok(mut g) = self.worker.lock()
             && let Some(h) = g.take()
         {

@@ -10,7 +10,10 @@ use kfr_protocol::extensions::media::{
 use quinn::{Connection, SendStream};
 use tokio::{sync::OwnedSemaphorePermit, time::timeout};
 
-use crate::e2ee::{E2eeKeyExchange, E2eeRole, parse_x25519_hex};
+use crate::{
+    e2ee::{E2eeKeyExchange, E2eeRole, parse_x25519_hex},
+    unified::sidecar::MediaSidecar,
+};
 
 use super::{
     MAX_CONTROL_JSON_BYTES, MediaHostContext, arbitration::MediaArbitrator,
@@ -21,7 +24,7 @@ use super::{
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const REJECT_DELIVERY_TIMEOUT: Duration = Duration::from_millis(800);
 
-async fn read_hello(conn: &Connection) -> Option<(SendStream, Option<MediaHello>)> {
+async fn read_hello(conn: &Connection) -> Option<(SendStream, Option<MediaSidecar<MediaHello>>)> {
     let (send, mut recv) = timeout(HELLO_TIMEOUT, conn.accept_bi()).await.ok()?.ok()?;
     let hello = timeout(HELLO_TIMEOUT, recv.read_to_end(MAX_CONTROL_JSON_BYTES))
         .await
@@ -73,7 +76,7 @@ pub(super) async fn reject_connection(
 
 pub(crate) async fn run_host_connection(
     conn: Connection,
-    host: &MediaHostContext,
+    host: &Arc<MediaHostContext>,
     arbitrator: &MediaArbitrator,
     permit: OwnedSemaphorePermit,
 ) {
@@ -84,7 +87,7 @@ pub(crate) async fn serve_relay_connection(
     conn: Connection,
     relay_tag: Option<u64>,
     path: Option<OverlayPath>,
-    host: &MediaHostContext,
+    host: &Arc<MediaHostContext>,
     arbitrator: &MediaArbitrator,
     permit: OwnedSemaphorePermit,
 ) {
@@ -95,7 +98,7 @@ pub(crate) async fn serve_relay_connection(
         );
         return;
     };
-    let Some(hello) = hello else {
+    let Some(MediaSidecar { media: hello, sidecar_mux }) = hello else {
         reject(
             &conn,
             send,
@@ -168,6 +171,10 @@ pub(crate) async fn serve_relay_connection(
             let client_pub = parse_x25519_hex(client_hex)?;
             let host_kx = E2eeKeyExchange::generate()?;
             let mut pub_hex = host_kx.public_key_hex();
+            let separated = super::identity::supports_separated_channels(client_hex);
+            if separated {
+                pub_hex.push(super::identity::CHANNELS_MARKER);
+            }
             let (cipher, ct) = match hello.e2ee_mlkem768_ek_hex.as_deref() {
                 Some(ek) => {
                     let (cipher, ct) = host_kx.accept_hybrid(&client_pub, ek, &hello.session_id)?;
@@ -176,6 +183,7 @@ pub(crate) async fn serve_relay_connection(
                 }
                 None => (host_kx.complete(E2eeRole::Host, &client_pub, &hello.session_id)?, None),
             };
+            let cipher = cipher.with_channel_separation(separated);
             Ok::<_, anyhow::Error>((pub_hex, Arc::new(cipher), ct))
         })
         .transpose();
@@ -240,6 +248,8 @@ pub(crate) async fn serve_relay_connection(
             return;
         }
     };
+    // Legacy Relay 会终止媒体 TLS；只有端到端 QUIC 可承载 Sidecar。
+    let response = MediaSidecar { media: accept, sidecar_mux: sidecar_mux && relay_tag.is_none() };
     let sent = tokio::select! {
         biased;
         _ = claim.cancel.notified() => {
@@ -247,7 +257,7 @@ pub(crate) async fn serve_relay_connection(
             return;
         }
         sent = timeout(HELLO_TIMEOUT, async {
-            send.write_all(&serde_json::to_vec(&accept)?).await?;
+            send.write_all(&serde_json::to_vec(&response)?).await?;
             send.finish()?;
             Ok::<_, anyhow::Error>(())
         }) => sent,
@@ -284,7 +294,7 @@ pub(crate) async fn serve_relay_connection(
         &hello.session_id,
         host,
         &claim.cancel,
-        accept,
+        response,
         authorized.max_permissions,
         e2ee_cipher,
     )

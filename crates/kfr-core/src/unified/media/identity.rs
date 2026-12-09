@@ -13,6 +13,12 @@ const MEDIA_IDENTITY_TTL: Duration = Duration::from_secs(120);
 const MAX_MEDIA_IDENTITIES: usize = 128;
 // 旧客户端会去掉末尾空格解析公钥，身份签名仍覆盖原始字符串。
 pub(super) const HYBRID_MARKER: char = ' ';
+// 公钥后缀参与现有身份签名，旧端仍能去掉空白解析公钥。
+pub(super) const CHANNELS_MARKER: char = '\t';
+
+pub(super) fn supports_separated_channels(exchange: &str) -> bool {
+    exchange.trim_end_matches(HYBRID_MARKER).ends_with(CHANNELS_MARKER)
+}
 
 type IdentityMap = HashMap<String, (Instant, MediaIdentity)>;
 static IDENTITIES: OnceLock<Mutex<IdentityMap>> = OnceLock::new();
@@ -173,7 +179,7 @@ mod tests {
         accept.identity_sig_hex = Some("00".repeat(64));
         assert!(!verify_accept_identity(&accept, "session", expected, true));
 
-        let hybrid = format!("{}{HYBRID_MARKER}", accept.e2ee_x25519_pub_hex.as_deref().unwrap());
+        let hybrid = format!("{}{CHANNELS_MARKER}{HYBRID_MARKER}", accept.e2ee_x25519_pub_hex.as_deref().unwrap());
         let ciphertext = "12".repeat(1088);
         let (_, signature, kem_sig) = sign_media_identity(&identity, "session", &hybrid, Some(&ciphertext));
         accept.e2ee_x25519_pub_hex = Some(hybrid);
@@ -181,6 +187,12 @@ mod tests {
         accept.e2ee_mlkem768_sig_hex = kem_sig;
         accept.e2ee_mlkem768_ct_hex = Some(ciphertext);
         assert!(verify_accept_identity(&accept, "session", expected, true));
+        let public = accept.e2ee_x25519_pub_hex.as_mut().unwrap();
+        assert!(supports_separated_channels(public));
+        let unsigned_mode = public.replace(CHANNELS_MARKER, "");
+        let signed_mode = std::mem::replace(public, unsigned_mode);
+        assert!(!verify_accept_identity(&accept, "session", expected, true));
+        accept.e2ee_x25519_pub_hex = Some(signed_mode);
         accept.e2ee_mlkem768_ct_hex = Some("34".repeat(1088));
         assert!(!verify_accept_identity(&accept, "session", expected, true));
         accept.e2ee_mlkem768_ct_hex = None;

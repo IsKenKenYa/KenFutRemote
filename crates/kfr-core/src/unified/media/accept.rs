@@ -20,7 +20,7 @@ use tokio::{
 
 use crate::unified::auth::{AuthorizedSession, HostAuthState, handle_auth_stream};
 use crate::unified::sidecar::{
-    SidecarHostState, handle_port_forward_connection, handle_sidecar_connection,
+    SidecarHostState, handle_port_forward_connection, handle_sidecar_connection, sidecar_runtime,
 };
 use crate::{
     media_control::{ActiveMediaLink, ControlCallbackSlot},
@@ -102,12 +102,25 @@ pub(crate) async fn accept_connections(
                         } else {
                             reject_connection(conn, &media.caps, media.native_w, media.native_h, MediaRejectReason::QueueFull).await;
                         }
-                    } else if alpn.as_deref() == Some(SIDECAR_ALPN) {
+                    } else if matches!(alpn.as_deref(), Some(SIDECAR_ALPN | PORT_FORWARD_ALPN)) {
                         drop(auth_slot);
-                        handle_sidecar_connection(conn, media).await;
-                    } else if alpn.as_deref() == Some(PORT_FORWARD_ALPN) {
-                        drop(auth_slot);
-                        handle_port_forward_connection(conn, media).await;
+                        let runtime = match sidecar_runtime() {
+                            Ok(runtime) => runtime,
+                            Err(err) => {
+                                tracing::error!(%err, "sidecar runtime unavailable");
+                                conn.close(1u8.into(), b"sidecar runtime unavailable");
+                                return;
+                            }
+                        };
+                        if let Err(err) = runtime.spawn(async move {
+                            if alpn.as_deref() == Some(SIDECAR_ALPN) {
+                                handle_sidecar_connection(conn, media).await;
+                            } else {
+                                handle_port_forward_connection(conn, media).await;
+                            }
+                        }).await {
+                            tracing::error!(%err, "sidecar connection task failed");
+                        }
                     } else if let Some(bootstrap) = bootstrap {
                         let _ = timeout(HANDSHAKE_TIMEOUT, handle_auth_stream(
                             conn,

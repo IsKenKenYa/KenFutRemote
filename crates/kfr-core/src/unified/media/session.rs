@@ -18,14 +18,18 @@ use tokio::{
     time::{MissedTickBehavior, interval, timeout},
 };
 
-use crate::e2ee::E2eeSessionCipher;
+use crate::e2ee::{E2eeChannel, E2eeSessionCipher};
 use crate::media_control::{read_control_stream_json, send_control_json_async};
+use crate::unified::sidecar::{
+    CONTROL_STREAM, MediaSidecar, PORT_FORWARD_STREAM, SIDECAR_STREAM, handle_media_stream,
+    sidecar_runtime,
+};
 
 use super::{
     DenialKind, E2EE_DATAGRAM_AAD, FRAME_EXPIRED_RESET_CODE, HOST_FRAME_QUEUE_CAPACITY,
-    KfrMediaInputCb, MAX_INFLIGHT_P_FRAMES, MediaHostContext, OutgoingFrame, SendCtx,
+    KfrMediaInputCb, MediaHostContext, OutgoingFrame, SendCtx,
     codec_to_code, frame_header_aad,
-    frame_window::{InflightFrame, WindowDecision, decide_new_frame, expired_frames, frame_budget},
+    frame_window::{InflightFrame, WindowDecision, decide_new_frame, expired_frames, frame_budget, max_inflight_p_frames},
     media_runtime,
     relay::{INPUT_CHANNEL, media_datagram_payload},
     telemetry::{SessionTiming, timing_now_us},
@@ -36,13 +40,14 @@ const VIDEO_WINDOW_TICK: Duration = Duration::from_millis(2);
 pub(super) async fn stream_session(
     transport: (Connection, Option<u64>),
     session_id: &str,
-    host: &MediaHostContext,
+    host: &Arc<MediaHostContext>,
     cancel: &Notify,
-    accept: MediaAccept,
+    response: MediaSidecar<MediaAccept>,
     session_cap: SessionPermissions,
     e2ee_cipher: Option<Arc<E2eeSessionCipher>>,
 ) {
     let (conn, relay_tag) = transport;
+    let MediaSidecar { media: accept, sidecar_mux } = response;
     host.gate.set_session_cap(session_cap);
     let (tx, mut rx) = mpsc::channel::<OutgoingFrame>(HOST_FRAME_QUEUE_CAPACITY);
     if let Ok(mut guard) = host.sender.lock() {
@@ -88,15 +93,17 @@ pub(super) async fn stream_session(
                 dgram = dgram_conn.read_datagram() => {
                     let Ok(raw_dgram) = dgram else { break };
                     let Some(payload) = media_datagram_payload(&raw_dgram, relay_tag, INPUT_CHANNEL) else { continue };
+                    let decrypted;
                     let plain = if let Some(cipher) = dgram_cipher.as_deref() {
-                        match cipher.open(E2EE_DATAGRAM_AAD, payload) {
+                        decrypted = match cipher.open_channel(E2eeChannel::Input, E2EE_DATAGRAM_AAD, payload) {
                             Ok(pt) => pt,
                             Err(_) => continue,
-                        }
+                        };
+                        decrypted.as_slice()
                     } else {
-                        payload.to_vec()
+                        payload
                     };
-                    let Some(pkt) = DatagramPacket::decode(&plain) else { continue };
+                    let Some(pkt) = DatagramPacket::decode(plain) else { continue };
                     if pkt.requires_input_permission()
                         && (!dgram_cap.grants(SessionPermissions::INPUT)
                             || !dgram_gate.allows(SessionPermissions::INPUT))
@@ -114,12 +121,40 @@ pub(super) async fn stream_session(
     let ctrl_slot = host.control.clone();
     let ctrl_gate = host.gate.clone();
     let ctrl_cap = session_cap;
+    let sidecar_host = Arc::clone(host);
+    let sidecar_id: Arc<str> = session_id.into();
     let ctrl_task = tokio::spawn(async move {
+        let mut sidecars = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = ctrl_conn.closed() => break,
+                _ = sidecars.join_next(), if !sidecars.is_empty() => {}
                 incoming_bi = ctrl_conn.accept_bi() => {
-                    let Ok((_send, recv)) = incoming_bi else { break };
+                    let Ok((send, mut recv)) = incoming_bi else { break };
+                    if sidecar_mux {
+                        let mut kind = [0; 4];
+                        if !matches!(timeout(Duration::from_secs(5), recv.read_exact(&mut kind)).await, Ok(Ok(()))) {
+                            continue;
+                        }
+                        match &kind {
+                            CONTROL_STREAM => {}
+                            SIDECAR_STREAM | PORT_FORWARD_STREAM => {
+                                let Ok(runtime) = sidecar_runtime().inspect_err(|error| {
+                                    tracing::error!(%error, "media sidecar runtime unavailable");
+                                }) else { continue };
+                                let conn = ctrl_conn.clone();
+                                let host = sidecar_host.clone();
+                                let session_id = sidecar_id.clone();
+                                sidecars.spawn_on(async move {
+                                    if let Err(error) = handle_media_stream(kind, conn, (send, recv), &host, &session_id).await {
+                                        tracing::trace!(%error, "media sidecar stream failed");
+                                    }
+                                }, runtime.handle());
+                                continue;
+                            }
+                            _ => continue,
+                        }
+                    }
                     if let Some((text, parsed)) = read_control_stream_json(recv, ctrl_cipher.as_deref()).await {
                         if let Some(required) = parsed.required_permission()
                             && (!ctrl_cap.grants(required) || !ctrl_gate.allows(required))
@@ -138,17 +173,24 @@ pub(super) async fn stream_session(
                 }
             }
         }
+        while let Some(result) = sidecars.join_next().await {
+            if let Err(error) = result {
+                tracing::trace!(%error, "media sidecar task failed");
+            }
+        }
     });
     send_video_frames(&conn, cancel, &accept, e2ee_cipher.as_deref(), &mut rx, &host.timing).await;
+    conn.close(0u8.into(), b"media session ended");
     input_task.abort();
-    ctrl_task.abort();
     let _ = input_task.await;
     let _ = ctrl_task.await;
     host.gate.set_session_cap(SessionPermissions::ALL);
     if let Ok(mut sc_map) = host.sidecar_sessions.lock() {
         sc_map.remove(session_id);
     }
-    host.sidecar_state.remove_session(session_id);
+    if let Err(err) = host.sidecar_state.remove_session(session_id).await {
+        tracing::trace!(%err, "sidecar session cleanup failed");
+    }
     if let Some(link) = &host.link
         && let Ok(mut guard) = link.lock()
     {
@@ -186,13 +228,14 @@ pub(super) async fn send_video_frames(
     rx: &mut mpsc::Receiver<OutgoingFrame>,
     timing: &Arc<Mutex<SessionTiming>>,
 ) {
-    let budget = frame_budget(accept.target_fps);
     let mut tick = interval(VIDEO_WINDOW_TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // 相同下标保存窗口决策所需的数据和对应的写任务。
     let mut inflight = Vec::<InflightFrame>::new();
     let mut writes = Vec::<FrameWrite>::new();
     let mut pending_frame: Option<OutgoingFrame> = None;
+    let mut last_sent_id: Option<u64> = None;
+    let mut frame_id_offset = 0u64;
     let mut expired_frames_count = 0u64;
     let mut dropped_new_frames = 0u64;
     let preempted = loop {
@@ -206,14 +249,11 @@ pub(super) async fn send_video_frames(
             biased;
             _ = cancel.notified() => break true,
             _ = conn.closed() => break false,
-            _ = tick.tick() => {
+            _ = tick.tick(), if !inflight.is_empty() => {
                 let now = Instant::now();
-                for id in expired_frames(&inflight, now, budget) {
-                    if let Some(index) = inflight.iter().zip(&writes).position(|(frame, write)| {
-                        frame.frame_id == id && !write.cancelled && frame.is_expired(now, budget)
-                    }) {
-                        expired_frames_count += u64::from(writes[index].cancel(&inflight[index]));
-                    }
+                let budget = frame_budget(conn.rtt(), accept.target_fps);
+                for (index, frame) in expired_frames(&inflight, now, budget) {
+                    expired_frames_count += u64::from(writes[index].cancel(frame));
                 }
             }
             // 由会话按入队顺序分配流 ID，打开流受限时仍可处理计时与关闭。
@@ -223,6 +263,7 @@ pub(super) async fn send_video_frames(
                     record_dropped(timing, 1);
                     continue;
                 };
+                last_sent_id = Some(frame.header.frame_id);
                 let cancel = Arc::new(Notify::new());
                 // 在启动任务前创建通知，防止任务首次运行前错过取消信号。
                 let cancelled = Arc::clone(&cancel).notified_owned();
@@ -236,19 +277,32 @@ pub(super) async fn send_video_frames(
                 writes.push(FrameWrite { task, cancelled: false });
             }
             frame = rx.recv(), if pending_frame.is_none() => {
-                let Some(frame) = frame else { break false };
-                let Some(frame) = prepare_video_frame(frame, accept, cipher) else {
+                let Some(mut frame) = frame else { break false };
+                let is_idr = frame.header.flags & FRAME_FLAG_IDR != 0;
+                let source_id = frame.header.frame_id;
+                let Some(mut frame_id) = source_id.checked_add(frame_id_offset) else {
                     record_dropped(timing, 1);
                     continue;
                 };
-                let is_idr = frame.header.flags & FRAME_FLAG_IDR != 0;
-                if is_idr {
-                    for (frame, write) in inflight.iter().zip(&mut writes).filter(|(frame, _)| !frame.is_idr) {
-                        write.cancel(frame);
-                    }
+                let mut offset = frame_id_offset;
+                if let Some(last) = last_sent_id
+                    && frame_id <= last
+                {
+                    // macOS 重建编码器时从 1 开始。用关键帧衔接同一会话的帧编号。
+                    let Some(next) = last.checked_add(1).filter(|_| is_idr) else {
+                        record_dropped(timing, 1);
+                        continue;
+                    };
+                    frame_id = next;
+                    offset = next - source_id;
                 }
+                frame.header.frame_id = frame_id;
+                frame.timing.frame_index = frame_id;
                 let now = Instant::now();
-                match decide_new_frame(&inflight, now, is_idr, budget, MAX_INFLIGHT_P_FRAMES) {
+                let rtt = conn.rtt();
+                let budget = frame_budget(rtt, accept.target_fps);
+                let max_p = max_inflight_p_frames(rtt, accept.target_fps, accept.bitrate_kbps);
+                match decide_new_frame(&inflight, now, is_idr, budget, max_p) {
                     WindowDecision::Send => {}
                     WindowDecision::DropNew => {
                         dropped_new_frames += 1;
@@ -274,7 +328,15 @@ pub(super) async fn send_video_frames(
                         writes.swap_remove(index);
                     }
                 }
-                pending_frame = Some(frame);
+                pending_frame = prepare_video_frame(frame, accept, cipher);
+                if pending_frame.is_none() {
+                    record_dropped(timing, 1);
+                } else if is_idr {
+                    frame_id_offset = offset;
+                    for (frame, write) in inflight.iter().zip(&mut writes).filter(|(frame, _)| !frame.is_idr) {
+                        write.cancel(frame);
+                    }
+                }
             }
         }
     };
@@ -312,7 +374,7 @@ fn prepare_video_frame(
     if let Some(cipher) = cipher {
         frame.header.flags |= FRAME_FLAG_ENCRYPTED;
         let aad = frame_header_aad(&frame.header);
-        frame.payload = cipher.seal(&aad, &frame.payload).ok()?;
+        frame.payload = cipher.seal_channel(E2eeChannel::Video, &aad, &frame.payload).ok()?;
     } else {
         frame.header.flags &= !FRAME_FLAG_ENCRYPTED;
     }

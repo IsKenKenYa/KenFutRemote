@@ -229,7 +229,7 @@ fn direct_connect_inner(
                     SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
                     SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
                 };
-                Endpoint::client(local_bind)?
+                crate::udp::bind_quic_endpoint(local_bind, None)?
             }
         };
         client_ep.set_default_client_config(quic);
@@ -461,7 +461,8 @@ pub fn direct_connect_with_stun_fallback(
             SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
         };
-        let socket = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+        let socket = crate::udp::bind_udp_with_buffers(bind_addr, crate::udp::UDP_SOCKET_BUFFER_BYTES).ok()?;
+        let socket = tokio::net::UdpSocket::from_std(socket).ok()?;
         let outcome = crate::extensions::p2p::run_udp_hole_punch(
             &socket,
             stun_candidates,

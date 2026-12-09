@@ -14,7 +14,7 @@ use kfr_protocol::extensions::media::{
     SessionPermissions, VideoFrameHeader,
 };
 use kfr_protocol::extensions::sidecar::{PORT_FORWARD_ALPN, SIDECAR_ALPN};
-use quinn::{Endpoint, crypto::rustls::QuicServerConfig};
+use quinn::crypto::rustls::QuicServerConfig;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
 
@@ -23,13 +23,14 @@ use crate::media_control::{
     send_audio_pcm16_datagram, send_control_json_async,
 };
 use crate::store::{KfrStateStore, PersistentIdentity, decode_hex_fixed};
+use crate::udp::bind_quic_endpoint;
 
 use super::auth::{AssistCodePolicy, AuthorizedSession, HostAuthState};
 use super::media::{
     BootstrapContext, DenialKind, HostPermissionGate, KfrMediaHostSessionCb, KfrMediaInputCb,
     MediaHostContext, OutgoingFrame, RELAY_ATTACH_TIMEOUT, SendCtx, accept_connections, codec_from_code,
     encoder_for_bitrate, media_runtime, media_transport_config,
-    relay::{MediaRelayLink, RelayAddress, RelayParams, overlay_transport_config},
+    relay::{MediaRelayLink, RelayParams, overlay_transport_config},
     telemetry::{SessionTiming, timing_now_us},
 };
 
@@ -114,7 +115,7 @@ impl KfrCoreHostHandle {
         let quic_cfg = build_unified_server_config(&identity)?;
         let rt = media_runtime()?;
         let _guard = rt.enter();
-        let endpoint = Endpoint::server(quic_cfg, bind_addr)
+        let endpoint = bind_quic_endpoint(bind_addr, Some(quic_cfg))
             .with_context(|| format!("port_in_use: failed to bind unified QUIC port {bind_addr}"))?;
         let local_addr = endpoint.local_addr()?;
 
@@ -264,12 +265,8 @@ impl KfrCoreHostHandle {
         let identity = self.store.identity();
         let dial = rt.spawn(async move {
             let result = async {
-                let config = if matches!(relay.addr, RelayAddress::Derp(_)) {
-                    Some(build_server_config(&identity, vec![MEDIA_ALPN.to_vec()], overlay_transport_config())?)
-                } else {
-                    None
-                };
-                relay.connect_media(None, config).await
+                let config = build_server_config(&identity, vec![MEDIA_ALPN.to_vec()], overlay_transport_config())?;
+                relay.connect_media(None, Some(config)).await
             }.await;
             // 调用方超时后会释放接收端；此时不能再注册该连接。
             let _ = tx.send(result);

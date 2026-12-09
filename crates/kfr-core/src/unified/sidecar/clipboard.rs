@@ -14,15 +14,15 @@ use quinn::SendStream;
 use serde::Serialize;
 
 use crate::extensions::clipboard::materializer;
-use crate::unified::media::{MediaHostContext, media_runtime};
+use crate::unified::media::MediaHostContext;
 
 use super::{
-    authorize_sidecar_session, dial_alpn, send_error_and_finish, send_sidecar_request,
-    write_json_line,
+    SidecarTransport, authorize_sidecar_session, send_error_and_finish, send_sidecar_request,
+    send_sidecar_request_with_payload, sidecar_runtime, write_json_line,
 };
 
-/// 单文件剪贴板直接推送上限（4 MiB，确保单帧 JSON 序列化后远低于 20 MiB 行上限）。
-const MAX_CLIPBOARD_STAGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// 单个剪贴板文件直接推送上限。
+pub(super) const MAX_CLIPBOARD_STAGE_FILE_BYTES: u32 = 4 * 1024 * 1024;
 const MAX_CLIPBOARD_STAGE_FILES: usize = 32;
 
 static CLIPBOARD_STAGE_REV: AtomicU64 = AtomicU64::new(1);
@@ -92,7 +92,7 @@ pub(super) async fn handle_clipboard_stage(
             .await?;
         }
     }
-    let _ = send.finish();
+    send.finish()?;
     Ok(())
 }
 
@@ -157,11 +157,11 @@ pub(super) async fn handle_clipboard_materialize(
             .await?;
         }
     }
-    let _ = send.finish();
+    send.finish()?;
     Ok(())
 }
 
-/// 读取主控端本地文件字节并通过单条 `kfr-sidecar-v1` 连接执行 `ClipboardStage` + `ClipboardMaterialize`，
+/// 读取主控端本地文件字节并通过单条 Sidecar 连接执行 `ClipboardStage` + `ClipboardMaterialize`，
 /// 返回已在被控端受控暂存目录落盘的文件列表（含被控端本地路径）。
 pub fn sidecar_clipboard_stage_files(
     endpoint: &str,
@@ -180,7 +180,7 @@ pub fn sidecar_clipboard_stage_files(
         if !meta.is_file() {
             continue;
         }
-        if meta.len() > MAX_CLIPBOARD_STAGE_FILE_BYTES {
+        if meta.len() > u64::from(MAX_CLIPBOARD_STAGE_FILE_BYTES) {
             skipped_over_limit += 1;
             continue;
         }
@@ -193,6 +193,10 @@ pub fn sidecar_clipboard_stage_files(
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
+        if bytes.len() > MAX_CLIPBOARD_STAGE_FILE_BYTES as usize {
+            skipped_over_limit += 1;
+            continue;
+        }
         let file_id = (payloads.len() as u64) + 1;
         payloads.push((file_id, name.to_owned(), bytes));
     }
@@ -219,15 +223,15 @@ pub fn sidecar_clipboard_stage_files(
             .collect(),
     };
 
-    let rt = media_runtime().map_err(|e| anyhow!(e))?;
+    let rt = sidecar_runtime()?;
     let ep_str = endpoint.to_owned();
     let spki = spki_hex.to_owned();
     let sid = session_id.to_owned();
     rt.block_on(async move {
-        let (ep, conn) = dial_alpn(&ep_str, &spki, SIDECAR_ALPN).await?;
+        let transport = SidecarTransport::connect(&ep_str, &spki, &sid, SIDECAR_ALPN).await?;
         let stage_res: Result<Vec<StagedClipboardFile>> = async {
             let staged = send_sidecar_request(
-                &conn,
+                &transport,
                 &SidecarRequest::ClipboardStage {
                     session_id: sid.clone(),
                     offer,
@@ -243,8 +247,8 @@ pub fn sidecar_clipboard_stage_files(
             let mut out = Vec::with_capacity(payloads.len());
             for (file_id, name, data) in payloads {
                 let size = data.len() as u64;
-                let mat = send_sidecar_request(
-                    &conn,
+                let mat = send_sidecar_request_with_payload(
+                    transport.open().await?,
                     &SidecarRequest::ClipboardMaterialize {
                         session_id: sid.clone(),
                         pull: FilePullRequest {
@@ -253,9 +257,10 @@ pub fn sidecar_clipboard_stage_files(
                             file_id,
                             attempt_id: 1,
                         },
-                        data,
+                        byte_len: data.len() as u32,
                         target_dir: String::new(),
                     },
+                    &data,
                 )
                 .await?;
                 match mat {
@@ -274,8 +279,6 @@ pub fn sidecar_clipboard_stage_files(
         }
         .await;
 
-        conn.close(0u8.into(), b"done");
-        ep.wait_idle().await;
         stage_res.map(|files| (revision, files))
     })
 }

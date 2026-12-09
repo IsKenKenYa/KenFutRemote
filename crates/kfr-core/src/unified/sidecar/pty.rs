@@ -1,4 +1,4 @@
-//! Sidecar remote PTY server & client over `kfr-sidecar-v1`.
+//! Sidecar remote PTY server and client.
 
 use std::sync::{
     Arc, Mutex,
@@ -18,11 +18,11 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 
 use crate::extensions::terminal::pty::{PtySession, PtySpawnConfig};
-use crate::unified::media::{MediaHostContext, media_runtime};
+use crate::unified::media::MediaHostContext;
 
 use super::{
-    MAX_SIDECAR_LINE_BYTES, STREAM_IO_TIMEOUT, authorize_sidecar_session, dial_alpn,
-    read_json_line, send_error_and_finish, write_json_line,
+    MAX_SIDECAR_LINE_BYTES, STREAM_IO_TIMEOUT, SidecarTransport, authorize_sidecar_session,
+    read_json_line, send_error_and_finish, sidecar_runtime, write_json_line,
 };
 
 pub(super) async fn serve_remote_pty(
@@ -70,7 +70,7 @@ pub(super) async fn serve_remote_pty(
     let stop_pty = Arc::clone(&stop_flag);
 
     let pty_thread = std::thread::spawn(move || {
-        while !stop_pty.load(Ordering::Acquire) {
+        while !stop_pty.load(Ordering::Acquire) && !in_rx.is_closed() {
             while let Ok(frame) = in_rx.try_recv() {
                 match frame {
                     TerminalStreamFrame::Input { data } => {
@@ -148,6 +148,7 @@ pub(super) async fn serve_remote_pty(
     }
 
     stop_flag.store(true, Ordering::Release);
+    drop(out_rx);
     read_task.abort();
     let _ = read_task.await;
     let _ = tokio::task::spawn_blocking(move || {
@@ -158,7 +159,7 @@ pub(super) async fn serve_remote_pty(
     Ok(())
 }
 
-/// Interactive remote PTY client handle over `kfr-sidecar-v1`.
+/// Interactive remote PTY client handle over Sidecar.
 pub struct RemotePtyClient {
     in_tx: mpsc::Sender<TerminalStreamFrame>,
     out_rx: tokio::sync::Mutex<mpsc::Receiver<TerminalStreamFrame>>,
@@ -174,10 +175,10 @@ impl RemotePtyClient {
         cols: u16,
         rows: u16,
     ) -> Result<Self> {
-        let rt = media_runtime()?;
-        let (ep, conn, mut send, mut reader) = rt.block_on(async {
-            let (ep, conn) = dial_alpn(endpoint, spki_hex, SIDECAR_ALPN).await?;
-            let (mut send, recv) = conn.open_bi().await?;
+        let rt = sidecar_runtime()?;
+        let (transport, mut send, mut reader) = rt.block_on(async {
+            let transport = SidecarTransport::connect(endpoint, spki_hex, session_id, SIDECAR_ALPN).await?;
+            let (mut send, recv) = transport.open().await?;
             let open = SidecarRequest::TerminalOpen {
                 session_id: session_id.to_owned(),
                 request: TerminalOpenRequest {
@@ -196,17 +197,9 @@ impl RemotePtyClient {
             .await
             .context("remote PTY open timed out")??;
             match resp {
-                SidecarResponse::TerminalReady { .. } => Ok((ep, conn, send, reader)),
-                SidecarResponse::Error { code, message } => {
-                    conn.close(1u8.into(), b"err");
-                    ep.wait_idle().await;
-                    bail!("{code}: {message}");
-                }
-                other => {
-                    conn.close(1u8.into(), b"unexpected");
-                    ep.wait_idle().await;
-                    bail!("unexpected PTY open response: {other:?}");
-                }
+                SidecarResponse::TerminalReady { .. } => Ok((transport, send, reader)),
+                SidecarResponse::Error { code, message } => bail!("{code}: {message}"),
+                other => bail!("unexpected PTY open response: {other:?}"),
             }
         })?;
 
@@ -243,8 +236,7 @@ impl RemotePtyClient {
             }
             write_task.abort();
             let _ = write_task.await;
-            conn.close(0u8.into(), b"pty closed");
-            ep.wait_idle().await;
+            drop(transport);
         });
 
         Ok(Self {
@@ -305,7 +297,7 @@ impl RemotePtyClient {
             }
         }
         if timeout_ms > 0
-            && let Ok(rt) = media_runtime()
+            && let Ok(rt) = sidecar_runtime()
         {
             rt.block_on(async {
                 let mut rx = self.out_rx.lock().await;
@@ -329,8 +321,8 @@ impl RemotePtyClient {
 
     pub fn close(self) {
         let _ = self.in_tx.try_send(TerminalStreamFrame::Close);
-        self.shutdown.notify_waiters();
-        if let Ok(rt) = media_runtime()
+        self.shutdown.notify_one();
+        if let Ok(rt) = sidecar_runtime()
             && let Ok(mut g) = self.worker.lock()
             && let Some(h) = g.take()
         {

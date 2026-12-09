@@ -20,7 +20,7 @@ use tokio::{
 };
 
 use crate::{
-    e2ee::{E2eeKeyExchange, E2eeRole},
+    e2ee::{E2eeChannel, E2eeKeyExchange, E2eeRole},
     media_control::read_control_stream_json,
 };
 
@@ -33,7 +33,7 @@ use super::{
         session::send_video_frames,
         telemetry::{ClientTiming, SessionTiming, timing_now_us},
     },
-    support::{quic_loopback, test_cert_paths},
+    support::{quic_loopback, quic_loopback_with_delay, test_cert_paths},
 };
 
 #[test]
@@ -56,7 +56,7 @@ fn frame_window_ffi_loopback_60_and_144_fps() {
     }
     struct ClientCtx {
         ready: Sender<u8>,
-        frames: Sender<(u64, u64, u64)>,
+        frames: Sender<(u64, u64, u64, u8)>,
         clock: Instant,
     }
     extern "C" fn host_session(
@@ -84,7 +84,7 @@ fn frame_window_ffi_loopback_60_and_144_fps() {
         id: u64,
         pts_us: u64,
         _: u8,
-        _: u8,
+        flags: u8,
         _: u16,
         _: u16,
         _: *const u8,
@@ -92,7 +92,7 @@ fn frame_window_ffi_loopback_60_and_144_fps() {
     ) {
         let ctx = unsafe { &*ctx.cast::<ClientCtx>() };
         let arrived_us = ctx.clock.elapsed().as_micros() as u64;
-        let _ = ctx.frames.send((id, pts_us, arrived_us));
+        let _ = ctx.frames.send((id, pts_us, arrived_us, flags));
     }
 
     let (cert, key, pin_hex) = test_cert_paths();
@@ -101,6 +101,7 @@ fn frame_window_ffi_loopback_60_and_144_fps() {
     let pin = CString::new(pin_hex).unwrap();
 
     for fps in [60u16, 144] {
+        let inner_aead = fps == 144;
         let (host_ready, host_connected) = mpsc::channel::<u16>();
         let (ready, connected) = mpsc::channel();
         let (frames, arrived) = mpsc::channel();
@@ -143,7 +144,7 @@ fn frame_window_ffi_loopback_60_and_144_fps() {
                 0,
                 0,
                 5,
-                1,
+                u8::from(inner_aead),
                 Some(client_frame),
                 Some(client_state),
                 (&ctx as *const ClientCtx).cast_mut().cast(),
@@ -194,11 +195,12 @@ fn frame_window_ffi_loopback_60_and_144_fps() {
             "need at least two frames to measure delivery FPS"
         );
         assert!(samples.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(samples.iter().all(|sample| (sample.3 & FRAME_FLAG_ENCRYPTED != 0) == inner_aead));
         let span_us = samples.last().unwrap().2 - samples[0].2;
         let actual_fps = (samples.len() - 1) as f64 * 1_000_000.0 / span_us as f64;
         let mut latencies: Vec<_> = samples
             .iter()
-            .map(|&(_, pts, arrival)| arrival - pts)
+            .map(|&(_, pts, arrival, _)| arrival - pts)
             .collect();
         latencies.sort_unstable();
         let p50 = latencies[(latencies.len() * 50).div_ceil(100) - 1];
@@ -299,9 +301,7 @@ async fn frame_window_resets_unacked_p_streams_and_keeps_sending() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn frame_window_drops_incomplete_frames_and_sends_encrypted_pli() {
-    extern "C" fn record_frame(
+extern "C" fn record_frame(
         ctx: *mut c_void,
         id: u64,
         _: u64,
@@ -314,7 +314,115 @@ async fn frame_window_drops_incomplete_frames_and_sends_encrypted_pli() {
     ) {
         let frames = unsafe { &*ctx.cast::<async_mpsc::UnboundedSender<u64>>() };
         let _ = frames.send(id);
-    }
+}
+
+#[tokio::test]
+async fn measured_wan_rtt_keeps_unacked_frames_in_flight_at_165_hz() {
+    timeout(Duration::from_secs(3), async {
+        let (_host_endpoint, _client_endpoint, host, client, _proxy) =
+            quic_loopback_with_delay(Duration::from_millis(40)).await;
+        assert!(host.rtt() >= Duration::from_millis(70));
+        let (tx, mut rx) = async_mpsc::channel(12);
+        let cancel = Notify::new();
+        let mut accept = MediaAccept::reject(
+            kfr_protocol::extensions::media::MediaRejectReason::QueueFull,
+            &Default::default(),
+            1920,
+            1080,
+        );
+        accept.accepted = true;
+        accept.target_fps = 165;
+        accept.bitrate_kbps = 24_000;
+        accept.reason = None;
+        let timing = Arc::new(Mutex::new(SessionTiming::default()));
+        let drive = async {
+            for id in 0..12 {
+                tx.send(OutgoingFrame {
+                    header: video_header(id, 0, 1),
+                    payload: vec![0xA5],
+                    timing: Default::default(),
+                }).await.unwrap();
+                sleep(Duration::from_millis(6)).await;
+            }
+            for id in 0..12 {
+                let mut stream = client.accept_uni().await.unwrap();
+                let bytes = stream.read_to_end(64).await.unwrap();
+                assert_eq!(&bytes[..bytes.len() - 1], &video_header(id, 0, 1).encode());
+                assert_eq!(bytes.last(), Some(&0xA5));
+            }
+            tx.send(OutgoingFrame {
+                header: video_header(1, FRAME_FLAG_IDR, 1),
+                payload: vec![0xA5],
+                timing: Default::default(),
+            }).await.unwrap();
+            let mut restarted = client.accept_uni().await.unwrap();
+            let bytes = restarted.read_to_end(64).await.unwrap();
+            assert_eq!(&bytes[..bytes.len() - 1], &video_header(12, FRAME_FLAG_IDR, 1).encode());
+            tx.send(OutgoingFrame {
+                header: video_header(2, 0, 1),
+                payload: vec![0xA5],
+                timing: Default::default(),
+            }).await.unwrap();
+            let mut following = client.accept_uni().await.unwrap();
+            let bytes = following.read_to_end(64).await.unwrap();
+            assert_eq!(&bytes[..bytes.len() - 1], &video_header(13, 0, 1).encode());
+            cancel.notify_one();
+        };
+        tokio::join!(send_video_frames(&host, &cancel, &accept, None, &mut rx, &timing), drive);
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn reassembles_newer_quic_stream_while_older_frame_is_incomplete() {
+    timeout(Duration::from_secs(3), async {
+        let (_host_endpoint, _client_endpoint, host, client) = quic_loopback().await;
+        let (frames, mut delivered) = async_mpsc::unbounded_channel::<u64>();
+        let ctx = SendCtx((&frames as *const async_mpsc::UnboundedSender<u64>).cast_mut().cast());
+        let cancel = Notify::new();
+        let timing = Mutex::new(ClientTiming::default());
+        let drive = async {
+            let mut first = host.open_uni().await.unwrap();
+            first.write_all(&video_header(1, FRAME_FLAG_IDR, 1).encode()).await.unwrap();
+            let mut second = host.open_uni().await.unwrap();
+            second.write_all(&video_header(2, 0, 128).encode()).await.unwrap();
+            second.write_all(&[0xA5; 128]).await.unwrap();
+            second.finish().unwrap();
+            assert_eq!(second.stopped().await.unwrap(), None);
+            assert!(delivered.try_recv().is_err());
+
+            first.write_all(&[0xA5]).await.unwrap();
+            first.finish().unwrap();
+            assert_eq!(delivered.recv().await, Some(1));
+            assert_eq!(delivered.recv().await, Some(2));
+
+            let mut send = host.open_uni().await.unwrap();
+            send.write_all(&video_header(4, 0, 128).encode()).await.unwrap();
+            send.write_all(&[0xA5; 128]).await.unwrap();
+            send.finish().unwrap();
+            assert_eq!(send.stopped().await.unwrap(), None);
+            assert!(delivered.try_recv().is_err());
+
+            let mut send = host.open_uni().await.unwrap();
+            send.write_all(&video_header(3, 0, 1).encode()).await.unwrap();
+            send.write_all(&[0xA5]).await.unwrap();
+            send.finish().unwrap();
+            assert_eq!(delivered.recv().await, Some(3));
+            assert_eq!(delivered.recv().await, Some(4));
+            for (id, flags) in [(1, FRAME_FLAG_IDR), (2, 0)] {
+                let mut send = host.open_uni().await.unwrap();
+                send.write_all(&video_header(id, flags, 1).encode()).await.unwrap();
+                send.write_all(&[0xA5]).await.unwrap();
+                send.finish().unwrap();
+                assert_eq!(delivered.recv().await, Some(id + 4));
+            }
+            cancel.notify_one();
+        };
+        tokio::join!(receive_video(&client, &cancel, (None, false), 30, Some(record_frame), ctx, &timing), drive);
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn frame_window_drops_incomplete_frames_and_sends_encrypted_pli() {
 
     timeout(Duration::from_secs(3), async {
         let (_host_endpoint, _client_endpoint, host, client) = quic_loopback().await;
@@ -323,7 +431,7 @@ async fn frame_window_drops_incomplete_frames_and_sends_encrypted_pli() {
         let host_pub = host_kx.public_key_bytes();
         let client_pub = client_kx.public_key_bytes();
         let host_cipher = host_kx.complete(E2eeRole::Host, &client_pub, "frame-window-test").unwrap();
-        let client_cipher = client_kx.complete(E2eeRole::Client, &host_pub, "frame-window-test").unwrap();
+        let client_cipher = Arc::new(client_kx.complete(E2eeRole::Client, &host_pub, "frame-window-test").unwrap());
         let (frames, mut delivered) = async_mpsc::unbounded_channel::<u64>();
         let cancel = Notify::new();
         let mut partial_header = host.open_uni().await.unwrap();
@@ -338,7 +446,7 @@ async fn frame_window_drops_incomplete_frames_and_sends_encrypted_pli() {
         };
         let send_frame = async |id, flags| {
             let mut header = video_header(id, FRAME_FLAG_ENCRYPTED | flags, 0);
-            let wire = host_cipher.seal(&frame_header_aad(&header), &[0xA5]).unwrap();
+            let wire = host_cipher.seal_channel(E2eeChannel::Video, &frame_header_aad(&header), &[0xA5]).unwrap();
             header.payload_len = wire.len() as u32;
             let mut send = host.open_uni().await.unwrap();
             send.write_all(&header.encode()).await.unwrap();
@@ -346,7 +454,10 @@ async fn frame_window_drops_incomplete_frames_and_sends_encrypted_pli() {
             send.finish().unwrap();
         };
         let receive_pli = || async {
-            let (_send, recv) = host.accept_bi().await.unwrap();
+            let (_send, mut recv) = host.accept_bi().await.unwrap();
+            let mut prefix = [0; 4];
+            recv.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix, crate::unified::sidecar::CONTROL_STREAM);
             let (_, msg) = read_control_stream_json(recv, Some(&host_cipher)).await.unwrap();
             assert!(matches!(msg, SessionControlMsg::RequestKeyframe { reason } if reason == "frame_loss"));
         };
@@ -370,13 +481,26 @@ async fn frame_window_drops_incomplete_frames_and_sends_encrypted_pli() {
             send_frame(9, 0).await;
             assert_eq!(delivered.recv().await, Some(9));
             assert!(timeout(Duration::from_millis(10), host.accept_bi()).await.is_err());
+
+            sleep(Duration::from_millis(100)).await;
+            send_frame(10, FRAME_FLAG_IDR).await;
+            assert_eq!(delivered.recv().await, Some(10));
+            let mut stalled = host.open_uni().await.unwrap();
+            stalled.write_all(&video_header(11, FRAME_FLAG_ENCRYPTED, 25).encode()).await.unwrap();
+            send_frame(12, 0).await;
+            assert_eq!(delivered.recv().await, Some(12));
+            assert!(stalled.stopped().await.unwrap().is_some());
+            reset_frame(13).await;
+            send_frame(14, 0).await;
+            assert_eq!(delivered.recv().await, Some(14));
+            assert!(timeout(Duration::from_millis(10), host.accept_bi()).await.is_err());
             cancel.notify_one();
         };
         let ctx = SendCtx((&frames as *const async_mpsc::UnboundedSender<u64>).cast_mut().cast());
         let timing = Mutex::new(ClientTiming::default());
-        tokio::join!(receive_video(&client, &cancel, Some(&client_cipher), 144, Some(record_frame), ctx, &timing), drive);
+        tokio::join!(receive_video(&client, &cancel, (Some(&client_cipher), true), 144, Some(record_frame), ctx, &timing), drive);
         let value: serde_json::Value = serde_json::from_str(&timing.lock().unwrap().session.snapshot_json()).unwrap();
-        assert_eq!(value["dropped"], 7);
+        assert_eq!(value["dropped"], 9);
         assert_eq!(value["last_jank"], "FrameLoss");
     }).await.unwrap();
 }

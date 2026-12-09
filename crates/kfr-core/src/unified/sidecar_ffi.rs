@@ -1,4 +1,4 @@
-//! C ABI exports for `:52888` Sidecar (`kfr-sidecar-v1`) and PortForward (`kfr-portfwd-v1`)
+//! C ABI exports for `:52888` Sidecar and PortForward.
 //! used by macOS SwiftUI and Windows WinUI 3 collaborative panels.
 
 use std::ffi::{CStr, CString, c_char};
@@ -31,7 +31,7 @@ fn err_json(msg: &str) -> *mut c_char {
     to_owned_c_json(json!({ "ok": false, "error": msg }))
 }
 
-/// Lists remote root volumes / drives over `kfr-sidecar-v1`. Caller frees with `kfr_core_string_free`.
+/// Lists remote root volumes / drives over Sidecar. Caller frees with `kfr_core_string_free`.
 ///
 /// # Safety
 /// All string pointers must be valid NUL-terminated UTF-8 C strings.
@@ -57,7 +57,7 @@ pub unsafe extern "C" fn kfr_core_sidecar_list_roots(
     .unwrap_or_else(|_| err_json("panic in kfr_core_sidecar_list_roots"))
 }
 
-/// Lists a remote directory over `kfr-sidecar-v1`. Caller frees with `kfr_core_string_free`.
+/// Lists a remote directory over Sidecar. Caller frees with `kfr_core_string_free`.
 ///
 /// # Safety
 /// All string pointers must be valid NUL-terminated UTF-8 C strings.
@@ -86,7 +86,7 @@ pub unsafe extern "C" fn kfr_core_sidecar_list_dir(
     .unwrap_or_else(|_| err_json("panic in kfr_core_sidecar_list_dir"))
 }
 
-/// Downloads a remote file to a local path over `kfr-sidecar-v1`.
+/// Downloads a remote file to a local path over Sidecar.
 ///
 /// # Safety
 /// All string pointers must be valid NUL-terminated UTF-8 C strings.
@@ -116,7 +116,7 @@ pub unsafe extern "C" fn kfr_core_sidecar_download_file(
     .unwrap_or_else(|_| err_json("panic in kfr_core_sidecar_download_file"))
 }
 
-/// Uploads a local file to a remote path over `kfr-sidecar-v1`.
+/// Uploads a local file to a remote path over Sidecar.
 ///
 /// # Safety
 /// All string pointers must be valid NUL-terminated UTF-8 C strings.
@@ -191,7 +191,7 @@ pub unsafe extern "C" fn kfr_core_sidecar_clipboard_stage(
     .unwrap_or_else(|_| err_json("panic in kfr_core_sidecar_clipboard_stage"))
 }
 
-/// Opens a live remote PTY over `kfr-sidecar-v1`. Returns null on failure.
+/// Opens a live remote PTY over Sidecar. Returns null on failure.
 ///
 /// # Safety
 /// All string pointers must be valid NUL-terminated UTF-8 C strings.

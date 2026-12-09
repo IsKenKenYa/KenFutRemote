@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use kfr_protocol::extensions::media::{HostMediaCapabilities, MEDIA_ALPN, SessionPermissions};
-use quinn::{Endpoint, crypto::rustls::QuicServerConfig};
+use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::sync::{Notify, mpsc};
 
@@ -59,7 +59,7 @@ impl KfrMediaHostHandle {
         quic_cfg.transport_config(media_transport_config());
         let rt = media_runtime()?;
         let _guard = rt.enter();
-        let endpoint = Endpoint::server(quic_cfg, bind_addr)
+        let endpoint = crate::udp::bind_quic_endpoint(bind_addr, Some(quic_cfg))
             .with_context(|| format!("binding kfr-media-v1 host at {bind_addr}"))?;
         let local_addr = endpoint.local_addr()?;
         let authorized = Arc::new(Mutex::new(HashMap::new()));

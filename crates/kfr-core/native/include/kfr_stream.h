@@ -203,6 +203,19 @@ KfrMediaClientHandle *kfr_core_media_client_connect_relay(
 uint16_t kfr_core_media_client_granted_permissions(KfrMediaClientHandle *handle);
 /* Current transport label, or NULL without an active session. Free with kfr_core_string_free. */
 char *kfr_core_media_client_route_tag(KfrMediaClientHandle *handle);
+/* Current route and WAN punch status. Free with kfr_core_string_free. */
+char *kfr_core_media_client_punch_json(KfrMediaClientHandle *handle);
+typedef struct KfrSignalSessionHandle KfrSignalSessionHandle;
+/* Use a ws:// or wss:// origin. A NULL SPKI pin selects standard TLS trust. */
+KfrSignalSessionHandle *kfr_core_signal_ws_start(const char *origin, const char *device_id,
+    const char *token, const char *spki_pin_hex);
+/* Queue an offer, answer or path message. Pending messages expire on disconnect. */
+int32_t kfr_core_signal_ws_send(KfrSignalSessionHandle *handle, const char *json);
+/* Returns 1 and an owned SignalEvent JSON string, 0 if empty, or a negative error. */
+int32_t kfr_core_signal_ws_poll(KfrSignalSessionHandle *handle, char **event_json);
+/* 0 invalid, 1 connecting, 2 connected, 3 reconnecting, 4 upgrade rejected. */
+uint8_t kfr_core_signal_ws_state(KfrSignalSessionHandle *handle);
+void kfr_core_signal_ws_stop(KfrSignalSessionHandle *handle);
 int32_t kfr_core_media_client_send_input(
     KfrMediaClientHandle *handle, uint8_t packet_type, int32_t a, int32_t b, int32_t c, int32_t d);
 int32_t kfr_core_media_client_set_control_callback(
@@ -306,7 +319,7 @@ char *kfr_core_direct_connect_with_candidates_json(
 char *kfr_core_probe_host_json(
     KfrCoreStoreHandle *store, const char *endpoint_addr, uint32_t timeout_ms);
 
-/* Unified `:52888` Sidecar (`kfr-sidecar-v1`) and Port Forward (`kfr-portfwd-v1`) C ABI */
+/* Unified `:52888` Sidecar (`kfr-sidecar-v2`) and Port Forward (`kfr-portfwd-v1`) C ABI */
 typedef struct KfrCorePtyHandle KfrCorePtyHandle;
 typedef struct KfrCorePortFwdHandle KfrCorePortFwdHandle;
 

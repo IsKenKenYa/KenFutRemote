@@ -12,7 +12,7 @@ use kfr_protocol::extensions::media::{
 };
 use quinn::Connection;
 
-use crate::e2ee::E2eeSessionCipher;
+use crate::e2ee::{E2eeChannel, E2eeSessionCipher};
 use crate::unified::media::{
     KfrMediaClientHandle, OpusAudioDecoder, OpusAudioEncoder, SendCtx, media_runtime,
     relay::{AUDIO_CHANNEL, wrap_relay_datagram},
@@ -186,7 +186,7 @@ pub(crate) fn send_audio_pcm16_datagram(
         };
         let encoded_pkt = pkt.encode();
         let wire = if let Some(cipher) = e2ee.as_deref() {
-            match cipher.seal(E2EE_AUDIO_DATAGRAM_AAD, &encoded_pkt) {
+            match cipher.seal_channel(E2eeChannel::Audio, E2EE_AUDIO_DATAGRAM_AAD, &encoded_pkt) {
                 Ok(ct) => ct,
                 Err(_) => continue,
             }
@@ -211,6 +211,15 @@ pub(crate) fn send_control_json_async(
     link: &ActiveMediaLink,
     json_utf8: &str,
 ) -> i32 {
+    queue_control_json(rt, link, json_utf8, false)
+}
+
+fn queue_control_json(
+    rt: &tokio::runtime::Runtime,
+    link: &ActiveMediaLink,
+    json_utf8: &str,
+    multiplex: bool,
+) -> i32 {
     if json_utf8.is_empty() || json_utf8.len() > MAX_CONTROL_MSG_BYTES {
         return -6;
     }
@@ -223,19 +232,30 @@ pub(crate) fn send_control_json_async(
     };
     let plain = json_utf8.as_bytes().to_vec();
     rt.spawn(async move {
-        let wire = match e2ee.as_deref() {
-            Some(cipher) => match cipher.seal(E2EE_CONTROL_AAD, &plain) {
-                Ok(ct) => ct,
-                Err(_) => return,
-            },
-            None => plain,
-        };
-        if let Ok((mut send, _recv)) = conn.open_bi().await {
-            let _ = send.write_all(&wire).await;
-            let _ = send.finish();
+        if let Err(error) = write_control_stream(&conn, e2ee.as_deref(), plain, multiplex).await {
+            tracing::trace!(%error, "sending media control stream failed");
         }
     });
     0
+}
+
+pub(crate) async fn write_control_stream(
+    conn: &quinn::Connection,
+    cipher: Option<&E2eeSessionCipher>,
+    plain: Vec<u8>,
+    multiplex: bool,
+) -> anyhow::Result<()> {
+    let wire = match cipher {
+        Some(cipher) => cipher.seal_channel(E2eeChannel::Control, E2EE_CONTROL_AAD, &plain)?,
+        None => plain,
+    };
+    let (mut send, _recv) = conn.open_bi().await?;
+    if multiplex {
+        send.write_all(crate::unified::sidecar::CONTROL_STREAM).await?;
+    }
+    send.write_all(&wire).await?;
+    send.finish()?;
+    Ok(())
 }
 
 /// 对解析后的控制消息按类型分别校验上限，防止放宽总帧上限后被超大文本或非法参数绕过。
@@ -297,7 +317,7 @@ pub(crate) async fn read_control_stream_json(
 ) -> Option<(String, SessionControlMsg)> {
     let raw = recv.read_to_end(MAX_CONTROL_MSG_BYTES + 64).await.ok()?;
     let plain = match e2ee {
-        Some(cipher) => cipher.open(E2EE_CONTROL_AAD, &raw).ok()?,
+        Some(cipher) => cipher.open_channel(E2eeChannel::Control, E2EE_CONTROL_AAD, &raw).ok()?,
         None => raw,
     };
     if plain.len() > MAX_CONTROL_MSG_BYTES {
@@ -367,7 +387,8 @@ pub unsafe extern "C" fn kfr_core_media_client_send_control_json(
         let Ok(rt) = media_runtime() else {
             return -3;
         };
-        send_control_json_async(rt, &client.conn, json_s)
+        let multiplex = client.sidecar_mux.load(std::sync::atomic::Ordering::Acquire);
+        queue_control_json(rt, &client.conn, json_s, multiplex)
     }))
     .unwrap_or(-99)
 }
