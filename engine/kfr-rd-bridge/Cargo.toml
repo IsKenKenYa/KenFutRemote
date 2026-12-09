@@ -1,0 +1,38 @@
+[package]
+name = "kfr-rd-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rustdesk = { path = "../rustdesk", features = ["kfr-embedded"] }
+hbb_common = { path = "../rustdesk/libs/hbb_common" }
+base = { path = "../rustdesk/libs/base" }
+scrap = { path = "../rustdesk/libs/scrap" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rdev = { git = "https://github.com/rustdesk-org/rdev" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.7"
+core-video-sys = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+rustdesk = { path = "../rustdesk", features = ["vram"] }
+windows = { version = "0.61", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[patch.crates-io]
+libxdo-sys = { path = "../rustdesk/libs/libxdo-sys-stub" }
+tungstenite = { git = "https://github.com/rustdesk-org/tungstenite-rs", rev = "efce47e5364f00a63302cf07ab1fb13ded478914" }
+webrtc = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
+webrtc-util = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
+webrtc-sctp = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }

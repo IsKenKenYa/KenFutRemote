@@ -1,0 +1,217 @@
+use std::collections::{BTreeMap, HashSet};
+
+use hbb_common::{
+    config::{Config, LocalConfig, PeerConfig},
+    password_security,
+};
+use librustdesk::peer_online;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use crate::{
+    api,
+    config::{self, RPC, STATE, ServerConfig},
+};
+
+type Response = Result<Value, &'static str>;
+
+#[derive(Deserialize)]
+struct PeerId {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct PeerAlias {
+    id: String,
+    alias: String,
+}
+
+#[derive(Deserialize)]
+struct PeerFavorite {
+    id: String,
+    favorite: bool,
+}
+
+#[derive(Default, Serialize)]
+struct Peer {
+    id: String,
+    alias: String,
+    platform: String,
+    online: bool,
+    favorite: bool,
+}
+
+pub(crate) fn call(method: &str, parameters: &str) -> Response {
+    let _rpc = RPC.lock().unwrap();
+    let events = STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|bridge| bridge.events.clone())
+        .ok_or("Bridge is not initialized")?;
+    if parameters.len() > 64 * 1024 {
+        return Err("RPC parameters are too large");
+    }
+    let parameters: Value = serde_json::from_str(parameters).map_err(|_| "Invalid JSON")?;
+    if !parameters.is_object() {
+        return Err("RPC parameters must be an object");
+    }
+    let response = match method {
+        "get_server_config" => encode(ServerConfig::get()),
+        "set_server_config" => encode(parse::<ServerConfig>(parameters)?.save()?),
+        "get_local_identity" => Ok(json!({
+            "device_id": Config::get_id(),
+            "one_time_password": password_security::temporary_password(),
+            "online_state": config::online_state(),
+        })),
+        "refresh_one_time_password" => {
+            let previous = password_security::temporary_password();
+            password_security::update_temporary_password();
+            if password_security::temporary_password() == previous {
+                password_security::update_temporary_password();
+            }
+            Ok(json!({"one_time_password": password_security::temporary_password()}))
+        }
+        "list_peers" => list_peers(),
+        "set_peer_alias" => {
+            let PeerAlias { id, alias } = parse(parameters)?;
+            validate_peer(&id)?;
+            if alias.len() > 256 || alias.contains('\0') {
+                return Err("Invalid peer alias");
+            }
+            let key = format!("kfr-peer-alias-{id}");
+            let alias = serde_json::to_string(alias.trim()).map_err(|_| "Invalid peer alias")?;
+            update_peers(|options, _| {
+                options.insert(key, alias);
+            })
+        }
+        "set_peer_favorite" => {
+            let PeerFavorite { id, favorite } = parse(parameters)?;
+            validate_peer(&id)?;
+            update_peers(|_, favorites| {
+                favorites.retain(|peer| peer != &id);
+                if favorite {
+                    favorites.push(id);
+                }
+            })
+        }
+        "remove_peer" => {
+            let PeerId { id } = parse(parameters)?;
+            validate_peer(&id)?;
+            PeerConfig::remove_checked(&id).map_err(|_| "Could not remove peer")?;
+            update_peers(|options, favorites| {
+                options.remove(&format!("kfr-peer-alias-{id}"));
+                options.insert(format!("kfr-peer-hidden-{id}"), "Y".to_owned());
+                favorites.retain(|peer| peer != &id);
+            })
+        }
+        "api_login" => api::login(parse(parameters)?),
+        "api_logout" => api::logout(),
+        _ => Err("Unknown RPC method"),
+    };
+    if response.is_ok()
+        && matches!(
+            method,
+            "set_peer_alias" | "set_peer_favorite" | "remove_peer" | "api_login" | "api_logout"
+        )
+    {
+        events.emit(json!({"type": "peers_changed"}));
+    }
+    response
+}
+
+fn list_peers() -> Response {
+    let mut peers = BTreeMap::new();
+    for peer in api::address_book()? {
+        if validate_peer(&peer.id).is_ok()
+            && LocalConfig::get_option(&format!("kfr-peer-hidden-{}", peer.id)).is_empty()
+        {
+            peers.insert(
+                peer.id.clone(),
+                Peer {
+                    id: peer.id,
+                    alias: peer.alias,
+                    platform: peer.platform,
+                    ..Peer::default()
+                },
+            );
+        }
+    }
+    for (id, _, config) in PeerConfig::peers(None) {
+        let peer = peers.entry(id.clone()).or_insert_with(|| Peer {
+            id,
+            ..Peer::default()
+        });
+        if let Some(alias) = config.options.get("alias") {
+            peer.alias.clone_from(alias);
+        }
+        peer.platform = config.info.platform;
+    }
+    let favorites: HashSet<_> = LocalConfig::get_fav().into_iter().collect();
+    for id in &favorites {
+        peers.entry(id.clone()).or_insert_with(|| Peer {
+            id: id.clone(),
+            ..Peer::default()
+        });
+    }
+    let state = STATE.lock().unwrap();
+    let bridge = state.as_ref().ok_or("Bridge is not initialized")?;
+    let online = bridge.online_peers.read().unwrap();
+    for peer in peers.values_mut() {
+        peer.favorite = favorites.contains(&peer.id);
+        peer.online = online.contains(&peer.id);
+        let alias = LocalConfig::get_option(&format!("kfr-peer-alias-{}", peer.id));
+        if let Ok(alias) = serde_json::from_str(&alias) {
+            peer.alias = alias;
+        }
+    }
+    if !peers.is_empty() {
+        let ids = peers.keys().cloned().collect();
+        let online = bridge.online_peers.clone();
+        let events = bridge.events.clone();
+        bridge
+            .runtime
+            .spawn(peer_online::query_online_states(ids, move |on, off| {
+                let mut online = online.write().unwrap();
+                let added = on
+                    .into_iter()
+                    .filter(|id| online.insert(id.clone()))
+                    .count();
+                let removed = off.into_iter().filter(|id| online.remove(id)).count();
+                if added + removed != 0 {
+                    events.emit(json!({"type": "peers_changed"}));
+                }
+            }));
+    }
+    Ok(json!({"peers": peers.into_values().collect::<Vec<_>>() }))
+}
+
+fn update_peers(
+    update: impl FnOnce(&mut std::collections::HashMap<String, String>, &mut Vec<String>),
+) -> Response {
+    LocalConfig::update_options(update).map_err(|_| "Could not save peers")?;
+    Ok(json!({"ok": true}))
+}
+
+pub(crate) fn validate_peer(id: &str) -> Result<(), &'static str> {
+    if id.is_empty()
+        || id.len() > 128
+        || matches!(id, "." | "..")
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        || id.starts_with("base64_")
+        || id.ends_with('.')
+    {
+        return Err("Invalid peer ID");
+    }
+    Ok(())
+}
+
+fn parse<T: DeserializeOwned>(parameters: Value) -> Result<T, &'static str> {
+    serde_json::from_value(parameters).map_err(|_| "Invalid RPC parameters")
+}
+
+fn encode(value: impl Serialize) -> Response {
+    serde_json::to_value(value).map_err(|_| "Could not encode RPC result")
+}

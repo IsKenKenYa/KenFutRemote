@@ -1,0 +1,261 @@
+use std::time::Duration;
+
+use hbb_common::config::{Ab, AbEntry, AbPeer, Config, LocalConfig};
+use reqwest::{
+    StatusCode, Url,
+    blocking::{Client, RequestBuilder, Response},
+    redirect::Policy,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::config::ServerConfig;
+
+const TIMEOUT: Duration = Duration::from_secs(8);
+const TOKEN: &str = "access_token";
+const ACCOUNT_SERVER: &str = "kfr-account-server";
+const ACCOUNT_ID_SERVER: &str = "kfr-account-id-server";
+const USER_INFO: &str = "user_info";
+const REQUEST_ERROR: &str = "RustDesk API request failed";
+const RESPONSE_ERROR: &str = "Invalid RustDesk API response";
+
+#[derive(Deserialize)]
+pub(crate) struct Credentials {
+    username: String,
+    password: String,
+    totp_code: Option<String>,
+}
+
+pub(crate) fn login(credentials: Credentials) -> Result<Value, &'static str> {
+    if credentials.username.trim().is_empty() || credentials.password.is_empty() {
+        return Err("Username and password are required");
+    }
+    let server = server_url()?;
+    let client = http_client()?;
+    let identity = identity();
+    let mut request = json!({
+        "username": credentials.username,
+        "password": credentials.password,
+        "id": identity["id"],
+        "uuid": identity["uuid"],
+        "type": "account",
+        "autoLogin": true,
+        "deviceInfo": serde_json::from_str::<Value>(&librustdesk::get_login_device_info_json())
+            .map_err(|_| RESPONSE_ERROR)?,
+    });
+    let mut response = json_response(client.post(endpoint(&server, "/api/login")).json(&request))?;
+    if let Some(code) = credentials.totp_code.filter(|code| !code.is_empty()) {
+        if response["type"] == "tfa_check" {
+            request["type"] = json!("tfa_code");
+            request["tfaCode"] = json!(code);
+            if let Some(secret) = response.get("secret") {
+                request["secret"] = secret.clone();
+            }
+            response = json_response(client.post(endpoint(&server, "/api/login")).json(&request))?;
+        }
+    }
+    let token = response["access_token"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .ok_or("RustDesk login requires valid credentials and verification")?;
+    let id_server = ServerConfig::get().id_server;
+    LocalConfig::update_options(|options, _| {
+        options.insert(TOKEN.to_owned(), token.to_owned());
+        options.insert(ACCOUNT_SERVER.to_owned(), server.to_string());
+        options.insert(ACCOUNT_ID_SERVER.to_owned(), id_server);
+        options.insert(USER_INFO.to_owned(), response["user"].to_string());
+    })
+    .map_err(|_| "Could not save RustDesk account")?;
+    Ok(json!({"access_token": token}))
+}
+
+pub(crate) fn logout() -> Result<Value, &'static str> {
+    let token = LocalConfig::get_option(TOKEN);
+    if token.is_empty() {
+        return Ok(json!({"ok": true}));
+    }
+    let server = LocalConfig::get_option(ACCOUNT_SERVER);
+    let remote = parse_server(&server).and_then(|server| {
+        http_client()?
+            .post(endpoint(&server, "/api/logout"))
+            .bearer_auth(token)
+            .json(&identity())
+            .send()
+            .and_then(Response::error_for_status)
+            .map_err(|_| REQUEST_ERROR)
+    });
+    LocalConfig::update_options(|options, _| {
+        for key in [TOKEN, ACCOUNT_SERVER, ACCOUNT_ID_SERVER, USER_INFO] {
+            options.remove(key);
+        }
+    })
+    .map_err(|_| "Could not clear RustDesk account")?;
+    Ab::remove();
+    // 本地退出无需等服务器恢复。远端退出请求失败时也要清除本地凭据。
+    if remote.is_err() {
+        hbb_common::log::warn!("RustDesk API logout request failed");
+    }
+    Ok(json!({"ok": true}))
+}
+
+pub(crate) fn session_token(id: &str) -> String {
+    if hbb_common::is_ip_str(id) || hbb_common::is_domain_port_str(id) {
+        return String::new();
+    }
+    let config = ServerConfig::get();
+    if config.id_server == LocalConfig::get_option(ACCOUNT_ID_SERVER) {
+        if let Ok(server) = parse_server(&config.api_server) {
+            if server.as_str() == LocalConfig::get_option(ACCOUNT_SERVER) {
+                return LocalConfig::get_option(TOKEN);
+            }
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn address_book() -> Result<Vec<AbPeer>, &'static str> {
+    let token = LocalConfig::get_option(TOKEN);
+    if token.is_empty() {
+        return Ok(Vec::new());
+    }
+    let server = server_url()?;
+    if LocalConfig::get_option(ACCOUNT_SERVER) != server.as_str() {
+        return Ok(Vec::new());
+    }
+    let client = http_client()?;
+    match fetch_address_book(&client, &server, &token) {
+        Ok(entries) => {
+            let peers = entries
+                .iter()
+                .flat_map(|entry| entry.peers.iter().cloned())
+                .collect();
+            let cache = Ab {
+                access_token: token,
+                ab_entries: entries,
+            };
+            Ab::store(serde_json::to_string(&cache).map_err(|_| RESPONSE_ERROR)?);
+            Ok(peers)
+        }
+        Err(error) => {
+            let cache = Ab::load();
+            if cache.access_token == token {
+                Ok(cache
+                    .ab_entries
+                    .into_iter()
+                    .flat_map(|entry| entry.peers)
+                    .collect())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn fetch_address_book(
+    client: &Client,
+    server: &Url,
+    token: &str,
+) -> Result<Vec<AbEntry>, &'static str> {
+    let profile = client
+        .post(endpoint(server, "/api/ab/personal"))
+        .bearer_auth(token)
+        .json(&json!({}))
+        .send()
+        .map_err(|_| REQUEST_ERROR)?;
+    if profile.status() == StatusCode::NOT_FOUND {
+        let legacy = json_response(client.get(endpoint(server, "/api/ab")).bearer_auth(token))?;
+        if legacy.is_null() {
+            return Ok(Vec::new());
+        }
+        let data = legacy["data"].as_str().ok_or(RESPONSE_ERROR)?;
+        let mut entry: AbEntry = serde_json::from_str(data).map_err(|_| RESPONSE_ERROR)?;
+        entry.name = "Legacy address book".to_owned();
+        return Ok(vec![entry]);
+    }
+    let profile = decode(profile)?;
+    let guid = profile["guid"]
+        .as_str()
+        .filter(|guid| !guid.is_empty())
+        .ok_or(RESPONSE_ERROR)?;
+    let mut entry = AbEntry {
+        guid: guid.to_owned(),
+        name: "My address book".to_owned(),
+        ..Default::default()
+    };
+    const PAGE_SIZE: usize = 100;
+    for page in 1..=100 {
+        let result = json_response(
+            client
+                .post(endpoint(server, "/api/ab/peers"))
+                .bearer_auth(token)
+                .query(&[
+                    ("current", page.to_string()),
+                    ("pageSize", PAGE_SIZE.to_string()),
+                    ("ab", guid.to_owned()),
+                ])
+                .json(&json!({})),
+        )?;
+        let total = result["total"].as_u64().ok_or(RESPONSE_ERROR)?;
+        let peers = serde_json::from_value::<Vec<AbPeer>>(result["data"].clone())
+            .map_err(|_| RESPONSE_ERROR)?;
+        entry.peers.extend(peers);
+        if (page * PAGE_SIZE) as u64 >= total {
+            return Ok(vec![entry]);
+        }
+    }
+    Err("RustDesk address book exceeds the page limit")
+}
+
+fn http_client() -> Result<Client, &'static str> {
+    Client::builder()
+        .use_rustls_tls()
+        .redirect(Policy::none())
+        .timeout(TIMEOUT)
+        .build()
+        .map_err(|_| REQUEST_ERROR)
+}
+
+fn server_url() -> Result<Url, &'static str> {
+    parse_server(&ServerConfig::get().api_server)
+}
+
+fn parse_server(server: &str) -> Result<Url, &'static str> {
+    let server = Url::parse(server).map_err(|_| "Configure a RustDesk API server")?;
+    if !matches!(server.scheme(), "http" | "https")
+        || !server.has_host()
+        || !server.username().is_empty()
+        || server.password().is_some()
+        || server.query().is_some()
+        || server.fragment().is_some()
+    {
+        return Err("Invalid RustDesk API server URL");
+    }
+    Ok(server)
+}
+
+fn endpoint(server: &Url, path: &str) -> Url {
+    let mut url = server.clone();
+    url.set_path(&format!("{}{path}", server.path().trim_end_matches('/')));
+    url
+}
+
+fn identity() -> Value {
+    json!({
+        "id": Config::get_id(),
+        "uuid": librustdesk::common::encode64(hbb_common::get_uuid()),
+    })
+}
+
+fn json_response(request: RequestBuilder) -> Result<Value, &'static str> {
+    decode(request.send().map_err(|_| REQUEST_ERROR)?)
+}
+
+fn decode(response: Response) -> Result<Value, &'static str> {
+    let status = response.status();
+    let body: Value = response.json().map_err(|_| RESPONSE_ERROR)?;
+    if status.is_success() && body["error"].is_null() {
+        Ok(body)
+    } else {
+        Err(REQUEST_ERROR)
+    }
+}

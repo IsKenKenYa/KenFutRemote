@@ -188,7 +188,8 @@ final class KfrRdBridge: @unchecked Sendable {
         let directory = bundle.bundleURL.pathExtension == "app"
             ? bundle.privateFrameworksURL
             : bundle.executableURL?.deletingLastPathComponent()
-        guard let libraryPath = ProcessInfo.processInfo.environment["KFR_RD_BRIDGE_PATH"] ??
+        guard let libraryPath = ProcessInfo.processInfo.environment["KFR_RD_BRIDGE_DYLIB_PATH"] ??
+            ProcessInfo.processInfo.environment["KFR_RD_BRIDGE_PATH"] ??
             directory?.appendingPathComponent(libraryName).path else { throw KfrRdBridgeError.libraryUnavailable }
         let config = URL.applicationSupportDirectory.appendingPathComponent("KenFutRemote", isDirectory: true)
         return try KfrRdBridge(libraryPath: libraryPath, configDirectory: config.path)

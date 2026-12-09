@@ -344,6 +344,17 @@ impl RendezvousMediator {
             });
         }
         scrap::codec::test_av1();
+        Self::register_all(server).await;
+    }
+
+    #[cfg(feature = "kfr-zero-copy")]
+    pub async fn start_embedded() {
+        if !config::is_outgoing_only() {
+            Self::register_all(new_server()).await;
+        }
+    }
+
+    async fn register_all(server: ServerPtr) {
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
         loop {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));

@@ -31,6 +31,7 @@ kfr-default = ["use_dasp", "kfr-high-fps", "kfr-tailscale-ipv6", "kfr-zero-copy"
 kfr-high-fps = ["scrap/kfr-high-fps"]
 kfr-tailscale-ipv6 = []
 kfr-zero-copy = ["scrap/kfr-zero-copy"]
+kfr-embedded = []
 hwcodec = ["scrap/hwcodec"]
 vram = ["hwcodec", "scrap/vram"]
 mediacodec = ["scrap/mediacodec"]

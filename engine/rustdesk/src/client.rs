@@ -3168,6 +3168,11 @@ impl Deref for LoginConfigHandler {
 }
 
 impl LoginConfigHandler {
+    #[cfg(feature = "kfr-zero-copy")]
+    pub fn set_session_view_only(&mut self) {
+        self.config.view_only.v = true;
+    }
+
     pub(crate) fn set_hash(&mut self, hash: Hash) {
         self.hash = hash;
     }
