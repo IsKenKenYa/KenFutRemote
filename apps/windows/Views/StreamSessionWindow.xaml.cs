@@ -55,6 +55,7 @@ public sealed partial class StreamSessionWindow : Window
     private DirectFlipStreamWindow? _directFlipWindow;
     private Win32KeyboardHook? _keyboardHook;
     private MediaTimingSnapshotDto? _lastTimingSnapshot;
+    private bool _pollingStreamMetrics;
     private bool _excludeSelfFromCapture = true;
     private bool _showTelemetryOsd;
     private bool _remotePrivacyEnabled;
@@ -423,14 +424,32 @@ public sealed partial class StreamSessionWindow : Window
         }
     }
 
-    private void OnTimingPollTick(object? sender, object e)
+    private async void OnTimingPollTick(object? sender, object e)
     {
-        if (_remoteClient is null) return;
-        ushort permissions = _remoteClient.GrantedPermissions();
+        if (_remoteClient is not { } client || _pollingStreamMetrics) return;
+        _pollingStreamMetrics = true;
+        try
+        {
+            var (permissions, routeTag, snapshot) = await Task.Run(() =>
+                (client.GrantedPermissions(), client.GetRouteTag(), client.GetTimingSnapshot()));
+            if (!ReferenceEquals(client, _remoteClient)) return;
+            ApplyStreamMetrics(permissions, routeTag, snapshot);
+        }
+        catch (Exception ex)
+        {
+            if (!ReferenceEquals(client, _remoteClient)) return;
+            _timingPollTimer.Stop();
+            _capsuleBar.SetNotice($"无法读取串流状态：{ex.Message}");
+        }
+        finally { _pollingStreamMetrics = false; }
+    }
+
+    private void ApplyStreamMetrics(ushort permissions, string? routeTag, MediaTimingSnapshotDto? snap)
+    {
         if (permissions != 0 && _remoteAllowsInput != ((permissions & KfrStreamNative.PermInput) != 0))
             ApplyInputPermission((permissions & KfrStreamNative.PermInput) != 0);
         PollLocalClipboardToRemote();
-        var snap = _remoteClient.GetTimingSnapshot();
+        if (routeTag is not null) _capsuleBar.SetLiveRouteTag(routeTag);
         if (snap is null) return;
         _lastTimingSnapshot = snap;
         if (_showTelemetryOsd && snap.Samples > 0)
@@ -517,6 +536,7 @@ public sealed partial class StreamSessionWindow : Window
     private void StopRemoteClient()
     {
         _timingPollTimer.Stop();
+        if (!IsLocalPreview) _directFlipWindow?.Close();
         _lastTimingSnapshot = null;
         Volatile.Write(ref _mediaReady, false);
         if (_keyboardHook is { } hook) hook.InputActive = false;
@@ -786,6 +806,16 @@ public sealed partial class StreamSessionWindow : Window
     private async void OpenDirectFlipHwnd()
     {
         if (_directFlipWindow is not null || _startingStream) return;
+        if (!IsLocalPreview)
+        {
+            if (_remoteClient is not { } client || !Volatile.Read(ref _mediaReady))
+            {
+                _capsuleBar.SetNotice("远端画面就绪后可打开独立显示窗口。");
+                return;
+            }
+            LaunchDirectFlipHwnd(client);
+            return;
+        }
         StopPreview();
         _startingStream = true;
         try { await _streamCleanup; }
@@ -800,16 +830,22 @@ public sealed partial class StreamSessionWindow : Window
         }
         finally { _startingStream = false; }
         if (_disconnectNotified) return;
+        LaunchDirectFlipHwnd(null);
+    }
+
+    private void LaunchDirectFlipHwnd(WindowsRemoteMediaClient? client)
+    {
         _directFlipWindow = new DirectFlipStreamWindow();
         _directFlipWindow.Closed += () =>
         {
             DispatcherQueue.TryEnqueue(() =>
             {
                 _directFlipWindow = null;
-                if (!_disconnectNotified) StartStream();
+                if (!_disconnectNotified && client is null) StartStream();
             });
         };
-        _directFlipWindow.Launch(_session.Device.DisplayName, _session.Settings.TargetFps, _allowTearing, _excludeSelfFromCapture, _rustCore, _diagnostics);
+        _directFlipWindow.Launch(_session.Device.DisplayName, _session.Settings.TargetFps, _allowTearing,
+            _excludeSelfFromCapture, _rustCore, _diagnostics, client);
     }
 
     private void OnRetryCaptureClick(object sender, RoutedEventArgs e)

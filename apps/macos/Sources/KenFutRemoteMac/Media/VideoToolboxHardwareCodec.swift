@@ -463,28 +463,26 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
             }
         }
 
-        var totalLen = 0
-        var rawPtr: UnsafeMutablePointer<CChar>?
-        guard CMBlockBufferGetDataPointer(dataBuf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr) == kCMBlockBufferNoErr,
-              let rawPtr, totalLen > 4
-        else { return nil }
-
-        let bytes = UnsafeRawBufferPointer(start: rawPtr, count: totalLen)
-        var offset = 0
-        while offset + 4 <= totalLen {
-            let naluLen = Int(
-                (UInt32(bytes[offset]) << 24)
-                | (UInt32(bytes[offset + 1]) << 16)
-                | (UInt32(bytes[offset + 2]) << 8)
-                | UInt32(bytes[offset + 3])
-            )
-            offset += 4
-            guard naluLen > 0, offset + naluLen <= totalLen else { break }
-            out.append(contentsOf: kAnnexBStartCode)
-            out.append(bytes.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: naluLen)
-            offset += naluLen
+        let payloadSize = CMBlockBufferGetDataLength(dataBuf)
+        guard payloadSize > 0 else { return nil }
+        let prefixSize = out.count
+        out.count += payloadSize
+        let valid = out.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            guard let dest = bytes.baseAddress?.advanced(by: prefixSize),
+                  CMBlockBufferCopyDataBytes(dataBuf, atOffset: 0, dataLength: payloadSize, destination: dest) == noErr
+            else { return false }
+            if codec == .av1 { return true }
+            var offset = 0
+            while offset < payloadSize {
+                guard payloadSize - offset >= 4 else { return false }
+                let size = Int(UInt32(bigEndian: dest.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+                guard size > 0, size <= payloadSize - offset - 4 else { return false }
+                dest.storeBytes(of: UInt32(1).bigEndian, toByteOffset: offset, as: UInt32.self)
+                offset += 4 + size
+            }
+            return true
         }
-        return out.isEmpty ? nil : (out, isIdr)
+        return valid ? (out, isIdr) : nil
     }
 }
 
@@ -589,10 +587,11 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
         }
 
         var paramsChanged = false
-        var frameNalus: [ArraySlice<UInt8>] = []
+        var frameNalus: [Range<Int>] = []
 
-        for nalu in nalus where !nalu.isEmpty {
-            let firstByte = nalu[nalu.startIndex]
+        for range in nalus {
+            let nalu = annexB[range]
+            let firstByte = annexB[range.lowerBound]
             if codecCode == 2 { // HEVC
                 let nalType = (firstByte >> 1) & 0x3F
                 if nalType == 32 {
@@ -605,7 +604,7 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
                     let d = Data(nalu)
                     if pps != d { pps = d; paramsChanged = true }
                 } else if nalType <= 31 {
-                    frameNalus.append(nalu)
+                    frameNalus.append(range)
                 }
             } else if codecCode == 1 { // H.264
                 let nalType = firstByte & 0x1F
@@ -616,7 +615,7 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
                     let d = Data(nalu)
                     if pps != d { pps = d; paramsChanged = true }
                 } else if nalType == 1 || nalType == 5 {
-                    frameNalus.append(nalu)
+                    frameNalus.append(range)
                 }
             }
         }
@@ -642,36 +641,37 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
             onSetupError?(setupError)
         }
 
-        // Pack VCL NALUs into 4-byte length-prefixed AVCC/HVCC block buffer.
-        var totalBytes = 0
-        for nalu in frameNalus { totalBytes += 4 + nalu.count }
-        var avcc = Data(capacity: totalBytes)
-        for nalu in frameNalus {
-            var lenBE = UInt32(nalu.count).bigEndian
-            withUnsafeBytes(of: &lenBE) { avcc.append(contentsOf: $0) }
-            avcc.append(contentsOf: nalu)
-        }
-
+        // 回调结束后原始负载会被释放，直接写入由 VideoToolbox 持有的 CMBlockBuffer。
+        let totalBytes = frameNalus.reduce(0) { $0 + 4 + $1.count }
         var blockBufOpt: CMBlockBuffer?
         let createSt = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
             memoryBlock: nil,
-            blockLength: avcc.count,
+            blockLength: totalBytes,
             blockAllocator: kCFAllocatorDefault,
             customBlockSource: nil,
             offsetToData: 0,
-            dataLength: avcc.count,
-            flags: 0,
+            dataLength: totalBytes,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
             blockBufferOut: &blockBufOpt
         )
-        guard createSt == kCMBlockBufferNoErr, let blockBuf = blockBufOpt else { return }
-        _ = avcc.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(
-                with: raw.baseAddress!,
-                blockBuffer: blockBuf,
-                offsetIntoDestination: 0,
-                dataLength: avcc.count
-            )
+        var target: UnsafeMutablePointer<CChar>?
+        guard createSt == noErr, let blockBuf = blockBufOpt, let input = annexB.baseAddress,
+              CMBlockBufferGetDataPointer(blockBuf, atOffset: 0, lengthAtOffsetOut: nil,
+                                          totalLengthOut: nil, dataPointerOut: &target) == noErr,
+              let target
+        else {
+            onDecodeError?()
+            return
+        }
+        var dest = UnsafeMutableRawPointer(target)
+        for range in frameNalus {
+            let length = UInt32(range.count).bigEndian
+            withUnsafeBytes(of: length) {
+                UnsafeMutableRawBufferPointer(start: dest, count: 4).copyMemory(from: $0)
+            }
+            dest.advanced(by: 4).copyMemory(from: input.advanced(by: range.lowerBound), byteCount: range.count)
+            dest += 4 + range.count
         }
 
         var sampleOpt: CMSampleBuffer?
@@ -680,7 +680,7 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
             presentationTimeStamp: CMTime(value: CMTimeValue(ptsUs), timescale: 1_000_000),
             decodeTimeStamp: .invalid
         )
-        var sampleSize = avcc.count
+        var sampleSize = totalBytes
         let sampleSt = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: blockBuf,
@@ -692,7 +692,10 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleOpt
         )
-        guard sampleSt == noErr, let sample = sampleOpt else { return }
+        guard sampleSt == noErr, let sample = sampleOpt else {
+            onDecodeError?()
+            return
+        }
 
         let cb = onDecoded
         let errCb = onDecodeError
@@ -952,8 +955,7 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
         return nil
     }
 
-    private static func splitAnnexBNalus(_ buffer: UnsafeBufferPointer<UInt8>) -> [ArraySlice<UInt8>] {
-        let bytes = Array(buffer)
+    private static func splitAnnexBNalus(_ bytes: UnsafeBufferPointer<UInt8>) -> [Range<Int>] {
         let n = bytes.count
         var starts: [(offset: Int, codeLen: Int)] = []
         var i = 0
@@ -972,13 +974,13 @@ public final class VideoToolboxAnnexBDecoder: @unchecked Sendable {
             i += 1
         }
         guard !starts.isEmpty else { return [] }
-        var out: [ArraySlice<UInt8>] = []
+        var out: [Range<Int>] = []
         out.reserveCapacity(starts.count)
         for idx in 0..<starts.count {
             let bodyStart = starts[idx].offset + starts[idx].codeLen
             let bodyEnd = (idx + 1 < starts.count) ? starts[idx + 1].offset : n
             if bodyStart < bodyEnd {
-                out.append(bytes[bodyStart..<bodyEnd])
+                out.append(bodyStart..<bodyEnd)
             }
         }
         return out

@@ -97,6 +97,7 @@ public struct SignalEventDTO: Decodable, Sendable {
 public enum AccountAuthError: Error, LocalizedError, Sendable {
     case insecureRemoteUrl
     case invalidUrl
+    case keychain(OSStatus)
     case serverError(Int, String)
 
     public var errorDescription: String? {
@@ -105,15 +106,18 @@ public enum AccountAuthError: Error, LocalizedError, Sendable {
             "安全策略：非本机地址必须使用 https:// 连接 kfr-server，禁止明文 HTTP 传输密码与令牌。"
         case .invalidUrl:
             "无效的 kfr-server 地址。"
+        case .keychain(let status):
+            "无法更新 Keychain 中的登录会话（\(status)）。请解锁登录钥匙串后重试。"
         case .serverError(let code, let detail):
             "服务端返回 HTTP \(code)：\(detail)"
         }
     }
 }
 
-public final class MacAccountAuthClient: @unchecked Sendable {
+public actor MacAccountAuthClient {
     private static let keychainService = "com.iskenkenya.kfremote.account.v1"
     private static let keychainAccount = "refresh-session"
+    private let transport = AccountServerTransport()
 
     private var cachedAccessToken: String?
     private var cachedAccessExpiry: Int64 = 0
@@ -122,19 +126,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
 
     /// Enforces `https://` for all non-loopback hosts (matching Windows `AccountAuthClient.cs`).
     public static func validateServerUrl(_ raw: String) throws -> URL {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(),
-              (scheme == "https" || scheme == "http")
-        else {
-            throw AccountAuthError.invalidUrl
-        }
-        let isLoopback = (host == "127.0.0.1" || host == "localhost" || host == "::1")
-        if scheme != "https" && !isLoopback {
-            throw AccountAuthError.insecureRemoteUrl
-        }
-        return url
+        try AccountServerURL(raw).configuredURL
     }
 
     public func login(
@@ -154,7 +146,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
             body["totp_code"] = code
         }
         let pair: AuthTokenPairDTO = try await postJson(url: base.appendingPathComponent("api/v1/auth/token"), body: body)
-        cacheAndPersist(pair: pair, serverUrl: base.absoluteString, tenantId: tenantId)
+        try cacheAndPersist(pair: pair, serverUrl: base.absoluteString, tenantId: tenantId)
         return pair
     }
 
@@ -175,7 +167,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
             body["invite_code"] = code
         }
         let pair: AuthTokenPairDTO = try await postJson(url: base.appendingPathComponent("api/v1/auth/register"), body: body)
-        cacheAndPersist(pair: pair, serverUrl: base.absoluteString, tenantId: tenantId)
+        try cacheAndPersist(pair: pair, serverUrl: base.absoluteString, tenantId: tenantId)
         return pair
     }
 
@@ -188,24 +180,29 @@ public final class MacAccountAuthClient: @unchecked Sendable {
             url: base.appendingPathComponent("api/v1/auth/refresh"),
             body: ["refresh_token": stored.refreshToken]
         )
-        cacheAndPersist(pair: pair, serverUrl: base.absoluteString, tenantId: stored.tenantId)
+        guard loadStoredSession() == stored else {
+            throw AccountAuthError.serverError(409, "登录会话已更改，请重试。")
+        }
+        try cacheAndPersist(pair: pair, serverUrl: base.absoluteString, tenantId: stored.tenantId)
         return pair
     }
 
-    public func logout() async {
-        if let stored = loadStoredSession(),
-           let base = try? Self.validateServerUrl(stored.serverUrl)
-        {
-            var req = URLRequest(url: base.appendingPathComponent("api/v1/auth/logout"))
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: ["refresh_token": stored.refreshToken])
-            req.timeoutInterval = 3.0
-            _ = try? await URLSession.shared.data(for: req)
-        }
+    public func logout() async throws {
+        let stored = loadStoredSession()
+        let status = SecItemDelete(Self.sessionQuery as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw AccountAuthError.keychain(status) }
         cachedAccessToken = nil
         cachedAccessExpiry = 0
-        deleteStoredSession()
+        guard let stored else { return }
+        let base = try Self.validateServerUrl(stored.serverUrl)
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/auth/logout"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["refresh_token": stored.refreshToken])
+        req.timeoutInterval = 3.0
+        let (_, response) = try await transport.data(for: req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+        guard (200..<300).contains(code) else { throw AccountAuthError.serverError(code, "刷新令牌吊销失败") }
     }
 
     public func listMyDevices() async throws -> [DeviceItem] {
@@ -225,7 +222,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         req.timeoutInterval = 4.0
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
@@ -302,7 +299,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         var req = URLRequest(url: base.appendingPathComponent("api/v1/me/address-book"))
         req.timeoutInterval = 4.0
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
@@ -331,7 +328,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
             "notes": notes,
             "favorite": favorite,
         ])
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
@@ -346,7 +343,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         req.httpMethod = "POST"
         req.timeoutInterval = 4.0
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
@@ -371,7 +368,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         req.httpMethod = "POST"
         req.timeoutInterval = 4.0
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
@@ -387,7 +384,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["code": code.trimmingCharacters(in: .whitespacesAndNewlines)])
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw AccountAuthError.serverError(statusCode, String(data: data, encoding: .utf8) ?? "")
@@ -402,7 +399,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["code": code.trimmingCharacters(in: .whitespacesAndNewlines)])
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw AccountAuthError.serverError(statusCode, String(data: data, encoding: .utf8) ?? "")
@@ -425,7 +422,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
             "host_device_id": hostDeviceId,
             "client_device_id": clientDeviceId,
         ])
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
@@ -452,7 +449,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
             "platform": platform,
             "public_key_ed25519": publicKeyEd25519,
         ])
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport.data(for: req)
         guard let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) || http.statusCode == 409
         else {
@@ -514,7 +511,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(presenceToken)", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["device_id": deviceId])
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw AccountAuthError.serverError(code, String(data: data, encoding: .utf8) ?? "")
@@ -539,13 +536,8 @@ public final class MacAccountAuthClient: @unchecked Sendable {
     // MARK: - Keychain Zero-Plaintext Storage
 
     public func loadStoredSession() -> StoredAccountSession? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.keychainService,
-            kSecAttrAccount as String: Self.keychainAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
+        var query = Self.sessionQuery
+        query[kSecReturnData as String] = true
         var result: AnyObject?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
               let data = result as? Data
@@ -553,34 +545,31 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         return try? JSONDecoder().decode(StoredAccountSession.self, from: data)
     }
 
-    private func cacheAndPersist(pair: AuthTokenPairDTO, serverUrl: String, tenantId: String) {
-        cachedAccessToken = pair.access_token
-        cachedAccessExpiry = pair.access_expires_at_unix
+    private func cacheAndPersist(pair: AuthTokenPairDTO, serverUrl: String, tenantId: String) throws {
         let stored = StoredAccountSession(
             serverUrl: serverUrl,
             tenantId: tenantId,
             user: pair.user,
             refreshToken: pair.refresh_token
         )
-        guard let data = try? JSONEncoder().encode(stored) else { return }
-        deleteStoredSession()
-        let add: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.keychainService,
-            kSecAttrAccount as String: Self.keychainAccount,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecValueData as String: data,
-        ]
-        SecItemAdd(add as CFDictionary, nil)
+        let data = try JSONEncoder().encode(stored)
+        let attributes = [kSecValueData as String: data]
+        var status = SecItemUpdate(Self.sessionQuery as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = Self.sessionQuery
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw AccountAuthError.keychain(status) }
+        cachedAccessToken = pair.access_token
+        cachedAccessExpiry = pair.access_expires_at_unix
     }
 
-    private func deleteStoredSession() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.keychainService,
-            kSecAttrAccount as String: Self.keychainAccount,
-        ]
-        SecItemDelete(query as CFDictionary)
+    private static var sessionQuery: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: keychainService,
+         kSecAttrAccount as String: keychainAccount]
     }
 
     private func postJson<T: Decodable>(url: URL, body: [String: Any]) async throws -> T {
@@ -590,7 +579,7 @@ public final class MacAccountAuthClient: @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             let detail = String(data: data, encoding: .utf8) ?? ""

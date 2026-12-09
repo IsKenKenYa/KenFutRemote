@@ -46,6 +46,7 @@ private struct ServerDeviceRecordDTO: Decodable {
 /// M1/M2 bridge: wires shared Rust `libkfr_core.dylib` (`CoreController` + GPU policy engine)
 /// with real local macOS host info and `kfr-server` HTTP device sync.
 public actor LocalKfrCoreBridge: KfrCoreClientProtocol {
+    private let accountTransport = AccountServerTransport()
     public nonisolated let rustCore = RustCoreDynamicClient()
     private var settings: StreamSettings = StreamSettings(
         codec: .hevc,
@@ -97,7 +98,8 @@ public actor LocalKfrCoreBridge: KfrCoreClientProtocol {
             throw KfrCoreError.invalidServerUrl
         }
         comps.path = "/api/v1/devices"
-        comps.queryItems = [URLQueryItem(name: "user_id", value: userId)]
+        let pins = (comps.queryItems ?? []).filter { $0.name.lowercased() == "pin" }
+        comps.queryItems = pins + [URLQueryItem(name: "user_id", value: userId)]
         guard let url = comps.url else {
             throw KfrCoreError.invalidServerUrl
         }
@@ -111,7 +113,7 @@ public actor LocalKfrCoreBridge: KfrCoreClientProtocol {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await accountTransport.data(for: request)
         } catch {
             throw KfrCoreError.serverUnreachable(error.localizedDescription)
         }

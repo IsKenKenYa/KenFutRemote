@@ -41,6 +41,7 @@ internal sealed class StreamFloatingCapsuleBar
     private readonly Ellipse _expandedDot;
     private readonly TextBlock _collapsedText;
     private readonly TextBlock _routeBadge;
+    private string? _collapsedMetrics;
     private readonly TextBlock _expandedTelemetry;
     private readonly TextBlock _notice;
     private readonly StackPanel _displaysPanel = new() { Orientation = Orientation.Horizontal, Spacing = 4 };
@@ -290,9 +291,10 @@ internal sealed class StreamFloatingCapsuleBar
             dockStack.Children.Add(_osdLocalBtn);
             _excludeSelfBtn = MakePillButton("防套娃: 开", () => { onToggleExcludeSelf(); _onReturnFocus(); });
             dockStack.Children.Add(_excludeSelfBtn);
-            dockStack.Children.Add(MakePillButton("独立 DirectFlip 窗", () => { onOpenDirectFlip(); _onReturnFocus(); }, ActiveBlueBg));
         }
 
+        dockStack.Children.Add(MakePillButton(isLocalPreview ? "独立显示窗口" : "独立观看窗口",
+            () => { onOpenDirectFlip(); _onReturnFocus(); }, ActiveBlueBg));
         dockStack.Children.Add(MakeDivider());
         dockStack.Children.Add(MakePillButton("全屏", () => { onToggleFullscreen(); _onReturnFocus(); }));
         dockStack.Children.Add(MakePillButton("断开", onDisconnect, DangerRedBg, FontWeights.SemiBold));
@@ -378,10 +380,25 @@ internal sealed class StreamFloatingCapsuleBar
         _notice.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    public void SetRouteLabel(string routeLabel) => _routeBadge.Text = routeLabel;
+    public void SetRouteLabel(string routeLabel)
+    {
+        if (_routeBadge.Text == routeLabel) return;
+        _routeBadge.Text = routeLabel;
+        UpdateCollapsedTelemetry();
+    }
+
+    public void SetLiveRouteTag(string tag) => SetRouteLabel(tag switch
+    {
+        "DERP-Relay-PQ" or "DERP-Relay" or "QUIC-Relay-PQ" or "QUIC-Relay" or "Relay" => "Relay 中继",
+        "WG-P2P-IPv6-PQ" or "WG-P2P-IPv6" or "IPv6" => "P2P 直连 (IPv6)",
+        "WG-P2P-Cone-PQ" or "WG-P2P-Cone" or "WG-P2P-NAT4-PQ" or "WG-P2P-NAT4" or "WG" => "P2P 直连 (WG)",
+        "P2P" or "Direct" or "LAN" => "P2P 直连",
+        _ => tag,
+    });
 
     public void SetStatusText(string text, bool isHealthy = false)
     {
+        _collapsedMetrics = null;
         var dot = isHealthy ? GreenDot : OrangeDot;
         _collapsedDot.Fill = dot;
         _expandedDot.Fill = dot;
@@ -396,12 +413,17 @@ internal sealed class StreamFloatingCapsuleBar
         _collapsedDot.Fill = dot;
         _expandedDot.Fill = dot;
         string latencyPart = latencyMs > 0 ? $"{latencyMs:F1} ms" : "— ms";
-        string route = _localPreview ? "本机" :
-            _routeBadge.Text.StartsWith("L1", StringComparison.Ordinal) ? "P2P" : "Relay";
-        _collapsedText.Text = $"{renderFps:F0} FPS · {latencyPart} · {route}";
+        _collapsedMetrics = $"{renderFps:F0} FPS · {latencyPart}";
+        UpdateCollapsedTelemetry();
         _expandedTelemetry.Text = string.IsNullOrWhiteSpace(extraDetail)
             ? $"{renderFps:F0} FPS · {latencyPart}"
             : extraDetail;
+    }
+
+    private void UpdateCollapsedTelemetry()
+    {
+        if (_collapsedMetrics is { } metrics)
+            _collapsedText.Text = $"{metrics} · {(_localPreview ? "本机" : _routeBadge.Text)}";
     }
 
     public void SetRemoteDisplays(IReadOnlyList<(uint Index, string Label)> displays, uint activeIndex)

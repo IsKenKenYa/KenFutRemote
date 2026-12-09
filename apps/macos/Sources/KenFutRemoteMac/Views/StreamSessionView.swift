@@ -54,6 +54,7 @@ struct StreamSessionView: View {
     @State private var sidecarContext: SidecarSessionContext?
     @State private var activeRoute: ConnectionRoute
     @State private var liveTiming: MediaTimingSnapshotDTO?
+    @State private var liveRouteTag: String?
     @State private var timingPollTask: Task<Void, Never>?
     @State private var remoteConnectTask: Task<Void, Never>?
     @State private var mediaAttempt: UUID?
@@ -238,6 +239,7 @@ struct StreamSessionView: View {
                 deviceName: session.device.displayName,
                 isLocalMacLoopback: isLocalMacLoopback,
                 activeRoute: activeRoute,
+                liveRouteTag: liveRouteTag,
                 measuredRenderFps: measuredRenderFps,
                 presentedFrames: presentedFrames,
                 liveTiming: liveTiming,
@@ -796,9 +798,10 @@ struct StreamSessionView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled else { break }
-                if let snap = client.timingSnapshot() {
-                    liveTiming = snap
-                }
+                let metrics = await Task.detached { client.streamMetrics() }.value
+                guard !Task.isCancelled else { break }
+                if liveTiming != metrics.timing { liveTiming = metrics.timing }
+                if liveRouteTag != metrics.routeTag { liveRouteTag = metrics.routeTag }
             }
         }
     }
@@ -877,6 +880,7 @@ struct StreamSessionView: View {
         timingPollTask?.cancel()
         timingPollTask = nil
         liveTiming = nil
+        liveRouteTag = nil
         mediaAttempt = nil
         input.detach()
         remoteGrantedPermissions = 0

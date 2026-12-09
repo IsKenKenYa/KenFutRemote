@@ -59,7 +59,7 @@ struct KenFutRemoteApp: App {
         // (kAEQuitApplication / Cmd+Q) is never blocked by a window-modal sheet.
         Window("设置", id: "settings") {
             SettingsSheetView(store: store)
-                .background(WindowChromeConfigurator())
+                .background(WindowChromeConfigurator(hidesWindowButtons: true))
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
@@ -127,8 +127,12 @@ private struct StreamSessionWindowHost: View {
 /// Narrow AppKit window configurator ensuring solid opaque rendering, standard `.normal` window
 /// level, clean transparent titlebar integration, and zero unintended background-drag/click-through.
 private struct WindowChromeConfigurator: NSViewRepresentable {
+    var hidesWindowButtons = false
+
     func makeNSView(context: Context) -> ChromeHostView {
-        ChromeHostView()
+        let view = ChromeHostView()
+        view.hidesWindowButtons = hidesWindowButtons
+        return view
     }
 
     func updateNSView(_ nsView: ChromeHostView, context: Context) {
@@ -136,6 +140,8 @@ private struct WindowChromeConfigurator: NSViewRepresentable {
     }
 
     final class ChromeHostView: NSView {
+        var hidesWindowButtons = false
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             applyWindowChrome()
@@ -155,6 +161,11 @@ private struct WindowChromeConfigurator: NSViewRepresentable {
             window.ignoresMouseEvents = false
             window.level = .normal
             window.sharingType = .readOnly
+            if hidesWindowButtons {
+                window.standardWindowButton(.closeButton)?.isHidden = true
+                window.standardWindowButton(.miniaturizeButton)?.isHidden = true
+                window.standardWindowButton(.zoomButton)?.isHidden = true
+            }
         }
     }
 }

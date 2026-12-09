@@ -240,8 +240,21 @@ public sealed partial class MainWindow : Window
                     prefs => _ = SavePreferencesAsync(prefs),
                     async clean => { var r = await _ctrl.RunSystemFixAsync(clean); RefreshAll(); return r; },
                     () => _ = RefreshSystemAsync(),
-                    async (u, n, p, i, reg, totp) => { var r = await _ctrl.AccountAuthAsync(u, n, p, i, reg, totp); RefreshAll(); return r; },
-                    async () => { await _ctrl.AccountAuth.LogoutAsync(); _ctrl.ServerOwned.Clear(); _ctrl.SharedDevices.Clear(); RefreshAll(); },
+                    async (url, user, password, invite, register, totp) =>
+                    {
+                        var result = await _ctrl.AccountAuthAsync(url, user, password, invite, register, totp);
+                        if (result.Ok) RefreshAll();
+                        return result;
+                    },
+                    async () =>
+                    {
+                        bool serverRevoked = await _ctrl.AccountAuth.LogoutAsync();
+                        _ctrl.ServerOwned.Clear();
+                        _ctrl.SharedDevices.Clear();
+                        RefreshAll();
+                        if (!serverRevoked)
+                            await UiFactory.ShowMessageAsync(Content.XamlRoot, "已退出本机账号", "服务器未确认吊销刷新令牌。");
+                    },
                     () => Task.Run(() => _ctrl.Diagnostics.ExportDiagnosticBundle(_ctrl.GpuReport, _ctrl.RustCore)),
                     () => _ctrl.KeyboardMapping, _ctrl.SetKeyboardMapping));
                 break;

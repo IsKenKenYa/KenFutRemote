@@ -130,6 +130,7 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
     private let fnMediaTimingNowUs: FnMediaTimingNowUs?
     private let fnMediaClientReportPresent: FnMediaClientReportPresent?
     private let fnMediaClientTimingJson: FnMediaClientTimingJson?
+    private let fnMediaClientRouteTag: FnMediaClientTimingJson?
     private let fnMediaClientGrantedPermissions: FnMediaClientGrantedPermissions?
     private let fnMediaClientSendInput: FnMediaClientSendInput?
     private let fnMediaClientSetControlCb: FnMediaClientSetControlCb?
@@ -174,6 +175,7 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnMediaTimingNowUs = nil
             self.fnMediaClientReportPresent = nil
             self.fnMediaClientTimingJson = nil
+            self.fnMediaClientRouteTag = nil
             self.fnMediaClientGrantedPermissions = nil
             self.fnMediaClientSendInput = nil
             self.fnMediaClientSetControlCb = nil
@@ -225,6 +227,7 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
             self.fnMediaTimingNowUs = nil
             self.fnMediaClientReportPresent = nil
             self.fnMediaClientTimingJson = nil
+            self.fnMediaClientRouteTag = nil
             self.fnMediaClientGrantedPermissions = nil
             self.fnMediaClientSendInput = nil
             self.fnMediaClientSetControlCb = nil
@@ -260,6 +263,7 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         self.fnMediaTimingNowUs = sym("kfr_core_media_timing_now_us", as: FnMediaTimingNowUs.self)
         self.fnMediaClientReportPresent = sym("kfr_core_media_client_report_present", as: FnMediaClientReportPresent.self)
         self.fnMediaClientTimingJson = sym("kfr_core_media_client_timing_json", as: FnMediaClientTimingJson.self)
+        self.fnMediaClientRouteTag = sym("kfr_core_media_client_route_tag", as: FnMediaClientTimingJson.self)
         self.fnMediaClientGrantedPermissions = sym("kfr_core_media_client_granted_permissions", as: FnMediaClientGrantedPermissions.self)
         self.fnMediaClientSendInput = sym("kfr_core_media_client_send_input", as: FnMediaClientSendInput.self)
         self.fnMediaClientSetControlCb = sym("kfr_core_media_client_set_control_callback", as: FnMediaClientSetControlCb.self)
@@ -535,6 +539,12 @@ public final class RustCoreDynamicClient: @unchecked Sendable {
         defer { fnStringFree(rawPtr) }
         let json = String(cString: rawPtr)
         return try? JSONDecoder().decode(MediaTimingSnapshotDTO.self, from: Data(json.utf8))
+    }
+
+    public func mediaClientRouteTag(handle: UnsafeMutableRawPointer) -> String? {
+        guard let fnStringFree, let ptr = fnMediaClientRouteTag?(handle) else { return nil }
+        defer { fnStringFree(ptr) }
+        return String(validatingCString: ptr)
     }
 
     /// Capability bitmap the host granted to this session; 0 before the handshake completes.

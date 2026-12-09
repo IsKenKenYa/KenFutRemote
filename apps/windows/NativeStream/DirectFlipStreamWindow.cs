@@ -2,9 +2,12 @@
 // Launches an independent pure Win32 HWND outside WinUI 3 XAML composition so the
 // native D3D11 FLIP_DISCARD renderer preserves DirectFlip / Independent Flip.
 
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Diagnostics;
+using KenFutRemote.WinUI.Media;
 using KenFutRemote.WinUI.Rendering;
 using KenFutRemote.WinUI.Views;
 
@@ -18,6 +21,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const int SW_SHOW = 5;
     private const uint WM_SIZE = 0x0005;
     private const uint WM_CLOSE = 0x0010;
+    private const uint WM_REMOTE_SURFACE_DETACHED = 0x8001;
     private const uint WM_DESTROY = 0x0002;
     private const uint WM_KEYDOWN = 0x0100;
     private const int VK_ESCAPE = 0x1B;
@@ -154,11 +158,16 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
     private static bool _classRegistered;
     private static readonly object _classLock = new();
+    private static readonly ConcurrentDictionary<IntPtr, DirectFlipStreamWindow> Windows = new();
+    private static readonly WndProcDelegate WindowProc = DispatchWindowMessage;
     private const string ClassName = "KenFutRemoteDirectFlipHwnd";
 
     private Thread? _windowThread;
     private LocalSurfacePreview? _loopback;
-    private WndProcDelegate? _wndProcKeepAlive;
+    private WindowsRemoteMediaClient? _remoteClient;
+    private D3D11VideoSurface? _remoteSurface;
+    private bool _detachingRemoteSurface;
+    private volatile bool _closeRequested;
     private bool _isFullscreen;
     private bool _showDetailedTelemetryInTitle;
     private RECT _windowedRect;
@@ -174,9 +183,11 @@ public sealed class DirectFlipStreamWindow : IDisposable
         bool allowTearing,
         bool excludeFromCapture = true,
         RustCoreControllerClient? rustCore = null,
-        WindowsDiagnosticsManager? diagnostics = null)
+        WindowsDiagnosticsManager? diagnostics = null,
+        WindowsRemoteMediaClient? remoteClient = null)
     {
-        if (IsOpen) return;
+        if (_windowThread is not null) return;
+        _remoteClient = remoteClient;
 
         _windowThread = new Thread(() => WindowThreadMain(deviceName, targetFps, allowTearing, excludeFromCapture, rustCore, diagnostics))
         {
@@ -194,10 +205,12 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
     public void Close()
     {
+        _closeRequested = true;
         var hwnd = NativeHwnd;
         if (hwnd != IntPtr.Zero)
         {
-            PostMessageW(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            if (!PostMessageW(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
+                Trace.TraceWarning("无法关闭独立显示窗口。");
         }
     }
 
@@ -215,8 +228,6 @@ public sealed class DirectFlipStreamWindow : IDisposable
         WindowsDiagnosticsManager? diagnostics)
     {
         IntPtr hInstance = GetModuleHandleW(null);
-        _wndProcKeepAlive = WndProc;
-
         lock (_classLock)
         {
             if (!_classRegistered)
@@ -228,16 +239,22 @@ public sealed class DirectFlipStreamWindow : IDisposable
                 var wc = new WNDCLASSEXW
                 {
                     cbSize = (uint)Marshal.SizeOf<WNDCLASSEXW>(),
-                    lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcKeepAlive),
+                    lpfnWndProc = Marshal.GetFunctionPointerForDelegate(WindowProc),
                     hInstance = hInstance,
                     hIcon = hIcon,
                     hIconSm = hIcon,
                     hCursor = LoadCursorW(IntPtr.Zero, (IntPtr)32512), // IDC_ARROW
                     lpszClassName = ClassName,
                 };
-                RegisterClassExW(in wc);
-                _classRegistered = true;
+                _classRegistered = RegisterClassExW(in wc) != 0;
+                if (!_classRegistered)
+                    Trace.TraceError($"无法注册独立显示窗口（Win32 {Marshal.GetLastWin32Error()}）。");
             }
+        }
+        if (!_classRegistered)
+        {
+            Closed?.Invoke();
+            return;
         }
 
         string baseTitle = $"KenFutRemote DirectFlip — {deviceName}  [O 窗口标题归因 · F11 全屏 · Esc 退出]";
@@ -251,11 +268,13 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
         if (hwnd == IntPtr.Zero)
         {
+            Trace.TraceError($"无法创建独立显示窗口（Win32 {Marshal.GetLastWin32Error()}）。");
             Closed?.Invoke();
             return;
         }
 
         NativeHwnd = hwnd;
+        Windows[hwnd] = this;
 
         int dark = 1;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
@@ -268,6 +287,53 @@ public sealed class DirectFlipStreamWindow : IDisposable
         ShowWindow(hwnd, SW_SHOW);
         GetClientRect(hwnd, out var clientRect);
 
+        uint width = (uint)Math.Max(64, clientRect.Right - clientRect.Left);
+        uint height = (uint)Math.Max(64, clientRect.Bottom - clientRect.Top);
+        if (_remoteClient is { } client)
+        {
+            var surface = new D3D11VideoSurface();
+            try
+            {
+                surface.InitializeForHwnd(hwnd, width, height, allowTearing, bindPrimaryOutput: false, videoSupport: true);
+                if (!client.AttachDirectFlipSurface(surface))
+                    throw new InvalidOperationException("远端会话已断开。");
+                _remoteSurface = surface;
+                SetWindowTextW(hwnd, $"{deviceName} · 观看窗口 [F11 全屏 · Esc 返回控制]");
+            }
+            catch (Exception ex)
+            {
+                surface.Dispose();
+                SetWindowTextW(hwnd, $"DirectFlip 初始化失败：{ex.Message}");
+            }
+        }
+        else
+        {
+            StartLocalPreview(hwnd, width, height, deviceName, targetFps, allowTearing, rustCore, diagnostics);
+        }
+        if (_closeRequested) Close();
+
+        while (GetMessageW(out MSG msg, IntPtr.Zero, 0, 0) > 0)
+        {
+            TranslateMessage(in msg);
+            DispatchMessageW(in msg);
+        }
+
+        if (_remoteSurface is { } attached)
+        {
+            _remoteClient?.DetachDirectFlipSurface(attached);
+            attached.Dispose();
+            _remoteSurface = null;
+        }
+        _loopback?.Dispose();
+        _loopback = null;
+        Windows.TryRemove(hwnd, out _);
+        NativeHwnd = IntPtr.Zero;
+        Closed?.Invoke();
+    }
+
+    private void StartLocalPreview(IntPtr hwnd, uint width, uint height, string deviceName, int targetFps, bool allowTearing,
+        RustCoreControllerClient? rustCore, WindowsDiagnosticsManager? diagnostics)
+    {
         _loopback = new LocalSurfacePreview();
         _loopback.TelemetryUpdated += t =>
         {
@@ -286,8 +352,8 @@ public sealed class DirectFlipStreamWindow : IDisposable
         {
             _loopback.StartForHwnd(
                 hwnd,
-                (uint)Math.Max(64, clientRect.Right - clientRect.Left),
-                (uint)Math.Max(64, clientRect.Bottom - clientRect.Top),
+                width,
+                height,
                 targetFps,
                 allowTearing);
         }
@@ -296,30 +362,24 @@ public sealed class DirectFlipStreamWindow : IDisposable
             SetWindowTextW(hwnd, $"DirectFlip 初始化失败: {ex.Message}");
         }
 
-        while (GetMessageW(out MSG msg, IntPtr.Zero, 0, 0) > 0)
-        {
-            TranslateMessage(in msg);
-            DispatchMessageW(in msg);
-        }
-
-        _loopback.Dispose();
-        _loopback = null;
-        NativeHwnd = IntPtr.Zero;
-        Closed?.Invoke();
     }
+
+    private static IntPtr DispatchWindowMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam) =>
+        Windows.TryGetValue(hwnd, out var window) ? window.WndProc(hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
 
     private IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
         switch (msg)
         {
             case WM_SIZE:
-                if (_loopback is not null && GetClientRect(hWnd, out var rc))
+                if (GetClientRect(hWnd, out var rc))
                 {
                     uint w = (uint)Math.Max(0, rc.Right - rc.Left);
                     uint h = (uint)Math.Max(0, rc.Bottom - rc.Top);
                     if (w > 0 && h > 0)
                     {
-                        _loopback.RequestResize(w, h);
+                        _remoteSurface?.RequestResize(w, h);
+                        _loopback?.RequestResize(w, h);
                     }
                 }
                 return IntPtr.Zero;
@@ -344,6 +404,23 @@ public sealed class DirectFlipStreamWindow : IDisposable
                 break;
 
             case WM_CLOSE:
+                if (_remoteSurface is { } surface && _remoteClient is { } client)
+                {
+                    if (_detachingRemoteSurface) return IntPtr.Zero;
+                    _detachingRemoteSurface = true;
+                    // Present 可能等待窗口线程处理消息，退出时也要继续处理消息。
+                    _ = Task.Run(() =>
+                    {
+                        client.DetachDirectFlipSurface(surface);
+                        if (!PostMessageW(hWnd, WM_REMOTE_SURFACE_DETACHED, IntPtr.Zero, IntPtr.Zero))
+                            Trace.TraceError("独立显示窗口未收到退出通知。");
+                    });
+                    return IntPtr.Zero;
+                }
+                DestroyWindow(hWnd);
+                return IntPtr.Zero;
+
+            case WM_REMOTE_SURFACE_DETACHED:
                 DestroyWindow(hWnd);
                 return IntPtr.Zero;
 
