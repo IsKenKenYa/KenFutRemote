@@ -1,6 +1,8 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use hyper::{Request, StatusCode, client::conn::http1};
+use hyper_util::rt::TokioIo;
 use kfr_core::{
     extensions::{
         magicsock::{LocalPath, MagicSock, PacketRelay, Route},
@@ -23,6 +25,7 @@ use kfr_server::{
         challenge_envelope,
     },
     storage::{ServerStorage, SqliteStorage},
+    tls::serve_https,
 };
 use quinn::{
     Connection, Endpoint,
@@ -37,7 +40,7 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use tokio::{
-    net::{TcpListener, UdpSocket},
+    net::{TcpListener, TcpStream, UdpSocket},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -58,6 +61,15 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_with_tls(relay::derp::serve_tls).await
+    }
+
+    async fn start_with_tls<F>(
+        serve: impl FnOnce(TcpListener, Arc<rustls::ServerConfig>, axum::Router) -> F,
+    ) -> Self
+    where
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
         let cert = cert();
         let pin = spki_sha256(&cert).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -91,11 +103,8 @@ impl Fixture {
         let client = presence(&storage, &signal, "client").await;
         let router = api::router(storage.clone(), signal.clone(), Some("TEST_TOKEN".into()));
         let mut servers = JoinSet::new();
-        servers.spawn(async move {
-            relay::derp::serve_tls(listener, Arc::new(tls(b"http/1.1")), router)
-                .await
-                .unwrap()
-        });
+        let https = serve(listener, Arc::new(tls(b"http/1.1")), router);
+        servers.spawn(async move { https.await.unwrap() });
         let relay_db = storage.clone();
         servers.spawn(async move {
             relay::serve_endpoint(endpoint, tickets, Some(relay_db))
@@ -189,8 +198,44 @@ async fn presence(storage: &SqliteStorage, signal: &SignalService, id: &str) -> 
 }
 
 #[tokio::test]
+async fn https_health_checks_reuse_one_tls_connection() {
+    let fixture = Fixture::start_with_tls(serve_https).await;
+    timeout(WAIT, async {
+        let addr = fixture.origin.strip_prefix("wss://").unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut config =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_root_certificates(roots())
+                .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+        let (mut requests, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+        let mut connections = JoinSet::new();
+        connections.spawn(connection);
+        for _ in 0..2 {
+            let request = Request::get("/healthz")
+                .header("host", addr)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = requests.send_request(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(axum::body::Body::new(response.into_body()), 16)
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn websocket_pushes_offer_answer_and_path_frames_without_http_polling() {
-    let fixture = Fixture::start().await;
+    let fixture = Fixture::start_with_tls(serve_https).await;
     let mut host = SignalSocket::connect(
         &fixture.origin,
         fixture.trust(),
@@ -286,7 +331,7 @@ async fn websocket_pushes_offer_answer_and_path_frames_without_http_polling() {
 
 #[tokio::test]
 async fn derp_rejects_wrong_spki_and_used_ticket_and_forwards_binary_frames() {
-    let fixture = Fixture::start().await;
+    let fixture = Fixture::start_with_tls(serve_https).await;
     let (host, client) = fixture.tickets().await;
     assert!(
         DerpSocket::connect(
@@ -318,6 +363,8 @@ async fn derp_rejects_wrong_spki_and_used_ticket_and_forwards_binary_frames() {
         Some(NamedGroup::X25519MLKEM768)
     );
     assert_eq!(host_socket.session_tag, client_socket.session_tag);
+    assert_eq!(host_socket.peer_ip, Some("127.0.0.1".parse().unwrap()));
+    assert_eq!(client_socket.peer_ip, host_socket.peer_ip);
     assert!(
         DerpSocket::connect(&fixture.origin, fixture.trust(), &host.ticket_id)
             .await

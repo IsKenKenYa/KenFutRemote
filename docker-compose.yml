@@ -1,0 +1,17 @@
+services:
+  kfrs:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "4432:4432/tcp"
+      - "4433:4433/udp"
+      - "8443:8443/tcp"
+    environment:
+      - KFR_PUBLIC_IP=${KFR_PUBLIC_IP:?Set KFR_PUBLIC_IP to the server public IP}
+      - KFR_ADMIN_TOKEN
+      - KFR_INVITE_CODE
+    volumes:
+      - kfrs-data:/var/lib/kfrs
+
+volumes:
+  kfrs-data:

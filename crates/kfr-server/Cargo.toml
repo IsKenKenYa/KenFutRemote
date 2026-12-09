@@ -26,6 +26,7 @@ hyper-util.workspace = true
 kfr-auth.workspace = true
 kfr-protocol.workspace = true
 quinn.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 ring = "0.17"
 rustls.workspace = true
 tokio-rustls.workspace = true
@@ -38,6 +39,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+hyper = { workspace = true, features = ["client"] }
 kfr-core = { path = "../kfr-core" }
 tokio-tungstenite.workspace = true
 tower = { version = "0.5", features = ["util"] }

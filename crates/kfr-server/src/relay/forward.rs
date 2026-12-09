@@ -1,6 +1,6 @@
 use std::{
     future::pending,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
@@ -18,7 +18,7 @@ use super::{
     guard::{ActiveSessionGuard, TokenBucket},
 };
 
-const COPY_CHUNK_BYTES: usize = 8 * 1024;
+const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const FORWARD_ERROR: VarInt = VarInt::from_u32(1);
 
 pub(super) async fn forward(
@@ -31,7 +31,7 @@ pub(super) async fn forward(
     let streams = a.grant.ticket.allow_reliable_streams && b.grant.ticket.allow_reliable_streams;
     let a_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_STREAMS as usize));
     let b_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_STREAMS as usize));
-    let limiter = TokenBucket::from_kbps(max_kbps).map(|b| Arc::new(Mutex::new(b)));
+    let limiter = TokenBucket::from_kbps(max_kbps).map(Arc::new);
     let mut kick_rx = guard.kick_receiver();
     let mut uni_tasks = JoinSet::new();
     let mut idle_deadline = Instant::now() + idle_timeout;
@@ -117,7 +117,7 @@ fn start_uni(
     mut recv: RecvStream,
     limit: &Arc<Semaphore>,
     tasks: &mut JoinSet<()>,
-    limiter: Option<Arc<Mutex<TokenBucket>>>,
+    limiter: Option<Arc<TokenBucket>>,
     guard: Arc<ActiveSessionGuard>,
 ) {
     if !allowed {
@@ -135,26 +135,31 @@ fn start_uni(
     });
 }
 
-async fn pace_stream(limiter: &Option<Arc<Mutex<TokenBucket>>>, bytes: usize) {
+async fn pace_stream(limiter: &Option<Arc<TokenBucket>>, bytes: usize) {
     let delay = limiter
         .as_ref()
-        .and_then(|bucket| bucket.lock().ok().map(|mut b| b.consume_or_delay(bytes)))
-        .unwrap_or(Duration::ZERO);
+        .map_or(Duration::ZERO, |bucket| bucket.consume_or_delay(bytes));
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
 }
 
+fn stream_read_size(limiter: Option<&TokenBucket>) -> usize {
+    // 每次读取最多计入一秒配额，避免债务封顶时丢失大块数据的额度。
+    limiter.map_or(COPY_CHUNK_BYTES, |bucket| COPY_CHUNK_BYTES.min(bucket.max_stream_chunk()))
+}
+
 async fn forward_uni(
     to: Connection,
     mut recv: RecvStream,
-    limiter: Option<Arc<Mutex<TokenBucket>>>,
+    limiter: Option<Arc<TokenBucket>>,
     guard: Arc<ActiveSessionGuard>,
 ) {
     let Ok(mut send) = to.open_uni().await else {
         let _ = recv.stop(FORWARD_ERROR);
         return;
     };
+    let read_size = stream_read_size(limiter.as_deref());
     let stopped = send.stopped();
     tokio::pin!(stopped);
     loop {
@@ -163,7 +168,7 @@ async fn forward_uni(
                 let _ = recv.stop(result.ok().flatten().unwrap_or(FORWARD_ERROR));
                 return;
             }
-            result = recv.read_chunk(COPY_CHUNK_BYTES, true) => match result {
+            result = recv.read_chunk(read_size, true) => match result {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => {
                     let _ = send.finish();
@@ -215,7 +220,7 @@ fn forward_datagram(
     from: &Peer,
     to: &Peer,
     bytes: Bytes,
-    limiter: Option<&Arc<Mutex<TokenBucket>>>,
+    limiter: Option<&Arc<TokenBucket>>,
     guard: &ActiveSessionGuard,
 ) {
     if from.grant.send_datagrams
@@ -224,8 +229,7 @@ fn forward_datagram(
         && RelayDatagramFrame::header(&bytes).is_ok_and(|(tag, _)| tag == from.grant.session_tag)
     {
         if let Some(bucket) = limiter
-            && let Ok(mut b) = bucket.lock()
-            && !b.try_consume(bytes.len())
+            && !bucket.try_consume(bytes.len())
         {
             return;
         }
@@ -240,7 +244,7 @@ fn reliable_stream_hook(
     peer: &Connection,
     mut send: SendStream,
     mut recv: RecvStream,
-    limiter: Option<Arc<Mutex<TokenBucket>>>,
+    limiter: Option<Arc<TokenBucket>>,
     guard: Arc<ActiveSessionGuard>,
 ) {
     if !allowed {
@@ -268,10 +272,10 @@ fn reliable_stream_hook(
 async fn copy_stream(
     recv: &mut RecvStream,
     send: &mut SendStream,
-    limiter: &Option<Arc<Mutex<TokenBucket>>>,
+    limiter: &Option<Arc<TokenBucket>>,
     guard: &ActiveSessionGuard,
 ) -> Result<()> {
-    let mut buf = [0u8; COPY_CHUNK_BYTES];
+    let mut buf = vec![0u8; stream_read_size(limiter.as_deref())];
     loop {
         match recv.read(&mut buf).await? {
             Some(n) => {
