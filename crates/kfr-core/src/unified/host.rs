@@ -14,7 +14,7 @@ use kfr_protocol::extensions::media::{
     SessionPermissions, VideoFrameHeader,
 };
 use kfr_protocol::extensions::sidecar::{PORT_FORWARD_ALPN, SIDECAR_ALPN};
-use quinn::{Connection, Endpoint, crypto::rustls::QuicServerConfig};
+use quinn::{Endpoint, crypto::rustls::QuicServerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
 
@@ -29,7 +29,7 @@ use super::media::{
     BootstrapContext, DenialKind, HostPermissionGate, KfrMediaHostSessionCb, KfrMediaInputCb,
     MediaHostContext, OutgoingFrame, RELAY_ATTACH_TIMEOUT, SendCtx, accept_connections, codec_from_code,
     encoder_for_bitrate, media_runtime, media_transport_config,
-    relay::{RelayParams, attach_relay},
+    relay::{MediaRelayLink, RelayAddress, RelayParams, overlay_transport_config},
     telemetry::{SessionTiming, timing_now_us},
 };
 
@@ -75,7 +75,7 @@ pub struct KfrCoreHostHandle {
     /// Last error from persisting the granted permission bitmap, surfaced through `status()`.
     persist_error: Mutex<Option<String>>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    relay_tx: mpsc::Sender<(Connection, u64)>,
+    relay_tx: mpsc::Sender<MediaRelayLink>,
 }
 
 impl KfrCoreHostHandle {
@@ -101,7 +101,7 @@ impl KfrCoreHostHandle {
         let (policy, custom_code) = if assist_override.is_some() {
             (AssistCodePolicy::TempOnly, "")
         } else {
-            (AssistCodePolicy::from_str(&snap.preferences.assist_code_policy), snap.preferences.custom_assist_code.as_str())
+            (AssistCodePolicy::parse_setting(&snap.preferences.assist_code_policy), snap.preferences.custom_assist_code.as_str())
         };
         let auth_state = Arc::new(Mutex::new(HostAuthState::new(
             assist_override.unwrap_or(snap.preferences.allow_remote_assist),
@@ -261,8 +261,16 @@ impl KfrCoreHostHandle {
     pub(crate) fn attach_relay(&self, relay: RelayParams) -> i32 {
         let Ok(rt) = media_runtime() else { return -3 };
         let (tx, rx) = sync_mpsc::sync_channel(1);
+        let identity = self.store.identity();
         let dial = rt.spawn(async move {
-            let result = attach_relay(relay.addr, &relay.ticket_id, relay.trust).await;
+            let result = async {
+                let config = if matches!(relay.addr, RelayAddress::Derp(_)) {
+                    Some(build_server_config(&identity, vec![MEDIA_ALPN.to_vec()], overlay_transport_config())?)
+                } else {
+                    None
+                };
+                relay.connect_media(None, config).await
+            }.await;
             // 调用方超时后会释放接收端；此时不能再注册该连接。
             let _ = tx.send(result);
         });
@@ -567,22 +575,27 @@ impl KfrCoreHostHandle {
 }
 
 fn build_unified_server_config(identity: &PersistentIdentity) -> Result<quinn::ServerConfig> {
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_no_client_auth()
-    .with_single_cert(identity.cert_chain.clone(), identity.clone_private_key())?;
-    // Multiplex auth/pairing, E2EE media, Sidecar, and PortForward on ONE port (:52888) and ONE cert.
-    tls.alpn_protocols = vec![
+    build_server_config(identity, vec![
         MEDIA_ALPN.to_vec(),
         LAN_DIRECT_ALPN.to_vec(),
         SIDECAR_ALPN.to_vec(),
         PORT_FORWARD_ALPN.to_vec(),
-    ];
+    ], media_transport_config())
+}
+
+fn build_server_config(
+    identity: &PersistentIdentity, protocols: Vec<Vec<u8>>, transport: Arc<quinn::TransportConfig>,
+) -> Result<quinn::ServerConfig> {
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_no_client_auth()
+    .with_single_cert(identity.cert_chain.clone(), identity.clone_private_key())?;
+    tls.alpn_protocols = protocols;
     tls.send_tls13_tickets = 0;
 
     let mut quic = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    quic.transport_config(media_transport_config());
+    quic.transport_config(transport);
     Ok(quic)
 }

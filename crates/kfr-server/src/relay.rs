@@ -9,14 +9,17 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
+use kfr_protocol::signal::PACKET_RELAY_ALPN;
 use quinn::{
     Connection, Endpoint, Incoming, SendStream, ServerConfig, TransportConfig,
-    congestion::BbrConfig,
+    congestion::BbrConfig, crypto::rustls::HandshakeData,
 };
 use thiserror::Error;
 use tokio::{sync::oneshot, time::timeout};
 
+pub mod derp;
 mod forward;
+mod stun_socket;
 pub mod guard;
 use forward::forward;
 pub use guard::{
@@ -115,7 +118,7 @@ pub async fn serve_with_options(
 
 pub fn bind(bind: SocketAddr, mut config: ServerConfig) -> Result<Endpoint> {
     config.transport_config(Arc::new(bbr_transport_config()));
-    Endpoint::server(config, bind).context("binding QUIC relay endpoint")
+    stun_socket::bind(bind, config).context("binding QUIC and STUN relay endpoint")
 }
 
 pub async fn serve_endpoint(
@@ -213,6 +216,11 @@ async fn attach_with_options(
     .await
     .context("relay authentication timed out")??;
 
+    if connection.handshake_data().and_then(|data| data.downcast::<HandshakeData>().ok())
+        .is_some_and(|data| data.protocol.as_deref() == Some(PACKET_RELAY_ALPN))
+    {
+        return tickets.packet_relay.attach_quic(connection, auth, grant, storage, registry, relay_cfg).await;
+    }
     let tag = grant.session_tag;
     let ticket = &grant.ticket;
     let mut peer = Peer {

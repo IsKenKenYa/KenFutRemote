@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub use kfr_protocol::signal::SignalEvent;
 use kfr_protocol::{
     auth::{AccessDecision, SharePermission},
     signal::{AuthChallenge, RelayPeerRole, RelayTicket, SignalMessage},
@@ -16,6 +17,7 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     storage::{ServerStorage, StorageError},
@@ -68,23 +70,6 @@ pub struct RelayTicketPairResponse {
     pub client_ticket: RelayTicket,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignalEvent {
-    pub message: SignalMessage,
-    /// Included with offers so the receiving host can enforce the granted permission.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub access: Option<AccessDecision>,
-    /// 对端设备 Ed25519 公钥（随中转票据下发给宿主，用于中转隧道内双向身份绑定）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_public_key_ed25519: Option<String>,
-    /// 中转服务器 QUIC 监听地址（host:port）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay_addr: Option<String>,
-    /// 中转服务器 TLS 证书 SPKI SHA-256 指纹（64 位十六进制）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay_spki_pin_hex: Option<String>,
-}
-
 #[derive(Clone)]
 pub struct SignalService {
     storage: Arc<dyn ServerStorage>,
@@ -97,12 +82,22 @@ struct State {
     challenges: HashMap<String, AuthChallenge>,
     online: HashMap<String, Presence>,
     offers: HashMap<String, Arc<Offer>>,
+    paths: HashMap<String, PathExchange>,
 }
 
 struct Presence {
     auth: PresenceToken,
     candidates: Vec<SocketAddr>,
     events: VecDeque<SignalEvent>,
+    ready: Arc<Notify>,
+    websocket: Arc<Semaphore>,
+}
+
+impl Presence {
+    fn push(&mut self, event: SignalEvent) {
+        self.events.push_back(event);
+        self.ready.notify_waiters();
+    }
 }
 
 struct Offer {
@@ -113,6 +108,20 @@ struct Offer {
     expires_at_unix: i64,
 }
 
+struct PathExchange {
+    session: Arc<Offer>,
+    candidates: Option<[Option<SignalMessage>; 2]>,
+}
+
+impl From<Arc<Offer>> for PathExchange {
+    fn from(session: Arc<Offer>) -> Self {
+        Self {
+            session,
+            candidates: Some([None, None]),
+        }
+    }
+}
+
 impl State {
     fn prune(&mut self, now: i64) {
         self.challenges
@@ -120,6 +129,8 @@ impl State {
         self.online
             .retain(|_, peer| peer.auth.expires_at_unix > now);
         self.offers.retain(|_, offer| offer.expires_at_unix > now);
+        self.paths
+            .retain(|_, exchange| exchange.session.expires_at_unix > now);
     }
 
     fn authenticate(
@@ -268,16 +279,19 @@ impl SignalService {
             expires_at_unix: now + PRESENCE_TTL,
         };
         state.challenges.remove(device_id);
-        let events = state
+        let (events, ready) = state
             .online
             .remove(device_id)
-            .map_or_else(VecDeque::new, |peer| peer.events);
+            .map_or_else(Default::default, |peer| (peer.events, peer.ready));
+        ready.notify_waiters();
         state.online.insert(
             device_id.into(),
             Presence {
                 auth: auth.clone(),
                 candidates,
                 events,
+                ready,
+                websocket: Arc::new(Semaphore::new(1)),
             },
         );
         Ok(auth)
@@ -293,6 +307,105 @@ impl SignalService {
             .events
             .drain(..)
             .collect())
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        device: &str,
+        token: &str,
+    ) -> Result<(Arc<Notify>, OwnedSemaphorePermit), SignalError> {
+        let mut state = self.state.lock().expect("signal state lock poisoned");
+        let peer = state.authenticate(device, token, unix_now())?;
+        let permit = peer
+            .websocket
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SignalError::Busy)?;
+        Ok((peer.ready.clone(), permit))
+    }
+
+    pub(crate) fn consume_relay_ticket(&self, ticket: &str) -> Option<RelayGrant> {
+        self.tickets.take(ticket, unix_now())
+    }
+
+    pub(crate) fn packet_relay(&self) -> &crate::relay::derp::Derp {
+        &self.tickets.packet_relay
+    }
+
+    pub(crate) async fn exchange_path(
+        &self,
+        device: &str,
+        token: &str,
+        message: SignalMessage,
+    ) -> Result<(), SignalError> {
+        let SignalMessage::SessionPath { session_id, path } = &message else {
+            return Err(SignalError::InvalidMessage);
+        };
+        if path.candidate_addrs.len() > MAX_CANDIDATES
+            || path.wireguard_public_key == [0; 32]
+            || path.mapped.len() > 4
+            || path.candidate_addrs.iter().chain(&path.mapped).any(|addr| {
+                addr.port() == 0 || addr.ip().is_multicast() || addr.ip().is_unspecified()
+            })
+        {
+            return Err(SignalError::InvalidMessage);
+        }
+        let session = {
+            let mut state = self.state.lock().expect("signal state lock poisoned");
+            let now = unix_now();
+            state.prune(now);
+            state.authenticate(device, token, now)?;
+            state
+                .paths
+                .get(session_id)
+                .map(|entry| &entry.session)
+                .filter(|session| session.client_id == device || session.host_id == device)
+                .cloned()
+                .ok_or(SignalError::Unavailable)?
+        };
+        let acl = self
+            .storage
+            .check_device_access(&session.user_id, &session.host_id, unix_now())
+            .await?;
+        if acl != session.access || self.storage.get_device(&session.client_id).await?.is_none() {
+            return Err(SignalError::Forbidden);
+        }
+        let mut state = self.state.lock().expect("signal state lock poisoned");
+        let now = unix_now();
+        state.prune(now);
+        state.authenticate(device, token, now)?;
+        let peers = [&session.host_id, &session.client_id];
+        for id in peers {
+            let peer = state.online.get(id).ok_or(SignalError::Unavailable)?;
+            if peer.events.len() >= MAX_EVENTS {
+                return Err(SignalError::Busy);
+            }
+        }
+        let exchange = state
+            .paths
+            .get_mut(session_id)
+            .filter(|entry| Arc::ptr_eq(&entry.session, &session))
+            .ok_or(SignalError::Unavailable)?;
+        let candidates = exchange.candidates.as_mut().ok_or(SignalError::Busy)?;
+        candidates[usize::from(device == session.client_id)] = Some(message);
+        if candidates.iter().all(Option::is_some)
+            && let Some([Some(host), Some(client)]) = exchange.candidates.take()
+        {
+            for (id, message) in peers.into_iter().zip([client, host]) {
+                state
+                    .online
+                    .get_mut(id)
+                    .ok_or(SignalError::Unavailable)?
+                    .push(SignalEvent {
+                        message,
+                        access: None,
+                        peer_public_key_ed25519: None,
+                        relay_addr: None,
+                        relay_spki_pin_hex: None,
+                    });
+            }
+        }
+        Ok(())
     }
 
     pub async fn offer(&self, token: &str, message: SignalMessage) -> Result<(), SignalError> {
@@ -340,10 +453,12 @@ impl SignalService {
             candidate_addrs.clone_from(&client.candidates);
         }
         if state.offers.contains_key(&session_id)
+            || state.paths.contains_key(&session_id)
             || state
                 .offers
                 .values()
-                .filter(|offer| offer.client_id == from_device_id)
+                .chain(state.paths.values().map(|entry| &entry.session))
+                .filter(|session| session.client_id == from_device_id)
                 .count()
                 >= MAX_EVENTS
         {
@@ -356,7 +471,7 @@ impl SignalService {
         if host.events.len() >= MAX_EVENTS {
             return Err(SignalError::Busy);
         }
-        host.events.push_back(SignalEvent {
+        host.push(SignalEvent {
             message: SignalMessage::SessionOffer {
                 session_id: session_id.clone(),
                 from_user_id: from_user_id.clone(),
@@ -463,8 +578,8 @@ impl SignalService {
             return Err(SignalError::Busy);
         }
         let pair = if issue {
-            let access = access.as_ref().unwrap();
-            let target = target.as_ref().unwrap();
+            let access = access.as_ref().ok_or(SignalError::Forbidden)?;
+            let target = target.as_ref().ok_or(SignalError::Unavailable)?;
             let view_only = access.effective_permission == Some(SharePermission::ViewOnly);
             let host_ticket = RelayTicket {
                 ticket_id: secret()?,
@@ -492,7 +607,7 @@ impl SignalService {
         } else {
             None
         };
-        client.events.push_back(SignalEvent {
+        client.push(SignalEvent {
             message: SignalMessage::SessionAnswer {
                 session_id: session_id.clone(),
                 accepted,
@@ -505,15 +620,17 @@ impl SignalService {
             relay_spki_pin_hex: None,
         });
         if let Some((host_ticket, client_ticket)) = pair {
-            client.events.push_back(ticket_event(client_ticket));
+            client.push(ticket_event(client_ticket));
             state
                 .online
                 .get_mut(device_id)
-                .unwrap()
-                .events
-                .push_back(ticket_event(host_ticket));
+                .ok_or(SignalError::Unavailable)?
+                .push(ticket_event(host_ticket));
         }
         state.offers.remove(&session_id);
+        if accepted {
+            state.paths.insert(session_id, offer.into());
+        }
         Ok(())
     }
 
@@ -564,6 +681,17 @@ impl SignalService {
 
         let mut state = self.state.lock().unwrap();
         state.prune(now);
+        if state.paths.contains_key(session_id)
+            || state.offers.contains_key(session_id)
+            || state
+                .paths
+                .values()
+                .filter(|entry| entry.session.client_id == client_device_id)
+                .count()
+                >= MAX_EVENTS
+        {
+            return Err(SignalError::Busy);
+        }
         let host = state
             .online
             .get_mut(host_device_id)
@@ -593,13 +721,24 @@ impl SignalService {
         };
         self.tickets
             .insert_pair(&host_ticket, &client_ticket, view_only, now)?;
-        host.events.push_back(SignalEvent {
+        host.push(SignalEvent {
             message: SignalMessage::RelayTicketIssued(host_ticket),
-            access: Some(access),
+            access: Some(access.clone()),
             peer_public_key_ed25519: Some(client_device.public_key_ed25519),
             relay_addr: Some(relay_info.relay_addr.clone()),
             relay_spki_pin_hex: Some(relay_info.relay_spki_pin_hex.clone()),
         });
+        state.paths.insert(
+            session_id.into(),
+            Arc::new(Offer {
+                user_id: requesting_user_id.into(),
+                client_id: client_device_id.into(),
+                host_id: host_device_id.into(),
+                access,
+                expires_at_unix: now + OFFER_TTL,
+            })
+            .into(),
+        );
         Ok(RelayTicketPairResponse {
             session_id: session_id.to_owned(),
             relay_addr: relay_info.relay_addr.clone(),
@@ -625,6 +764,7 @@ fn ticket_event(ticket: RelayTicket) -> SignalEvent {
 pub struct RelayTickets {
     enabled: bool,
     issued: Arc<Mutex<HashMap<String, RelayGrant>>>,
+    pub(crate) packet_relay: crate::relay::derp::Derp,
 }
 
 #[derive(Clone)]
@@ -639,6 +779,7 @@ impl RelayTickets {
         Self {
             enabled,
             issued: Arc::default(),
+            packet_relay: Default::default(),
         }
     }
 

@@ -6,6 +6,7 @@ pub mod auth;
 pub mod extensions;
 pub mod relay;
 pub mod signal;
+mod signal_ws;
 pub mod storage;
 pub mod totp;
 

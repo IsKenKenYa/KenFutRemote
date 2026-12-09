@@ -34,8 +34,7 @@ use super::{
 const VIDEO_WINDOW_TICK: Duration = Duration::from_millis(2);
 
 pub(super) async fn stream_session(
-    conn: Connection,
-    relay_tag: Option<u64>,
+    transport: (Connection, Option<u64>),
     session_id: &str,
     host: &MediaHostContext,
     cancel: &Notify,
@@ -43,6 +42,7 @@ pub(super) async fn stream_session(
     session_cap: SessionPermissions,
     e2ee_cipher: Option<Arc<E2eeSessionCipher>>,
 ) {
+    let (conn, relay_tag) = transport;
     host.gate.set_session_cap(session_cap);
     let (tx, mut rx) = mpsc::channel::<OutgoingFrame>(HOST_FRAME_QUEUE_CAPACITY);
     if let Ok(mut guard) = host.sender.lock() {

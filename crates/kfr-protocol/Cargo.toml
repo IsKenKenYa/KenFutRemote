@@ -7,7 +7,9 @@ repository.workspace = true
 description = "Shared M1 protocol types (multi-tenant auth, friend sharing ACL, signaling, relay tickets, streaming handshake) and M2+ extension placeholders for KenFutRemote."
 
 [dependencies]
+bytecodec.workspace = true
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+stun_codec.workspace = true
 thiserror.workspace = true

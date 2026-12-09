@@ -12,9 +12,17 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 anyhow.workspace = true
+boringtun.workspace = true
 bytes.workspace = true
+etherparse.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+if-addrs.workspace = true
+igd-next.workspace = true
 kfr-auth.workspace = true
 kfr-protocol.workspace = true
+ml-kem.workspace = true
+natpmp.workspace = true
 opus = "0.3"
 quinn.workspace = true
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
@@ -24,8 +32,12 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
+spki = { version = "0.7", features = ["std"] }
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
 
 [build-dependencies]
 cc.workspace = true

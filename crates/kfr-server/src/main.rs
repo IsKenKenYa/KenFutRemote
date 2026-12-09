@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
-use kfr_protocol::extensions::media::MEDIA_ALPN;
+use kfr_protocol::{extensions::media::MEDIA_ALPN, signal::PACKET_RELAY_ALPN};
 use kfr_server::{
     api,
     relay::{self, RelayConfig, RelayNodeDescriptor, RelayRegistry},
@@ -28,7 +28,7 @@ struct Args {
     api_bind: SocketAddr,
     #[arg(long, default_value = "0.0.0.0:4433")]
     relay_bind: SocketAddr,
-    /// 对外通告的中转 QUIC 地址（默认回用 --relay-bind）。
+    /// 对外通告的中转 IP:port 或 wss:// 地址。WebSocket 地址启用端到端 QUIC 数据包中转。
     #[arg(long)]
     relay_public_addr: Option<String>,
     #[arg(long, default_value = "sqlite://kfrs.db")]
@@ -57,12 +57,22 @@ struct Args {
     /// 额外候选 Relay 节点（格式 `addr|spki_hex|region|latency_ms`，可重复传入）。
     #[arg(long = "relay-node")]
     relay_nodes: Vec<String>,
-    /// 可选 L3 TCP/TLS 443 回退通道监听地址（适用于 UDP 被严格拦截的防火墙环境）。
-    #[arg(long)]
-    tls_fallback_bind: Option<SocketAddr>,
+    /// 原生 TLS WebSocket 监听地址，例如 0.0.0.0:443。
+    #[arg(long, alias = "tls-fallback-bind")]
+    derp_bind: Option<SocketAddr>,
     /// Print the selected services and exit without opening sockets or SQLite.
     #[arg(long)]
     dry_run: bool,
+}
+
+impl Args {
+    fn relay_settings(&self) -> RelayConfig {
+        RelayConfig {
+            max_kbps_per_session: self.relay_max_kbps_per_session,
+            idle_timeout: Duration::from_secs(self.relay_idle_timeout_secs.max(5)),
+            ..RelayConfig::default()
+        }
+    }
 }
 
 fn parse_relay_nodes(raw: &[String]) -> Result<Vec<RelayNodeDescriptor>> {
@@ -146,7 +156,11 @@ fn relay_config(args: &Args) -> Result<(quinn::ServerConfig, Arc<rustls::ServerC
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| args.relay_bind.to_string());
-    let relay_addr = if matches!(args.mode, Mode::All) {
+    let relay_addr = if relay_addr_raw.starts_with("wss://") {
+        let uri: hyper::Uri = relay_addr_raw.parse().context("invalid WebSocket relay origin")?;
+        ensure!(uri.host().is_some() && uri.path() == "/" && uri.query().is_none(), "relay WebSocket address must be a wss:// origin");
+        relay_addr_raw
+    } else if matches!(args.mode, Mode::All) {
         let parsed_relay_addr: SocketAddr = relay_addr_raw.parse().with_context(|| {
             format!(
                 "invalid --relay-public-addr '{relay_addr_raw}': must be an explicit IP:port socket address"
@@ -162,20 +176,21 @@ fn relay_config(args: &Args) -> Result<(quinn::ServerConfig, Arc<rustls::ServerC
     };
     let key = PrivateKeyDer::from_pem_file(key).context("reading relay private key")?;
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_no_client_auth()
     .with_single_cert(cert, key)
     .context("configuring relay TLS identity")?;
-    let fallback_tls = Arc::new(tls.clone());
-    tls.alpn_protocols = vec![MEDIA_ALPN.to_vec()];
+    let mut websocket_tls = tls.clone();
+    websocket_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tls.alpn_protocols = vec![MEDIA_ALPN.to_vec(), PACKET_RELAY_ALPN.to_vec()];
     let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
     ));
     Ok((
         server_cfg,
-        fallback_tls,
+        Arc::new(websocket_tls),
         RelayEndpointInfo {
             relay_addr,
             relay_spki_pin_hex,
@@ -190,6 +205,7 @@ async fn serve_api(
     relay_info: RelayEndpointInfo,
     relay_registry: RelayRegistry,
     extra_nodes: Vec<RelayNodeDescriptor>,
+    websocket_tls: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<()> {
     let admin_token = args.admin_token.clone();
     ensure!(
@@ -218,14 +234,22 @@ async fn serve_api(
         relay_info,
         relay_registry,
         extra_nodes,
-    );
+    ).layer(axum::Extension(args.relay_settings()));
     let listener = tokio::net::TcpListener::bind(args.api_bind)
         .await
         .context("binding HTTP API")?;
     tracing::info!(addr = %listener.local_addr()?, "HTTP API listening");
-    axum::serve(listener, router)
-        .await
-        .context("serving HTTP API")
+    if let Some(addr) = args.derp_bind {
+        let tls = websocket_tls.context("--derp-bind requires --mode all and relay TLS identity")?;
+        let websocket_listener = tokio::net::TcpListener::bind(addr).await.context("binding WebSocket TLS listener")?;
+        tokio::try_join!(
+            async { axum::serve(listener, router.clone()).await.context("serving HTTP API") },
+            relay::derp::serve_tls(websocket_listener, tls, router.clone()),
+        )?;
+        Ok(())
+    } else {
+        axum::serve(listener, router).await.context("serving HTTP API")
+    }
 }
 
 #[tokio::main]
@@ -246,37 +270,14 @@ async fn main() -> Result<()> {
     let tickets = RelayTickets::new(args.mode == Mode::All);
     let relay_registry = RelayRegistry::new();
     let extra_nodes = parse_relay_nodes(&args.relay_nodes)?;
-    let relay_cfg = RelayConfig {
-        max_kbps_per_session: args.relay_max_kbps_per_session,
-        idle_timeout: Duration::from_secs(args.relay_idle_timeout_secs.max(5)),
-        ..RelayConfig::default()
-    };
+    ensure!(args.derp_bind.is_none() || args.mode == Mode::All, "--derp-bind requires --mode all");
+    let relay_cfg = args.relay_settings();
     match args.mode {
         Mode::All => {
-            let (config, fallback_tls, relay_info) = relay_config(&args)?;
+            let (config, websocket_tls, relay_info) = relay_config(&args)?;
             let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
             storage.ensure_default_tenant().await?;
             let storage_dyn: Arc<dyn ServerStorage> = storage;
-            let fallback_storage = storage_dyn.clone();
-            let fallback_tickets = tickets.clone();
-            let fallback_registry = relay_registry.clone();
-            let fallback_bind = args.tls_fallback_bind;
-            let fallback_task = async move {
-                if let Some(addr) = fallback_bind {
-                    let server = kfr_server::extensions::tls_fallback::TlsFallbackServer::bind(
-                        addr,
-                        fallback_tls,
-                        fallback_tickets,
-                        Some(fallback_storage),
-                        relay_cfg,
-                        fallback_registry,
-                    )
-                    .await?;
-                    server.serve().await
-                } else {
-                    std::future::pending::<Result<()>>().await
-                }
-            };
             tokio::try_join!(
                 serve_api(
                     &args,
@@ -285,6 +286,7 @@ async fn main() -> Result<()> {
                     relay_info,
                     relay_registry.clone(),
                     extra_nodes,
+                    Some(websocket_tls),
                 ),
                 relay::serve_with_options(
                     args.relay_bind,
@@ -294,7 +296,6 @@ async fn main() -> Result<()> {
                     relay_cfg,
                     relay_registry.clone(),
                 ),
-                fallback_task
             )?;
         }
         Mode::Signal => {
@@ -307,6 +308,7 @@ async fn main() -> Result<()> {
                 RelayEndpointInfo::default(),
                 relay_registry,
                 extra_nodes,
+                None,
             )
             .await?;
         }

@@ -29,7 +29,7 @@ pub fn parse_spki_fingerprint(hex: &str) -> Result<SpkiFingerprint> {
         if hex.len() != 2 * fingerprint.len() {
             return None;
         }
-        for (byte, pair) in fingerprint.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        for (byte, pair) in fingerprint.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
             let high = char::from(pair[0]).to_digit(16)?;
             let low = char::from(pair[1]).to_digit(16)?;
             *byte = (16 * high + low) as u8;

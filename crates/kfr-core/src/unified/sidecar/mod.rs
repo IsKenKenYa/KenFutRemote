@@ -317,10 +317,10 @@ pub(super) async fn dial_alpn(
     let expected_spki = decode_hex_fixed(spki_hex).context("invalid expected SPKI hex")?;
     let verifier = Arc::new(PinnedSpkiVerifier {
         expected_spki,
-        provider: Arc::new(rustls::crypto::ring::default_provider()),
+        provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     });
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .dangerous()

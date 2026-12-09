@@ -14,7 +14,8 @@ use crate::e2ee::{E2eeKeyExchange, E2eeRole, parse_x25519_hex};
 
 use super::{
     MAX_CONTROL_JSON_BYTES, MediaHostContext, arbitration::MediaArbitrator,
-    identity::{sign_media_identity, verify_hello_identity}, session::stream_session,
+    identity::{HYBRID_MARKER, sign_media_identity, verify_hello_identity}, session::stream_session,
+    relay::OverlayPath,
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,12 +77,13 @@ pub(crate) async fn run_host_connection(
     arbitrator: &MediaArbitrator,
     permit: OwnedSemaphorePermit,
 ) {
-    serve_relay_connection(conn, None, host, arbitrator, permit).await;
+    serve_relay_connection(conn, None, None, host, arbitrator, permit).await;
 }
 
 pub(crate) async fn serve_relay_connection(
     conn: Connection,
     relay_tag: Option<u64>,
+    path: Option<OverlayPath>,
     host: &MediaHostContext,
     arbitrator: &MediaArbitrator,
     permit: OwnedSemaphorePermit,
@@ -152,23 +154,12 @@ pub(crate) async fn serve_relay_connection(
         .await;
         return;
     }
-    let relay = relay_tag.is_some();
+    let relay = relay_tag.is_some() || path.is_some();
     if !verify_hello_identity(&hello, authorized.client_ed25519_pub_hex.as_deref(), relay)
         || (relay && host.identity.is_none())
     {
         reject(&conn, send, &host.caps, host.native_w, host.native_h, MediaRejectReason::IdentityMismatch).await;
         return;
-    }
-    // 仅在控制端身份验签通过后，才向 Sidecar / PortForward 授予同等级权限上限。
-    if let Ok(mut sidecar_map) = host.sidecar_sessions.lock() {
-        sidecar_map.retain(|_, s| s.expires > now);
-        let mut active = authorized.clone();
-        active.expires = now + if active.paired {
-            Duration::from_secs(3600)
-        } else {
-            Duration::from_secs(600)
-        };
-        sidecar_map.insert(hello.session_id.clone(), active);
     }
     let e2ee = hello
         .e2ee_x25519_pub_hex
@@ -176,14 +167,21 @@ pub(crate) async fn serve_relay_connection(
         .map(|client_hex| {
             let client_pub = parse_x25519_hex(client_hex)?;
             let host_kx = E2eeKeyExchange::generate()?;
-            let pub_hex = host_kx.public_key_hex();
-            let cipher = host_kx.complete(E2eeRole::Host, &client_pub, &hello.session_id)?;
-            Ok::<_, anyhow::Error>((pub_hex, Arc::new(cipher)))
+            let mut pub_hex = host_kx.public_key_hex();
+            let (cipher, ct) = match hello.e2ee_mlkem768_ek_hex.as_deref() {
+                Some(ek) => {
+                    let (cipher, ct) = host_kx.accept_hybrid(&client_pub, ek, &hello.session_id)?;
+                    pub_hex.push(HYBRID_MARKER);
+                    (cipher, Some(ct))
+                }
+                None => (host_kx.complete(E2eeRole::Host, &client_pub, &hello.session_id)?, None),
+            };
+            Ok::<_, anyhow::Error>((pub_hex, Arc::new(cipher), ct))
         })
         .transpose();
-    let (e2ee_pub_hex, e2ee_cipher) = match e2ee {
-        Ok(Some((pub_hex, cipher))) => (Some(pub_hex), Some(cipher)),
-        Ok(None) => (None, None),
+    let (e2ee_pub_hex, e2ee_cipher, kem_ct) = match e2ee {
+        Ok(Some((pub_hex, cipher, ct))) => (Some(pub_hex), Some(cipher), ct),
+        Ok(None) => (None, None, None),
         Err(_) => {
             reject(
                 &conn,
@@ -197,10 +195,10 @@ pub(crate) async fn serve_relay_connection(
             return;
         }
     };
-    let (identity_pub_hex, identity_sig_hex) = match (&host.identity, &e2ee_pub_hex) {
+    let (identity_pub_hex, identity_sig_hex, kem_sig) = match (&host.identity, &e2ee_pub_hex) {
         (Some(identity), Some(exchange)) if hello.identity_pub_hex.is_some() =>
-            sign_media_identity(identity, &hello.session_id, exchange),
-        _ => (None, None),
+            sign_media_identity(identity, &hello.session_id, exchange, kem_ct.as_deref()),
+        _ => (None, None, None),
     };
     let neg_w = if hello.preferred_width == 0 {
         host.native_w
@@ -229,6 +227,8 @@ pub(crate) async fn serve_relay_connection(
         audio_codec: negotiated.audio_codec,
         permissions: effective,
         e2ee_x25519_pub_hex: e2ee_pub_hex,
+        e2ee_mlkem768_ct_hex: kem_ct,
+        e2ee_mlkem768_sig_hex: kem_sig,
         identity_pub_hex,
         identity_sig_hex,
         reason: None,
@@ -255,10 +255,32 @@ pub(crate) async fn serve_relay_connection(
     if !matches!(sent, Ok(Ok(()))) {
         return;
     }
+    if let Ok(mut sidecar_map) = host.sidecar_sessions.lock() {
+        sidecar_map.retain(|_, s| s.expires > now);
+        let mut active = authorized.clone();
+        active.expires = now + if active.paired {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_secs(600)
+        };
+        sidecar_map.insert(hello.session_id.clone(), active);
+    }
+    if let Some(path) = path {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = conn.closed() => {}
+                result = path.upgrade(&conn) => {
+                    if let Err(error) = result {
+                        tracing::trace!(%error, "media WireGuard exchange ended");
+                    }
+                }
+            }
+        });
+    }
     drop(permit);
     stream_session(
-        conn,
-        relay_tag,
+        (conn, relay_tag),
         &hello.session_id,
         host,
         &claim.cancel,

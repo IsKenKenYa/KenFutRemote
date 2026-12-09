@@ -12,7 +12,7 @@ use axum::{
 };
 use kfr_protocol::{
     auth::{AccessDecision, DevicePlatform, DeviceRecord, DeviceShare, User, UserRole},
-    signal::SignalMessage,
+    signal::{DERP_WS_PATH, SIGNAL_WS_PATH, SignalMessage},
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -140,6 +140,8 @@ pub fn router_with_relay_registry(
         .route("/api/v1/signal/offer", post(offer))
         .route("/api/v1/signal/answer", post(answer))
         .route("/api/v1/signal/events", post(events))
+        .route(SIGNAL_WS_PATH, get(crate::signal_ws::upgrade))
+        .route(DERP_WS_PATH, get(crate::relay::derp::upgrade))
         .route("/api/v1/relay/tickets", post(request_relay_tickets))
         .route("/api/v1/relay/nodes", get(list_relay_nodes))
         .merge(crate::address_book::router())
@@ -179,7 +181,7 @@ async fn list_relay_nodes(
     Ok(Json(nodes))
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(AUTHORIZATION)?
         .to_str()

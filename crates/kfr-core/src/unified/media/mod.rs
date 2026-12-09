@@ -56,7 +56,7 @@ pub use client::{ClientMediaPreferences, KfrMediaClientHandle};
 pub use ffi::{
     kfr_core_host_attach_relay, kfr_core_media_client_connect, kfr_core_media_client_connect_relay,
     kfr_core_media_client_disconnect, kfr_core_media_client_granted_permissions,
-    kfr_core_media_client_send_input, kfr_core_media_host_authorize_session,
+    kfr_core_media_client_route_tag, kfr_core_media_client_send_input, kfr_core_media_host_authorize_session,
     kfr_core_media_host_send_frame, kfr_core_media_host_start, kfr_core_media_host_stop,
     kfr_core_prepare_relay_identity,
 };
@@ -251,6 +251,10 @@ pub(crate) fn codecs_from_mask(mask: u8) -> Vec<VideoCodec> {
 }
 
 pub(crate) fn media_transport_config() -> Arc<TransportConfig> {
+    Arc::new(base_media_transport_config())
+}
+
+fn base_media_transport_config() -> TransportConfig {
     let mut cfg = TransportConfig::default();
     cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
     cfg.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER_BYTES));
@@ -261,8 +265,8 @@ pub(crate) fn media_transport_config() -> Arc<TransportConfig> {
     cfg.max_concurrent_bidi_streams(32u8.into());
     cfg.max_concurrent_uni_streams(256u32.into());
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
-    cfg.max_idle_timeout(Some(Duration::from_secs(20).try_into().expect("valid idle timeout")));
-    Arc::new(cfg)
+    cfg.max_idle_timeout(Some(quinn::VarInt::from_u32(20_000).into()));
+    cfg
 }
 
 fn spki_sha256(cert: &CertificateDer<'_>) -> Result<[u8; 32], TlsError> {
@@ -277,7 +281,7 @@ fn parse_spki_hex(hex: &str) -> Result<[u8; 32]> {
     let trimmed = hex.trim();
     ensure!(trimmed.len() == 64, "SPKI SHA-256 pin must be 64 hex chars");
     let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(trimmed.as_bytes().chunks_exact(2)) {
+    for (slot, pair) in out.iter_mut().zip(trimmed.as_bytes().as_chunks::<2>().0) {
         let hi = char::from(pair[0])
             .to_digit(16)
             .context("invalid hex in SPKI pin")?;
@@ -290,10 +294,10 @@ fn parse_spki_hex(hex: &str) -> Result<[u8; 32]> {
 }
 
 #[derive(Debug)]
-struct PinnedSpkiVerifier {
-    expected_ip: std::net::IpAddr,
-    expected_pin: [u8; 32],
-    provider: Arc<CryptoProvider>,
+pub(crate) struct PinnedSpkiVerifier {
+    pub(crate) expected_name: ServerName<'static>,
+    pub(crate) expected_pin: [u8; 32],
+    pub(crate) provider: Arc<CryptoProvider>,
 }
 
 impl ServerCertVerifier for PinnedSpkiVerifier {
@@ -305,7 +309,7 @@ impl ServerCertVerifier for PinnedSpkiVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        if *server_name != ServerName::IpAddress(self.expected_ip.into()) {
+        if *server_name != self.expected_name {
             return Err(TlsError::InvalidCertificate(CertificateError::NotValidForName));
         }
         let actual = spki_sha256(end_entity)?;

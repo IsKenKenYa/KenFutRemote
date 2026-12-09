@@ -20,6 +20,9 @@ async-trait.workspace = true
 axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
+futures-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 kfr-auth.workspace = true
 kfr-protocol.workspace = true
 quinn.workspace = true
@@ -36,4 +39,5 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 kfr-core = { path = "../kfr-core" }
+tokio-tungstenite.workspace = true
 tower = { version = "0.5", features = ["util"] }

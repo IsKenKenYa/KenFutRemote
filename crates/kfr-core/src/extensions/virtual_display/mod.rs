@@ -31,8 +31,8 @@ impl VirtualDisplaySpec {
     pub fn validated(width: u32, height: u32, refresh_hz: u16, hidpi: bool) -> Result<Self, VirtualDisplayError> {
         if !(MIN_VIRTUAL_DISPLAY_WIDTH..=MAX_VIRTUAL_DISPLAY_WIDTH).contains(&width)
             || !(MIN_VIRTUAL_DISPLAY_HEIGHT..=MAX_VIRTUAL_DISPLAY_HEIGHT).contains(&height)
-            || width % 2 != 0
-            || height % 2 != 0
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
         {
             return Err(VirtualDisplayError::InvalidSpec(
                 "分辨率必须为偶数且在 640x360 到 7680x4320 范围内",

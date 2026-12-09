@@ -88,7 +88,7 @@ fn start(args: &Args, bind: SocketAddr) -> Result<Arc<DaemonIpcState>> {
     let mode = match KfrCoreHostHandle::start_without_capture(store, bind, device_name(platform), platform, &passcode, !args.lan_direct_start_disabled) {
         Ok(host) => {
             tracing::warn!(%bind, unified_host_ready = true, no_capture_source = true, "unified authentication and media ALPN listening; capture/encoding unavailable");
-            DaemonHost::Unified(Mutex::new(Some(host)))
+            DaemonHost::Unified(Box::new(Mutex::new(Some(host))))
         }
         Err(err) if err.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == ErrorKind::AddrInUse)) => {
             tracing::error!(%bind, port_owned_by_desktop = true, "unified port occupied; service IPC only (no second listener)");

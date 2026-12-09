@@ -230,6 +230,8 @@ async fn frame_window_resets_unacked_p_streams_and_keeps_sending() {
             audio_codec: 0,
             permissions: SessionPermissions::VIEW,
             e2ee_x25519_pub_hex: None,
+            e2ee_mlkem768_ct_hex: None,
+            e2ee_mlkem768_sig_hex: None,
             identity_pub_hex: None,
             identity_sig_hex: None,
             reason: None,

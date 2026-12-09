@@ -201,6 +201,8 @@ KfrMediaClientHandle *kfr_core_media_client_connect_relay(
     KfrMediaFrameCb on_frame, KfrMediaClientStateCb on_state, void *user_ctx);
 /* Bitmap the host granted to this session; 0 before the handshake completes. */
 uint16_t kfr_core_media_client_granted_permissions(KfrMediaClientHandle *handle);
+/* Current transport label, or NULL without an active session. Free with kfr_core_string_free. */
+char *kfr_core_media_client_route_tag(KfrMediaClientHandle *handle);
 int32_t kfr_core_media_client_send_input(
     KfrMediaClientHandle *handle, uint8_t packet_type, int32_t a, int32_t b, int32_t c, int32_t d);
 int32_t kfr_core_media_client_set_control_callback(
