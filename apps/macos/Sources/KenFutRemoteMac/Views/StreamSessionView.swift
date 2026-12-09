@@ -6,6 +6,14 @@
 import AppKit
 import SwiftUI
 
+private enum StreamSheetRoute: Identifiable {
+    case fileTransfer
+    case terminal
+    case portForward
+
+    var id: Self { self }
+}
+
 struct StreamSessionView: View {
     let session: ActiveStreamSession
     let input: StreamInputRouter
@@ -74,9 +82,8 @@ struct StreamSessionView: View {
     @State private var activeBitrateKbps: UInt32
     @State private var remotePrivacyEnabled: Bool = false
     @State private var remoteVirtualDisplayEnabled: Bool = false
-    @State private var showFileTransferSheet: Bool = false
-    @State private var showTerminalSheet: Bool = false
-    @State private var showPortForwardSheet: Bool = false
+    @State private var activeSheet: StreamSheetRoute?
+    @State private var fileTransferNotice: (isError: Bool, message: String)?
 
     init(
         session: ActiveStreamSession,
@@ -173,36 +180,13 @@ struct StreamSessionView: View {
                 .ignoresSafeArea()
             }
 
-            if showTelemetryOsd {
-                StreamTelemetryOsdPanel(
-                    rustCore: rustCore,
-                    liveTiming: liveTiming,
-                    measuredRenderFps: measuredRenderFps,
-                    measuredCaptureFps: measuredCaptureFps,
-                    displayRefreshHz: displayRefreshHz,
-                    activeTargetFps: activeTargetFps,
-                    measuredGpuMs: measuredGpuMs,
-                    measuredEncodeMs: measuredEncodeMs,
-                    coalescedDrops: coalescedDrops,
-                    idleCallbacksPerSec: idleCallbacksPerSec,
-                    captureWidth: captureWidth,
-                    captureHeight: captureHeight,
-                    rdStats: rdStats,
-                    pixelFormatLabel: pixelFormatLabel
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.top, 56)
-                .padding(.leading, 14)
-                .allowsHitTesting(false)
-            }
-
             if let captureError {
                 StreamDiagnosticOverlay(
                     isLocalMacLoopback: isLocalMacLoopback,
                     title: isLocalMacLoopback ? "本地画面采集或渲染失败" : "远端媒体连接异常",
                     message: captureError,
-                    icon: "exclamationmark.triangle",
-                    accent: .orange,
+                    icon: KfrIcon.warning.rawValue,
+                    accent: CcPalette.warning,
                     onRequestPermission: { permissions.requestOrOpenSettings(for: .screenCapture) },
                     onRetry: {
                         permissions.refreshAllNoPrompt()
@@ -215,8 +199,8 @@ struct StreamSessionView: View {
                     isLocalMacLoopback: true,
                     title: "需要系统录屏权限以显示画面",
                     message: "当前系统预检显示未开启「录屏与系统录音」权限。若您已在系统设置勾选，请确认已移除旧签名条目、完全退出重开应用，或点击「重试连接」。",
-                    icon: "lock.shield",
-                    accent: .orange,
+                    icon: KfrIcon.secure.rawValue,
+                    accent: CcPalette.warning,
                     onRequestPermission: { permissions.requestOrOpenSettings(for: .screenCapture) },
                     onRetry: {
                         permissions.refreshAllNoPrompt()
@@ -236,7 +220,28 @@ struct StreamSessionView: View {
                 )
             }
 
-            // UU 风格双态悬浮毛玻璃胶囊控制栏（顶部居中，默认收起不遮挡视频内容）
+            // 右侧连接质量面板（默认收起只留 22×72pt 边缘把手，不遮挡画面）
+            StreamConnectionQualityPanel(
+                isExpanded: $showTelemetryOsd,
+                isLocalMacLoopback: isLocalMacLoopback,
+                routeLabel: qualityRouteLabel,
+                rdStats: rdStats,
+                liveTiming: liveTiming,
+                measuredRenderFps: measuredRenderFps,
+                measuredCaptureFps: measuredCaptureFps,
+                displayRefreshHz: displayRefreshHz,
+                activeTargetFps: activeTargetFps,
+                activeBitrateKbps: activeBitrateKbps,
+                measuredGpuMs: measuredGpuMs,
+                measuredEncodeMs: measuredEncodeMs,
+                coalescedDrops: coalescedDrops,
+                captureWidth: captureWidth,
+                captureHeight: captureHeight,
+                pixelFormatLabel: pixelFormatLabel
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+
+            // 顶部居中悬浮毛玻璃胶囊控制栏
             StreamFloatingCapsuleBar(
                 deviceName: session.device.displayName,
                 usesRustDesk: session.rdTarget != nil,
@@ -247,16 +252,18 @@ struct StreamSessionView: View {
                 presentedFrames: presentedFrames,
                 liveTiming: liveTiming,
                 rustDeskRttMs: rdStats?.rttMs,
+                rustDeskBitrateKbps: rdStats?.bitrateKbps,
                 rustDeskReady: rdHandle != nil && presentedFrames > 0 && captureError == nil,
                 remoteGrantedPermissions: remoteGrantedPermissions,
                 hasSidecar: sidecarContext != nil,
+                canSendRustDeskFiles: rdFileSender != nil,
                 remoteDisplays: remoteDisplays,
                 activeDisplayIndex: activeDisplayIndex,
                 activeResolution: $activeResolution,
                 activeTargetFps: $activeTargetFps,
                 activeBitrateKbps: $activeBitrateKbps,
                 filterMode: $filterMode,
-                showTelemetryOsd: $showTelemetryOsd,
+                showQualityPanel: $showTelemetryOsd,
                 remotePrivacyEnabled: $remotePrivacyEnabled,
                 remoteVirtualDisplayEnabled: $remoteVirtualDisplayEnabled,
                 remoteAudioEnabled: $remoteAudioEnabled,
@@ -316,9 +323,15 @@ struct StreamSessionView: View {
                 },
                 onSendKeyChord: { chord in sendSystemKeyChord(chord) },
                 onRefreshKeyframe: { remoteClient?.requestKeyframeThrottled(reason: "manual_refresh") },
-                onOpenFileTransfer: { showFileTransferSheet = true },
-                onOpenTerminal: { showTerminalSheet = true },
-                onOpenPortForward: { showPortForwardSheet = true },
+                onOpenFileTransfer: {
+                    if session.rdTarget != nil {
+                        pickAndSendRustDeskFiles()
+                    } else {
+                        activeSheet = .fileTransfer
+                    }
+                },
+                onOpenTerminal: { activeSheet = .terminal },
+                onOpenPortForward: { activeSheet = .portForward },
                 onToggleFullscreen: { (streamWindowRef.window ?? NSApp.keyWindow)?.toggleFullScreen(nil) },
                 onDisconnect: { triggerDisconnect() }
             )
@@ -333,34 +346,54 @@ struct StreamSessionView: View {
             rustDeskProgress: rdFileProgress
         ))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .sheet(isPresented: $showFileTransferSheet) {
-            FileTransferSplitView(
-                device: session.device,
-                isLocalDevice: isLocalMacLoopback,
-                unifiedCore: unifiedCore,
-                sidecar: SidecarClientBridge(rustCore: rustCore)
-            ) {
-                showFileTransferSheet = false
+        .overlay(alignment: .bottomTrailing) {
+            if let notice = fileTransferNotice {
+                HStack(spacing: CcSpace.s2) {
+                    Image(systemName: notice.isError ? KfrIcon.warning.rawValue : KfrIcon.upload.rawValue)
+                        .foregroundStyle(notice.isError ? CcPalette.warning : CcPalette.accentText)
+                    Text(notice.message)
+                        .font(CcType.footnote)
+                        .foregroundStyle(CcPalette.overlayText)
+                        .lineLimit(2)
+                    KfrIconButton(icon: .close, label: "关闭提示", color: CcPalette.overlayMuted) {
+                        fileTransferNotice = nil
+                    }
+                }
+                .padding(.horizontal, CcSpace.s3)
+                .padding(.vertical, CcSpace.s2)
+                .modifier(CcGlassSurface(shape: RoundedRectangle(cornerRadius: CcRadius.row), tint: CcPalette.overlayBg, dark: true))
+                .padding(CcSpace.s4)
             }
         }
-        .sheet(isPresented: $showTerminalSheet) {
-            TerminalSessionView(
-                device: session.device,
-                isLocalDevice: isLocalMacLoopback,
-                unifiedCore: unifiedCore,
-                sidecar: SidecarClientBridge(rustCore: rustCore)
-            ) {
-                showTerminalSheet = false
-            }
-        }
-        .sheet(isPresented: $showPortForwardSheet) {
-            PortForwardPanelView(
-                device: session.device,
-                rustCore: rustCore,
-                unifiedCore: unifiedCore,
-                sidecar: SidecarClientBridge(rustCore: rustCore)
-            ) {
-                showPortForwardSheet = false
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .fileTransfer:
+                FileTransferSplitView(
+                    device: session.device,
+                    isLocalDevice: isLocalMacLoopback,
+                    unifiedCore: unifiedCore,
+                    sidecar: SidecarClientBridge(rustCore: rustCore)
+                ) {
+                    activeSheet = nil
+                }
+            case .terminal:
+                TerminalSessionView(
+                    device: session.device,
+                    isLocalDevice: isLocalMacLoopback,
+                    unifiedCore: unifiedCore,
+                    sidecar: SidecarClientBridge(rustCore: rustCore)
+                ) {
+                    activeSheet = nil
+                }
+            case .portForward:
+                PortForwardPanelView(
+                    device: session.device,
+                    rustCore: rustCore,
+                    unifiedCore: unifiedCore,
+                    sidecar: SidecarClientBridge(rustCore: rustCore)
+                ) {
+                    activeSheet = nil
+                }
             }
         }
         .task(id: session.id) {
@@ -682,6 +715,48 @@ struct StreamSessionView: View {
             if let percent = event.percent, (0...100).contains(percent) { rdFileProgress = percent }
         default:
             break
+        }
+    }
+
+    private var qualityRouteLabel: String {
+        if isLocalMacLoopback { return "本机预览" }
+        switch liveRouteTag {
+        case "DERP-Relay-PQ", "DERP-Relay", "QUIC-Relay-PQ", "QUIC-Relay", "Relay":
+            return "中转 · 加密"
+        case "WG-P2P-IPv6-PQ", "WG-P2P-IPv6", "IPv6":
+            return "P2P 直连 (IPv6)"
+        case "WG-P2P-Cone-PQ", "WG-P2P-Cone", "WG-P2P-NAT4-PQ", "WG-P2P-NAT4", "WG":
+            return "P2P 直连"
+        case "P2P", "Direct", "LAN":
+            return "直连 · 加密"
+        case let tag?:
+            return tag
+        case nil:
+            return session.rdTarget != nil ? "连接中" : (activeRoute == .l1DirectUdp ? "直连 · 加密" : "中转 · 加密")
+        }
+    }
+
+    private func pickAndSendRustDeskFiles() {
+        guard let sender = rdFileSender else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "发送"
+        guard panel.runModal() == .OK else { return }
+        let paths = panel.urls.map(\.path)
+        guard !paths.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            do {
+                try sender(paths)
+                await MainActor.run {
+                    fileTransferNotice = (false, "已提交 \(paths.count) 个文件传输请求")
+                }
+            } catch {
+                await MainActor.run {
+                    fileTransferNotice = (true, error.localizedDescription)
+                }
+            }
         }
     }
 

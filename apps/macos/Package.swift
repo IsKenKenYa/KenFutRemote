@@ -18,6 +18,9 @@ let package = Package(
         .executableTarget(
             name: "KenFutRemoteMac",
             path: "Sources/KenFutRemoteMac",
+            resources: [
+                .copy("Resources/Brands")
+            ],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]

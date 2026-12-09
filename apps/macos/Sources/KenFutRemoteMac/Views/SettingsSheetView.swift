@@ -1,5 +1,5 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// Floating native macOS Preferences sheet with segmented icon tabs (General / Permissions / Stream / Network).
+// 独立设置窗口（常规 / 权限与安全 / 串流 / 网络 / 诊断与日志），统一引用 CcPalette / CcType / KfrIcon。
 
 import ServiceManagement
 import SwiftUI
@@ -15,11 +15,11 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
     var symbolName: String {
         switch self {
-        case .general: "gearshape"
-        case .permissions: "lock.shield"
-        case .stream: "display"
+        case .general: KfrIcon.settings.rawValue
+        case .permissions: KfrIcon.secure.rawValue
+        case .stream: KfrIcon.monitor.rawValue
         case .network: "globe"
-        case .diagnostics: "waveform.path.ecg"
+        case .diagnostics: KfrIcon.activity.rawValue
         }
     }
 }
@@ -27,18 +27,18 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 struct SettingsSheetView: View {
     @Bindable var store: AppStore
     @Environment(\.dismissWindow) private var dismissWindow
-    @State private var selectedTab: SettingsTab = .general
+    @State private var selectedTab: SettingsTab
 
     @State private var launchStatus: String?
     @State private var launchAtLogin = false
     @State private var changingLaunchAtLogin = false
     @State private var serverConfig = RustDeskServerConfig()
-    @State private var networkStatus: String?
+    @State private var networkStatus: (isError: Bool, text: String)?
     @State private var networkBusy = false
     @State private var username = ""
     @State private var password = ""
     @State private var totpCode = ""
-    @State private var accountStatus: String?
+    @State private var accountStatus: (isError: Bool, text: String)?
     @State private var accountBusy = false
 
     init(store: AppStore) {
@@ -48,70 +48,12 @@ struct SettingsSheetView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header bar with title & close button
-            ZStack {
-                Text("设置")
-                    .font(.system(size: 14, weight: .semibold))
-                HStack {
-                    Spacer()
-                    Button {
-                        dismissWindow(id: "settings")
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 26, height: 26)
-                            .background(.quaternary, in: Circle())
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityLabel("关闭设置")
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
-
-            // Centered icon tab bar (matching clean macOS native preferences panel)
-            HStack(spacing: 8) {
-                ForEach(SettingsTab.allCases) { tab in
-                    Button {
-                        selectedTab = tab
-                    } label: {
-                        VStack(spacing: 4) {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: tab.symbolName)
-                                    .font(.system(size: 18, weight: .regular))
-                                if tab == .permissions && store.permissions.missingHostPermissionsCount > 0 {
-                                    Circle()
-                                        .fill(Color.orange)
-                                        .frame(width: 7, height: 7)
-                                        .offset(x: 4, y: -2)
-                                }
-                            }
-                            Text(tab.rawValue)
-                                .font(.system(size: 11.5, weight: selectedTab == tab ? .semibold : .regular))
-                        }
-                        .foregroundStyle(selectedTab == tab ? Color.accentColor : Color.secondary)
-                        .frame(width: 74, height: 52)
-                        .background(
-                            RoundedRectangle(cornerRadius: CcRadius.inner)
-                                .fill(selectedTab == tab ? Color(nsColor: .controlBackgroundColor) : Color.clear)
-                                .shadow(color: selectedTab == tab ? .black.opacity(0.06) : .clear, radius: 4, y: 1)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: CcRadius.inner))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.bottom, 14)
-
-            Divider().opacity(0.4)
+            headerBar
+            tabStrip
+            Rectangle().fill(CcPalette.borderHairline).frame(height: 1)
 
             ScrollView {
-                VStack(spacing: 14) {
+                VStack(spacing: CcSpace.s4) {
                     switch selectedTab {
                     case .general:
                         generalTab
@@ -125,16 +67,18 @@ struct SettingsSheetView: View {
                         diagnosticsTab
                     }
                 }
-                .padding(20)
+                .padding(CcSpace.s5)
             }
         }
-        .frame(width: 640, height: 520)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(width: 640, height: 540)
+        .background(CcPalette.bgWindow)
         .onAppear {
             selectedTab = store.settingsInitialTab
             launchAtLogin = SMAppService.mainApp.status == .enabled
             store.permissions.refreshAllNoPrompt()
-            store.refreshHostPermissions()
+            if store.unifiedCore?.isOpen == true {
+                store.refreshHostPermissions()
+            }
             store.diagnostics.refreshHardwareProfile(rustCore: store.rustCore)
         }
         .onChange(of: store.settingsInitialTab) { _, nextTab in
@@ -142,71 +86,112 @@ struct SettingsSheetView: View {
         }
     }
 
+    private var headerBar: some View {
+        ZStack {
+            Text("设置")
+                .font(CcType.title2)
+                .foregroundStyle(CcPalette.textPrimary)
+            HStack {
+                Spacer()
+                KfrIconButton(icon: .close, label: "关闭设置") {
+                    dismissWindow(id: "settings")
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(.horizontal, CcSpace.s5)
+        .padding(.top, CcSpace.s4)
+        .padding(.bottom, CcSpace.s2)
+    }
+
+    private var tabStrip: some View {
+        HStack(spacing: CcSpace.s2) {
+            ForEach(SettingsTab.allCases) { tab in
+                let isSelected = selectedTab == tab
+                Button {
+                    selectedTab = tab
+                } label: {
+                    VStack(spacing: 4) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: tab.symbolName)
+                                .font(.system(size: 17, weight: .regular))
+                            if tab == .permissions && store.permissions.missingHostPermissionsCount > 0 {
+                                CcStatusDot(color: CcPalette.warning)
+                                    .offset(x: 4, y: -2)
+                            }
+                        }
+                        Text(tab.rawValue)
+                            .font(CcType.caption)
+                    }
+                    .foregroundStyle(isSelected ? CcPalette.accentText : CcPalette.textSecondary)
+                    .frame(width: 76, height: 52)
+                    .background(
+                        isSelected ? CcPalette.bgElevated : .clear,
+                        in: .rect(cornerRadius: CcRadius.row)
+                    )
+                    .overlay {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: CcRadius.row)
+                                .strokeBorder(CcPalette.borderHairline, lineWidth: 1)
+                        }
+                    }
+                    .contentShape(.rect(cornerRadius: CcRadius.row))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.bottom, CcSpace.s3)
+    }
+
     // MARK: - Tab 1: General
 
     private var generalTab: some View {
-        return VStack(spacing: 14) {
-            settingsCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    Toggle(
-                        isOn: Binding(
-                            get: { store.allowUnattendedPaired },
-                            set: { store.setUnattendedPairedEnabled($0) }
-                        )
-                    ) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("允许已配对设备免验证码直连（无人值守）")
-                                .font(.system(size: 13.5, weight: .medium))
-                            Text("已通过 6 位码交换 Ed25519 公钥的自有设备（当前 \(store.pairedClients.count) 台）可在单端口 :52888 零弹窗秒连。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
-                    .disabled(!store.permissions.isScreenCaptureGranted)
-
-                    Divider().opacity(0.4)
-
-                    Toggle(
-                        isOn: Binding(
-                            get: { store.allowRemoteAssist },
-                            set: { store.setRemoteAssistEnabled($0) }
-                        )
-                    ) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("允许新设备通过 6 位验证码接入（临时协助 / 首次配对）")
-                                .font(.system(size: 13.5, weight: .medium))
-                            Text("状态统一保存至 \(store.storeInfo?.state_path ?? "~/Library/Application Support/KenFutRemote/kfr-state.json")。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
-                    .disabled(!store.permissions.isScreenCaptureGranted)
-
-                    if !store.permissions.isScreenCaptureGranted {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text("由于未开启「录屏与系统录音」权限，允许本设备被控将保持关闭状态。")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                            Spacer()
-                            Button("去授权") {
-                                selectedTab = .permissions
+        VStack(spacing: CcSpace.s4) {
+            if store.unifiedCore?.isOpen == true {
+                settingsCard {
+                    VStack(alignment: .leading, spacing: CcSpace.s3) {
+                        Toggle(
+                            isOn: Binding(
+                                get: { store.allowUnattendedPaired },
+                                set: { store.setUnattendedPairedEnabled($0) }
+                            )
+                        ) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("允许已配对设备免验证码直连（无人值守）")
+                                    .font(CcType.bodyMedium)
+                                Text("已配对的自有设备（当前 \(store.pairedClients.count) 台）可在单端口 :52888 秒连。")
+                                    .font(CcType.footnote)
+                                    .foregroundStyle(CcPalette.textSecondary)
                             }
-                            .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
                         }
-                        .padding(10)
-                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .toggleStyle(.switch)
+                        .disabled(!store.permissions.isScreenCaptureGranted)
+
+                        hairlineDivider
+
+                        Toggle(
+                            isOn: Binding(
+                                get: { store.allowRemoteAssist },
+                                set: { store.setRemoteAssistEnabled($0) }
+                            )
+                        ) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("允许新设备通过 6 位验证码接入")
+                                    .font(CcType.bodyMedium)
+                                Text("状态保存至 \(store.storeInfo?.state_path ?? "~/Library/Application Support/KenFutRemote/kfr-state.json")。")
+                                    .font(CcType.footnote)
+                                    .foregroundStyle(CcPalette.textSecondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .disabled(!store.permissions.isScreenCaptureGranted)
                     }
                 }
             }
 
             settingsCard {
-                VStack(spacing: 14) {
-                    HStack(spacing: 12) {
+                VStack(spacing: CcSpace.s3) {
+                    HStack(spacing: CcSpace.s3) {
                         Toggle("开机自启动", isOn: Binding(
                             get: { launchAtLogin },
                             set: { enabled in
@@ -234,32 +219,33 @@ struct SettingsSheetView: View {
                         .disabled(changingLaunchAtLogin)
                         Spacer(minLength: 0)
                     }
+
                     if let launchStatus {
-                        Text(launchStatus).font(.caption).foregroundStyle(.secondary)
+                        Text(launchStatus)
+                            .font(CcType.footnote)
+                            .foregroundStyle(CcPalette.textSecondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
-                    Divider().opacity(0.4)
+                    hairlineDivider
 
                     Toggle(
                         isOn: Binding(
                             get: { store.keepMacAwake },
-                            set: { val in
-                                store.keepMacAwake = val
-                            }
+                            set: { store.keepMacAwake = $0 }
                         )
                     ) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("让这台 Mac 保持唤醒状态")
-                                .font(.system(size: 13.5))
-                            Text("防止电脑进入睡眠状态，导致无法远程访问。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(CcType.bodyMedium)
+                            Text("防止电脑休眠导致无法远程访问。")
+                                .font(CcType.footnote)
+                                .foregroundStyle(CcPalette.textSecondary)
                         }
                     }
                     .toggleStyle(.switch)
 
-                    Divider().opacity(0.4)
+                    hairlineDivider
 
                     Toggle(
                         isOn: Binding(
@@ -274,35 +260,33 @@ struct SettingsSheetView: View {
                         )
                     ) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("本地隐私屏遮罩与静音测试（Ctrl+Option+Shift+P 立即退出）")
-                                .font(.system(size: 13.5))
-                            Text("被控时黑屏遮罩物理显示器并静音本机扬声器，断连/休眠/锁屏/快捷键自动恢复。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text("本地隐私屏遮罩与静音测试（Ctrl+Option+Shift+P 退出）")
+                                .font(CcType.bodyMedium)
+                            Text("被控时黑屏遮罩物理显示器并静音本机扬声器，断连或锁屏后自动恢复。")
+                                .font(CcType.footnote)
+                                .foregroundStyle(CcPalette.textSecondary)
                         }
                     }
                     .toggleStyle(.switch)
 
-                    Divider().opacity(0.4)
+                    hairlineDivider
 
                     HStack {
                         Text("关闭窗口时")
-                            .font(.system(size: 13.5))
+                            .font(CcType.bodyMedium)
                         Spacer()
                         Picker(
                             "",
                             selection: Binding(
                                 get: { store.closeWindowBehavior },
-                                set: { val in
-                                    store.closeWindowBehavior = val
-                                }
+                                set: { store.closeWindowBehavior = $0 }
                             )
                         ) {
                             Text("隐藏到菜单栏").tag("隐藏到菜单栏")
                             Text("直接退出应用").tag("直接退出应用")
                         }
                         .labelsHidden()
-                        .frame(width: 140)
+                        .frame(width: 150)
                     }
                 }
             }
@@ -312,113 +296,97 @@ struct SettingsSheetView: View {
     // MARK: - Tab 2: Permissions & Security
 
     private var permissionsTab: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: CcSpace.s4) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("macOS 系统隐私权限检查")
-                        .font(.system(size: 13.5, weight: .semibold))
-                    Text("采用无弹窗实时预检；在系统设置勾选授权后切回本窗口将自动刷新状态（录屏权限通常需重启应用生效）。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(CcType.bodySemibold)
+                        .foregroundStyle(CcPalette.textPrimary)
+                    Text("在系统设置勾选授权后切回本窗口将自动刷新状态（录屏权限通常需重启应用生效）。")
+                        .font(CcType.footnote)
+                        .foregroundStyle(CcPalette.textSecondary)
                 }
                 Spacer()
-                HStack(spacing: 8) {
+                HStack(spacing: CcSpace.s2) {
                     Button {
                         store.permissions.refreshAllNoPrompt()
                     } label: {
-                        Label("刷新状态", systemImage: "arrow.clockwise")
+                        Label("刷新状态", systemImage: KfrIcon.refresh.rawValue)
                     }
-                    .controlSize(.small)
+                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
 
                     if store.permissions.isAppBundle {
                         Button {
                             store.permissions.relaunchApp()
                         } label: {
-                            Label("重启应用", systemImage: "power.circle")
+                            Label("重启应用", systemImage: KfrIcon.power.rawValue)
                         }
-                        .controlSize(.small)
+                        .buttonStyle(KfrActionButtonStyle(variant: .secondary))
                     }
                 }
             }
-            .padding(.horizontal, 4)
 
             settingsCard {
-                VStack(spacing: 14) {
+                VStack(spacing: CcSpace.s3) {
                     ForEach(Array(MacPermissionKind.allCases.enumerated()), id: \.element.id) { index, kind in
-                        if index > 0 {
-                            Divider().opacity(0.4)
-                        }
+                        if index > 0 { hairlineDivider }
                         permissionRow(kind)
                     }
                 }
             }
 
-            settingsCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("被控端权限（本机被远控时对方能做什么）")
-                                .font(.system(size: 13.5, weight: .semibold))
-                            Text("开关通过 kfr_core_host_set_permissions 实时写入 Rust 宿主；关闭某项后对方正在使用的该能力会立刻被切断。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button {
-                            store.refreshHostPermissions()
-                        } label: {
-                            Label("读取生效值", systemImage: "arrow.clockwise")
-                        }
-                        .controlSize(.small)
-                    }
-
-                    ForEach(HostPermission.toggleable) { permission in
-                        Toggle(
-                            isOn: Binding(
-                                get: { (store.hostPermissions & permission.rawValue) != 0 },
-                                set: { enabled in
-                                    store.setHostPermission(permission, enabled: enabled)
-                                }
-                            )
-                        ) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(permission.title)
-                                    .font(.system(size: 13.5, weight: .medium))
-                                Text(permission.consequence)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+            if store.unifiedCore?.isOpen == true {
+                settingsCard {
+                    VStack(alignment: .leading, spacing: CcSpace.s3) {
+                        HStack {
+                            Text("被控端权限")
+                                .font(CcType.bodySemibold)
+                            Spacer()
+                            Button {
+                                store.refreshHostPermissions()
+                            } label: {
+                                Label("刷新", systemImage: KfrIcon.refresh.rawValue)
                             }
+                            .buttonStyle(KfrActionButtonStyle(variant: .secondary))
                         }
-                        .toggleStyle(.switch)
+
+                        ForEach(HostPermission.toggleable) { permission in
+                            Toggle(
+                                isOn: Binding(
+                                    get: { (store.hostPermissions & permission.rawValue) != 0 },
+                                    set: { store.setHostPermission(permission, enabled: $0) }
+                                )
+                            ) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(permission.title).font(CcType.bodyMedium)
+                                    Text(permission.consequence).font(CcType.footnote).foregroundStyle(CcPalette.textSecondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                        }
+
+                        hairlineDivider
+                        Text(store.hostPermissionStatusText)
+                            .font(CcType.footnote)
+                            .foregroundStyle(CcPalette.textSecondary)
                     }
-
-                    Divider().opacity(0.4)
-
-                    Text(store.hostPermissionStatusText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             }
 
             settingsCard {
                 let diag = store.permissions.diagnostics
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("当前进程与签名诊断")
-                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("当前进程与签名")
+                        .font(CcType.bodySemibold)
                     HStack(spacing: 6) {
-                        Circle()
-                            .fill(diag.isAdHocSigned || !diag.isAppBundle ? Color.orange : Color.green)
-                            .frame(width: 7, height: 7)
+                        CcStatusDot(color: (diag.isAdHocSigned || !diag.isAppBundle) ? CcPalette.warning : CcPalette.success)
                         Text("签名：\(diag.signingSummary)")
-                            .font(.caption)
-                            .foregroundStyle(diag.isAdHocSigned ? .orange : .secondary)
+                            .font(CcType.footnote)
+                            .foregroundStyle(diag.isAdHocSigned ? CcPalette.warning : CcPalette.textSecondary)
                     }
-                    Text("运行形态：\(diag.isAppBundle ? ".app 应用包" : "裸二进制（可能继承终端权限）") · PID \(diag.processId)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("提示：从旧版 ad-hoc 切换到固定证书后，若系统设置里「录屏与系统录音」仍勾选但此处显示未开启，请先在系统设置中选中旧 KenFutRemote 点「-」移除，再重新勾选并完全退出重开。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text("运行形态：\(diag.isAppBundle ? ".app 应用包" : "裸二进制") · PID \(diag.processId)")
+                        .font(CcType.footnote.monospacedDigit())
+                        .foregroundStyle(CcPalette.textSecondary)
                 }
             }
         }
@@ -428,55 +396,51 @@ struct SettingsSheetView: View {
         let state = store.permissions.states[kind] ?? .unknown
         let granted = state.isEffectivelyGranted
         let statusColor: Color = switch state {
-        case .granted: Color.green
-        case .grantedViaAccessibility: Color.cyan
-        case .denied: Color.orange
-        case .unknown: Color.secondary
+        case .granted: CcPalette.success
+        case .grantedViaAccessibility: CcPalette.accentText
+        case .denied: CcPalette.warning
+        case .unknown: CcPalette.textTertiary
         }
 
-        return HStack(alignment: .center, spacing: 12) {
+        return HStack(alignment: .center, spacing: CcSpace.s3) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(kind.title)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(CcType.bodyMedium)
                     if kind.isRequiredForHostControl {
                         Text("必需")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.orange)
+                            .font(CcType.caption)
+                            .foregroundStyle(CcPalette.warning)
                             .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Color.orange.opacity(0.14), in: Capsule())
+                            .padding(.vertical, 2)
+                            .background(CcPalette.warningBg, in: Capsule())
                     }
                 }
                 Text(kind.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(CcType.footnote)
+                    .foregroundStyle(CcPalette.textSecondary)
             }
 
             Spacer()
 
-            HStack(spacing: 8) {
+            HStack(spacing: CcSpace.s2) {
                 HStack(spacing: 5) {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 7, height: 7)
+                    CcStatusDot(color: statusColor)
                     Text(state.label)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(granted ? statusColor : Color.secondary)
+                        .font(CcType.footnoteMedium)
+                        .foregroundStyle(granted ? statusColor : CcPalette.textSecondary)
                 }
 
                 if !granted {
-                    Button("申请 / 前往设置") {
+                    Button("前往设置") {
                         store.permissions.requestOrOpenSettings(for: kind)
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(KfrActionButtonStyle(variant: .primary))
                 } else {
                     Button("打开设置") {
                         store.permissions.openSystemSettings(for: kind)
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
                 }
             }
         }
@@ -486,9 +450,10 @@ struct SettingsSheetView: View {
 
     private var streamTab: some View {
         settingsCard {
-            VStack(spacing: 16) {
+            VStack(spacing: CcSpace.s4) {
                 HStack {
                     Text("视频编码格式")
+                        .font(CcType.bodyMedium)
                     Spacer()
                     Picker("", selection: $store.settings.codec) {
                         ForEach(VideoCodec.allCases) { codec in
@@ -500,10 +465,11 @@ struct SettingsSheetView: View {
                     .frame(width: 220)
                 }
 
-                Divider().opacity(0.4)
+                hairlineDivider
 
                 HStack {
                     Text("采集分辨率档位")
+                        .font(CcType.bodyMedium)
                     Spacer()
                     Picker("", selection: $store.settings.captureResolution) {
                         ForEach(CaptureResolutionPreset.allCases) { preset in
@@ -515,10 +481,11 @@ struct SettingsSheetView: View {
                     .frame(width: 260)
                 }
 
-                Divider().opacity(0.4)
+                hairlineDivider
 
                 HStack {
                     Text("目标帧率")
+                        .font(CcType.bodyMedium)
                     Spacer()
                     Picker("", selection: $store.settings.targetFps) {
                         ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
@@ -527,14 +494,15 @@ struct SettingsSheetView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 260)
+                    .frame(width: 280)
                 }
 
-                Divider().opacity(0.4)
+                hairlineDivider
 
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: CcSpace.s2) {
                     HStack {
-                        Text("目标码率（最高 500 Mbps）").monospacedDigit()
+                        Text("目标码率（最高 500 Mbps）")
+                            .font(CcType.bodyMedium)
                         Spacer()
                         Slider(
                             value: Binding(
@@ -546,7 +514,7 @@ struct SettingsSheetView: View {
                         )
                         .frame(width: 200)
                         Text("\(Int(store.settings.bitrateMbps)) Mbps")
-                            .monospacedDigit()
+                            .font(CcType.footnoteMedium.monospacedDigit())
                             .frame(width: 72, alignment: .trailing)
                     }
 
@@ -556,9 +524,8 @@ struct SettingsSheetView: View {
                             Button("\(mbps)M") {
                                 store.settings.bitrateKbps = mbps * 1000
                             }
-                            .controlSize(.mini)
+                            .buttonStyle(KfrActionButtonStyle(variant: .secondary))
                             .monospacedDigit()
-                            .buttonStyle(.bordered)
                         }
                     }
                 }
@@ -568,17 +535,19 @@ struct SettingsSheetView: View {
                     Button("保存串流参数") {
                         Task { await store.saveSettings(store.settings) }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(KfrActionButtonStyle(variant: .primary))
                 }
 
-                Divider().opacity(0.4)
+                hairlineDivider
                 StreamKeyboardControls(settings: $store.streamKeyboardSettings)
             }
         }
     }
 
+    // MARK: - Tab 4: Network
+
     private var networkTab: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: CcSpace.s4) {
             serverConfigCard
             accountCard
         }
@@ -587,35 +556,54 @@ struct SettingsSheetView: View {
 
     private var serverConfigCard: some View {
         settingsCard {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: CcSpace.s3) {
                 Text("RustDesk 兼容服务器")
-                    .font(.headline)
+                    .font(CcType.title3)
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 10) {
-                    GridRow { Text("ID 服务器"); TextField("ID 服务器", text: $serverConfig.idServer).labelsHidden() }
-                    GridRow { Text("中继服务器"); TextField("中继服务器", text: $serverConfig.relayServer).labelsHidden() }
-                    GridRow { Text("API 服务器"); TextField("API 服务器", text: $serverConfig.apiServer).labelsHidden() }
-                    GridRow { Text("公钥 Key"); TextField("公钥 Key", text: $serverConfig.key).labelsHidden() }
+                    GridRow {
+                        Text("ID 服务器").font(CcType.footnoteMedium)
+                        TextField("例如：id.example.test:21116", text: $serverConfig.idServer).labelsHidden()
+                    }
+                    GridRow {
+                        Text("中继服务器").font(CcType.footnoteMedium)
+                        TextField("例如：relay.example.test:21117", text: $serverConfig.relayServer).labelsHidden()
+                    }
+                    GridRow {
+                        Text("API 服务器").font(CcType.footnoteMedium)
+                        TextField("例如：https://api.example.test", text: $serverConfig.apiServer).labelsHidden()
+                    }
+                    GridRow {
+                        Text("公钥 Key").font(CcType.footnoteMedium)
+                        TextField("id_ed25519.pub 内容", text: $serverConfig.key).labelsHidden()
+                    }
                 }
-                HStack {
-                    Button("一键粘贴配置") {
+                HStack(spacing: CcSpace.s2) {
+                    Button {
                         do {
                             serverConfig = try RustDeskServerConfig.parse(
                                 NSPasteboard.general.string(forType: .string) ?? ""
                             )
-                            networkStatus = "已填入配置，请检查后保存。"
+                            networkStatus = (false, "已填入配置，请核对后保存。")
                         } catch {
-                            networkStatus = error.localizedDescription
+                            networkStatus = (true, error.localizedDescription)
                         }
+                    } label: {
+                        Label("一键粘贴配置", systemImage: KfrIcon.clipboard.rawValue)
                     }
+                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+
                     Spacer()
+
                     Button("读取配置") { Task { await updateServerConfig(save: false) } }
+                        .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+
                     Button("保存") { Task { await updateServerConfig(save: true) } }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(KfrActionButtonStyle(variant: .primary))
                 }
                 if let networkStatus {
-                    Text(networkStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Label(networkStatus.text, systemImage: networkStatus.isError ? KfrIcon.warning.rawValue : KfrIcon.checkCircle.rawValue)
+                        .font(CcType.footnote)
+                        .foregroundStyle(networkStatus.isError ? CcPalette.danger : CcPalette.successText)
                 }
             }
             .textFieldStyle(.roundedBorder)
@@ -625,20 +613,33 @@ struct SettingsSheetView: View {
 
     private var accountCard: some View {
         settingsCard {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("RustDesk 账号").font(.headline)
+            VStack(alignment: .leading, spacing: CcSpace.s3) {
+                Text("RustDesk 账号")
+                    .font(CcType.title3)
+
                 if let account = store.rustDeskAccount {
-                    LabeledContent("已登录", value: account)
-                    Button("退出登录") { Task { await updateAccount(logout: true) } }
+                    HStack {
+                        LabeledContent("已登录", value: account)
+                            .font(CcType.bodyMedium)
+                        Spacer()
+                        Button("退出登录") { Task { await updateAccount(logout: true) } }
+                            .buttonStyle(KfrActionButtonStyle(variant: .danger))
+                    }
                 } else {
                     TextField("用户名", text: $username)
                     SecureField("密码", text: $password)
                     TextField("动态验证码（可选）", text: $totpCode)
-                    Button("登录") { Task { await updateAccount(logout: false) } }
-                        .disabled(username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
+                    HStack {
+                        Spacer()
+                        Button("登录") { Task { await updateAccount(logout: false) } }
+                            .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                            .disabled(username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
+                    }
                 }
                 if let accountStatus {
-                    Text(accountStatus).font(.caption).foregroundStyle(.secondary)
+                    Label(accountStatus.text, systemImage: accountStatus.isError ? KfrIcon.warning.rawValue : KfrIcon.checkCircle.rawValue)
+                        .font(CcType.footnote)
+                        .foregroundStyle(accountStatus.isError ? CcPalette.danger : CcPalette.successText)
                 }
             }
             .textFieldStyle(.roundedBorder)
@@ -646,81 +647,43 @@ struct SettingsSheetView: View {
         }
     }
 
-    private func updateAccount(logout: Bool) async {
-        guard !accountBusy else { return }
-        accountBusy = true
-        defer { accountBusy = false }
-        do {
-            if logout {
-                try await store.signOutOfRustDesk()
-            } else {
-                try await store.signInToRustDesk(
-                    username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password,
-                    totpCode: totpCode.isEmpty ? nil : totpCode
-                )
-                password = ""
-                totpCode = ""
-            }
-            accountStatus = nil
-        } catch {
-            accountStatus = error.localizedDescription
-        }
-    }
-
-    private func updateServerConfig(save: Bool) async {
-        guard !networkBusy else { return }
-        networkBusy = true
-        defer { networkBusy = false }
-        do {
-            if save {
-                serverConfig = try await store.rdService.saveServerConfig(serverConfig)
-                networkStatus = "已保存服务器配置。"
-            } else {
-                serverConfig = try await store.rdService.serverConfig()
-                networkStatus = nil
-            }
-        } catch {
-            networkStatus = error.localizedDescription
-        }
-    }
-
-    // MARK: - Tab 5: Diagnostics & Opt-In Logging
+    // MARK: - Tab 5: Diagnostics
 
     private var diagnosticsTab: some View {
         @Bindable var diag = store.diagnostics
-        return VStack(spacing: 14) {
+        return VStack(spacing: CcSpace.s4) {
             settingsCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("手动诊断日志与性能记录（默认关闭，零额外开销）")
-                        .font(.system(size: 13.5, weight: .semibold))
+                VStack(alignment: .leading, spacing: CcSpace.s3) {
+                    Text("诊断日志与性能记录（默认关闭）")
+                        .font(CcType.bodySemibold)
 
                     Toggle(isOn: $diag.verboseLoggingEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("开启详细诊断日志（自动脱敏 + 4MB 滚动日志）")
-                                .font(.system(size: 13))
-                            Text("写入 ~/Library/Logs/KenFutRemote/kfr-macos.jsonl，自动隐藏口令、Token 与密码哈希。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(CcType.bodyMedium)
+                            Text("写入 ~/Library/Logs/KenFutRemote/kfr-macos.jsonl，自动隐藏口令、Token 与哈希。")
+                                .font(CcType.footnote)
+                                .foregroundStyle(CcPalette.textSecondary)
                         }
                     }
                     .toggleStyle(.switch)
 
-                    Divider().opacity(0.4)
+                    hairlineDivider
 
                     Toggle(isOn: $diag.perfRecordingEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("开启串流性能指标记录（2Hz 低频采样）")
-                                .font(.system(size: 13))
-                            Text("记录呈像/采集 FPS、GPU 耗时、内存占用与卡顿归因，便于排查未覆盖显卡兼容性问题。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(CcType.bodyMedium)
+                            Text("记录呈像/采集 FPS、GPU 耗时、内存占用与卡顿归因。")
+                                .font(CcType.footnote)
+                                .foregroundStyle(CcPalette.textSecondary)
                         }
                     }
                     .toggleStyle(.switch)
 
-                    Divider().opacity(0.4)
+                    hairlineDivider
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: CcSpace.s2) {
                         Button {
                             do {
                                 let url = try store.diagnostics.exportDiagnosticBundle(
@@ -732,44 +695,43 @@ struct SettingsSheetView: View {
                                 store.alertMessage = "导出诊断包失败：\(error.localizedDescription)"
                             }
                         } label: {
-                            Label("一键导出脱敏诊断包", systemImage: "square.and.arrow.up")
+                            Label("导出脱敏诊断包", systemImage: KfrIcon.upload.rawValue)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(KfrActionButtonStyle(variant: .primary))
 
                         Button("刷新硬件探测") {
                             store.diagnostics.refreshHardwareProfile(rustCore: store.rustCore)
                         }
-                        .controlSize(.small)
+                        .buttonStyle(KfrActionButtonStyle(variant: .secondary))
 
                         Button("清空内存缓冲") {
                             store.diagnostics.clearInMemoryBuffers()
                         }
-                        .controlSize(.small)
+                        .buttonStyle(KfrActionButtonStyle(variant: .ghost))
 
                         Spacer()
                     }
 
                     if let exported = store.diagnostics.lastExportedURL {
                         Text("最近导出：\(exported.lastPathComponent)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.green)
+                            .font(CcType.captionMono)
+                            .foregroundStyle(CcPalette.successText)
                     }
                 }
             }
 
             if let hw = store.diagnostics.hardwareProfile {
                 settingsCard {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("GPU、VideoToolbox 硬件编解码与 Rust 策略实测")
-                            .font(.system(size: 13, weight: .semibold))
+                    VStack(alignment: .leading, spacing: CcSpace.s2) {
+                        Text("GPU 与 VideoToolbox 硬件编解码")
+                            .font(CcType.bodySemibold)
                         Text("GPU：\(hw.gpuName) · \(hw.gpuUnifiedMemory ? "统一内存" : "独立显存") · \(hw.cpuCores) 核 · 进程内存 \(String(format: "%.1f", hw.processFootprintMiB)) MiB")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Text("Rust Core：\(hw.rustCoreLoaded ? "已加载 libkfr_core.dylib (ABI v\(hw.rustCoreAbiVersion))" : "未加载") · 客户端策略：\(hw.rustClientPolicyRule ?? "Default")（上限 \(hw.rustClientMaxFps) FPS）")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(hw.rustCoreLoaded ? .green : .orange)
-                        HStack(spacing: 12) {
+                            .font(CcType.footnote.monospacedDigit())
+                            .foregroundStyle(CcPalette.textSecondary)
+                        Text("RustDesk 引擎：\(store.rdIdentity != nil ? "已就绪 (libkfr_rd_bridge.dylib)" : (store.rdIdentityError ?? "未初始化"))")
+                            .font(CcType.footnote.monospacedDigit())
+                            .foregroundStyle(store.rdIdentity != nil ? CcPalette.successText : CcPalette.warning)
+                        HStack(spacing: CcSpace.s3) {
                             codecBadge("H.264", dec: hw.videoToolbox.h264HwDecode, enc: hw.videoToolbox.h264HwEncode)
                             codecBadge("HEVC", dec: hw.videoToolbox.hevcHwDecode, enc: hw.videoToolbox.hevcHwEncode)
                             codecBadge("AV1", dec: hw.videoToolbox.av1HwDecode, enc: hw.videoToolbox.av1HwEncode)
@@ -781,22 +743,19 @@ struct SettingsSheetView: View {
 
             settingsCard {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("最近诊断日志（\(store.diagnostics.recentLogs.count) 条 · 性能样本 \(store.diagnostics.recentPerfSamples.count) 条）")
-                            .font(.system(size: 12.5, weight: .semibold))
-                        Spacer()
-                    }
+                    Text("最近诊断日志（\(store.diagnostics.recentLogs.count) 条 · 性能样本 \(store.diagnostics.recentPerfSamples.count) 条）")
+                        .font(CcType.bodySemibold)
                     if store.diagnostics.recentLogs.isEmpty {
-                        Text("暂无日志（默认关闭以零损耗运行；如需排查显卡或网络问题请打开上方开关）。")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
+                        Text("暂无日志（默认关闭；如需排查显卡或网络问题请打开上方开关）。")
+                            .font(CcType.footnote)
+                            .foregroundStyle(CcPalette.textTertiary)
                     } else {
                         ForEach(store.diagnostics.recentLogs.suffix(8)) { item in
-                            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                                CcStatusDot(color: item.level == "ERROR" ? .red : .secondary)
-                                Label("\(item.level) · \(item.category) · \(item.message)",
-                                      systemImage: item.level == "ERROR" ? "exclamationmark.circle" : "info.circle")
-                                    .font(.caption2.monospacedDigit())
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                CcStatusDot(color: item.level == "ERROR" ? CcPalette.danger : CcPalette.textTertiary)
+                                Text("\(item.level) · \(item.category) · \(item.message)")
+                                    .font(CcType.captionMono)
+                                    .foregroundStyle(CcPalette.textSecondary)
                                     .lineLimit(2)
                             }
                         }
@@ -806,24 +765,72 @@ struct SettingsSheetView: View {
         }
     }
 
+    // MARK: - Network Actions & Shared Helpers
+
+    private func updateAccount(logout: Bool) async {
+        guard !accountBusy else { return }
+        accountBusy = true
+        defer { accountBusy = false }
+        do {
+            if logout {
+                try await store.signOutOfRustDesk()
+                accountStatus = (false, "已退出登录。")
+            } else {
+                try await store.signInToRustDesk(
+                    username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+                    password: password,
+                    totpCode: totpCode.isEmpty ? nil : totpCode
+                )
+                password = ""
+                totpCode = ""
+                accountStatus = (false, "登录成功。")
+            }
+        } catch {
+            accountStatus = (true, error.localizedDescription)
+        }
+    }
+
+    private func updateServerConfig(save: Bool) async {
+        guard !networkBusy else { return }
+        networkBusy = true
+        defer { networkBusy = false }
+        do {
+            if save {
+                serverConfig = try await store.rdService.saveServerConfig(serverConfig)
+                networkStatus = (false, "已保存服务器配置。")
+            } else {
+                serverConfig = try await store.rdService.serverConfig()
+                networkStatus = nil
+            }
+        } catch {
+            networkStatus = (true, error.localizedDescription)
+        }
+    }
+
     private func codecBadge(_ name: String, dec: Bool, enc: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(name)
-                .font(.caption.weight(.semibold))
+                .font(CcType.footnoteMedium)
             Text("硬解:\(dec ? "✓" : "✗")  硬编:\(enc ? "✓" : "✗")")
-                .font(.caption2.monospaced())
-                .foregroundStyle(dec ? .green : .secondary)
+                .font(CcType.captionMono)
+                .foregroundStyle(dec ? CcPalette.successText : CcPalette.textSecondary)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(CcPalette.bgSubtle, in: .rect(cornerRadius: CcRadius.row))
+    }
+
+    private var hairlineDivider: some View {
+        Rectangle()
+            .fill(CcPalette.borderHairline)
+            .frame(height: 1)
     }
 
     private func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         content()
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
-            .modifier(CcCardModifier(pureBackground: true, radius: CcRadius.outer))
+            .padding(CcSpace.s4)
+            .modifier(CcCardModifier(radius: CcRadius.panel))
     }
 }
 
@@ -831,13 +838,15 @@ struct StreamKeyboardControls: View {
     @Binding var settings: StreamKeyboardSettings
 
     var body: some View {
-        Toggle("智能匹配目标系统", isOn: $settings.smartMatch)
-        if !settings.smartMatch {
-            mappingPicker("Ctrl 映射到", selection: $settings.control)
-            mappingPicker("Cmd / Win 映射到", selection: $settings.command)
-            mappingPicker("Alt / Opt 映射到", selection: $settings.alt)
+        VStack(alignment: .leading, spacing: CcSpace.s2) {
+            Toggle("智能匹配目标系统", isOn: $settings.smartMatch)
+            if !settings.smartMatch {
+                mappingPicker("Ctrl 映射到", selection: $settings.control)
+                mappingPicker("Cmd / Win 映射到", selection: $settings.command)
+                mappingPicker("Alt / Opt 映射到", selection: $settings.alt)
+            }
+            Toggle("向远端透传系统快捷键", isOn: $settings.systemShortcutPassthrough)
         }
-        Toggle("向远端透传系统快捷键", isOn: $settings.systemShortcutPassthrough)
     }
 
     private func mappingPicker(_ title: String, selection: Binding<StreamModifier>) -> some View {

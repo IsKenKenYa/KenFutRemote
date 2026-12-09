@@ -10,6 +10,7 @@ public enum DevicePlatform: String, Codable, Sendable, CaseIterable, Hashable {
     case linux
     case ios
     case android
+    case harmonyos
 
     public var displayName: String {
         switch self {
@@ -18,6 +19,7 @@ public enum DevicePlatform: String, Codable, Sendable, CaseIterable, Hashable {
         case .linux: "Linux"
         case .ios: "iOS"
         case .android: "Android"
+        case .harmonyos: "HarmonyOS"
         }
     }
 
@@ -28,6 +30,34 @@ public enum DevicePlatform: String, Codable, Sendable, CaseIterable, Hashable {
         case .linux: "terminal"
         case .ios: "iphone"
         case .android: "smartphone"
+        case .harmonyos: "ipad.and.iphone"
+        }
+    }
+
+    public var brandAssetName: String {
+        switch self {
+        case .macos, .ios: "apple"
+        case .windows: "windows"
+        case .linux: "linux"
+        case .android: "android"
+        case .harmonyos: "harmonyos"
+        }
+    }
+
+    public static func from(raw: String) -> DevicePlatform? {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacing(" ", with: "")
+            .replacing("-", with: "")
+            .replacing("_", with: "")
+        switch normalized {
+        case "windows", "win", "win32": return .windows
+        case "macos", "mac", "osx", "darwin": return .macos
+        case "linux", "ubuntu", "debian", "fedora", "arch": return .linux
+        case "ios", "iphone", "ipad", "ipados": return .ios
+        case "android": return .android
+        case "harmonyos", "harmony", "openharmony": return .harmonyos
+        default: return nil
         }
     }
 }

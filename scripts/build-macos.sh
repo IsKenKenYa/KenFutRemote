@@ -29,6 +29,8 @@ icon_plist="$staging_dir/icons.plist"
 mkdir -p "$contents/MacOS" "$resources" "$frameworks"
 cp "$bin_dir/KenFutRemoteMac" "$contents/MacOS/"
 cp "$info_plist" "$contents/Info.plist"
+mkdir -p "$resources/Brands"
+cp "$repo_dir"/assets/icons/brands/*.svg "$resources/Brands/"
 
 if [[ ! -f "$bridge_dir/target/release/libkfr_rd_bridge.dylib" ]]; then
     echo "error: expected $bridge_dir/target/release/libkfr_rd_bridge.dylib after cargo build" >&2

@@ -106,8 +106,8 @@ struct StreamDragDropOverlay: ViewModifier {
             .onDrop(of: [.fileURL], isTargeted: $isTargeted, perform: receive)
             .overlay {
                 if isTargeted, uploadTask == nil, sendRustDeskFiles != nil || (allowsTransfer && context != nil) {
-                    RoundedRectangle(cornerRadius: CcRadius.outer)
-                        .strokeBorder(.cyan.opacity(0.8), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: CcRadius.panel)
+                        .strokeBorder(CcPalette.accent.opacity(0.85), lineWidth: 1.5)
                         .padding(5)
                         .ignoresSafeArea()
                         .allowsHitTesting(false)
@@ -310,8 +310,8 @@ private struct StreamDropCapsule: View {
         .padding(.vertical, 8)
         .frame(maxWidth: 380, alignment: .trailing)
         .fixedSize(horizontal: true, vertical: false)
-        .modifier(CcGlassSurface(shape: RoundedRectangle(cornerRadius: CcRadius.inner),
-                                 material: .ultraThinMaterial, tint: .black.opacity(0.75), dark: true))
+        .modifier(CcGlassSurface(shape: RoundedRectangle(cornerRadius: CcRadius.row),
+                                 material: .ultraThinMaterial, tint: CcPalette.overlayBg, dark: true))
     }
 
     private var symbol: String {
@@ -324,9 +324,9 @@ private struct StreamDropCapsule: View {
 
     private var tint: Color {
         switch progress.phase {
-        case .completed: .green
-        case .failed: .orange
-        default: .cyan
+        case .completed: CcPalette.overlayLiveDot
+        case .failed: CcPalette.warning
+        default: CcPalette.accentText
         }
     }
 }

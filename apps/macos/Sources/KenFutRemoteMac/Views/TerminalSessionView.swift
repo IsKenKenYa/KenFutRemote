@@ -85,9 +85,9 @@ struct TerminalSessionView: View {
 
     private var headerBar: some View {
         HStack(spacing: 12) {
-            Image(systemName: "terminal.fill")
-                .foregroundStyle(.green)
-            CcStatusDot(color: isLocalDevice || remotePtyHandleBits != nil ? .green : .secondary)
+            Image(systemName: KfrIcon.terminal.rawValue)
+                .foregroundStyle(CcPalette.accentText)
+            CcStatusDot(color: isLocalDevice || remotePtyHandleBits != nil ? CcPalette.success : CcPalette.textTertiary)
             VStack(alignment: .leading, spacing: 2) {
                 Text("远程终端 · \(device.displayName)")
                     .font(.headline)
@@ -117,7 +117,7 @@ struct TerminalSessionView: View {
         HStack(spacing: 10) {
             Text("$")
                 .font(.system(size: 13, weight: .bold, design: .monospaced))
-                .foregroundStyle(.green)
+                .foregroundStyle(CcPalette.accentText)
             TextField("输入 Shell 命令，例如 uname -a / ls -la", text: $commandInput)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13, design: .monospaced))

@@ -1,22 +1,33 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// 1:1 port of CC-Remote's native macOS SwiftUI layout (`MdSwiftShell` + `MdSwiftDetailView`):
-// `#F8F8F8` 240pt sidebar + pure `#FFFFFF` stage + centered 600pt Hero preview card & 43pt pinned tool strip.
+// 主窗口双栏架构（232pt 侧栏 + 52pt 顶栏 + 主内容区），遵循 kfr-design-system.html 规范。
 
 import AppKit
 import SwiftUI
 
+enum MainSheetModal: Identifiable {
+    case fileTransfer(DeviceItem)
+    case terminal(DeviceItem)
+    case portForward(DeviceItem)
+
+    var id: String {
+        switch self {
+        case .fileTransfer(let dev): "file-\(dev.id)"
+        case .terminal(let dev): "term-\(dev.id)"
+        case .portForward(let dev): "port-\(dev.id)"
+        }
+    }
+}
+
 struct MainSidebarView: View {
     @Bindable var store: AppStore
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var ownedExpanded = true
     @State private var sharedExpanded = true
     @State private var assistExpanded = true
     @State private var showQuickParamsPopover = false
-    @State private var activeFileTransferDevice: DeviceItem?
-    @State private var activeTerminalDevice: DeviceItem?
-    @State private var activePortForwardDevice: DeviceItem?
-    @State private var heroHovering = false
+    @State private var activeModal: MainSheetModal?
     @State private var rustDeskConnection: DeviceItem?
     @State private var rustDeskViewOnly = false
     @State private var rustDeskPassword = ""
@@ -26,19 +37,17 @@ struct MainSidebarView: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-                .frame(width: 240)
+                .frame(width: 232)
                 .frame(maxHeight: .infinity)
-                .background(CcPalette.sidebarBg)
-                .contentShape(Rectangle())
+                .background(CcPalette.bgSidebar)
 
             Rectangle()
-                .fill(CcPalette.divider)
+                .fill(CcPalette.borderHairline)
                 .frame(width: 1)
 
             mainStage
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(CcPalette.contentBg)
-                .contentShape(Rectangle())
+                .background(CcPalette.bgContent)
         }
         .ignoresSafeArea(.container, edges: .top)
         .task {
@@ -48,75 +57,13 @@ struct MainSidebarView: View {
             openWindow(id: "settings")
         }
         .sheet(item: $rustDeskConnection) { device in
-            VStack(alignment: .leading, spacing: 12) {
-                Text(device.displayName).font(.headline)
-                SecureField("设备密码", text: $rustDeskPassword)
-                HStack {
-                    Button("取消") { rustDeskConnection = nil }
-                    Spacer()
-                    Button("连接") {
-                        let session = store.openRustDeskSession(peerId: device.id, password: rustDeskPassword,
-                            platform: device.platform, viewOnly: rustDeskViewOnly)
-                        rustDeskConnection = nil
-                        rustDeskPassword = ""
-                        openWindow(id: "stream-session", value: session.id)
-                    }
-                    .keyboardShortcut(.defaultAction)
-                }
-            }
-            .padding(20).frame(width: 320)
+            rustDeskConnectSheet(device)
         }
         .sheet(item: $editingRustDeskPeer) { device in
-            VStack(alignment: .leading, spacing: 12) {
-                TextField("设备别名", text: $rustDeskAlias)
-                HStack {
-                    Button("取消") { editingRustDeskPeer = nil }
-                    Spacer()
-                    Button("保存") {
-                        let alias = rustDeskAlias.trimmingCharacters(in: .whitespacesAndNewlines)
-                        editingRustDeskPeer = nil
-                        Task { await store.changeRustDeskPeer("set_peer_alias", id: device.id, alias: alias) }
-                    }
-                    .keyboardShortcut(.defaultAction)
-                }
-            }
-            .padding(20).frame(width: 320)
+            rustDeskAliasSheet(device)
         }
-        .sheet(item: $activeFileTransferDevice) { device in
-            let trustedLocal = device.id == "local-this-mac"
-                && device.ownerUsername == nil
-                && device.observedAddress == nil
-            FileTransferSplitView(
-                device: device,
-                isLocalDevice: trustedLocal,
-                unifiedCore: store.unifiedCore,
-                sidecar: SidecarClientBridge(rustCore: store.rustCore)
-            ) {
-                activeFileTransferDevice = nil
-            }
-        }
-        .sheet(item: $activeTerminalDevice) { device in
-            let trustedLocal = device.id == "local-this-mac"
-                && device.ownerUsername == nil
-                && device.observedAddress == nil
-            TerminalSessionView(
-                device: device,
-                isLocalDevice: trustedLocal,
-                unifiedCore: store.unifiedCore,
-                sidecar: SidecarClientBridge(rustCore: store.rustCore)
-            ) {
-                activeTerminalDevice = nil
-            }
-        }
-        .sheet(item: $activePortForwardDevice) { device in
-            PortForwardPanelView(
-                device: device,
-                rustCore: store.rustCore,
-                unifiedCore: store.unifiedCore,
-                sidecar: SidecarClientBridge(rustCore: store.rustCore)
-            ) {
-                activePortForwardDevice = nil
-            }
+        .sheet(item: $activeModal) { modal in
+            modalSheetContent(modal)
         }
         .alert(
             "提示",
@@ -131,57 +78,48 @@ struct MainSidebarView: View {
         }
     }
 
-    // MARK: - Left Sidebar (CC-Remote `MdSwiftShellSidebar`)
+    // MARK: - Left Sidebar
 
     private var sidebar: some View {
         VStack(spacing: 0) {
             Spacer().frame(height: 44)
 
             if let session = store.activeSession {
-                activeIncomingBanner(session)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
+                activeSessionBanner(session)
+                    .padding(.horizontal, CcSpace.s2)
+                    .padding(.bottom, CcSpace.s2)
             }
 
             if store.permissions.missingHostPermissionsCount > 0 {
                 sidebarPermissionNotice
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
+                    .padding(.horizontal, CcSpace.s2)
+                    .padding(.bottom, CcSpace.s2)
             }
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    // Section 1: 我的设备
-                    sidebarSection(title: "我的设备", icon: "macbook.and.iphone", isExpanded: $ownedExpanded) {
+                VStack(alignment: .leading, spacing: 2) {
+                    sidebarSection(title: "我的设备", isExpanded: $ownedExpanded) {
                         ForEach(store.ownedDevices) { device in
-                            CcSidebarRow(
-                                label: device.displayName,
-                                symbol: platformSymbol(device.platform),
-                                isDevice: true,
-                                online: device.isOnline,
+                            KfrSidebarDeviceRow(
+                                device: device,
                                 selected: store.selectedDestination == .device(device.id),
-                                badgeCount: store.activeSession?.device.id == device.id ? 1 : 0
+                                activeSessionCount: store.activeSession?.device.id == device.id ? 1 : 0
                             ) {
                                 store.selectedDestination = .device(device.id)
                             }
                         }
 
-                        CcSidebarRow(
+                        KfrSidebarActionRow(
                             label: "添加直连设备",
-                            symbol: "plus",
-                            isDevice: false,
-                            online: true,
+                            icon: .add,
                             selected: store.selectedDestination == .directDevices
                         ) {
                             store.selectedDestination = .directDevices
                         }
 
-                        CcSidebarRow(
+                        KfrSidebarActionRow(
                             label: "全部设备",
-                            symbol: "square.grid.2x2.fill",
-                            isDevice: false,
-                            isGridIcon: true,
-                            online: true,
+                            icon: .allDevices,
                             selected: store.selectedDestination == .allDevices
                         ) {
                             store.selectedDestination = .allDevices
@@ -189,15 +127,12 @@ struct MainSidebarView: View {
                     }
 
                     if !store.rustDeskDevices.isEmpty {
-                        sidebarSection(title: "RustDesk 设备", icon: "desktopcomputer", isExpanded: $sharedExpanded) {
+                        sidebarSection(title: "RustDesk 设备", isExpanded: $sharedExpanded) {
                             ForEach(store.rustDeskDevices) { device in
-                                CcSidebarRow(
-                                    label: device.displayName,
-                                    symbol: platformSymbol(device.platform),
-                                    isDevice: true,
-                                    online: device.isOnline,
+                                KfrSidebarDeviceRow(
+                                    device: device,
                                     selected: store.selectedDestination == .device(device.id),
-                                    badgeCount: store.activeSession?.device.id == device.id ? 1 : 0
+                                    activeSessionCount: store.activeSession?.device.id == device.id ? 1 : 0
                                 ) {
                                     store.selectedDestination = .device(device.id)
                                 }
@@ -205,137 +140,157 @@ struct MainSidebarView: View {
                         }
                     }
 
-                    // Section 3: 远程协助
-                    sidebarSection(title: "远程协助", icon: "person.2.wave.2", isExpanded: $assistExpanded) {
-                        CcSidebarRow(
+                    sidebarSection(title: "远程协助", isExpanded: $assistExpanded) {
+                        KfrSidebarActionRow(
                             label: "开始协助",
-                            symbol: "arrow.left.arrow.right",
-                            isDevice: false,
-                            online: true,
+                            icon: .assist,
                             selected: store.selectedDestination == .remoteAssist
                         ) {
                             store.selectedDestination = .remoteAssist
                         }
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.top, 4)
-                .padding(.bottom, 16)
+                .padding(.horizontal, CcSpace.s2)
+                .padding(.bottom, CcSpace.s4)
             }
+
+            sidebarFooter
         }
     }
 
-    private func activeIncomingBanner(_ session: ActiveStreamSession) -> some View {
+    private func activeSessionBanner(_ session: ActiveStreamSession) -> some View {
         Button {
             openWindow(id: "stream-session", value: session.id)
         } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
+            HStack(spacing: CcSpace.s2) {
+                CcStatusDot(color: CcPalette.overlayLiveDot)
+                VStack(alignment: .leading, spacing: 2) {
                     Text("远程控制中")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.white)
-                    Spacer()
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .font(CcType.bodySemibold)
+                        .foregroundStyle(CcPalette.onAccent)
+                    Text(session.device.displayName)
+                        .font(CcType.caption)
+                        .foregroundStyle(CcPalette.onAccent.opacity(0.85))
+                        .lineLimit(1)
                 }
-                Text("正在连接 \(session.device.displayName)")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .lineLimit(1)
+                Spacer()
+                Image(systemName: KfrIcon.fullscreen.rawValue)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(CcPalette.onAccent.opacity(0.9))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                LinearGradient(
-                    colors: [CcPalette.bannerStart, CcPalette.bannerEnd],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
+            .padding(.horizontal, CcSpace.s3)
+            .padding(.vertical, 9)
+            .background(CcPalette.accent, in: .rect(cornerRadius: CcRadius.row))
         }
         .buttonStyle(.plain)
-        .focusEffectDisabled()
+        .accessibilityLabel("返回正在进行的远控会话：\(session.device.displayName)")
     }
 
     private var sidebarPermissionNotice: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.circle")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.orange)
-                Text("需要授予系统权限")
-                    .font(.system(size: 12.5, weight: .semibold))
+        HStack(alignment: .top, spacing: CcSpace.s2) {
+            Image(systemName: KfrIcon.shieldAlert.rawValue)
+                .font(.system(size: 15))
+                .foregroundStyle(CcPalette.warning)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("缺少 \(store.permissions.missingHostPermissionsCount) 项被控权限")
+                    .font(CcType.footnoteMedium)
                     .foregroundStyle(CcPalette.textPrimary)
+                Text("授予「屏幕录制」与「辅助功能」后才能接收连接。")
+                    .font(CcType.caption)
+                    .foregroundStyle(CcPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("前往设置") {
+                    store.openSettings(tab: .permissions)
+                }
+                .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                .padding(.top, 2)
             }
-            Text("缺少 \(store.permissions.missingHostPermissionsCount) 项被控权限，请完成授权后再接收连接。")
-                .font(.system(size: 11))
-                .foregroundStyle(CcPalette.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Button("前往设置") {
-                store.openSettings(tab: .permissions)
-            }
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4.5)
-            .background(Color.orange, in: Capsule())
-            .buttonStyle(.plain)
         }
-        .padding(11)
+        .padding(CcSpace.s3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.8)
-        )
+        .background(CcPalette.warningBg, in: .rect(cornerRadius: CcRadius.row))
     }
 
     private func sidebarSection<Content: View>(
         title: String,
-        icon: String,
         isExpanded: Binding<Bool>,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Button {
-                withAnimation(.snappy(duration: 0.16)) {
+                if reduceMotion {
                     isExpanded.wrappedValue.toggle()
+                } else {
+                    withAnimation(CcMotion.easeBase) {
+                        isExpanded.wrappedValue.toggle()
+                    }
                 }
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: icon)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(CcPalette.textPrimary)
-                        .frame(width: 20)
+                HStack(spacing: 6) {
                     Text(title)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(CcPalette.textPrimary)
+                        .font(CcType.caption)
+                        .foregroundStyle(CcPalette.textTertiary)
                     Spacer()
-                    Image(systemName: isExpanded.wrappedValue ? "chevron.up" : "chevron.down")
+                    Image(systemName: isExpanded.wrappedValue ? KfrIcon.chevronDown.rawValue : KfrIcon.chevronRight.rawValue)
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(CcPalette.textSecondary)
+                        .foregroundStyle(CcPalette.textTertiary)
                 }
-                .padding(.horizontal, 8)
-                .frame(height: 34)
+                .padding(.horizontal, 10)
+                .frame(height: 28)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .focusEffectDisabled()
+            .padding(.top, CcSpace.s3)
 
             if isExpanded.wrappedValue {
-                VStack(alignment: .leading, spacing: 1) {
-                    content()
-                }
+                content()
             }
         }
     }
 
-    // MARK: - Right Stage & Top Bar (CC-Remote `MdSwiftShellBar`)
+    private var sidebarFooter: some View {
+        HStack(spacing: CcSpace.s2) {
+            Button {
+                store.openSettings(tab: .network)
+            } label: {
+                HStack(spacing: CcSpace.s2) {
+                    Circle()
+                        .fill(CcPalette.bgSelected)
+                        .frame(width: 24, height: 24)
+                        .overlay {
+                            Image(systemName: KfrIcon.account.rawValue)
+                                .font(.system(size: 13))
+                                .foregroundStyle(CcPalette.accentText)
+                        }
+                    Text(store.rustDeskAccount ?? "未登录账号")
+                        .font(CcType.footnote)
+                        .foregroundStyle(store.rustDeskAccount == nil ? CcPalette.textSecondary : CcPalette.textPrimary)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("账户与网络设置")
 
-    @ViewBuilder
+            Spacer()
+
+            KfrIconButton(icon: .settings, label: "设置 (⌘,)") {
+                store.openSettings(tab: .general)
+            }
+        }
+        .padding(.horizontal, CcSpace.s3)
+        .padding(.vertical, 10)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(CcPalette.borderHairline)
+                .frame(height: 1)
+        }
+    }
+
+    // MARK: - Right Stage & Top Header Bar
+
     private var mainStage: some View {
         VStack(spacing: 0) {
             topHeaderBar
@@ -343,7 +298,19 @@ struct MainSidebarView: View {
             switch store.selectedDestination {
             case .device:
                 if let device = store.selectedDevice {
-                    deviceDetailStage(device)
+                    DeviceDetailView(
+                        store: store,
+                        device: device,
+                        onLaunchSession: { dev, viewOnly in
+                            Task { await launchSession(device: dev, viewOnly: viewOnly) }
+                        },
+                        onOpenStreamWindow: { sessionId in
+                            openWindow(id: "stream-session", value: sessionId)
+                        },
+                        onOpenFileTransfer: { dev in activeModal = .fileTransfer(dev) },
+                        onOpenTerminal: { dev in activeModal = .terminal(dev) },
+                        onOpenPortForward: { dev in activeModal = .portForward(dev) }
+                    )
                 } else {
                     emptyStage
                 }
@@ -356,12 +323,13 @@ struct MainSidebarView: View {
                     savedEndpoints: savedEps,
                     pairedEndpoints: Set(store.savedHosts.filter(\.paired).map(\.endpoint)),
                     rustDeskPeerIDs: Set(store.rustDeskPeers.map(\.id)),
+                    rttProvider: { store.rttMs(for: $0) },
                     onRefresh: { refreshDevices() },
                     onSelect: { device in store.selectedDestination = .device(device.id) },
                     onConnect: { device in Task { await launchSession(device: device, viewOnly: false) } },
                     onWatch: { device in Task { await launchSession(device: device, viewOnly: true) } },
-                    onFileTransfer: { device in activeFileTransferDevice = device },
-                    onTerminal: { device in activeTerminalDevice = device },
+                    onFileTransfer: { device in activeModal = .fileTransfer(device) },
+                    onTerminal: { device in activeModal = .terminal(device) },
                     onToggleFavorite: { device in toggleFavorite(device) },
                     onEditAddressBook: { device in beginEditAddressBook(device) },
                     onRevokeOrRemove: { device in revokeOrRemove(device, savedEndpoints: savedEps) }
@@ -375,7 +343,7 @@ struct MainSidebarView: View {
     }
 
     private var topHeaderBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: CcSpace.s3) {
             if let device = store.selectedDevice {
                 CcStatusPill(
                     online: device.isOnline,
@@ -383,51 +351,63 @@ struct MainSidebarView: View {
                 )
 
                 Text(device.displayName)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(CcType.title3)
                     .foregroundStyle(device.isOnline ? CcPalette.textPrimary : CcPalette.textSecondary)
                     .lineLimit(1)
 
                 peerMoreMenu(device)
             } else {
                 Text(headerTitle)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(CcType.title3)
                     .foregroundStyle(CcPalette.textPrimary)
+
+                if store.selectedDestination == .allDevices {
+                    let count = store.allKnownDevices.count
+                    let onlineCount = store.allKnownDevices.count(where: \.isOnline)
+                    KfrTagBadge(text: "\(count) 台 · \(onlineCount) 台在线")
+                }
             }
 
             Spacer()
 
-            // Floating monochrome utility pill (macOS 26+ Liquid Glass / macOS 14-15 hairline capsule)
             HStack(spacing: 2) {
-                headerPillButton(icon: "rectangle.on.rectangle", help: "全部设备") {
-                    store.selectedDestination = .allDevices
+                if store.selectedDevice != nil {
+                    KfrIconButton(icon: .monitor, label: "串流参数设置") {
+                        showQuickParamsPopover.toggle()
+                    }
+                    .popover(isPresented: $showQuickParamsPopover, arrowEdge: .bottom) {
+                        quickStreamParamsPopover
+                    }
                 }
-                headerPillButton(
-                    icon: store.isProbingPresence ? "arrow.triangle.2.circlepath" : "arrow.clockwise",
-                    help: "刷新设备状态"
-                ) {
+
+                KfrIconButton(icon: .refresh, label: "刷新设备状态") {
                     refreshDevices()
                 }
-                headerPillButton(icon: "person.circle", help: "账户与网络设置") {
-                    store.openSettings(tab: .network)
+
+                KfrIconButton(icon: .diagnostics, label: "诊断与日志") {
+                    store.openSettings(tab: .diagnostics)
                 }
-                headerPillButton(icon: "line.3.horizontal", help: "设置 (⌘,)") {
-                    store.openSettings(tab: .general)
+
+                KfrIconButton(icon: .allDevices, label: "全部设备") {
+                    store.selectedDestination = .allDevices
                 }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .modifier(CcToolbarPillModifier())
         }
-        .padding(.leading, 32)
-        .padding(.trailing, 16)
+        .padding(.leading, CcSpace.s6)
+        .padding(.trailing, CcSpace.s3)
         .frame(height: 52)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(CcPalette.borderHairline)
+                .frame(height: 1)
+        }
     }
 
     private func peerMoreMenu(_ device: DeviceItem) -> some View {
         let savedEps = Set(store.savedHosts.map(\.endpoint))
         let isSaved = device.observedAddress.map { savedEps.contains($0) } ?? false
         return Menu {
-            Button("刷新在线状态") {
+            Button("刷新在线状态", systemImage: KfrIcon.refresh.rawValue) {
                 if let addr = device.observedAddress {
                     Task { await store.probeSingleHost(endpoint: addr) }
                 } else {
@@ -435,19 +415,25 @@ struct MainSidebarView: View {
                 }
             }
             if let addr = device.observedAddress {
-                Button("复制设备地址 (\(addr))") {
+                Button("复制设备地址 (\(addr))", systemImage: KfrIcon.copy.rawValue) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(addr, forType: .string)
                 }
             }
             if store.rustDeskPeers.contains(where: { $0.id == device.id }) {
                 Divider()
-                Button(device.displayName.hasPrefix("★ ") ? "取消收藏" : "收藏设备") { toggleFavorite(device) }
-                Button("修改设备别名…") { beginEditAddressBook(device) }
-                Button("移除设备", role: .destructive) { revokeOrRemove(device, savedEndpoints: savedEps) }
+                Button(
+                    device.displayName.hasPrefix("★ ") ? "取消收藏" : "收藏设备",
+                    systemImage: KfrIcon.favorite.rawValue
+                ) { toggleFavorite(device) }
+                Button("编辑别名…", systemImage: KfrIcon.edit.rawValue) { beginEditAddressBook(device) }
+                Divider()
+                Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive) {
+                    revokeOrRemove(device, savedEndpoints: savedEps)
+                }
             } else if isSaved {
                 Divider()
-                Button("移除设备", role: .destructive) {
+                Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive) {
                     if let address = device.observedAddress {
                         store.removeSavedHost(address)
                         if let first = store.ownedDevices.first {
@@ -457,12 +443,11 @@ struct MainSidebarView: View {
                 }
             }
         } label: {
-            Image(systemName: "ellipsis")
-                .rotationEffect(.degrees(90))
-                .font(.system(size: 13, weight: .bold))
+            Image(systemName: KfrIcon.more.rawValue)
+                .font(.system(size: 14))
                 .foregroundStyle(CcPalette.textSecondary)
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
+                .frame(width: 28, height: 28)
+                .contentShape(.rect(cornerRadius: CcRadius.control))
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -479,240 +464,10 @@ struct MainSidebarView: View {
         }
     }
 
-    private func headerPillButton(icon: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 13.5, weight: .regular))
-                .foregroundStyle(CcPalette.textPrimary.opacity(0.82))
-                .frame(width: 30, height: 26)
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .help(help)
-        .accessibilityLabel(help)
-    }
-
-    // MARK: - Single Device Hero Card (1:1 `MdSwiftDetailView`: 600×284 = 240 Hero + 1 Divider + 43 Tools)
-
-    private func deviceDetailStage(_ device: DeviceItem) -> some View {
-        let activeForThisDevice = store.activeSession?.device.id == device.id ? store.activeSession : nil
-        let isLocalSelf = device.id == "local-this-mac"
-        let isRustDesk = store.rustDeskPeers.contains { $0.id == device.id }
-        let canLaunch = (device.isOnline || isRustDesk) && activeForThisDevice == nil
-
-        return GeometryReader { viewport in
-            let cardWidth = max(320, min(600, viewport.size.width - 80))
-            let heroHeight = round(cardWidth / 2.5)
-
-            ScrollView {
-                VStack(spacing: 0) {
-                    // Top Hero Preview Area (`aspectRatio 2.5`)
-                    ZStack {
-                        heroGradient(for: device.platform)
-
-                        if !device.isOnline {
-                            Color.white.opacity(0.22)
-                        }
-
-                        Image(systemName: platformSymbol(device.platform))
-                            .font(.system(size: 52, weight: .light))
-                            .foregroundStyle(.white.opacity(0.45))
-
-                        if let session = activeForThisDevice {
-                            Color.black.opacity(0.42)
-                            VStack(spacing: 12) {
-                                Image(systemName: "wifi")
-                                    .font(.system(size: 26, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.85))
-                                Text("已建立远程连接")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(.white.opacity(0.82))
-                                Button("显示远控窗口") {
-                                    openWindow(id: "stream-session", value: session.id)
-                                }
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 18)
-                                .frame(height: 30)
-                                .background(CcPalette.accent, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .buttonStyle(.plain)
-                            }
-                        } else if canLaunch {
-                            Button {
-                                Task { await launchSession(device: device, viewOnly: false) }
-                            } label: {
-                                ZStack {
-                                    Color.black.opacity(heroHovering ? 0.14 : 0)
-                                    HStack(spacing: 8) {
-                                        Text(isLocalSelf ? "本机画面自测" : "进入桌面")
-                                            .font(.system(size: 16, weight: .semibold))
-                                            .foregroundStyle(.white)
-                                        Image(systemName: "arrow.right")
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundStyle(.white)
-                                    }
-                                    .shadow(color: .black.opacity(0.28), radius: 6)
-                                    .offset(x: heroHovering ? 4 : 0)
-                                    .opacity(heroHovering ? 1 : 0.85)
-                                    .frame(maxHeight: .infinity, alignment: .bottom)
-                                    .padding(.bottom, 22)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .onHover { hot in
-                                withAnimation(.easeInOut(duration: 0.15)) {
-                                    heroHovering = hot
-                                }
-                            }
-                        } else if !device.isOnline {
-                            VStack(spacing: 10) {
-                                Button {
-                                    if let addr = device.observedAddress {
-                                        Task { await store.probeSingleHost(endpoint: addr) }
-                                    }
-                                } label: {
-                                    Image(systemName: store.isProbingPresence ? "arrow.triangle.2.circlepath" : "power")
-                                        .font(.system(size: 22, weight: .medium))
-                                        .foregroundStyle(CcPalette.textPrimary)
-                                        .frame(width: 56, height: 56)
-                                        .background(.white.opacity(0.88), in: Circle())
-                                        .shadow(color: .black.opacity(0.10), radius: 8, y: 2)
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(store.isProbingPresence || device.observedAddress == nil)
-
-                                Text(store.isProbingPresence ? "正在检测设备在线状态…" : "设备离线 · 点击重新检测")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.white.opacity(0.92))
-                                    .shadow(color: .black.opacity(0.35), radius: 4)
-                            }
-                        }
-                    }
-                    .frame(width: cardWidth, height: heroHeight)
-                    .clipped()
-
-                    // 1pt Hairline Divider
-                    Rectangle()
-                        .fill(CcPalette.cardBorder)
-                        .frame(height: 1)
-
-                    // 43pt Crisp Horizontal Pinned Tool Strip (1:1 CC-Remote `tools`)
-                    HStack(spacing: 0) {
-                        if !isRustDesk {
-                            toolStripItem(icon: "folder", label: "文件传输", enabled: device.isOnline) {
-                                activeFileTransferDevice = device
-                            }
-                            toolVerticalDivider
-                        }
-                        toolStripItem(icon: "eye", label: "观看模式", enabled: canLaunch) {
-                            Task { await launchSession(device: device, viewOnly: true) }
-                        }
-                        if !isRustDesk {
-                            toolVerticalDivider
-                            toolStripItem(icon: "terminal", label: "终端", enabled: device.isOnline) {
-                                activeTerminalDevice = device
-                            }
-                            toolVerticalDivider
-                            toolStripItem(icon: "arrow.left.arrow.right.square", label: "端口映射", enabled: device.isOnline) {
-                                activePortForwardDevice = device
-                            }
-                        }
-                        toolVerticalDivider
-                        Button {
-                            showQuickParamsPopover.toggle()
-                        } label: {
-                            Image(systemName: "square.grid.2x2")
-                                .font(.system(size: 14, weight: .regular))
-                                .foregroundStyle(CcPalette.textSecondary)
-                                .frame(width: 52, height: 43)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("串流参数设置")
-                        .accessibilityLabel("串流参数设置")
-                        .popover(isPresented: $showQuickParamsPopover, arrowEdge: .bottom) {
-                            quickStreamParamsPopover
-                        }
-                    }
-                    .frame(height: 43)
-                }
-                .frame(width: cardWidth)
-                .clipShape(RoundedRectangle(cornerRadius: CcRadius.outer))
-                .modifier(CcCardModifier(pureBackground: true, radius: CcRadius.outer))
-                .padding(.top, 30)
-                .padding(.bottom, 28)
-                .frame(maxWidth: .infinity)
-            }
-        }
-    }
-
-    private func toolStripItem(
-        icon: String,
-        label: String,
-        enabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 13.5, weight: .regular))
-                Text(label)
-                    .font(.system(size: 13, weight: .regular))
-            }
-            .foregroundStyle(enabled ? CcPalette.textPrimary : CcPalette.textMuted.opacity(0.55))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-    }
-
-    private var toolVerticalDivider: some View {
-        Rectangle()
-            .fill(CcPalette.divider)
-            .frame(width: 1, height: 18)
-    }
-
-    private func heroGradient(for platform: DevicePlatform) -> LinearGradient {
-        switch platform {
-        case .macos:
-            LinearGradient(
-                colors: [
-                    Color(red: 0.94, green: 0.68, blue: 0.44),
-                    Color(red: 0.48, green: 0.62, blue: 0.84),
-                    Color(red: 0.22, green: 0.34, blue: 0.56),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        case .windows:
-            LinearGradient(
-                colors: [
-                    Color(red: 0.14, green: 0.42, blue: 0.88),
-                    Color(red: 0.11, green: 0.56, blue: 0.72),
-                    Color(red: 0.13, green: 0.21, blue: 0.36),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        default:
-            LinearGradient(
-                colors: [
-                    Color(red: 0.26, green: 0.35, blue: 0.52),
-                    Color(red: 0.15, green: 0.20, blue: 0.30),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
-    }
-
     private var quickStreamParamsPopover: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: CcSpace.s3) {
             Text("串流画质与帧率")
-                .font(.system(size: 13, weight: .semibold))
+                .font(CcType.bodySemibold)
                 .foregroundStyle(CcPalette.textPrimary)
 
             Picker("目标帧率", selection: $store.settings.targetFps) {
@@ -725,11 +480,11 @@ struct MainSidebarView: View {
 
             HStack {
                 Text("目标码率")
-                    .font(.caption)
+                    .font(CcType.footnote)
                     .foregroundStyle(CcPalette.textSecondary)
                 Spacer()
                 Text("\(Int(store.settings.bitrateMbps)) Mbps")
-                    .font(.caption.monospacedDigit())
+                    .font(CcType.footnoteMedium.monospacedDigit())
                     .foregroundStyle(CcPalette.textPrimary)
             }
             Slider(
@@ -748,21 +503,114 @@ struct MainSidebarView: View {
             }
             .controlSize(.small)
         }
-        .padding(16)
+        .padding(CcSpace.s4)
         .frame(width: 280)
     }
 
     private var emptyStage: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "desktopcomputer")
-                .font(.system(size: 36, weight: .light))
-                .foregroundStyle(CcPalette.textMuted)
-            Text("请从左侧选择一台设备")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(CcPalette.textSecondary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ContentUnavailableView(
+            "未选择设备",
+            systemImage: KfrIcon.device.rawValue,
+            description: Text("请从左侧选择一台设备，或打开「全部设备」查看在线状态。")
+        )
     }
+
+    // MARK: - Sheets
+
+    private func rustDeskConnectSheet(_ device: DeviceItem) -> some View {
+        VStack(alignment: .leading, spacing: CcSpace.s3) {
+            Text("连接 \(device.displayName)")
+                .font(CcType.title3)
+                .foregroundStyle(CcPalette.textPrimary)
+            SecureField("设备密码（已保存信任可留空）", text: $rustDeskPassword)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Button("取消") { rustDeskConnection = nil }
+                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                Spacer()
+                Button("连接") {
+                    let session = store.openRustDeskSession(
+                        peerId: device.id,
+                        password: rustDeskPassword,
+                        platform: device.platform,
+                        viewOnly: rustDeskViewOnly
+                    )
+                    rustDeskConnection = nil
+                    rustDeskPassword = ""
+                    openWindow(id: "stream-session", value: session.id)
+                }
+                .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(CcSpace.s5)
+        .frame(width: 340)
+    }
+
+    private func rustDeskAliasSheet(_ device: DeviceItem) -> some View {
+        VStack(alignment: .leading, spacing: CcSpace.s3) {
+            Text("编辑设备别名")
+                .font(CcType.title3)
+                .foregroundStyle(CcPalette.textPrimary)
+            TextField("设备别名", text: $rustDeskAlias)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Button("取消") { editingRustDeskPeer = nil }
+                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                Spacer()
+                Button("保存") {
+                    let alias = rustDeskAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+                    editingRustDeskPeer = nil
+                    Task { await store.changeRustDeskPeer("set_peer_alias", id: device.id, alias: alias) }
+                }
+                .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(CcSpace.s5)
+        .frame(width: 340)
+    }
+
+    @ViewBuilder
+    private func modalSheetContent(_ modal: MainSheetModal) -> some View {
+        switch modal {
+        case .fileTransfer(let device):
+            let trustedLocal = device.id == "local-this-mac"
+                && device.ownerUsername == nil
+                && device.observedAddress == nil
+            FileTransferSplitView(
+                device: device,
+                isLocalDevice: trustedLocal,
+                unifiedCore: store.unifiedCore,
+                sidecar: SidecarClientBridge(rustCore: store.rustCore)
+            ) {
+                activeModal = nil
+            }
+        case .terminal(let device):
+            let trustedLocal = device.id == "local-this-mac"
+                && device.ownerUsername == nil
+                && device.observedAddress == nil
+            TerminalSessionView(
+                device: device,
+                isLocalDevice: trustedLocal,
+                unifiedCore: store.unifiedCore,
+                sidecar: SidecarClientBridge(rustCore: store.rustCore)
+            ) {
+                activeModal = nil
+            }
+        case .portForward(let device):
+            PortForwardPanelView(
+                device: device,
+                rustCore: store.rustCore,
+                unifiedCore: store.unifiedCore,
+                sidecar: SidecarClientBridge(rustCore: store.rustCore)
+            ) {
+                activeModal = nil
+            }
+        }
+    }
+
+    // MARK: - Actions
 
     private func refreshDevices() {
         Task {
@@ -803,97 +651,97 @@ struct MainSidebarView: View {
             Task { await store.changeRustDeskPeer("remove_peer", id: device.id) }
         }
     }
+}
 
-    private func platformSymbol(_ platform: DevicePlatform) -> String {
-        switch platform {
-        case .macos: "apple.logo"
-        case .windows: "square.grid.2x2.fill"
-        case .linux: "terminal.fill"
-        case .ios: "iphone"
-        case .android: "smartphone"
+// MARK: - Sidebar Rows
+
+private struct KfrSidebarDeviceRow: View {
+    let device: DeviceItem
+    let selected: Bool
+    let activeSessionCount: Int
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    private var cleanName: String {
+        device.displayName.hasPrefix("★ ")
+            ? String(device.displayName.dropFirst(2))
+            : device.displayName
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                KfrBrandLogo(platform: device.platform, size: 15)
+                    .foregroundStyle(selected ? CcPalette.accentText : CcPalette.textSecondary)
+
+                Text(cleanName)
+                    .font(CcType.body)
+                    .foregroundStyle(device.isOnline ? CcPalette.textPrimary : CcPalette.textSecondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: CcSpace.s1)
+
+                if activeSessionCount > 0 {
+                    KfrTagBadge(text: "\(activeSessionCount)")
+                }
+
+                if device.isOnline {
+                    CcStatusDot(color: CcPalette.success)
+                } else {
+                    Circle()
+                        .strokeBorder(CcPalette.textTertiary, lineWidth: 1.5)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(
+                selected ? CcPalette.bgSelected : (hovering ? CcPalette.bgHover : Color.clear),
+                in: .rect(cornerRadius: CcRadius.row)
+            )
+            .contentShape(.rect(cornerRadius: CcRadius.row))
         }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityLabel("\(cleanName)，\(device.isOnline ? "在线" : "离线")")
     }
 }
 
-// MARK: - CC-Remote Sidebar Row (`MdSwiftSidebarRow`)
-
-private struct CcSidebarRow: View {
+private struct KfrSidebarActionRow: View {
     let label: String
-    let symbol: String
-    let isDevice: Bool
-    var isGridIcon: Bool = false
-    let online: Bool
+    let icon: KfrIcon
     let selected: Bool
-    var badgeCount: Int = 0
     let action: () -> Void
 
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                if isDevice {
-                    Circle()
-                        .fill(online ? CcPalette.online : Color.clear)
-                        .frame(width: 6, height: 6)
-                        .padding(.leading, 8)
-                } else {
-                    Spacer().frame(width: 14)
-                }
-
-                if isGridIcon {
-                    Image(systemName: symbol)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(CcPalette.accent)
-                        .frame(width: 20, height: 20)
-                } else {
-                    Image(systemName: symbol)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 20, height: 20)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(isDevice && !online ? CcPalette.offlineTile : CcPalette.accent)
-                        )
-                }
+            HStack(spacing: 10) {
+                Image(systemName: icon.rawValue)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(selected ? CcPalette.accentText : CcPalette.textSecondary)
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
 
                 Text(label)
-                    .font(.system(size: 14, weight: (isDevice && !online) ? .regular : .medium))
-                    .foregroundStyle((isDevice && !online) ? CcPalette.textMuted : CcPalette.textPrimary)
+                    .font(CcType.body)
+                    .foregroundStyle(CcPalette.textPrimary)
                     .lineLimit(1)
 
-                Spacer(minLength: 4)
-
-                if badgeCount > 0 {
-                    HStack(spacing: 3) {
-                        Image(systemName: "rectangle.on.rectangle")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text("\(badgeCount)")
-                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    }
-                    .foregroundStyle(CcPalette.accent)
-                    .padding(.horizontal, 6)
-                    .frame(height: 18)
-                    .background(CcPalette.accentSoft, in: Capsule())
-                }
+                Spacer()
             }
-            .padding(.trailing, 8)
-            .frame(height: 34)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(selected ? CcPalette.sidebarSelected : (hovering ? CcPalette.sidebarHover : Color.clear))
+                selected ? CcPalette.bgSelected : (hovering ? CcPalette.bgHover : Color.clear),
+                in: .rect(cornerRadius: CcRadius.row)
             )
-            .contentShape(Rectangle())
+            .contentShape(.rect(cornerRadius: CcRadius.row))
         }
         .buttonStyle(.plain)
-        .focusEffectDisabled()
         .onHover { hovering = $0 }
-    }
-}
-
-private struct CcToolbarPillModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        content.modifier(CcGlassSurface(shape: RoundedRectangle(cornerRadius: CcRadius.inner),
-                                        material: .ultraThinMaterial, interactive: true, shadowOpacity: 0.06))
     }
 }

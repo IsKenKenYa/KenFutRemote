@@ -109,8 +109,8 @@ struct PortForwardPanelView: View {
             addRuleBar
             if let validationMessage {
                 Text(validationMessage)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                    .font(CcType.footnote)
+                    .foregroundStyle(CcPalette.warning)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
@@ -120,7 +120,7 @@ struct PortForwardPanelView: View {
                 ForEach(rules) { rule in
                     HStack(spacing: 12) {
                         Circle()
-                            .fill(rule.active ? Color.green : Color.secondary.opacity(0.4))
+                            .fill(rule.active ? CcPalette.success : CcPalette.textTertiary.opacity(0.4))
                             .frame(width: 8, height: 8)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(rule.id)
@@ -171,8 +171,8 @@ struct PortForwardPanelView: View {
 
     private var headerBar: some View {
         HStack(spacing: 12) {
-            Image(systemName: "point.3.connected.trianglepath.dotted")
-                .foregroundStyle(.purple)
+            Image(systemName: KfrIcon.portForward.rawValue)
+                .foregroundStyle(CcPalette.accentText)
             VStack(alignment: .leading, spacing: 2) {
                 Text("TCP 端口映射 · \(device.displayName)")
                     .font(.headline)

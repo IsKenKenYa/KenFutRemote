@@ -95,7 +95,7 @@ final class AppStore {
         rustDeskPeers.map { peer in
             DeviceItem(
                 id: peer.id, displayName: peer.label,
-                platform: peer.platform.flatMap { DevicePlatform(rawValue: $0.lowercased().replacingOccurrences(of: " ", with: "")) } ?? .windows,
+                platform: peer.platform.flatMap { DevicePlatform.from(raw: $0) } ?? .windows,
                 isOnline: peer.online == true, route: .l1DirectUdp
             )
         }

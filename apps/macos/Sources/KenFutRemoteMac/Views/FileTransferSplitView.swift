@@ -102,8 +102,8 @@ struct FileTransferSplitView: View {
 
     private var headerBar: some View {
         HStack(spacing: 12) {
-            Image(systemName: "folder.badge.gearshape")
-                .foregroundStyle(.blue)
+            Image(systemName: KfrIcon.fileTransfer.rawValue)
+                .foregroundStyle(CcPalette.accentText)
             VStack(alignment: .leading, spacing: 2) {
                 Text("双栏文件管理 · \(device.displayName)")
                     .font(.headline)
@@ -216,7 +216,7 @@ struct FileTransferSplitView: View {
             List(items, selection: selection) { item in
                 HStack(spacing: 8) {
                     Image(systemName: item.isDirectory ? "folder.fill" : "doc.text")
-                        .foregroundStyle(item.isDirectory ? .blue : .secondary)
+                        .foregroundStyle(item.isDirectory ? CcPalette.accentText : CcPalette.textSecondary)
                     Text(item.name)
                         .lineLimit(1)
                     Spacer()
@@ -249,8 +249,8 @@ struct FileTransferSplitView: View {
                 ForEach(transfers.prefix(4)) { task in
                     HStack(spacing: 10) {
                         Text(task.direction)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.blue)
+                            .font(CcType.caption)
+                            .foregroundStyle(CcPalette.accentText)
                         Text(task.fileName)
                             .font(.caption)
                             .lineLimit(1)

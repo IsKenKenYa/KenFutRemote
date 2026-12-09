@@ -1,7 +1,5 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// 1:1 port of CC-Remote's `MdSwiftDevicesView` & `MdSwiftDeviceCard`:
-// 56pt crisp horizontal rows, `#FBFBFB` surface, `#EFEFEF` border, hover highlight,
-// inline quick icons (connect / file transfer / terminal / more) + full context menu.
+// 全部设备网格视图，遵循 kfr-design-system.html .dcard 卡片规范。
 
 import SwiftUI
 
@@ -10,6 +8,7 @@ struct DeviceGridView: View {
     let savedEndpoints: Set<String>
     let pairedEndpoints: Set<String>
     let rustDeskPeerIDs: Set<String>
+    let rttProvider: (DeviceItem) -> UInt32?
     let onRefresh: () -> Void
     let onSelect: (DeviceItem) -> Void
     let onConnect: (DeviceItem) -> Void
@@ -20,49 +19,39 @@ struct DeviceGridView: View {
     let onEditAddressBook: (DeviceItem) -> Void
     let onRevokeOrRemove: (DeviceItem) -> Void
 
+    @State private var searchText = ""
+
+    private var filteredDevices: [DeviceItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return devices }
+        return devices.filter {
+            $0.displayName.localizedStandardContains(query)
+                || $0.id.localizedStandardContains(query)
+                || ($0.observedAddress?.localizedStandardContains(query) ?? false)
+        }
+    }
+
+    private let columns = [
+        GridItem(.adaptive(minimum: 220, maximum: 280), spacing: CcSpace.s4)
+    ]
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 6) {
-                    Text("全部电脑")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(CcPalette.textPrimary)
-                    Text("\(devices.count)")
-                        .font(.system(size: 14).monospacedDigit())
-                        .foregroundStyle(CcPalette.textMuted)
-                    Spacer()
-                    Button(action: onRefresh) {
-                        Label("刷新状态", systemImage: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(CcPalette.textSecondary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(CcPalette.greyButtonBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                }
+            VStack(alignment: .leading, spacing: CcSpace.s4) {
+                headerRow
 
-                if devices.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "macbook.and.iphone")
-                            .font(.system(size: 34, weight: .light))
-                            .foregroundStyle(CcPalette.textMuted)
-                        Text("暂无已注册设备")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(CcPalette.textPrimary)
-                        Text("前往「添加直连设备」完成配对，或在「远程协助」输入设备 ID。")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(CcPalette.textMuted)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 60)
+                if filteredDevices.isEmpty {
+                    emptyState
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 64)
                 } else {
-                    LazyVStack(spacing: 8) {
-                        ForEach(devices) { device in
+                    LazyVGrid(columns: columns, spacing: CcSpace.s4) {
+                        ForEach(filteredDevices) { device in
                             let isSavedDirect = device.observedAddress.map { savedEndpoints.contains($0) } ?? false
                             let isPaired = device.observedAddress.map { pairedEndpoints.contains($0) } ?? false
-                            CcDeviceListRow(
+                            DeviceGridCard(
                                 device: device,
+                                rttMs: device.isOnline ? rttProvider(device).map(Int.init) : nil,
                                 isSavedDirect: isSavedDirect,
                                 isPaired: isPaired,
                                 isRustDeskPeer: rustDeskPeerIDs.contains(device.id),
@@ -79,16 +68,70 @@ struct DeviceGridView: View {
                     }
                 }
             }
-            .frame(maxWidth: 1080)
-            .padding(.horizontal, 40)
-            .padding(.vertical, 24)
+            .frame(maxWidth: 1120)
+            .padding(.horizontal, CcSpace.s6)
+            .padding(.vertical, CcSpace.s6)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: CcSpace.s3) {
+            HStack(spacing: CcSpace.s2) {
+                Image(systemName: KfrIcon.search.rawValue)
+                    .font(.system(size: 13))
+                    .foregroundStyle(CcPalette.textTertiary)
+                    .accessibilityHidden(true)
+                TextField("搜索设备名称、ID 或地址", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(CcType.body)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: KfrIcon.close.rawValue)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(CcPalette.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索")
+                }
+            }
+            .padding(.horizontal, CcSpace.s3)
+            .frame(maxWidth: 280, minHeight: 30, maxHeight: 30)
+            .background(CcPalette.bgSubtle, in: .rect(cornerRadius: CcRadius.control))
+            .overlay {
+                RoundedRectangle(cornerRadius: CcRadius.control)
+                    .strokeBorder(CcPalette.borderHairline, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+
+            Spacer()
+
+            Button(action: onRefresh) {
+                Label("刷新状态", systemImage: KfrIcon.refresh.rawValue)
+            }
+            .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+        }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ContentUnavailableView(
+                "暂无已登记设备",
+                systemImage: KfrIcon.device.rawValue,
+                description: Text("前往「添加直连设备」或「远程协助」连接新设备。")
+            )
+        } else {
+            ContentUnavailableView.search(text: searchText)
         }
     }
 }
 
-private struct CcDeviceListRow: View {
+private struct DeviceGridCard: View {
     let device: DeviceItem
+    let rttMs: Int?
     let isSavedDirect: Bool
     let isPaired: Bool
     let isRustDeskPeer: Bool
@@ -101,6 +144,7 @@ private struct CcDeviceListRow: View {
     let onEditAddressBook: () -> Void
     let onRevokeOrRemove: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
     private var isLocalMac: Bool { device.id == "local-this-mac" }
@@ -108,128 +152,120 @@ private struct CcDeviceListRow: View {
     private var cleanName: String { isFavorite ? String(device.displayName.dropFirst(2)) : device.displayName }
 
     var body: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Image(systemName: device.platform.symbolName)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(device.isOnline ? CcPalette.accent : CcPalette.offlineTile)
-                    )
+        VStack(spacing: 0) {
+            ZStack {
+                KfrDeviceThumbnailBackdrop(
+                    device: device,
+                    logoSize: 40
+                )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 7) {
+                VStack {
+                    HStack {
+                        if device.isOnline {
+                            HStack(spacing: 5) {
+                                CcStatusDot(color: CcPalette.overlayLiveDot)
+                                Text(rttMs.map { "\($0) ms" } ?? "在线")
+                                    .font(CcType.caption.monospacedDigit())
+                                    .foregroundStyle(.white)
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: 20)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                        }
+                        Spacer()
                         if isFavorite {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.yellow)
-                        }
-                        Text(cleanName)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(CcPalette.textPrimary)
-                            .lineLimit(1)
-                        if isLocalMac {
-                            tagBadge("本机")
-                        } else if isPaired {
-                            tagBadge("免码")
-                        } else if device.ownerUsername != nil {
-                            tagBadge("共享")
+                            Image(systemName: KfrIcon.favoriteFilled.rawValue)
+                                .font(.system(size: 13))
+                                .foregroundStyle(CcPalette.brandGold)
+                                .accessibilityLabel("已收藏")
                         }
                     }
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(device.isOnline ? CcPalette.online : CcPalette.offlineTile)
-                            .frame(width: 6, height: 6)
-                        Text(device.observedAddress ?? device.resolutionHint)
-                            .font(.system(size: 11).monospacedDigit())
-                            .foregroundStyle(CcPalette.textSecondary)
-                            .lineLimit(1)
-                    }
+                    Spacer()
                 }
-                Spacer(minLength: 8)
+                .padding(CcSpace.s2)
             }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                if device.isOnline || isRustDeskPeer { onConnect() } else { onSelect() }
-            }
-            .onTapGesture(count: 1) {
-                onSelect()
-            }
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
 
-            if device.isOnline || isRustDeskPeer {
-                rowIconButton("play.rectangle", tip: isPaired ? "免码秒连" : "进入远控", action: onConnect)
-                if !isLocalMac { rowIconButton("eye", tip: "观看模式", action: onWatch) }
-                if !isRustDeskPeer {
-                    rowIconButton("folder", tip: "文件传输", action: onFileTransfer)
-                    rowIconButton("terminal", tip: "远程终端", action: onTerminal)
-                }
-            }
+            HStack(spacing: CcSpace.s2) {
+                KfrBrandLogo(platform: device.platform, size: 15)
+                    .foregroundStyle(CcPalette.textSecondary)
 
-            if !isLocalMac {
-                Menu {
-                    Button("进入远控", action: onConnect).disabled(!device.isOnline && !isRustDeskPeer)
-                    Button("观看模式", action: onWatch).disabled(!device.isOnline && !isRustDeskPeer)
-                    if isRustDeskPeer {
-                        Divider()
-                        Button(isFavorite ? "取消收藏" : "收藏设备", action: onToggleFavorite)
-                        Button("修改设备别名…", action: onEditAddressBook)
-                    } else {
-                        Button("文件传输", action: onFileTransfer).disabled(!device.isOnline)
-                        Button("远程终端", action: onTerminal).disabled(!device.isOnline)
-                    }
-                    if isSavedDirect || isRustDeskPeer {
-                        Divider()
-                        Button("移除设备", role: .destructive, action: onRevokeOrRemove)
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(CcPalette.textSecondary)
-                        .frame(width: 26, height: 26)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel("更多设备操作")
-            }
+                Text(cleanName)
+                    .font(CcType.bodySemibold)
+                    .foregroundStyle(device.isOnline ? CcPalette.textPrimary : CcPalette.textSecondary)
+                    .lineLimit(1)
 
-            rowIconButton("chevron.right", size: 11, tip: "查看详情", action: onSelect)
+                Spacer(minLength: CcSpace.s1)
+
+                Text(statusText)
+                    .font(CcType.caption.monospacedDigit())
+                    .foregroundStyle(CcPalette.textTertiary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, CcSpace.s3)
+            .padding(.vertical, 10)
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 10)
-        .frame(height: 56)
-        .modifier(CcCardModifier(hovering: hovering, radius: 8))
+        .clipShape(.rect(cornerRadius: CcRadius.card))
+        .modifier(CcCardModifier(radius: CcRadius.card, hovering: hovering))
+        .offset(y: (hovering && !reduceMotion) ? -1 : 0)
+        .animation(reduceMotion ? nil : CcMotion.easeFast, value: hovering)
         .onHover { hovering = $0 }
-    }
-
-    private func tagBadge(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(CcPalette.accent)
-            .padding(.horizontal, 6)
-            .frame(height: 18)
-            .background(CcPalette.accentSoft, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-    }
-
-    private func rowIconButton(
-        _ symbol: String,
-        size: CGFloat = 15,
-        tip: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: size))
-                .foregroundStyle(CcPalette.textSecondary)
-                .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
+        .contentShape(.rect(cornerRadius: CcRadius.card))
+        .simultaneousGesture(
+            TapGesture(count: 2).onEnded {
+                if device.isOnline || isRustDeskPeer {
+                    onConnect()
+                } else {
+                    onSelect()
+                }
+            }
+        )
+        .overlay(alignment: .bottomTrailing) {
+            EmptyView()
         }
-        .buttonStyle(.plain)
-        .help(tip)
-        .accessibilityLabel(tip)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(cleanName)，\(statusText)")
+        .accessibilityAction(named: "查看详情", onSelect)
+        .accessibilityAction(named: "进入桌面") {
+            if device.isOnline || isRustDeskPeer { onConnect() }
+        }
+        .background {
+            Button(action: onSelect) {
+                Color.clear
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("查看 \(cleanName) 详情")
+        }
+        .contextMenu {
+            Button("查看详情", systemImage: KfrIcon.info.rawValue, action: onSelect)
+            Divider()
+            Button("进入桌面", systemImage: KfrIcon.enter.rawValue, action: onConnect)
+                .disabled(!device.isOnline && !isRustDeskPeer)
+            Button("仅观看", systemImage: KfrIcon.viewOnly.rawValue, action: onWatch)
+                .disabled(!device.isOnline && !isRustDeskPeer)
+            if !isRustDeskPeer && !isLocalMac {
+                Divider()
+                Button("文件传输", systemImage: KfrIcon.fileTransfer.rawValue, action: onFileTransfer)
+                    .disabled(!device.isOnline)
+                Button("终端", systemImage: KfrIcon.terminal.rawValue, action: onTerminal)
+                    .disabled(!device.isOnline)
+            }
+            if isRustDeskPeer {
+                Divider()
+                Button(isFavorite ? "取消收藏" : "收藏设备", systemImage: KfrIcon.favorite.rawValue, action: onToggleFavorite)
+                Button("编辑别名…", systemImage: KfrIcon.edit.rawValue, action: onEditAddressBook)
+            }
+            if (isSavedDirect || isRustDeskPeer) && !isLocalMac {
+                Divider()
+                Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive, action: onRevokeOrRemove)
+            }
+        }
+    }
+
+    private var statusText: String {
+        if isLocalMac { return "本机" }
+        if !device.isOnline { return isRustDeskPeer ? "离线" : "离线" }
+        if isPaired { return "免码直连" }
+        return isRustDeskPeer ? "在线" : "直连"
     }
 }
