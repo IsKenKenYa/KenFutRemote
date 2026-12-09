@@ -30,13 +30,10 @@ mkdir -p "$contents/MacOS" "$resources" "$frameworks"
 cp "$bin_dir/KenFutRemoteMac" "$contents/MacOS/"
 cp "$info_plist" "$contents/Info.plist"
 
-# Bundle shared Rust kfr-core cdylib so macOS & Windows share ONE single-port :52888 core (zero kfrd child process).
-cargo build --release -p kfr-core --lib --manifest-path "$repo_dir/Cargo.toml" --quiet
-if [[ ! -f "$repo_dir/target/release/libkfr_core.dylib" ]]; then
-    echo "error: expected $repo_dir/target/release/libkfr_core.dylib after cargo build" >&2
+if [[ ! -f "$bridge_dir/target/release/libkfr_rd_bridge.dylib" ]]; then
+    echo "error: expected $bridge_dir/target/release/libkfr_rd_bridge.dylib after cargo build" >&2
     exit 1
 fi
-cp "$repo_dir/target/release/libkfr_core.dylib" "$frameworks/"
 cp "$bridge_dir/target/release/libkfr_rd_bridge.dylib" "$frameworks/"
 install_name_tool -id @rpath/libkfr_rd_bridge.dylib "$frameworks/libkfr_rd_bridge.dylib"
 
@@ -68,7 +65,6 @@ else
 fi
 
 echo "Signing KenFutRemote.app with identity: $codesign_identity" >&2
-codesign --force --sign "$codesign_identity" "$frameworks/libkfr_core.dylib"
 codesign --force --sign "$codesign_identity" "$frameworks/libkfr_rd_bridge.dylib"
 codesign --force --sign "$codesign_identity" "$staged_app"
 rm -rf "$app_path"
