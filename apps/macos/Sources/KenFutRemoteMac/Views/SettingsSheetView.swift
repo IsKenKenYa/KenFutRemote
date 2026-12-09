@@ -1,6 +1,7 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
 // Floating native macOS Preferences sheet with segmented icon tabs (General / Permissions / Stream / Network).
 
+import ServiceManagement
 import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
@@ -25,18 +26,20 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
 struct SettingsSheetView: View {
     @Bindable var store: AppStore
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissWindow) private var dismissWindow
     @State private var selectedTab: SettingsTab = .general
 
+    @State private var launchStatus: String?
     @State private var launchAtLogin = false
-    @State private var authUsername = ""
-    @State private var authPassword = ""
-    @State private var authTotpCode = ""
-    @State private var authInviteCode = ""
-    @State private var authBusy = false
-    @State private var totpSetupSecret = ""
-    @State private var totpSetupUri = ""
-    @State private var totpManageCode = ""
+    @State private var changingLaunchAtLogin = false
+    @State private var serverConfig = RustDeskServerConfig()
+    @State private var networkStatus: String?
+    @State private var networkBusy = false
+    @State private var username = ""
+    @State private var password = ""
+    @State private var totpCode = ""
+    @State private var accountStatus: String?
+    @State private var accountBusy = false
 
     init(store: AppStore) {
         self.store = store
@@ -52,7 +55,7 @@ struct SettingsSheetView: View {
                 HStack {
                     Spacer()
                     Button {
-                        dismiss()
+                        dismissWindow(id: "settings")
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))
@@ -63,6 +66,7 @@ struct SettingsSheetView: View {
                     }
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
+                    .keyboardShortcut(.cancelAction)
                     .accessibilityLabel("关闭设置")
                 }
             }
@@ -128,6 +132,7 @@ struct SettingsSheetView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             selectedTab = store.settingsInitialTab
+            launchAtLogin = SMAppService.mainApp.status == .enabled
             store.permissions.refreshAllNoPrompt()
             store.refreshHostPermissions()
             store.diagnostics.refreshHardwareProfile(rustCore: store.rustCore)
@@ -201,14 +206,37 @@ struct SettingsSheetView: View {
 
             settingsCard {
                 VStack(spacing: 14) {
-                    HStack {
-                        Text("开机自启动")
-                            .font(.system(size: 13.5))
-                        Spacer()
-                        Toggle("开机自启动", isOn: $launchAtLogin)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .disabled(true)
+                    HStack(spacing: 12) {
+                        Toggle("开机自启动", isOn: Binding(
+                            get: { launchAtLogin },
+                            set: { enabled in
+                                Task {
+                                    changingLaunchAtLogin = true
+                                    defer {
+                                        launchAtLogin = SMAppService.mainApp.status == .enabled
+                                        changingLaunchAtLogin = false
+                                    }
+                                    do {
+                                        if enabled {
+                                            try await Task.detached { try SMAppService.mainApp.register() }.value
+                                        } else {
+                                            try await SMAppService.mainApp.unregister()
+                                        }
+                                        launchStatus = SMAppService.mainApp.status == .requiresApproval
+                                            ? "请在系统设置的登录项中允许 KenFutRemote。" : nil
+                                    } catch {
+                                        launchStatus = error.localizedDescription
+                                    }
+                                }
+                            }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .disabled(changingLaunchAtLogin)
+                        Spacer(minLength: 0)
+                    }
+                    if let launchStatus {
+                        Text(launchStatus).font(.caption).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
                     Divider().opacity(0.4)
@@ -549,276 +577,110 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Tab 4: Network / kfr-server (Milestone C Keychain Auth + Legacy Sync)
-
     private var networkTab: some View {
         VStack(spacing: 14) {
-            settingsCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("账号登录与自助注册（macOS Keychain 零明文加密）")
-                            .font(.system(size: 13.5, weight: .semibold))
-                        Spacer()
-                        Text(store.signedInUser != nil ? "已登录" : "离线模式")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(store.signedInUser != nil ? .green : .secondary)
-                    }
+            serverConfigCard
+            accountCard
+        }
+        .task { await updateServerConfig(save: false) }
+    }
 
-                    Text("非本机地址强制要求 https://；令牌由 macOS Keychain 硬件加密保存，退出时自动远端吊销。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    TextField("kfr-server 地址（本机可用 http://127.0.0.1:4432，公网需 https://）", text: $store.settings.serverUrl)
-                        .textFieldStyle(.roundedBorder)
-
-                    Toggle(
-                        isOn: Binding(
-                            get: { store.forceRelay },
-                            set: { store.setForceRelay($0) }
-                        )
-                    ) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("强制走中转调试（Force Relay）")
-                                .font(.system(size: 12.5, weight: .medium))
-                            Text("跳过局域网 2.5s 直连探测，直接向 kfr-server 申请 RelayTicket 并启用内层 E2EE 中转。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+    private var serverConfigCard: some View {
+        settingsCard {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("RustDesk 兼容服务器")
+                    .font(.headline)
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 10) {
+                    GridRow { Text("ID 服务器"); TextField("ID 服务器", text: $serverConfig.idServer).labelsHidden() }
+                    GridRow { Text("中继服务器"); TextField("中继服务器", text: $serverConfig.relayServer).labelsHidden() }
+                    GridRow { Text("API 服务器"); TextField("API 服务器", text: $serverConfig.apiServer).labelsHidden() }
+                    GridRow { Text("公钥 Key"); TextField("公钥 Key", text: $serverConfig.key).labelsHidden() }
+                }
+                HStack {
+                    Button("一键粘贴配置") {
+                        do {
+                            serverConfig = try RustDeskServerConfig.parse(
+                                NSPasteboard.general.string(forType: .string) ?? ""
+                            )
+                            networkStatus = "已填入配置，请检查后保存。"
+                        } catch {
+                            networkStatus = error.localizedDescription
                         }
                     }
-                    .toggleStyle(.switch)
-
-                    if let user = store.signedInUser {
-                        HStack(spacing: 10) {
-                            Image(systemName: "person.crop.circle.badge.checkmark")
-                                .foregroundStyle(.green)
-                            Text("\(user.username) · Tenant: \(user.tenant_id) · Role: \(user.role)")
-                                .font(.caption.monospaced())
-                            Spacer()
-                            Button("同步我的设备") {
-                                Task {
-                                    authBusy = true
-                                    defer { authBusy = false }
-                                    do {
-                                        let list = try await store.accountAuth.listMyDevices()
-                                        store.accountAuthStatus = "已同步 \(list.count) 台账号设备"
-                                        for d in list { store.upsertInMemoryDevice(d) }
-                                        store.ownedDevices.sort { lhs, rhs in
-                                            let lf = lhs.displayName.hasPrefix("★ ")
-                                            let rf = rhs.displayName.hasPrefix("★ ")
-                                            if lf != rf { return lf }
-                                            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
-                                        }
-                                    } catch {
-                                        store.accountAuthStatus = error.localizedDescription
-                                    }
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(authBusy)
-
-                            Button("退出登录", role: .destructive) {
-                                Task {
-                                    authBusy = true
-                                    store.stopSignalRelayPoller()
-                                    defer { authBusy = false }
-                                    do {
-                                        try await store.accountAuth.logout()
-                                        store.signedInUser = nil
-                                        store.accountAuthStatus = "已退出并吊销刷新令牌"
-                                    } catch {
-                                        store.signedInUser = await store.accountAuth.loadStoredSession()?.user
-                                        store.accountAuthStatus = error.localizedDescription
-                                    }
-                                    totpSetupSecret = ""
-                                    totpSetupUri = ""
-                                    totpManageCode = ""
-                                }
-                            }
-                            .controlSize(.small)
-                            .disabled(authBusy)
-                        }
-
-                        Divider().opacity(0.4)
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("两步验证（2FA / TOTP）")
-                                .font(.system(size: 12.5, weight: .semibold))
-                            HStack(spacing: 8) {
-                                Button("生成 2FA 密钥") {
-                                    Task {
-                                        authBusy = true
-                                        defer { authBusy = false }
-                                        do {
-                                            let setup = try await store.accountAuth.setupTotp()
-                                            totpSetupSecret = setup.secret_base32
-                                            totpSetupUri = setup.otpauth_uri
-                                            store.accountAuthStatus = "已生成 2FA 密钥，请添加到验证器后输入 6 位码启用"
-                                        } catch {
-                                            store.accountAuthStatus = error.localizedDescription
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(authBusy)
-
-                                TextField("6 位动态码", text: $totpManageCode)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 110)
-
-                                Button("启用 2FA") {
-                                    Task {
-                                        authBusy = true
-                                        defer { authBusy = false }
-                                        do {
-                                            try await store.accountAuth.enableTotp(code: totpManageCode)
-                                            totpManageCode = ""
-                                            totpSetupSecret = ""
-                                            totpSetupUri = ""
-                                            store.accountAuthStatus = "已启用 2FA 两步验证"
-                                        } catch {
-                                            store.accountAuthStatus = error.localizedDescription
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .disabled(authBusy || totpManageCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                                Button("关闭 2FA", role: .destructive) {
-                                    Task {
-                                        authBusy = true
-                                        defer { authBusy = false }
-                                        do {
-                                            try await store.accountAuth.disableTotp(code: totpManageCode)
-                                            totpManageCode = ""
-                                            store.accountAuthStatus = "已关闭 2FA 两步验证"
-                                        } catch {
-                                            store.accountAuthStatus = error.localizedDescription
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(authBusy || totpManageCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            }
-                            if !totpSetupSecret.isEmpty {
-                                HStack(spacing: 8) {
-                                    Text("密钥：\(totpSetupSecret)")
-                                        .font(.caption.monospaced())
-                                        .textSelection(.enabled)
-                                    Button("复制 URI") {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(totpSetupUri, forType: .string)
-                                    }
-                                    .controlSize(.mini)
-                                }
-                            }
-                        }
-                    } else {
-                        HStack(spacing: 8) {
-                            TextField("用户名", text: $authUsername)
-                                .textFieldStyle(.roundedBorder)
-                            SecureField("密码", text: $authPassword)
-                                .textFieldStyle(.roundedBorder)
-                            TextField("2FA 动态码（可选）", text: $authTotpCode)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 156)
-                            TextField("邀请码（注册可选）", text: $authInviteCode)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 130)
-                        }
-
-                        HStack(spacing: 8) {
-                            Button("登录") {
-                                Task {
-                                    authBusy = true
-                                    defer { authBusy = false }
-                                    do {
-                                        let pair = try await store.accountAuth.login(
-                                            serverUrl: store.settings.serverUrl,
-                                            username: authUsername,
-                                            password: authPassword,
-                                            totpCode: authTotpCode
-                                        )
-                                        store.signedInUser = pair.user
-                                        store.startSignalRelayPollerIfSignedIn()
-                                        authPassword = ""
-                                        authTotpCode = ""
-                                        store.accountAuthStatus = "登录成功：\(pair.user.username)（Refresh Token 已写入 Keychain）"
-                                    } catch {
-                                        store.accountAuthStatus = error.localizedDescription
-                                    }
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(authBusy || authUsername.isEmpty || authPassword.isEmpty)
-
-                            Button(authInviteCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? "注册新账号" : "使用邀请码注册") {
-                                Task {
-                                    authBusy = true
-                                    defer { authBusy = false }
-                                    do {
-                                        let pair = try await store.accountAuth.register(
-                                            serverUrl: store.settings.serverUrl,
-                                            username: authUsername,
-                                            password: authPassword,
-                                            inviteCode: authInviteCode
-                                        )
-                                        store.signedInUser = pair.user
-                                        store.startSignalRelayPollerIfSignedIn()
-                                        authPassword = ""
-                                        store.accountAuthStatus = "注册并登录成功：\(pair.user.username)"
-                                    } catch {
-                                        store.accountAuthStatus = error.localizedDescription
-                                    }
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(authBusy || authUsername.isEmpty || authPassword.isEmpty)
-
-                            Spacer()
-                        }
-                    }
-
-                    Text(store.accountAuthStatus)
+                    Spacer()
+                    Button("读取配置") { Task { await updateServerConfig(save: false) } }
+                    Button("保存") { Task { await updateServerConfig(save: true) } }
+                        .buttonStyle(.borderedProminent)
+                }
+                if let networkStatus {
+                    Text(networkStatus)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
+            .textFieldStyle(.roundedBorder)
+            .disabled(networkBusy)
+        }
+    }
 
-            settingsCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("管理员模式设备同步（可选）")
-                        .font(.system(size: 12.5, weight: .semibold))
-                    HStack(spacing: 8) {
-                        TextField("用户 ID（如 user-alice）", text: $store.serverUserId)
-                            .textFieldStyle(.roundedBorder)
-                        SecureField("Operator Admin Token", text: $store.serverAdminToken)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    HStack {
-                        Button("保存并同步设备") {
-                            Task {
-                                await store.saveSettings(store.settings)
-                                await store.syncFromServer()
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(store.isSyncing)
-
-                        Spacer()
-                        Text(store.serverSyncStatus)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+    private var accountCard: some View {
+        settingsCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("RustDesk 账号").font(.headline)
+                if let account = store.rustDeskAccount {
+                    LabeledContent("已登录", value: account)
+                    Button("退出登录") { Task { await updateAccount(logout: true) } }
+                } else {
+                    TextField("用户名", text: $username)
+                    SecureField("密码", text: $password)
+                    TextField("动态验证码（可选）", text: $totpCode)
+                    Button("登录") { Task { await updateAccount(logout: false) } }
+                        .disabled(username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
+                }
+                if let accountStatus {
+                    Text(accountStatus).font(.caption).foregroundStyle(.secondary)
                 }
             }
+            .textFieldStyle(.roundedBorder)
+            .disabled(accountBusy)
+        }
+    }
+
+    private func updateAccount(logout: Bool) async {
+        guard !accountBusy else { return }
+        accountBusy = true
+        defer { accountBusy = false }
+        do {
+            if logout {
+                try await store.signOutOfRustDesk()
+            } else {
+                try await store.signInToRustDesk(
+                    username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password,
+                    totpCode: totpCode.isEmpty ? nil : totpCode
+                )
+                password = ""
+                totpCode = ""
+            }
+            accountStatus = nil
+        } catch {
+            accountStatus = error.localizedDescription
+        }
+    }
+
+    private func updateServerConfig(save: Bool) async {
+        guard !networkBusy else { return }
+        networkBusy = true
+        defer { networkBusy = false }
+        do {
+            if save {
+                serverConfig = try await store.rdService.saveServerConfig(serverConfig)
+                networkStatus = "已保存服务器配置。"
+            } else {
+                serverConfig = try await store.rdService.serverConfig()
+                networkStatus = nil
+            }
+        } catch {
+            networkStatus = error.localizedDescription
         }
     }
 

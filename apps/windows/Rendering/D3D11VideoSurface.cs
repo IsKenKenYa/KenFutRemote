@@ -14,6 +14,9 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     internal static readonly Guid IID_IDXGISwapChain2 = new("a8be2ac4-199f-4946-b331-79599fb98de7");
     internal static readonly Guid IID_ID3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
     private static readonly Guid IID_ISwapChainPanelNative = new("63aad0b8-7c24-40ff-85a8-640d944cc325");
+    private static readonly Guid IID_IDXGIDevice = new("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+    private static readonly Guid IID_IDXGIAdapter1 = new("29038f61-3839-4626-91fd-086879011a05");
+    private ulong? _adapterLuid;
 
     internal const uint D3D_DRIVER_TYPE_UNKNOWN = 0;
     internal const uint D3D_DRIVER_TYPE_HARDWARE = 1;
@@ -325,6 +328,64 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         uint presentFlags = (syncInterval == 0u && AllowTearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
         var scVtbl = *(IntPtr**)_swapChain1;
         return ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, int>)scVtbl[8])(_swapChain1, syncInterval, presentFlags);
+    }
+
+    internal void PresentRustDeskFrame(IntPtr sharedHandle, uint width, uint height, ulong adapterLuid)
+    {
+        if (width == 0 || height == 0) throw new InvalidOperationException("远端画面尺寸无效。");
+        if (adapterLuid != 0 && adapterLuid != GetAdapterLuid())
+            throw new InvalidOperationException("远端解码与显示使用了不同的显卡，请检查显卡设置。");
+
+        var deviceVtable = *(IntPtr**)Device;
+        var textureId = IID_ID3D11Texture2D;
+        IntPtr texture = IntPtr.Zero;
+        // 借用 Rust 传入的 DXGI 共享句柄。纹理与视图各持有自己的 COM 引用。
+        int result = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, int>)deviceVtable[28])(
+            Device, sharedHandle, &textureId, &texture);
+        if (result < 0 || texture == IntPtr.Zero)
+            throw new InvalidOperationException($"无法打开远端共享纹理（0x{result:X8}）。");
+
+        IntPtr srv = IntPtr.Zero;
+        try
+        {
+            result = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, int>)deviceVtable[7])(
+                Device, texture, IntPtr.Zero, &srv);
+            if (result < 0 || srv == IntPtr.Zero)
+                throw new InvalidOperationException($"无法读取远端共享纹理（0x{result:X8}）。");
+            ApplyPendingResize();
+            result = PresentSrv(srv, width, height, vsync: false);
+            if (result < 0) throw new InvalidOperationException($"无法显示远端画面（0x{result:X8}）。");
+        }
+        finally
+        {
+            if (srv != IntPtr.Zero) Marshal.Release(srv);
+            Marshal.Release(texture);
+        }
+    }
+
+    private ulong GetAdapterLuid()
+    {
+        if (_adapterLuid is { } current) return current;
+        Marshal.ThrowExceptionForHR(Marshal.QueryInterface(Device, in IID_IDXGIDevice, out IntPtr dxgiDevice));
+        IntPtr adapter = IntPtr.Zero, adapter1 = IntPtr.Zero;
+        try
+        {
+            Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)(*(IntPtr**)dxgiDevice)[7])(
+                dxgiDevice, &adapter));
+            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(adapter, in IID_IDXGIAdapter1, out adapter1));
+            DXGI_ADAPTER_DESC1 description = default;
+            Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<IntPtr, DXGI_ADAPTER_DESC1*, int>)(*(IntPtr**)adapter1)[10])(
+                adapter1, &description));
+            ulong luid = unchecked((ulong)description.AdapterLuid);
+            _adapterLuid = luid;
+            return luid;
+        }
+        finally
+        {
+            if (adapter1 != IntPtr.Zero) Marshal.Release(adapter1);
+            if (adapter != IntPtr.Zero) Marshal.Release(adapter);
+            Marshal.Release(dxgiDevice);
+        }
     }
 
     public (IntPtr Tex, IntPtr Srv) CreateBgraTextureWithSrv(uint width, uint height, bool renderTarget)

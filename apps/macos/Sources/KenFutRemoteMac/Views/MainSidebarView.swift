@@ -16,13 +16,12 @@ struct MainSidebarView: View {
     @State private var activeFileTransferDevice: DeviceItem?
     @State private var activeTerminalDevice: DeviceItem?
     @State private var activePortForwardDevice: DeviceItem?
-    @State private var addressBookEditDevice: DeviceItem?
-    @State private var addressBookAliasDraft = ""
-    @State private var addressBookGroupDraft = ""
-    @State private var addressBookTagsDraft: [String] = []
-    @State private var addressBookNotesDraft = ""
-    @State private var addressBookFavDraft = false
     @State private var heroHovering = false
+    @State private var rustDeskConnection: DeviceItem?
+    @State private var rustDeskViewOnly = false
+    @State private var rustDeskPassword = ""
+    @State private var editingRustDeskPeer: DeviceItem?
+    @State private var rustDeskAlias = ""
 
     var body: some View {
         HStack(spacing: 0) {
@@ -47,6 +46,41 @@ struct MainSidebarView: View {
         }
         .onChange(of: store.settingsOpenRequestToken) { _, _ in
             openWindow(id: "settings")
+        }
+        .sheet(item: $rustDeskConnection) { device in
+            VStack(alignment: .leading, spacing: 12) {
+                Text(device.displayName).font(.headline)
+                SecureField("设备密码", text: $rustDeskPassword)
+                HStack {
+                    Button("取消") { rustDeskConnection = nil }
+                    Spacer()
+                    Button("连接") {
+                        let session = store.openRustDeskSession(peerId: device.id, password: rustDeskPassword,
+                            platform: device.platform, viewOnly: rustDeskViewOnly)
+                        rustDeskConnection = nil
+                        rustDeskPassword = ""
+                        openWindow(id: "stream-session", value: session.id)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20).frame(width: 320)
+        }
+        .sheet(item: $editingRustDeskPeer) { device in
+            VStack(alignment: .leading, spacing: 12) {
+                TextField("设备别名", text: $rustDeskAlias)
+                HStack {
+                    Button("取消") { editingRustDeskPeer = nil }
+                    Spacer()
+                    Button("保存") {
+                        let alias = rustDeskAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+                        editingRustDeskPeer = nil
+                        Task { await store.changeRustDeskPeer("set_peer_alias", id: device.id, alias: alias) }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20).frame(width: 320)
         }
         .sheet(item: $activeFileTransferDevice) { device in
             let trustedLocal = device.id == "local-this-mac"
@@ -83,9 +117,6 @@ struct MainSidebarView: View {
             ) {
                 activePortForwardDevice = nil
             }
-        }
-        .sheet(item: $addressBookEditDevice) { device in
-            addressBookEditorSheet(device)
         }
         .alert(
             "提示",
@@ -157,10 +188,9 @@ struct MainSidebarView: View {
                         }
                     }
 
-                    // Section 2: 好友共享（有设备时展示）
-                    if !store.sharedDevices.isEmpty {
-                        sidebarSection(title: "好友共享", icon: "person.2", isExpanded: $sharedExpanded) {
-                            ForEach(store.sharedDevices) { device in
+                    if !store.rustDeskDevices.isEmpty {
+                        sidebarSection(title: "RustDesk 设备", icon: "desktopcomputer", isExpanded: $sharedExpanded) {
+                            ForEach(store.rustDeskDevices) { device in
                                 CcSidebarRow(
                                     label: device.displayName,
                                     symbol: platformSymbol(device.platform),
@@ -325,6 +355,7 @@ struct MainSidebarView: View {
                     devices: store.allKnownDevices,
                     savedEndpoints: savedEps,
                     pairedEndpoints: Set(store.savedHosts.filter(\.paired).map(\.endpoint)),
+                    rustDeskPeerIDs: Set(store.rustDeskPeers.map(\.id)),
                     onRefresh: { refreshDevices() },
                     onSelect: { device in store.selectedDestination = .device(device.id) },
                     onConnect: { device in Task { await launchSession(device: device, viewOnly: false) } },
@@ -371,7 +402,7 @@ struct MainSidebarView: View {
                     store.selectedDestination = .allDevices
                 }
                 headerPillButton(
-                    icon: (store.isSyncing || store.isProbingPresence) ? "arrow.triangle.2.circlepath" : "arrow.clockwise",
+                    icon: store.isProbingPresence ? "arrow.triangle.2.circlepath" : "arrow.clockwise",
                     help: "刷新设备状态"
                 ) {
                     refreshDevices()
@@ -393,7 +424,6 @@ struct MainSidebarView: View {
     }
 
     private func peerMoreMenu(_ device: DeviceItem) -> some View {
-        let isFav = device.displayName.hasPrefix("★ ")
         let savedEps = Set(store.savedHosts.map(\.endpoint))
         let isSaved = device.observedAddress.map { savedEps.contains($0) } ?? false
         return Menu {
@@ -410,15 +440,20 @@ struct MainSidebarView: View {
                     NSPasteboard.general.setString(addr, forType: .string)
                 }
             }
-            if store.signedInUser != nil && device.id != "local-this-mac" {
+            if store.rustDeskPeers.contains(where: { $0.id == device.id }) {
                 Divider()
-                Button(isFav ? "取消收藏" : "收藏设备") { toggleFavorite(device) }
-                Button("编辑别名与分组…") { beginEditAddressBook(device) }
-            }
-            if device.id != "local-this-mac" && (isSaved || (store.signedInUser != nil && device.ownerUsername == nil)) {
+                Button(device.displayName.hasPrefix("★ ") ? "取消收藏" : "收藏设备") { toggleFavorite(device) }
+                Button("修改设备别名…") { beginEditAddressBook(device) }
+                Button("移除设备", role: .destructive) { revokeOrRemove(device, savedEndpoints: savedEps) }
+            } else if isSaved {
                 Divider()
-                Button(isSaved ? "移除设备" : "吊销设备", role: .destructive) {
-                    revokeOrRemove(device, savedEndpoints: savedEps)
+                Button("移除设备", role: .destructive) {
+                    if let address = device.observedAddress {
+                        store.removeSavedHost(address)
+                        if let first = store.ownedDevices.first {
+                            store.selectedDestination = .device(first.id)
+                        }
+                    }
                 }
             }
         } label: {
@@ -463,7 +498,8 @@ struct MainSidebarView: View {
     private func deviceDetailStage(_ device: DeviceItem) -> some View {
         let activeForThisDevice = store.activeSession?.device.id == device.id ? store.activeSession : nil
         let isLocalSelf = device.id == "local-this-mac"
-        let canLaunch = device.isOnline && activeForThisDevice == nil
+        let isRustDesk = store.rustDeskPeers.contains { $0.id == device.id }
+        let canLaunch = (device.isOnline || isRustDesk) && activeForThisDevice == nil
 
         return GeometryReader { viewport in
             let cardWidth = max(320, min(600, viewport.size.width - 80))
@@ -564,20 +600,24 @@ struct MainSidebarView: View {
 
                     // 43pt Crisp Horizontal Pinned Tool Strip (1:1 CC-Remote `tools`)
                     HStack(spacing: 0) {
-                        toolStripItem(icon: "folder", label: "文件传输", enabled: device.isOnline) {
-                            activeFileTransferDevice = device
+                        if !isRustDesk {
+                            toolStripItem(icon: "folder", label: "文件传输", enabled: device.isOnline) {
+                                activeFileTransferDevice = device
+                            }
+                            toolVerticalDivider
                         }
-                        toolVerticalDivider
-                        toolStripItem(icon: "eye", label: "观看模式", enabled: device.isOnline) {
+                        toolStripItem(icon: "eye", label: "观看模式", enabled: canLaunch) {
                             Task { await launchSession(device: device, viewOnly: true) }
                         }
-                        toolVerticalDivider
-                        toolStripItem(icon: "terminal", label: "终端", enabled: device.isOnline) {
-                            activeTerminalDevice = device
-                        }
-                        toolVerticalDivider
-                        toolStripItem(icon: "arrow.left.arrow.right.square", label: "端口映射", enabled: device.isOnline) {
-                            activePortForwardDevice = device
+                        if !isRustDesk {
+                            toolVerticalDivider
+                            toolStripItem(icon: "terminal", label: "终端", enabled: device.isOnline) {
+                                activeTerminalDevice = device
+                            }
+                            toolVerticalDivider
+                            toolStripItem(icon: "arrow.left.arrow.right.square", label: "端口映射", enabled: device.isOnline) {
+                                activePortForwardDevice = device
+                            }
                         }
                         toolVerticalDivider
                         Button {
@@ -724,142 +764,43 @@ struct MainSidebarView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func addressBookEditorSheet(_ device: DeviceItem) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("编辑地址簿备注与分组")
-                .font(.headline)
-            TextField("设备别名", text: $addressBookAliasDraft)
-                .textFieldStyle(.roundedBorder)
-            TextField("所属分组", text: $addressBookGroupDraft)
-                .textFieldStyle(.roundedBorder)
-            HStack {
-                Spacer()
-                Button("取消") { addressBookEditDevice = nil }
-                Button("保存") {
-                    let target = device
-                    let alias = addressBookAliasDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let group = addressBookGroupDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let tags = addressBookTagsDraft
-                    let notes = addressBookNotesDraft
-                    let fav = addressBookFavDraft
-                    addressBookEditDevice = nil
-                    Task {
-                        do {
-                            _ = try await store.accountAuth.upsertAddressBookEntry(
-                                deviceId: target.id,
-                                alias: alias,
-                                groupName: group,
-                                tags: tags,
-                                notes: notes,
-                                favorite: fav
-                            )
-                            let finalAlias = alias.isEmpty ? target.displayName.replacingOccurrences(of: "★ ", with: "") : alias
-                            applyDeviceDisplayName(device: target, displayName: fav ? "★ \(finalAlias)" : finalAlias)
-                        } catch {
-                            store.alertMessage = "更新地址簿失败：\(error.localizedDescription)"
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-            }
-        }
-        .padding(20)
-        .frame(width: 340)
-    }
-
-    // MARK: - Actions
-
     private func refreshDevices() {
         Task {
             await store.probeAllSavedHosts()
-            if !store.serverUserId.isEmpty {
-                await store.syncFromServer()
-            }
+            do { try await store.refreshRustDeskPeers() }
+            catch { store.alertMessage = error.localizedDescription }
         }
     }
 
     private func launchSession(device: DeviceItem, viewOnly: Bool) async {
+        if store.rustDeskPeers.contains(where: { $0.id == device.id }) {
+            rustDeskPassword = ""
+            rustDeskViewOnly = viewOnly
+            rustDeskConnection = device
+            return
+        }
         if let session = await store.connect(device: device, viewOnly: viewOnly) {
             openWindow(id: "stream-session", value: session.id)
         }
     }
 
     private func toggleFavorite(_ device: DeviceItem) {
-        let isFav = device.displayName.hasPrefix("★ ")
-        let cleanAlias = isFav ? String(device.displayName.dropFirst(2)) : device.displayName
-        Task {
-            do {
-                let existing = try await store.accountAuth.listAddressBook().first { $0.device_id == device.id }
-                let keptAlias = (existing?.alias.isEmpty == false) ? existing!.alias : cleanAlias
-                _ = try await store.accountAuth.upsertAddressBookEntry(
-                    deviceId: device.id,
-                    alias: keptAlias,
-                    groupName: existing?.group_name ?? "",
-                    tags: existing?.tags ?? [],
-                    notes: existing?.notes ?? "",
-                    favorite: !isFav
-                )
-                applyDeviceDisplayName(device: device, displayName: isFav ? keptAlias : "★ \(keptAlias)")
-            } catch {
-                store.alertMessage = "更新地址簿收藏失败：\(error.localizedDescription)"
-            }
-        }
+        guard let peer = store.rustDeskPeers.first(where: { $0.id == device.id }) else { return }
+        Task { await store.changeRustDeskPeer("set_peer_favorite", id: peer.id, favorite: peer.favorite != true) }
     }
 
     private func beginEditAddressBook(_ device: DeviceItem) {
-        let isFav = device.displayName.hasPrefix("★ ")
-        let cleanAlias = isFav ? String(device.displayName.dropFirst(2)) : device.displayName
-        Task {
-            do {
-                let existing = try await store.accountAuth.listAddressBook().first { $0.device_id == device.id }
-                addressBookAliasDraft = (existing?.alias.isEmpty == false) ? existing!.alias : cleanAlias
-                addressBookGroupDraft = existing?.group_name ?? ""
-                addressBookTagsDraft = existing?.tags ?? []
-                addressBookNotesDraft = existing?.notes ?? ""
-                addressBookFavDraft = existing?.favorite ?? isFav
-                addressBookEditDevice = device
-            } catch {
-                store.alertMessage = "读取地址簿失败：\(error.localizedDescription)"
-            }
-        }
+        guard let peer = store.rustDeskPeers.first(where: { $0.id == device.id }) else { return }
+        rustDeskAlias = peer.alias ?? ""
+        editingRustDeskPeer = device
     }
 
     private func revokeOrRemove(_ device: DeviceItem, savedEndpoints: Set<String>) {
-        if let addr = device.observedAddress, savedEndpoints.contains(addr) {
-            store.removeSavedHost(addr)
-            if let first = store.ownedDevices.first {
-                store.selectedDestination = .device(first.id)
-            }
-        } else if store.signedInUser != nil && device.ownerUsername == nil {
-            Task {
-                let revoked = await store.revokeAccountDevice(deviceId: device.id)
-                if revoked, let first = store.ownedDevices.first {
-                    store.selectedDestination = .device(first.id)
-                }
-            }
-        }
-    }
-
-    private func applyDeviceDisplayName(device: DeviceItem, displayName: String) {
-        let updated = DeviceItem(
-            id: device.id,
-            displayName: displayName,
-            platform: device.platform,
-            isOnline: device.isOnline,
-            route: device.route,
-            observedAddress: device.observedAddress,
-            resolutionHint: device.resolutionHint,
-            ownerUsername: device.ownerUsername,
-            sharePermission: device.sharePermission,
-            maxRelayBitrateKbps: device.maxRelayBitrateKbps,
-            lanSessionId: device.lanSessionId,
-            lanSpkiPin: device.lanSpkiPin,
-            mediaPort: device.mediaPort
-        )
-        if let idx = store.sharedDevices.firstIndex(where: { $0.id == device.id }) {
-            store.sharedDevices[idx] = updated
-        } else {
-            store.upsertInMemoryDevice(updated)
+        if let endpoint = device.observedAddress, savedEndpoints.contains(endpoint) {
+            store.removeSavedHost(endpoint)
+            store.selectedDestination = .allDevices
+        } else if store.rustDeskPeers.contains(where: { $0.id == device.id }) {
+            Task { await store.changeRustDeskPeer("remove_peer", id: device.id) }
         }
     }
 

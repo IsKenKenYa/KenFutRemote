@@ -18,12 +18,6 @@
     <string>14.0</string>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 KenFutRemote 贡献者。以 AGPL-3.0-only 许可发布。</string>
-    <!-- 用户可配置任意服务器。账户请求由 AccountServerTransport 校验 TLS 和服务器公钥。 -->
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsArbitraryLoads</key>
-        <true/>
-    </dict>
     <key>NSScreenCaptureUsageDescription</key>
     <string>KenFutRemote 需要「录屏与系统录音」权限来采集本机画面，共享给已在信任列表中或本次输入 6 位验证码的远控设备。未授权时本机无法被远控，对方只能看到黑屏。</string>
     <key>NSMicrophoneUsageDescription</key>

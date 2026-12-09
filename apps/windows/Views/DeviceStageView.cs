@@ -27,11 +27,11 @@ internal static class DeviceStageView
         Action<DeviceItem> onRemoveHost,
         Action<DeviceItem>? onToggleFavorite = null,
         Action<DeviceItem>? onEditAddressBook = null,
-        Action<DeviceItem>? onRevokeAccountDevice = null,
         Action<DeviceItem>? onFileTransfer = null,
         Action<DeviceItem>? onTerminal = null,
         Action<DeviceItem>? onPortForward = null,
-        Action? onStreamSettings = null)
+        Action? onStreamSettings = null,
+        bool isRustDesk = false)
     {
         var root = new StackPanel { Spacing = 16 };
         if (topBanner is not null) root.Children.Add(topBanner);
@@ -133,10 +133,14 @@ internal static class DeviceStageView
             return button;
         }
 
-        Tool("\uE8B7", AppStrings.IsEnglish ? "Files" : "文件传输", () => onFileTransfer?.Invoke(device)).IsEnabled = onFileTransfer is not null;
+        if (!isRustDesk)
+            Tool("\uE8B7", AppStrings.IsEnglish ? "Files" : "文件传输", () => onFileTransfer?.Invoke(device)).IsEnabled = onFileTransfer is not null;
         Tool("\uE7B3", AppStrings.IsEnglish ? "Watch" : "观看模式", () => onConnect(device, SharePermission.ViewOnly));
-        Tool("\uE756", AppStrings.IsEnglish ? "Terminal" : "终端", () => onTerminal?.Invoke(device)).IsEnabled = onTerminal is not null && !isSelfHost;
-        Tool("\uE8AB", AppStrings.IsEnglish ? "Ports" : "端口映射", () => onPortForward?.Invoke(device)).IsEnabled = onPortForward is not null && !isSelfHost;
+        if (!isRustDesk)
+        {
+            Tool("\uE756", AppStrings.IsEnglish ? "Terminal" : "终端", () => onTerminal?.Invoke(device)).IsEnabled = onTerminal is not null && !isSelfHost;
+            Tool("\uE8AB", AppStrings.IsEnglish ? "Ports" : "端口映射", () => onPortForward?.Invoke(device)).IsEnabled = onPortForward is not null && !isSelfHost;
+        }
 
         var menu = new MenuFlyout();
         void AddMenu(string label, Action action)
@@ -159,9 +163,7 @@ internal static class DeviceStageView
                 AddMenu(isFav ? "取消收藏" : "收藏", () => onToggleFavorite(device));
             }
             if (onEditAddressBook is not null)
-                AddMenu(AppStrings.IsEnglish ? "Alias / group" : "备注与分组", () => onEditAddressBook(device));
-            if (onRevokeAccountDevice is not null)
-                AddMenu(AppStrings.IsEnglish ? "Revoke" : "吊销设备", () => onRevokeAccountDevice(device));
+                AddMenu(AppStrings.IsEnglish ? "Edit alias" : "修改设备别名", () => onEditAddressBook(device));
             AddMenu(AppStrings.IsEnglish ? "Remove" : "移除设备", () => onRemoveHost(device));
         }
 
@@ -195,7 +197,8 @@ internal static class DeviceStageView
         Action<DeviceItem> onSelect,
         Action<DeviceItem, SharePermission> onConnect,
         Action<DeviceItem>? onFileTransfer = null,
-        Action<DeviceItem>? onTerminal = null)
+        Action<DeviceItem>? onTerminal = null,
+        IReadOnlySet<string>? rustDeskPeers = null)
     {
         var root = new StackPanel { Spacing = 14 };
 
@@ -230,11 +233,11 @@ internal static class DeviceStageView
             btns.Children.Add(UiFactory.PrimaryButton(
                 paired ? (AppStrings.IsEnglish ? "Quick Connect" : "免码秒连") : AppStrings.T("action.enter_control"),
                 (_, _) => onConnect(d, SharePermission.Control)));
-            if (onFileTransfer is not null)
+            if (onFileTransfer is not null && rustDeskPeers?.Contains(d.Id) != true)
             {
                 btns.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Files" : "文件传输", (_, _) => onFileTransfer(d)));
             }
-            if (onTerminal is not null)
+            if (onTerminal is not null && rustDeskPeers?.Contains(d.Id) != true)
             {
                 btns.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Terminal" : "远程终端", (_, _) => onTerminal(d)));
             }

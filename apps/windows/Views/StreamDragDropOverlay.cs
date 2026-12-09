@@ -11,6 +11,7 @@ internal sealed class StreamDragDropOverlay : IDisposable
     private readonly FrameworkElement _surface;
     private readonly Grid _host;
     private readonly Func<SidecarSessionContext?> _session;
+    private readonly Func<Action<string[]>?> _rustDeskSender;
     private readonly DevicePlatform _platform;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly TextBlock _message = new()
@@ -24,11 +25,13 @@ internal sealed class StreamDragDropOverlay : IDisposable
     private int _progressGeneration;
 
     public StreamDragDropOverlay(
-        FrameworkElement surface, Grid host, Func<SidecarSessionContext?> session, DevicePlatform platform)
+        FrameworkElement surface, Grid host, Func<SidecarSessionContext?> session, DevicePlatform platform,
+        Func<Action<string[]>?> rustDeskSender)
     {
         _surface = surface;
         _host = host;
         _session = session;
+        _rustDeskSender = rustDeskSender;
         _platform = platform;
         UiFactory.Tabular(_message);
         _host.Children.Add(new Border
@@ -52,16 +55,20 @@ internal sealed class StreamDragDropOverlay : IDisposable
     private void OnDragOver(object sender, DragEventArgs e)
     {
         if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
-        bool ready = !_uploading && _session() is not null;
+        bool rustDeskReady = _rustDeskSender() is not null;
+        bool ready = !_uploading && (rustDeskReady || _session() is not null);
         e.AcceptedOperation = ready ? DataPackageOperation.Copy : DataPackageOperation.None;
-        e.DragUIOverride.Caption = ready ? "发送到远端 Downloads" :
+        e.DragUIOverride.Caption = ready ? (rustDeskReady ? "发送到远端设备" : "发送到远端 Downloads") :
             _uploading ? "正在发送文件" : "文件传输需要已认证的直连会话";
         e.Handled = true;
     }
 
     private async void OnDrop(object sender, DragEventArgs e)
     {
-        if (_uploading || !e.DataView.Contains(StandardDataFormats.StorageItems) || _session() is not { } context) return;
+        if (_uploading || !e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        var senderToRustDesk = _rustDeskSender();
+        var context = _session();
+        if (senderToRustDesk is null && context is null) return;
         var deferral = e.GetDeferral();
         e.AcceptedOperation = DataPackageOperation.Copy;
         e.Handled = true;
@@ -76,9 +83,13 @@ internal sealed class StreamDragDropOverlay : IDisposable
             string[] paths = items.OfType<StorageFile>().Select(file => file.Path).ToArray();
             if (paths.Length == 0 || paths.Length != items.Count || paths.Any(string.IsNullOrWhiteSpace))
                 throw new IOException("请拖入本地文件，文件夹可压缩后发送。");
-            await Task.Run(() => UploadAsync(context, paths, cancellation), cancellation);
+            if (senderToRustDesk is not null)
+                await Task.Run(() => senderToRustDesk(paths), cancellation);
+            else if (context is not null)
+                await Task.Run(() => UploadAsync(context, paths, cancellation), cancellation);
             if (_disposed) return;
-            Show(paths.Length == 1 ? $"{Path.GetFileName(paths[0])} · 100%" : $"{paths.Length} 个文件 · 100%");
+            Show(senderToRustDesk is not null ? "已提交文件传输请求" :
+                paths.Length == 1 ? $"{Path.GetFileName(paths[0])} · 100%" : $"{paths.Length} 个文件 · 100%");
             _dismiss.Start();
         }
         catch (Exception ex)
@@ -158,6 +169,13 @@ internal sealed class StreamDragDropOverlay : IDisposable
             previous = percent;
             Report(generation, $"{name} · {percent}%");
         }
+    }
+
+    internal void UpdateRustDeskProgress(int percent)
+    {
+        if (_disposed) return;
+        Show($"发送文件 · {percent}%");
+        if (percent == 100) _dismiss.Start();
     }
 
     private void Report(int generation, string text) => _host.DispatcherQueue.TryEnqueue(() =>

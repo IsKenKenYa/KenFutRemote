@@ -1,0 +1,305 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace KenFutRemote.WinUI.Bridge;
+
+internal static class KfrRdBridgeNative
+{
+    internal const string Library = "kfr_rd_bridge";
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void EventCallback(IntPtr eventJson, IntPtr userData);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void VideoCallback(ulong session, int frameKind, IntPtr data, nuint length,
+        uint width, uint height, ulong ptsUs, ulong extraLuid, IntPtr userData);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_abi_version", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern uint AbiVersion();
+
+    [DllImport(Library, EntryPoint = "kfr_rd_init", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int Init([MarshalAs(UnmanagedType.LPUTF8Str)] string configDirectory);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_shutdown", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern void Shutdown();
+
+    [DllImport(Library, EntryPoint = "kfr_rd_free_string", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern void FreeString(IntPtr pointer);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_rpc_call", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr RpcCall([MarshalAs(UnmanagedType.LPUTF8Str)] string method,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string parametersJson);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_set_event_callback", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern void SetEventCallback(EventCallback? callback, IntPtr userData);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_session_connect", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern ulong Connect([MarshalAs(UnmanagedType.LPUTF8Str)] string peerId,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string password, int mode);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_session_disconnect", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern void Disconnect(ulong session);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_session_stats_json", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern IntPtr Stats(ulong session);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_session_set_video_callback", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern void SetVideoCallback(ulong session, VideoCallback? callback, IntPtr userData);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_session_set_fps", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int SetFps(ulong session, uint fps);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_session_switch_display", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int SwitchDisplay(ulong session, uint display);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_session_set_privacy_mode", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int SetPrivacyMode(ulong session, int enabled);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_session_set_audio_mute", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int SetAudioMute(ulong session, int muted);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_session_send_sas", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int SendSas(ulong session);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_session_send_input_json", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int SendInput(ulong session, [MarshalAs(UnmanagedType.LPUTF8Str)] string inputJson);
+
+    [DllImport(Library, EntryPoint = "kfr_rd_session_send_files_json", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int SendFiles(ulong session, [MarshalAs(UnmanagedType.LPUTF8Str)] string pathsJson);
+}
+
+public sealed class KfrRdBridgeException(string message, Exception? inner = null) : Exception(message, inner);
+
+public sealed record KfrRdLocalIdentity(
+    [property: JsonPropertyName("device_id")] string DeviceId,
+    [property: JsonPropertyName("one_time_password")] string OneTimePassword,
+    [property: JsonPropertyName("online_state")] JsonElement OnlineState);
+
+public sealed record KfrRdSessionStats(
+    [property: JsonPropertyName("fps")] double Fps,
+    [property: JsonPropertyName("rtt_ms")] double RttMs,
+    [property: JsonPropertyName("route_tag")] string RouteTag,
+    [property: JsonPropertyName("codec")] string Codec,
+    [property: JsonPropertyName("width")] uint Width,
+    [property: JsonPropertyName("height")] uint Height,
+    [property: JsonPropertyName("bitrate_kbps")] double BitrateKbps);
+
+public enum KfrRdSessionMode { Control = 0, ViewOnly = 1, FileTransfer = 2, Terminal = 3, PortForward = 4 }
+public enum KfrRdVideoFrameKind { H264 = 0, H265 = 1, PixelBuffer = 2, D3D11SharedHandle = 3 }
+
+public sealed record KfrRdTarget(string PeerId, string Password, KfrRdSessionMode Mode);
+
+internal sealed record RustDeskPeerList([property: JsonPropertyName("peers")] RustDeskPeer[] Peers);
+
+internal sealed record RustDeskPeer(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("alias")] string? Alias = null,
+    [property: JsonPropertyName("platform")] string? Platform = null,
+    [property: JsonPropertyName("online")] bool Online = false,
+    [property: JsonPropertyName("favorite")] bool Favorite = false)
+{
+    internal string Label => (Favorite ? "★ " : "") + (string.IsNullOrWhiteSpace(Alias) ? Id : Alias);
+}
+
+internal sealed record KfrRdEvent(
+    [property: JsonPropertyName("type")] string Type,
+    [property: JsonPropertyName("session_handle")] ulong? SessionHandle = null,
+    [property: JsonPropertyName("state")] string? State = null,
+    [property: JsonPropertyName("route_tag")] string? RouteTag = null,
+    [property: JsonPropertyName("displays")] KfrRdDisplay[]? Displays = null,
+    [property: JsonPropertyName("active_index")] uint? ActiveIndex = null,
+    [property: JsonPropertyName("shape")] string? Cursor = null,
+    [property: JsonPropertyName("text")] string? Text = null,
+    [property: JsonPropertyName("percent")] int? Percent = null);
+
+internal sealed record KfrRdDisplay(
+    [property: JsonPropertyName("index")] uint Index,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("width")] uint Width,
+    [property: JsonPropertyName("height")] uint Height);
+
+public sealed class KfrRdBridgeClient : IDisposable
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        RespectRequiredConstructorParameters = true,
+        RespectNullableAnnotations = true,
+    };
+    private readonly string _configDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KenFutRemote");
+    private readonly object _lifecycle = new();
+    private readonly Dictionary<ulong, KfrRdBridgeNative.VideoCallback> _videoCallbacks = [];
+    private KfrRdBridgeNative.EventCallback? _eventCallback;
+    private bool _initialized;
+    private bool _disposed;
+
+    internal event Action<KfrRdEvent>? EventReceived;
+    internal string? AccountName { get; private set; }
+
+    public RustDeskServerConfig GetServerConfig() => Call<RustDeskServerConfig>("get_server_config", "读取服务器配置");
+
+    public RustDeskServerConfig SetServerConfig(RustDeskServerConfig config) =>
+        Call<RustDeskServerConfig>("set_server_config", "保存服务器配置", config);
+
+    public KfrRdLocalIdentity GetLocalIdentity() => Call<KfrRdLocalIdentity>("get_local_identity", "读取本机 ID");
+
+    public string RefreshOneTimePassword() =>
+        Call<PasswordResponse>("refresh_one_time_password", "刷新一次性密码").Password;
+
+    private sealed record PasswordResponse([property: JsonPropertyName("one_time_password")] string Password);
+    private sealed record LoginResponse([property: JsonPropertyName("access_token")] string AccessToken);
+
+    internal void Login(string username, string password, string? totpCode)
+    {
+        var request = new Dictionary<string, string> { ["username"] = username, ["password"] = password };
+        if (!string.IsNullOrWhiteSpace(totpCode)) request["totp_code"] = totpCode;
+        var response = Call<LoginResponse>("api_login", "登录 RustDesk", request);
+        if (string.IsNullOrEmpty(response.AccessToken)) throw new KfrRdBridgeException("登录失败，请检查账号与服务器设置。");
+        AccountName = username;
+    }
+
+    internal void Logout()
+    {
+        Call<JsonElement>("api_logout", "退出登录");
+        AccountName = null;
+    }
+
+    public T Call<T>(string method, string operation, object? parameters = null)
+    {
+        lock (_lifecycle)
+        {
+            EnsureInitialized();
+            return Decode<T>(KfrRdBridgeNative.RpcCall(method, JsonSerializer.Serialize(parameters ?? new { })), operation);
+        }
+    }
+
+    internal ulong Connect(KfrRdTarget target, Action<IntPtr, uint, uint, ulong> present, Action<Exception> onError)
+    {
+        if (target.PeerId.Contains('\0') || target.Password.Contains('\0'))
+            throw new KfrRdBridgeException("连接信息含有无效字符。");
+        lock (_lifecycle)
+        {
+            EnsureInitialized();
+            ulong handle = KfrRdBridgeNative.Connect(target.PeerId, target.Password, (int)target.Mode);
+            if (handle == 0) throw new KfrRdBridgeException("无法创建远程会话，请检查设备 ID、密码和服务器设置。");
+            KfrRdBridgeNative.VideoCallback callback = (_, kind, data, _, width, height, _, luid, _) =>
+            {
+                try
+                {
+                    if ((KfrRdVideoFrameKind)kind != KfrRdVideoFrameKind.D3D11SharedHandle || data == IntPtr.Zero)
+                        throw new KfrRdBridgeException("远端发送了当前 Windows 无法显示的画面格式。");
+                    present(data, width, height, luid);
+                }
+                catch (Exception exception) { onError(exception); }
+            };
+            _videoCallbacks.Add(handle, callback);
+            KfrRdBridgeNative.SetVideoCallback(handle, callback, IntPtr.Zero);
+            return handle;
+        }
+    }
+
+    public void Disconnect(ulong handle)
+    {
+        lock (_lifecycle)
+        {
+            if (!_videoCallbacks.TryGetValue(handle, out var callback)) return;
+            KfrRdBridgeNative.SetVideoCallback(handle, null, IntPtr.Zero);
+            KfrRdBridgeNative.Disconnect(handle);
+            _videoCallbacks.Remove(handle);
+            GC.KeepAlive(callback);
+        }
+    }
+
+    public KfrRdSessionStats GetStats(ulong session) =>
+        WithSession(session, () => Decode<KfrRdSessionStats>(KfrRdBridgeNative.Stats(session), "读取会话统计"));
+
+    public void SetFps(ulong session, uint fps) => Command(session, () => KfrRdBridgeNative.SetFps(session, fps), "调整帧率");
+    public void SwitchDisplay(ulong session, uint display) => Command(session, () => KfrRdBridgeNative.SwitchDisplay(session, display), "切换显示器");
+    public void SetPrivacyMode(ulong session, bool enabled) => Command(session, () => KfrRdBridgeNative.SetPrivacyMode(session, enabled ? 1 : 0), "切换隐私模式");
+    public void SetAudioMute(ulong session, bool muted) => Command(session, () => KfrRdBridgeNative.SetAudioMute(session, muted ? 1 : 0), "调整声音");
+    public void SendSas(ulong session) => Command(session, () => KfrRdBridgeNative.SendSas(session), "发送安全按键");
+    public void SendInput(ulong session, object input) => Command(session,
+        () => KfrRdBridgeNative.SendInput(session, JsonSerializer.Serialize(input)), "发送输入");
+    public void SendFiles(ulong session, IReadOnlyList<string> paths) => Command(session,
+        () => KfrRdBridgeNative.SendFiles(session, JsonSerializer.Serialize(paths)), "发送文件");
+
+    public void Dispose()
+    {
+        lock (_lifecycle)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (!_initialized) return;
+            foreach (ulong handle in _videoCallbacks.Keys.ToArray()) Disconnect(handle);
+            KfrRdBridgeNative.SetEventCallback(null, IntPtr.Zero);
+            KfrRdBridgeNative.Shutdown();
+            _eventCallback = null;
+        }
+    }
+
+    private void EnsureInitialized()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_initialized) return;
+        try
+        {
+            uint version = KfrRdBridgeNative.AbiVersion();
+            if (version != 1) throw new KfrRdBridgeException($"RustDesk 连接组件版本为 {version}，请安装 ABI 1 版本。");
+            Check(KfrRdBridgeNative.Init(_configDirectory), "初始化 RustDesk");
+            _eventCallback = OnEvent;
+            KfrRdBridgeNative.SetEventCallback(_eventCallback, IntPtr.Zero);
+            _initialized = true;
+        }
+        catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            throw new KfrRdBridgeException("无法加载 RustDesk 连接组件，请检查应用安装。", error);
+        }
+    }
+
+    private void OnEvent(IntPtr pointer, IntPtr _)
+    {
+        // 事件字符串只在回调期间有效，由 Rust 管理。
+        try
+        {
+            if (Marshal.PtrToStringUTF8(pointer) is { } json &&
+                JsonSerializer.Deserialize<KfrRdEvent>(json, JsonOptions) is { } message)
+                EventReceived?.Invoke(message);
+        }
+        catch (Exception error) { System.Diagnostics.Debug.WriteLine($"RustDesk 事件处理失败（{error.GetType().Name}）。"); }
+    }
+
+    private T WithSession<T>(ulong session, Func<T> action)
+    {
+        lock (_lifecycle)
+        {
+            if (!_videoCallbacks.ContainsKey(session)) throw new KfrRdBridgeException("远程会话已断开。");
+            return action();
+        }
+    }
+
+    private void Command(ulong session, Func<int> send, string operation) => Check(WithSession(session, send), operation);
+
+    private static void Check(int status, string operation)
+    {
+        if (status != 0) throw new KfrRdBridgeException($"{operation}失败（{status}），请检查设置或连接后重试。");
+    }
+
+    private static T Decode<T>(IntPtr pointer, string operation)
+    {
+        if (pointer == IntPtr.Zero) throw new KfrRdBridgeException($"{operation}失败，请检查连接组件与服务器设置。");
+        try
+        {
+            string json = Marshal.PtrToStringUTF8(pointer) ?? throw new JsonException();
+            using var document = JsonDocument.Parse(json);
+            JsonElement value = document.RootElement;
+            if (value.ValueKind != JsonValueKind.Object) throw new JsonException();
+            if ((value.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.False) ||
+                (value.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null))
+                throw new KfrRdBridgeException($"{operation}未完成，请检查服务器配置或权限后重试。");
+            return value.Deserialize<T>(JsonOptions) ?? throw new JsonException();
+        }
+        catch (JsonException error) { throw new KfrRdBridgeException($"无法读取{operation}的结果。", error); }
+        finally { KfrRdBridgeNative.FreeString(pointer); }
+    }
+}

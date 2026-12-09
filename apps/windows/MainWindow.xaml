@@ -93,7 +93,7 @@
                         <StackPanel x:Name="OwnedDevicesPanel" Spacing="2" />
                     </StackPanel>
 
-                    <!-- Section 2: 好友共享 -->
+                    <!-- RustDesk 设备 -->
                     <StackPanel Spacing="4">
                         <Button
                             Click="OnToggleSharedSection"
@@ -117,7 +117,7 @@
                                 <TextBlock
                                     x:Name="SharedSectionTitle"
                                     Grid.Column="1"
-                                    Text="好友共享"
+                                    Text="RustDesk 设备"
                                     FontSize="13"
                                     FontWeight="SemiBold"
                                     Foreground="{ThemeResource KfrTextBrush}" />

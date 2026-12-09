@@ -235,6 +235,7 @@ public struct StreamTelemetrySnapshot: Sendable, Equatable {
 
 /// Active streaming session descriptor returned by `KfrCoreClientProtocol`.
 public struct ActiveStreamSession: Identifiable, Sendable, Equatable {
+    var rdTarget: KfrRdTarget?
     public let id: String
     public let device: DeviceItem
     public let settings: StreamSettings

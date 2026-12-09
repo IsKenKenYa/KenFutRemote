@@ -30,16 +30,6 @@ public sealed class RustSessionSnapshotDto
     [JsonPropertyName("target_device_id")] public string? TargetDeviceId { get; set; }
 }
 
-internal sealed class ServerDeviceRecordDto
-{
-    [JsonPropertyName("id")] public string Id { get; set; } = "";
-    [JsonPropertyName("owner_user_id")] public string OwnerUserId { get; set; } = "";
-    [JsonPropertyName("display_name")] public string DisplayName { get; set; } = "";
-    [JsonPropertyName("platform")] public string Platform { get; set; } = "windows";
-    [JsonPropertyName("last_observed_addr")] public string? LastObservedAddr { get; set; }
-    [JsonPropertyName("last_seen_unix")] public long LastSeenUnix { get; set; }
-}
-
 public sealed class RustCoreControllerClient : IDisposable
 {
     private readonly object _lock = new();
@@ -47,7 +37,7 @@ public sealed class RustCoreControllerClient : IDisposable
     private string? _activeSessionId;
 
     public bool IsLoaded { get; }
-    public bool HasM2Exports { get; }
+    public bool HasExtendedDiagnostics { get; }
     public uint CoreAbiVersion { get; }
     public string? LastError { get; private set; }
 
@@ -58,13 +48,13 @@ public sealed class RustCoreControllerClient : IDisposable
             CoreAbiVersion = KfrStreamNative.GetCoreAbiVersion();
             _handle = new KfrCoreControllerSafeHandle(KfrStreamNative.ControllerCreate());
             IsLoaded = !_handle.IsInvalid;
-            HasM2Exports = KfrStreamNative.ClampVideoPacketSizeChecked(1, 1400) > 0;
+            HasExtendedDiagnostics = KfrStreamNative.ClampVideoPacketSizeChecked(1, 1400) > 0;
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
             _handle = new KfrCoreControllerSafeHandle();
             IsLoaded = false;
-            HasM2Exports = false;
+            HasExtendedDiagnostics = false;
             LastError = ex.Message;
         }
     }
@@ -76,7 +66,7 @@ public sealed class RustCoreControllerClient : IDisposable
         lock (_lock)
         {
             if (_handle.IsInvalid || _handle.IsClosed) return new RustSessionSnapshotDto();
-            if (_activeSessionId is not null && HasM2Exports)
+            if (_activeSessionId is not null && HasExtendedDiagnostics)
                 _ = KfrStreamNative.ControllerDisconnectForSession(_handle, _activeSessionId);
             else
                 KfrStreamNative.ControllerDisconnect(_handle);
@@ -117,7 +107,7 @@ public sealed class RustCoreControllerClient : IDisposable
         {
             if (_handle.IsInvalid || _handle.IsClosed) return -1;
             string? sid = sessionId ?? _activeSessionId;
-            if (!string.IsNullOrEmpty(sid) && HasM2Exports)
+            if (!string.IsNullOrEmpty(sid) && HasExtendedDiagnostics)
             {
                 int rc = KfrStreamNative.ControllerDisconnectForSession(_handle, sid);
                 if (rc is 0 or -4 && _activeSessionId == sid) _activeSessionId = null;
@@ -148,7 +138,7 @@ public sealed class RustCoreControllerClient : IDisposable
 
     public string? RedactDiagnostics(string inputUtf8)
     {
-        if (!IsLoaded || !HasM2Exports || string.IsNullOrEmpty(inputUtf8)) return null;
+        if (!IsLoaded || !HasExtendedDiagnostics || string.IsNullOrEmpty(inputUtf8)) return null;
         IntPtr ptr = KfrStreamNative.DiagnosticsRedactJson(inputUtf8);
         if (ptr == IntPtr.Zero) return null;
         try { return Marshal.PtrToStringUTF8(ptr); }
@@ -157,7 +147,7 @@ public sealed class RustCoreControllerClient : IDisposable
 
     public string ClassifyJank(ulong capUs, ulong encUs, ulong netUs, ulong jitUs, ulong decUs, ulong renUs, uint dropped)
     {
-        if (!IsLoaded || !HasM2Exports) return "unknown";
+        if (!IsLoaded || !HasExtendedDiagnostics) return "unknown";
         return KfrStreamNative.TelemetryClassifyJank(capUs, encUs, netUs, jitUs, decUs, renUs, dropped) switch
         {
             0 => "capture", 1 => "encode", 2 => "transport", 3 => "decode", 4 => "render", 5 => "frame_loss", _ => "unknown",

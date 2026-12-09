@@ -24,6 +24,17 @@
 
   <!-- Bundle branding logo.svg, app.ico, shared Rust kfr_core.dll, and kfrd.exe alongside WinUI 3 executable -->
   <ItemGroup>
+    <None Include="$(KfrRdBridgePath)" Condition="'$(KfrRdBridgePath)' != ''">
+      <Link>kfr_rd_bridge.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+    <None Include="..\..\engine\kfr-rd-bridge\target\release\kfr_rd_bridge.dll"
+          Condition="'$(KfrRdBridgePath)' == '' and Exists('..\..\engine\kfr-rd-bridge\target\release\kfr_rd_bridge.dll')">
+      <Link>kfr_rd_bridge.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
     <Content Include="Assets\app.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>

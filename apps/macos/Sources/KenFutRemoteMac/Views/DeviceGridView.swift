@@ -9,6 +9,7 @@ struct DeviceGridView: View {
     let devices: [DeviceItem]
     let savedEndpoints: Set<String>
     let pairedEndpoints: Set<String>
+    let rustDeskPeerIDs: Set<String>
     let onRefresh: () -> Void
     let onSelect: (DeviceItem) -> Void
     let onConnect: (DeviceItem) -> Void
@@ -49,7 +50,7 @@ struct DeviceGridView: View {
                         Text("暂无已注册设备")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(CcPalette.textPrimary)
-                        Text("前往左侧「添加直连设备」完成一次配对，或登录账号同步名下设备。")
+                        Text("前往「添加直连设备」完成配对，或在「远程协助」输入设备 ID。")
                             .font(.system(size: 12.5))
                             .foregroundStyle(CcPalette.textMuted)
                     }
@@ -64,6 +65,7 @@ struct DeviceGridView: View {
                                 device: device,
                                 isSavedDirect: isSavedDirect,
                                 isPaired: isPaired,
+                                isRustDeskPeer: rustDeskPeerIDs.contains(device.id),
                                 onSelect: { onSelect(device) },
                                 onConnect: { onConnect(device) },
                                 onWatch: { onWatch(device) },
@@ -89,6 +91,7 @@ private struct CcDeviceListRow: View {
     let device: DeviceItem
     let isSavedDirect: Bool
     let isPaired: Bool
+    let isRustDeskPeer: Bool
     let onSelect: () -> Void
     let onConnect: () -> Void
     let onWatch: () -> Void
@@ -150,30 +153,37 @@ private struct CcDeviceListRow: View {
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
-                if device.isOnline { onConnect() } else { onSelect() }
+                if device.isOnline || isRustDeskPeer { onConnect() } else { onSelect() }
             }
             .onTapGesture(count: 1) {
                 onSelect()
             }
 
-            if device.isOnline {
+            if device.isOnline || isRustDeskPeer {
                 rowIconButton("play.rectangle", tip: isPaired ? "免码秒连" : "进入远控", action: onConnect)
                 if !isLocalMac { rowIconButton("eye", tip: "观看模式", action: onWatch) }
-                rowIconButton("folder", tip: "文件传输", action: onFileTransfer)
-                rowIconButton("terminal", tip: "远程终端", action: onTerminal)
+                if !isRustDeskPeer {
+                    rowIconButton("folder", tip: "文件传输", action: onFileTransfer)
+                    rowIconButton("terminal", tip: "远程终端", action: onTerminal)
+                }
             }
 
             if !isLocalMac {
                 Menu {
-                    Button("进入远控", action: onConnect).disabled(!device.isOnline)
-                    Button("观看模式", action: onWatch).disabled(!device.isOnline)
-                    Button("文件传输", action: onFileTransfer).disabled(!device.isOnline)
-                    Button("远程终端", action: onTerminal).disabled(!device.isOnline)
-                    Divider()
-                    Button(isFavorite ? "取消收藏" : "收藏设备", action: onToggleFavorite)
-                    Button("修改别名与分组…", action: onEditAddressBook)
-                    Divider()
-                    Button(isSavedDirect ? "移除设备" : "吊销设备", role: .destructive, action: onRevokeOrRemove)
+                    Button("进入远控", action: onConnect).disabled(!device.isOnline && !isRustDeskPeer)
+                    Button("观看模式", action: onWatch).disabled(!device.isOnline && !isRustDeskPeer)
+                    if isRustDeskPeer {
+                        Divider()
+                        Button(isFavorite ? "取消收藏" : "收藏设备", action: onToggleFavorite)
+                        Button("修改设备别名…", action: onEditAddressBook)
+                    } else {
+                        Button("文件传输", action: onFileTransfer).disabled(!device.isOnline)
+                        Button("远程终端", action: onTerminal).disabled(!device.isOnline)
+                    }
+                    if isSavedDirect || isRustDeskPeer {
+                        Divider()
+                        Button("移除设备", role: .destructive, action: onRevokeOrRemove)
+                    }
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 13, weight: .semibold))

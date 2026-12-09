@@ -25,12 +25,15 @@ struct StreamFpsPreset: Identifiable, Hashable {
 
 struct StreamFloatingCapsuleBar: View {
     let deviceName: String
+    let usesRustDesk: Bool
     let isLocalMacLoopback: Bool
     let activeRoute: ConnectionRoute
     let liveRouteTag: String?
     let measuredRenderFps: Double
     let presentedFrames: Int
     let liveTiming: MediaTimingSnapshotDTO?
+    let rustDeskRttMs: Double?
+    let rustDeskReady: Bool
     let remoteGrantedPermissions: UInt16
     let hasSidecar: Bool
     let remoteDisplays: [RemoteDisplayDescriptor]
@@ -81,6 +84,7 @@ struct StreamFloatingCapsuleBar: View {
     }
 
     private var compactLatencyText: String {
+        if let rustDeskRttMs { return String(format: "%.0f ms", rustDeskRttMs) }
         if let timing = liveTiming, timing.samples > 0 {
             let totalUs = timing.recv_to_assembly.p50 + timing.decode.p50 + timing.render.p50
             return "\(MediaTimingSnapshotDTO.formatUsAsMs(totalUs)) ms"
@@ -102,7 +106,9 @@ struct StreamFloatingCapsuleBar: View {
             return "P2P 直连 (WG)"
         case "P2P", "Direct", "LAN": return "P2P 直连"
         case let tag?: return tag
-        case nil: return activeRoute == .l1DirectUdp ? "P2P 直连" : "Relay 中继"
+        case nil:
+            if usesRustDesk { return "等待连接" }
+            return activeRoute == .l1DirectUdp ? "P2P 直连" : "Relay 中继"
         }
     }
 
@@ -309,12 +315,14 @@ struct StreamFloatingCapsuleBar: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
             }
-            capsulePillButton(
-                title: remoteVirtualDisplayEnabled ? "关闭虚拟屏" : "+ 虚拟屏",
-                active: remoteVirtualDisplayEnabled,
-                activeColor: Color(red: 0.15, green: 0.56, blue: 0.98)
-            ) {
-                onToggleVirtualDisplay()
+            if !usesRustDesk {
+                capsulePillButton(
+                    title: remoteVirtualDisplayEnabled ? "关闭虚拟屏" : "+ 虚拟屏",
+                    active: remoteVirtualDisplayEnabled,
+                    activeColor: Color(red: 0.15, green: 0.56, blue: 0.98)
+                ) {
+                    onToggleVirtualDisplay()
+                }
             }
         }
 
@@ -327,35 +335,38 @@ struct StreamFloatingCapsuleBar: View {
                 }
                 .accessibilityLabel("\(preset.fps) Hz")
             }
-            Text("Hz").font(.caption2).foregroundStyle(.white.opacity(0.8))
+            Text(usesRustDesk ? "FPS" : "Hz").font(.caption2).foregroundStyle(.white.opacity(0.8))
         }
-        Menu {
-            ForEach([
-                ("极致 60M", UInt32(60_000)),
-                ("原画 30M", UInt32(30_000)),
-                ("超清 14M", UInt32(14_000)),
-                ("高清 8M", UInt32(8_000)),
-            ], id: \.0) { label, kbps in
-                Button {
-                    onSelectPreset(activeTargetFps, kbps)
-                } label: {
-                    if activeBitrateKbps == kbps {
-                        Label(label, systemImage: "checkmark").monospacedDigit()
-                    } else {
-                        Text(label).monospacedDigit()
+        .disabled(usesRustDesk && !rustDeskReady)
+        if !usesRustDesk {
+            Menu {
+                ForEach([
+                    ("极致 60M", UInt32(60_000)),
+                    ("原画 30M", UInt32(30_000)),
+                    ("超清 14M", UInt32(14_000)),
+                    ("高清 8M", UInt32(8_000)),
+                ], id: \.0) { label, kbps in
+                    Button {
+                        onSelectPreset(activeTargetFps, kbps)
+                    } label: {
+                        if activeBitrateKbps == kbps {
+                            Label(label, systemImage: "checkmark").monospacedDigit()
+                        } else {
+                            Text(label).monospacedDigit()
+                        }
                     }
                 }
+            } label: {
+                Text("\(activeBitrateKbps / 1000) Mbps")
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.95))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: CcRadius.inner))
             }
-        } label: {
-            Text("\(activeBitrateKbps / 1000) Mbps")
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.95))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: CcRadius.inner))
+            .menuStyle(.borderlessButton)
+            .fixedSize()
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
 
         // 3. 隐私屏与静音快捷开关
         capsuleIconPill(
@@ -365,7 +376,7 @@ struct StreamFloatingCapsuleBar: View {
             activeColor: Color(red: 0.92, green: 0.52, blue: 0.14),
             action: onTogglePrivacy
         )
-        .disabled(remoteGrantedPermissions & HostPermission.privacyMode.rawValue == 0)
+        .disabled(usesRustDesk ? !(rustDeskReady && input.acceptsInput) : remoteGrantedPermissions & HostPermission.privacyMode.rawValue == 0)
         capsuleIconPill(
             title: remoteAudioEnabled ? "远端声音" : "远端已静音",
             systemImage: remoteAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
@@ -373,7 +384,7 @@ struct StreamFloatingCapsuleBar: View {
             activeColor: Color(red: 0.92, green: 0.52, blue: 0.14),
             action: onToggleRemoteAudio
         )
-        .disabled(remoteGrantedPermissions & HostPermission.audio.rawValue == 0)
+        .disabled(usesRustDesk ? !rustDeskReady : remoteGrantedPermissions & HostPermission.audio.rawValue == 0)
 
         // 4. 系统组合键菜单
         Menu {
@@ -396,12 +407,14 @@ struct StreamFloatingCapsuleBar: View {
         capsuleDivider
 
         // 5. 协同工具
-        capsuleIconPill(title: "文件", systemImage: "folder", active: false, action: onOpenFileTransfer)
-            .disabled(!hasSidecar || remoteGrantedPermissions & HostPermission.fileTransfer.rawValue == 0)
-        capsuleIconPill(title: "终端", systemImage: "terminal", active: false, action: onOpenTerminal)
-            .disabled(!hasSidecar || !input.acceptsInput)
-        capsuleIconPill(title: "端口", systemImage: "network", active: false, action: onOpenPortForward)
-            .disabled(!hasSidecar || remoteGrantedPermissions & HostPermission.portForward.rawValue == 0)
+        if !usesRustDesk {
+            capsuleIconPill(title: "文件", systemImage: "folder", active: false, action: onOpenFileTransfer)
+                .disabled(!hasSidecar || remoteGrantedPermissions & HostPermission.fileTransfer.rawValue == 0)
+            capsuleIconPill(title: "终端", systemImage: "terminal", active: false, action: onOpenTerminal)
+                .disabled(!hasSidecar || !input.acceptsInput)
+            capsuleIconPill(title: "端口", systemImage: "network", active: false, action: onOpenPortForward)
+                .disabled(!hasSidecar || remoteGrantedPermissions & HostPermission.portForward.rawValue == 0)
+        }
 
         // 6. 更多选项（OSD、关键帧、外设开关）
         Menu {
@@ -414,17 +427,20 @@ struct StreamFloatingCapsuleBar: View {
             } label: {
                 Label(showTelemetryOsd ? "隐藏性能 OSD" : "显示性能 OSD", systemImage: "waveform.path.ecg")
             }
-            Button {
-                onRefreshKeyframe()
-            } label: {
-                Label("刷新画面 (PLI 关键帧)", systemImage: "arrow.clockwise")
+            if !usesRustDesk {
+                Button {
+                    onRefreshKeyframe()
+                } label: {
+                    Label("刷新画面 (PLI 关键帧)", systemImage: "arrow.clockwise")
+                }
             }
             Divider()
             Button(action: onToggleLocalMute) {
                 Label("本机播放静音", systemImage: localAudioMuted ? "checkmark" : "speaker.slash")
             }
             Button(action: onToggleClipboardSync) {
-                Label("双向剪贴板同步", systemImage: clipboardSyncEnabled ? "checkmark" : "doc.on.clipboard")
+                Label(usesRustDesk ? "接收远端剪贴板" : "双向剪贴板同步",
+                      systemImage: clipboardSyncEnabled ? "checkmark" : "doc.on.clipboard")
             }
             Button {
                 syncRemoteCursorShape.toggle()
@@ -537,6 +553,7 @@ struct StreamTelemetryOsdPanel: View {
     let idleCallbacksPerSec: Double
     let captureWidth: Int
     let captureHeight: Int
+    let rdStats: KfrRdSessionStats?
     let pixelFormatLabel: String
 
     var body: some View {
@@ -556,7 +573,12 @@ struct StreamTelemetryOsdPanel: View {
             Text(String(format: "Render %.1f FPS | Capture %.1f FPS | Display %.0f Hz", measuredRenderFps, measuredCaptureFps, displayRefreshHz > 0 ? displayRefreshHz : Double(activeTargetFps)))
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.green)
-            if let timing = liveTiming, timing.samples > 0 {
+            if let stats = rdStats {
+                Text(String(format: "%@ · %u×%u · %.0f kbps · RTT %.0f ms",
+                            stats.codec, stats.width, stats.height, stats.bitrateKbps, stats.rttMs))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.cyan)
+            } else if let timing = liveTiming, timing.samples > 0 {
                 Text(
                     "Recv p50/p90 \(MediaTimingSnapshotDTO.formatUsAsMs(timing.recv_to_assembly.p50))/\(MediaTimingSnapshotDTO.formatUsAsMs(timing.recv_to_assembly.p90))ms | Decode \(MediaTimingSnapshotDTO.formatUsAsMs(timing.decode.p50))/\(MediaTimingSnapshotDTO.formatUsAsMs(timing.decode.p90))ms | Render \(MediaTimingSnapshotDTO.formatUsAsMs(timing.render.p50))/\(MediaTimingSnapshotDTO.formatUsAsMs(timing.render.p90))ms"
                 )

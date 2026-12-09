@@ -19,7 +19,11 @@ final class AppStore {
     let permissions = MacPermissionsManager()
     let diagnostics = MacDiagnosticsManager()
     let privacyScreen = MacPrivacyScreenController()
-    let accountAuth = MacAccountAuthClient()
+    let rdService = KfrRdService()
+    var rdIdentity: KfrRdLocalIdentity?
+    var rdIdentityError: String?
+    var rustDeskAccount: String?
+    private(set) var rustDeskPeers: [KfrRdPeer] = []
     let unifiedCore: KfrUnifiedCoreBridge?
 
     var rustCore: RustCoreDynamicClient? {
@@ -27,7 +31,6 @@ final class AppStore {
     }
 
     var ownedDevices: [DeviceItem] = []
-    var sharedDevices: [DeviceItem] = []
     var savedHosts: [SavedDirectHostDTO] = []
     var pairedClients: [PairedClientRecordDTO] = []
     var settings: StreamSettings = .default
@@ -51,7 +54,6 @@ final class AppStore {
     var localDeviceId: String = "000000000"
     var allowRemoteAssist: Bool = false
     var allowUnattendedPaired: Bool = true
-    var forceRelay: Bool = false
     var localTemporaryPasscode: String = String(format: "%06d", Int.random(in: 0...999_999))
     var customAssistPasscode: String = ""
     var assistCodePolicy: String = "temp_only" // temp_only | custom_only | both
@@ -63,14 +65,6 @@ final class AppStore {
     var keepMacAwake: Bool = true
     var closeWindowBehavior: String = "隐藏到菜单栏"
 
-    /// Milestone C Keychain-persisted account session.
-    var signedInUser: ServerUserDTO?
-    var accountAuthStatus: String = "未登录（可离线使用局域网直连 :52888）"
-
-    var serverUserId: String = ""
-    var serverAdminToken: String = ""
-    var serverSyncStatus: String = "本机模式（未连接信令服务器）"
-    var isSyncing: Bool = false
     var alertMessage: String?
 
     /// Live reachability & RTT cache for saved direct hosts (populated by non-auth QUIC probe).
@@ -80,7 +74,7 @@ final class AppStore {
 
     private var remoteMediaHost: MacRemoteMediaHost?
     private var presenceLoopTask: Task<Void, Never>?
-    private var signalRelayPollerTask: Task<Void, Never>?
+    private var rustDeskEvents: (connection: KfrRdBridge, observer: UUID)?
     private var appActivePresenceObserver: NSObjectProtocol?
     private var localMacDisplayName: String = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
 
@@ -94,7 +88,17 @@ final class AppStore {
     }
 
     var allKnownDevices: [DeviceItem] {
-        ownedDevices + sharedDevices
+        ownedDevices + rustDeskDevices
+    }
+
+    var rustDeskDevices: [DeviceItem] {
+        rustDeskPeers.map { peer in
+            DeviceItem(
+                id: peer.id, displayName: peer.label,
+                platform: peer.platform.flatMap { DevicePlatform(rawValue: $0.lowercased().replacingOccurrences(of: " ", with: "")) } ?? .windows,
+                isOnline: peer.online == true, route: .l1DirectUdp
+            )
+        }
     }
 
     var selectedDevice: DeviceItem? {
@@ -125,7 +129,6 @@ final class AppStore {
                 try? await client.saveSettings(settings)
                 allowRemoteAssist = p.allow_remote_assist && permissions.isScreenCaptureGranted
                 allowUnattendedPaired = p.allow_unattended_paired
-                forceRelay = p.force_relay
                 assistCodePolicy = p.assist_code_policy
                 customAssistPasscode = p.custom_assist_code
                 savedHosts = st.saved_hosts
@@ -145,21 +148,16 @@ final class AppStore {
         }
 
         ownedDevices = devices
-        sharedDevices = await client.listSharedDevices()
         diagnostics.refreshHardwareProfile(rustCore: rustCore)
 
-        if let saved = await accountAuth.loadStoredSession() {
-            signedInUser = saved.user
-            settings.serverUrl = saved.serverUrl
-            accountAuthStatus = "已登录：\(saved.user.username) (\(saved.tenantId))"
-        }
         if selectedDestination == nil, let first = ownedDevices.first {
             selectedDestination = .device(first.id)
         }
 
         startUnifiedSinglePortHost()
         startPresenceMonitoring()
-        startSignalRelayPollerIfSignedIn()
+        do { try await refreshRustDeskPeers() }
+        catch { rdIdentityError = error.localizedDescription }
     }
 
     func reloadUnifiedStateFromRust() {
@@ -515,101 +513,6 @@ final class AppStore {
         hostStatus = remoteMediaHost?.currentStatus()
     }
 
-    func setForceRelay(_ enabled: Bool) {
-        forceRelay = enabled
-        persistPreferencesToRust()
-    }
-
-    func requestRelayFallbackTicket(for device: DeviceItem, sessionId: String) async throws -> RelayTicketPairResponseDTO {
-        let clientDeviceId = storeInfo?.local_device_id ?? localDeviceId
-        return try await accountAuth.requestRelayTickets(
-            sessionId: sessionId,
-            hostDeviceId: device.id,
-            clientDeviceId: clientDeviceId
-        )
-    }
-
-    func stopSignalRelayPoller() {
-        signalRelayPollerTask?.cancel()
-        signalRelayPollerTask = nil
-    }
-
-    /// 登录 kfr-server 后自动注册本机并维持信令在线态，收到 RelayTicketIssued 立即触发宿主并发接入中转。
-    func startSignalRelayPollerIfSignedIn() {
-        stopSignalRelayPoller()
-        guard signedInUser != nil,
-              let unified = unifiedCore,
-              let info = unified.info
-        else { return }
-        let auth = accountAuth
-        let displayName = localMacDisplayName
-        let deviceId = info.local_device_id
-        let pubKey = info.ed25519_pub_hex
-        signalRelayPollerTask = Task { [weak self] in
-            var presenceToken: PresenceTokenDTO?
-            try? await auth.registerMyDevice(
-                id: deviceId,
-                displayName: displayName,
-                platform: "macos",
-                publicKeyEd25519: pubKey
-            )
-            while !Task.isCancelled {
-                let now = Int64(Date().timeIntervalSince1970)
-                if presenceToken == nil || (presenceToken?.expires_at_unix ?? 0) <= now + 15 {
-                    presenceToken = try? await auth.authenticateDevicePresence(
-                        deviceId: deviceId,
-                        publicKeyEd25519: pubKey,
-                        signChallenge: { challenge in
-                            unified.signSignalChallengeHex(
-                                deviceId: challenge.device_id,
-                                nonceHex: challenge.nonce_hex,
-                                expiresAtUnix: challenge.expires_at_unix
-                            )
-                        }
-                    )
-                }
-                if let tok = presenceToken?.token,
-                   let events = try? await auth.pollSignalEvents(deviceId: deviceId, presenceToken: tok)
-                {
-                    for ev in events where ev.message.type == "relay_ticket_issued" {
-                        guard let ticketId = ev.message.ticket_id,
-                              let sid = ev.message.session_id,
-                              let cid = ev.message.client_device_id,
-                              let peerPub = ev.peer_public_key_ed25519,
-                              let relayAddr = ev.relay_addr,
-                              let relayPin = ev.relay_spki_pin_hex
-                        else { continue }
-                        let maxPerms: UInt16? = {
-                            if ev.access?.is_owner == true { return 0x01FF }
-                            switch ev.access?.effective_permission {
-                            case "view_only": return 0x0001
-                            case "control": return 0x004F // VIEW|INPUT|CLIPBOARD|AUDIO|PRIVACY_MODE（不含文件传输与端口映射）
-                            case "admin": return 0x01FF
-                            default: return nil
-                            }
-                        }()
-                        guard let maxPerms else { continue }
-                        let hostRef = await MainActor.run { self?.remoteMediaHost }
-                        Task.detached(priority: .userInitiated) {
-                            _ = await hostRef?.authorizeAndAttachRelay(
-                                sessionId: sid,
-                                clientDeviceId: cid,
-                                clientEd25519PubHex: peerPub,
-                                relayAddr: relayAddr,
-                                ticketIdHex: ticketId,
-                                relaySpkiPinHex: relayPin,
-                                maxPermissions: maxPerms
-                            )
-                        }
-                    }
-                } else {
-                    presenceToken = nil
-                }
-                try? await Task.sleep(for: .seconds(2))
-            }
-        }
-    }
-
     func persistPreferencesToRust() {
         guard let unified = unifiedCore, unified.isOpen else { return }
         let dto = KfrPreferencesDTO(
@@ -622,7 +525,7 @@ final class AppStore {
             assist_code_policy: assistCodePolicy,
             custom_assist_code: customAssistPasscode,
             server_url: settings.serverUrl,
-            force_relay: forceRelay,
+            force_relay: false,
             onboarding_completed: true,
             diagnostics_opt_in: diagnostics.verboseLoggingEnabled
         )
@@ -817,12 +720,7 @@ final class AppStore {
                 settings: settings,
                 viewOnly: viewOnly
             )
-            streamInputs[session.id] = StreamInputRouter(
-                isViewOnly: session.effectivePermission == .viewOnly,
-                mayControl: session.device.sharePermission != .viewOnly && session.device.id != "local-this-mac"
-            )
-            activeSession = session
-            activeSessionsById[session.id] = session
+            registerSession(session)
             return session
         } catch {
             alertMessage = error.localizedDescription
@@ -830,27 +728,92 @@ final class AppStore {
         }
     }
 
-    func syncFromServer() async {
-        let uid = serverUserId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !uid.isEmpty else {
-            alertMessage = "请先在「设置 → 网络」登录账号或填写用户 ID 后再同步设备。"
-            return
-        }
-        isSyncing = true
-        defer { isSyncing = false }
-
+    func refreshRustDeskIdentity(rotatePassword: Bool = false) async {
         do {
-            let result = try await client.syncFromServer(
-                userId: uid,
-                adminToken: serverAdminToken.isEmpty ? nil : serverAdminToken
-            )
-            for item in result.owned { upsertInMemoryDevice(item) }
-            sharedDevices = result.shared
-            serverSyncStatus = "已同步 \(result.owned.count) 台自有 / \(sharedDevices.count) 台共享设备"
+            rdIdentity = try await rdService.localIdentity(rotatePassword: rotatePassword)
+            rdIdentityError = nil
         } catch {
-            serverSyncStatus = "同步失败"
+            rdIdentityError = error.localizedDescription
+        }
+    }
+
+    func refreshRustDeskPeers() async throws {
+        let connection = try await rdService.connection()
+        if rustDeskEvents == nil {
+            let observer = connection.observeEvents { [weak self] event in
+                Task { @MainActor in self?.applyRustDeskEvent(event) }
+            }
+            rustDeskEvents = (connection, observer)
+        }
+        rustDeskPeers = try await rdService.listPeers()
+        if case .device(let id) = selectedDestination, !allKnownDevices.contains(where: { $0.id == id }) {
+            selectedDestination = .allDevices
+        }
+    }
+
+    private func applyRustDeskEvent(_ event: KfrRdEvent) {
+        switch event.type {
+        case .peersChanged:
+            Task {
+                do { try await refreshRustDeskPeers() }
+                catch { alertMessage = error.localizedDescription }
+            }
+        case .onlineState:
+            if let identity = rdIdentity, let state = event.onlineState {
+                rdIdentity = KfrRdLocalIdentity(deviceId: identity.deviceId,
+                    oneTimePassword: identity.oneTimePassword, onlineState: state)
+            }
+        default:
+            break
+        }
+    }
+
+    func signInToRustDesk(username: String, password: String, totpCode: String?) async throws {
+        try await rdService.login(username: username, password: password, totpCode: totpCode)
+        rustDeskAccount = username
+        try await refreshRustDeskPeers()
+    }
+
+    func signOutOfRustDesk() async throws {
+        try await rdService.logout()
+        rustDeskAccount = nil
+        try await refreshRustDeskPeers()
+    }
+
+    func changeRustDeskPeer(_ method: String, id: String, alias: String? = nil, favorite: Bool? = nil) async {
+        do {
+            try await rdService.changePeer(method, id: id, alias: alias, favorite: favorite)
+            try await refreshRustDeskPeers()
+        } catch {
             alertMessage = error.localizedDescription
         }
+    }
+
+    func openRustDeskSession(
+        peerId: String, password: String, platform: DevicePlatform, viewOnly: Bool
+    ) -> ActiveStreamSession {
+        let device = DeviceItem(
+            id: peerId, displayName: peerId, platform: platform,
+            isOnline: false, route: .l1DirectUdp
+        )
+        var session = ActiveStreamSession(
+            id: UUID().uuidString, device: device, settings: settings,
+            effectivePermission: viewOnly ? .viewOnly : .control,
+            negotiatedRoute: .l1DirectUdp, effectiveBitrateKbps: settings.bitrateKbps
+        )
+        session.rdTarget = KfrRdTarget(password: password, mode: viewOnly ? .viewOnly : .control)
+        registerSession(session)
+        return session
+    }
+
+    private func registerSession(_ session: ActiveStreamSession) {
+        streamInputs[session.id] = StreamInputRouter(
+            isViewOnly: session.effectivePermission == .viewOnly,
+            mayControl: session.device.sharePermission != .viewOnly &&
+                session.device.id != "local-this-mac" && session.rdTarget?.mode != .viewOnly
+        )
+        activeSession = session
+        activeSessionsById[session.id] = session
     }
 
     func saveSettings(_ updated: StreamSettings) async {
@@ -883,7 +846,9 @@ final class AppStore {
 
     func disconnect(sessionId: String) async {
         streamInputs.removeValue(forKey: sessionId)?.detach()
-        await client.disconnect(sessionId: sessionId)
+        if activeSessionsById[sessionId]?.rdTarget == nil {
+            await client.disconnect(sessionId: sessionId)
+        }
         let disconnectedDevId = activeSessionsById[sessionId]?.device.id
         activeSessionsById.removeValue(forKey: sessionId)
         if activeSession?.id == sessionId {
@@ -921,23 +886,11 @@ final class AppStore {
         }
     }
 
-    func revokeAccountDevice(deviceId: String) async -> Bool {
-        do {
-            let kicked = try await accountAuth.revokeMyDevice(deviceId: deviceId)
-            ownedDevices.removeAll { $0.id == deviceId }
-            accountAuthStatus = "已吊销设备 \(deviceId)（断开 \(kicked) 条中转会话）"
-            return true
-        } catch {
-            accountAuthStatus = error.localizedDescription
-            return false
-        }
-    }
-
     func shutdownForExit() {
         presenceLoopTask?.cancel()
         presenceLoopTask = nil
-        signalRelayPollerTask?.cancel()
-        signalRelayPollerTask = nil
+        if let events = rustDeskEvents { events.connection.removeEventObserver(events.observer) }
+        rustDeskEvents = nil
         if let obs = appActivePresenceObserver {
             NotificationCenter.default.removeObserver(obs)
             appActivePresenceObserver = nil

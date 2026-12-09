@@ -48,6 +48,7 @@ struct StreamDropProgress: Equatable {
         case uploading(Int)
         case awaitingConfirmation(Int)
         case completed
+        case submitted
         case failed(String)
     }
 
@@ -74,6 +75,7 @@ struct StreamDropProgress: Equatable {
     }
 
     mutating func complete() { phase = .completed }
+    mutating func markSubmitted() { phase = .submitted }
     mutating func fail(_ message: String) { phase = .failed(message) }
 }
 
@@ -83,6 +85,8 @@ struct StreamDragDropOverlay: ViewModifier {
     let context: SidecarSessionContext?
     let platform: DevicePlatform
     let allowsTransfer: Bool
+    var sendRustDeskFiles: (@Sendable ([String]) throws -> Void)?
+    var rustDeskProgress: Int?
 
     @State private var isTargeted = false
     @State private var progress: StreamDropProgress?
@@ -101,7 +105,7 @@ struct StreamDragDropOverlay: ViewModifier {
         content
             .onDrop(of: [.fileURL], isTargeted: $isTargeted, perform: receive)
             .overlay {
-                if isTargeted, allowsTransfer, context != nil, uploadTask == nil {
+                if isTargeted, uploadTask == nil, sendRustDeskFiles != nil || (allowsTransfer && context != nil) {
                     RoundedRectangle(cornerRadius: CcRadius.outer)
                         .strokeBorder(.cyan.opacity(0.8), lineWidth: 1)
                         .padding(5)
@@ -124,13 +128,27 @@ struct StreamDragDropOverlay: ViewModifier {
                 if !Task.isCancelled { progress = nil }
             }
             .onDisappear { uploadTask?.cancel() }
+            .onChange(of: rustDeskProgress) { _, percent in
+                guard let percent, let phase = progress?.phase, sendRustDeskFiles != nil else { return }
+                switch phase {
+                case .submitted: progress?.start(totalBytes: 100)
+                case .uploading: break
+                default: return
+                }
+                if percent == 100 {
+                    progress?.complete()
+                } else {
+                    progress?.observe(bytes: UInt64(percent))
+                }
+            }
     }
 
     private func receive(_ providers: [NSItemProvider]) -> Bool {
         guard !providers.isEmpty, uploadTask == nil else { return false }
         progress = StreamDropProgress(fileName: "文件上传")
-        guard let context, allowsTransfer else {
-            progress?.fail("文件直传需要已认证的直连会话及远端文件传输权限。")
+        let sender = sendRustDeskFiles
+        guard sender != nil || (allowsTransfer && context != nil) else {
+            progress?.fail("请等待远端连接就绪并允许文件传输。")
             return false
         }
 
@@ -142,6 +160,13 @@ struct StreamDragDropOverlay: ViewModifier {
                 var urls: [URL] = []
                 for provider in providers { urls.append(try await fileURL(from: provider)) }
                 try Task.checkCancellation()
+                if let sender {
+                    let paths = urls.map(\.path)
+                    try await Task.detached(priority: .utility) { try sender(paths) }.value
+                    progress?.markSubmitted()
+                    return
+                }
+                guard let context else { return }
                 let transfer = Task.detached(priority: .utility) { [urls] in
                     let bridge = SidecarClientBridge(rustCore: rustCore)
                     let home = try bridge.remoteHome(ctx: context, platform: platform)
@@ -271,6 +296,8 @@ private struct StreamDropCapsule: View {
                 Text("\(percent)% · 等待确认").monospacedDigit()
             case .completed:
                 Text("100%").monospacedDigit().accessibilityLabel("上传完成")
+            case .submitted:
+                Text("已提交文件传输请求").font(.caption)
             case .failed:
                 Button(action: dismiss) { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain)
