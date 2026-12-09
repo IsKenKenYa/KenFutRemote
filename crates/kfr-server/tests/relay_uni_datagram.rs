@@ -114,7 +114,7 @@ async fn relay_forwards_video_uni_streams_datagrams_and_stream_errors() {
             flags: 0,
             width: 1280,
             height: 720,
-            payload_len: 32 * 1024,
+            payload_len: 160 * 1024,
         };
         let payload = vec![0xAB; header.payload_len as usize];
         // 正常串流由 host 发送视频，中转的两个方向都需要通过验证。

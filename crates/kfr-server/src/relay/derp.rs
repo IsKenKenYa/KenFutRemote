@@ -43,11 +43,11 @@ use crate::{
     api::{ApiState, bearer},
     signal::{RelayGrant, decode_hex},
     storage::ServerStorage,
+    tls::{MAX_PENDING_TLS, TLS_HANDSHAKE_TIMEOUT},
     unix_now,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_PENDING_TLS: usize = 128;
 
 type Waiting = HashMap<u64, (RelayGrant, oneshot::Sender<Peer>)>;
 
@@ -61,7 +61,7 @@ struct Peer {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PeerIp(IpAddr);
+pub(crate) struct PeerIp(pub(crate) IpAddr);
 
 enum Transport {
     WebSocket(Box<WebSocket>),
@@ -193,10 +193,10 @@ pub async fn serve_tls(
         let service = TowerToHyperService::new(router.clone());
         tokio::spawn(async move {
             let result = async {
-                let tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await??;
+                let tls = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await??;
                 let _permit = permit;
                 http1::Builder::new()
-                    .header_read_timeout(HANDSHAKE_TIMEOUT)
+                    .header_read_timeout(TLS_HANDSHAKE_TIMEOUT)
                     .timer(hyper_util::rt::TokioTimer::new())
                     .keep_alive(false)
                     .serve_connection(
@@ -415,7 +415,7 @@ async fn bridge(
 ) -> Result<()> {
     let (first_tx, first_rx) = first.split();
     let (second_tx, second_rx) = second.split();
-    let bucket = TokenBucket::from_kbps(max_kbps).map(Mutex::new);
+    let bucket = TokenBucket::from_kbps(max_kbps);
     let mut kick = guard.kick_receiver();
     if *kick.borrow() {
         return Ok(());
@@ -442,15 +442,12 @@ async fn bridge(
 async fn pump(
     mut source: PacketReader,
     mut target: PacketWriter,
-    bucket: &Option<Mutex<TokenBucket>>,
+    bucket: &Option<TokenBucket>,
     guard: &ActiveSessionGuard,
 ) -> Result<()> {
     while let Some(bytes) = source.recv(guard).await? {
         if let Some(bucket) = bucket {
-            let delay = bucket
-                .lock()
-                .expect("DERP bandwidth lock poisoned")
-                .consume_or_delay(bytes.len());
+            let delay = bucket.consume_or_delay(bytes.len());
             if !delay.is_zero() {
                 sleep(delay).await;
             }

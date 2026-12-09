@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -41,13 +41,15 @@ impl Default for RelayConfig {
     }
 }
 
-/// 极简令牌桶限速器（无外部依赖，O(1) 计算）。
+/// 双向流和数据报共用的令牌桶。
 #[derive(Debug)]
 pub struct TokenBucket {
     bytes_per_sec: f64,
-    capacity: f64,
-    tokens: f64,
-    last_refill: Instant,
+    burst_secs: f64,
+    created: Instant,
+    // 储存虚拟消费时间的 f64 位表示。当前时间减去该值就是按秒计的余额，
+    // 一次 CAS 同时更新余额和补充令牌的时间基准，保留小于一字节的额度。
+    consumed_until: AtomicI64,
 }
 
 impl TokenBucket {
@@ -56,49 +58,54 @@ impl TokenBucket {
         if max_kbps == 0 {
             return None;
         }
-        // kbps -> bytes/sec (1 kbps = 125 B/s)，允许 250ms 突发缓冲以容纳关键帧。
-        let bytes_per_sec = (max_kbps as f64) * 125.0;
-        let capacity = (bytes_per_sec * 0.25).max(16_384.0);
+        let bytes_per_sec = max_kbps as f64 * 125.0;
+        let burst_secs = (16_384.0 / bytes_per_sec).max(0.25);
         Some(Self {
             bytes_per_sec,
-            capacity,
-            tokens: capacity,
-            last_refill: Instant::now(),
+            burst_secs,
+            created: Instant::now(),
+            consumed_until: AtomicI64::new((-burst_secs).to_bits() as i64),
         })
     }
 
-    fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
-        if elapsed > 0.0 {
-            self.tokens = (self.tokens + elapsed * self.bytes_per_sec).min(self.capacity);
-            self.last_refill = now;
-        }
-    }
-
     /// 数据报热路径非阻塞消费：余额足够返回 true，超额直接丢弃避免阻塞 DATAGRAM。
-    pub fn try_consume(&mut self, bytes: usize) -> bool {
-        let now = Instant::now();
-        self.refill(now);
-        let need = bytes as f64;
-        if self.tokens >= need {
-            self.tokens -= need;
-            true
-        } else {
-            false
-        }
+    pub fn try_consume(&self, bytes: usize) -> bool {
+        self.consume(bytes, 0.0).is_some()
     }
 
     /// 可靠流限速消费：若令牌不足返回需要平滑等待的时长，并将透支债务限制在最多 1 秒配额内。
-    pub fn consume_or_delay(&mut self, bytes: usize) -> Duration {
-        let now = Instant::now();
-        self.refill(now);
-        let need = bytes as f64;
-        self.tokens = (self.tokens - need).max(-self.bytes_per_sec);
-        if self.tokens >= 0.0 {
-            Duration::ZERO
-        } else {
-            let deficit = -self.tokens;
-            Duration::from_secs_f64((deficit / self.bytes_per_sec).min(1.0))
+    pub fn consume_or_delay(&self, bytes: usize) -> Duration {
+        Duration::from_secs_f64(self.consume(bytes, 1.0).unwrap_or_default())
+    }
+
+    pub(super) fn max_stream_chunk(&self) -> usize {
+        self.bytes_per_sec as usize
+    }
+
+    fn consume(&self, bytes: usize, max_debt_secs: f64) -> Option<f64> {
+        let cost_secs = bytes as f64 / self.bytes_per_sec;
+        if max_debt_secs == 0.0 && cost_secs > self.burst_secs {
+            return None;
+        }
+        let mut previous = self.consumed_until.load(Ordering::Relaxed);
+        loop {
+            let now = self.created.elapsed().as_secs_f64();
+            let consumed = f64::from_bits(previous as u64);
+            let base = consumed.max(now - self.burst_secs);
+            let deficit = cost_secs + (base - now);
+            if max_debt_secs == 0.0 && deficit > 0.0 {
+                return None;
+            }
+            let next = (base + cost_secs).min(now + max_debt_secs);
+            match self.consumed_until.compare_exchange_weak(
+                previous,
+                next.to_bits() as i64,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(deficit.clamp(0.0, max_debt_secs)),
+                Err(actual) => previous = actual,
+            }
         }
     }
 }
@@ -373,16 +380,47 @@ mod tests {
     #[test]
     fn token_bucket_enforces_rate_limit_and_drops_burst_datagrams() {
         assert!(TokenBucket::from_kbps(0).is_none());
-        let mut bucket = TokenBucket::from_kbps(64).expect("64 kbps bucket");
-        // 64 kbps = 8000 B/s, capacity = max(2000, 16384) = 16384 B
+        let bucket = TokenBucket::from_kbps(64).expect("64 kbps bucket");
+        // 64 kbps = 8000 B/s，突发容量为 16,384 B。
         assert!(bucket.try_consume(12_000));
         assert!(!bucket.try_consume(10_000));
         let delay = bucket.consume_or_delay(8_000);
         assert!(delay > Duration::ZERO);
         // 超大突发写入不得导致无限负债，债务封顶为 1 秒配额。
         let huge_delay = bucket.consume_or_delay(1_000_000);
-        assert!(huge_delay <= Duration::from_secs(1));
-        assert!(bucket.tokens >= -bucket.bytes_per_sec);
+        assert_eq!(huge_delay, Duration::from_secs(1));
+        assert!(!bucket.try_consume(1));
+    }
+
+    #[test]
+    fn concurrent_consumers_share_one_burst() {
+        let bucket = TokenBucket::from_kbps(1).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let admitted = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        bucket.try_consume(4_096)
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| usize::from(worker.join().unwrap()))
+                .sum::<usize>()
+        });
+        assert_eq!(admitted, 4);
+    }
+
+    #[test]
+    fn bucket_refills_and_caps_the_burst() {
+        let bucket = TokenBucket::from_kbps(8_000).unwrap();
+        assert!(!bucket.try_consume(250_001));
+        assert!(bucket.try_consume(250_000));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(bucket.try_consume(20_000));
+        assert!(!bucket.try_consume(250_001));
     }
 
     #[test]

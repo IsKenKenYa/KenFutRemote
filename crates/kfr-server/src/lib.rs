@@ -8,6 +8,7 @@ pub mod relay;
 pub mod signal;
 mod signal_ws;
 pub mod storage;
+pub mod tls;
 pub mod totp;
 
 pub(crate) fn unix_now() -> i64 {

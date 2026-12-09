@@ -1,16 +1,22 @@
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
+use axum::Router;
 use clap::{Parser, ValueEnum};
-use kfr_protocol::{extensions::media::MEDIA_ALPN, signal::PACKET_RELAY_ALPN};
+use tokio::net::TcpListener;
+
 use kfr_server::{
     api,
     relay::{self, RelayConfig, RelayNodeDescriptor, RelayRegistry},
     signal::{RelayEndpointInfo, RelayTickets, SignalService},
     storage::{ServerStorage, SqliteStorage},
+    tls::{self, TlsIdentity},
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use rustls::server::ParsedCertificate;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Mode {
@@ -31,6 +37,19 @@ struct Args {
     /// 对外通告的中转 IP:port 或 wss:// 地址。WebSocket 地址启用端到端 QUIC 数据包中转。
     #[arg(long)]
     relay_public_addr: Option<String>,
+    /// Generate and persist a self-signed HTTPS/WSS identity.
+    #[arg(long, env = "KFR_TLS_AUTO", conflicts_with_all = ["tls_cert", "tls_key"])]
+    tls_auto: bool,
+    /// Public IP for certificate SANs and relay advertisement.
+    #[arg(long, env = "KFR_PUBLIC_IP")]
+    public_ip: Option<IpAddr>,
+    #[arg(long, env = "KFR_TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    #[arg(long, env = "KFR_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+    /// Directory for the generated identity and admin token (default: ./data).
+    #[arg(long, env = "KFR_DATA_DIR")]
+    data_dir: Option<PathBuf>,
     #[arg(long, default_value = "sqlite://kfrs.db")]
     database_url: String,
     #[arg(long, env = "KFR_ADMIN_TOKEN", hide_env_values = true)]
@@ -63,9 +82,26 @@ struct Args {
     /// Print the selected services and exit without opening sockets or SQLite.
     #[arg(long)]
     dry_run: bool,
+    /// Print the stored access details and exit without opening sockets or SQLite.
+    #[arg(long, requires = "tls_auto", conflicts_with = "dry_run")]
+    show_access_info: bool,
 }
 
 impl Args {
+    fn relay_address(&self) -> String {
+        self.relay_public_addr
+            .as_ref()
+            .filter(|addr| !addr.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| {
+                self.public_ip
+                    .map_or(self.relay_bind, |ip| {
+                        SocketAddr::new(ip, self.relay_bind.port())
+                    })
+                    .to_string()
+            })
+    }
+
     fn relay_settings(&self) -> RelayConfig {
         RelayConfig {
             max_kbps_per_session: self.relay_max_kbps_per_session,
@@ -124,41 +160,26 @@ fn parse_relay_nodes(raw: &[String]) -> Result<Vec<RelayNodeDescriptor>> {
     Ok(out)
 }
 
-fn relay_config(args: &Args) -> Result<(quinn::ServerConfig, Arc<rustls::ServerConfig>, RelayEndpointInfo)> {
-    let cert = args
-        .relay_cert
-        .as_ref()
-        .context("live relay mode requires --relay-cert (PEM certificate chain)")?;
-    let key = args
-        .relay_key
-        .as_ref()
-        .context("live relay mode requires --relay-key (PEM private key)")?;
-    let cert = CertificateDer::pem_file_iter(cert)
-        .context("opening relay certificate chain")?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("reading relay certificate chain")?;
-    let leaf = cert
-        .first()
-        .context("relay certificate chain must contain at least one certificate")?;
-    let parsed = ParsedCertificate::try_from(leaf)
-        .map_err(|e| anyhow::anyhow!("parsing relay X.509 certificate: {e}"))?;
-    let spki_digest = ring::digest::digest(
-        &ring::digest::SHA256,
-        parsed.subject_public_key_info().as_ref(),
-    );
-    let relay_spki_pin_hex: String = spki_digest
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let relay_addr_raw = args
-        .relay_public_addr
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| args.relay_bind.to_string());
+fn relay_info(
+    args: &Args,
+    relay_identity: &TlsIdentity,
+    api_identity: Option<&TlsIdentity>,
+) -> Result<RelayEndpointInfo> {
+    let relay_addr_raw = args.relay_address();
+    let mut identity = relay_identity;
     let relay_addr = if relay_addr_raw.starts_with("wss://") {
-        let uri: hyper::Uri = relay_addr_raw.parse().context("invalid WebSocket relay origin")?;
-        ensure!(uri.host().is_some() && uri.path() == "/" && uri.query().is_none(), "relay WebSocket address must be a wss:// origin");
+        let uri: hyper::Uri = relay_addr_raw
+            .parse()
+            .context("invalid WebSocket relay origin")?;
+        ensure!(
+            uri.host().is_some() && uri.path() == "/" && uri.query().is_none(),
+            "relay WebSocket address must be a wss:// origin"
+        );
+        if let Some(api_identity) = api_identity
+            && uri.port_u16().unwrap_or(443) == args.api_bind.port()
+        {
+            identity = api_identity;
+        }
         relay_addr_raw
     } else if matches!(args.mode, Mode::All) {
         let parsed_relay_addr: SocketAddr = relay_addr_raw.parse().with_context(|| {
@@ -174,40 +195,18 @@ fn relay_config(args: &Args) -> Result<(quinn::ServerConfig, Arc<rustls::ServerC
     } else {
         relay_addr_raw
     };
-    let key = PrivateKeyDer::from_pem_file(key).context("reading relay private key")?;
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_no_client_auth()
-    .with_single_cert(cert, key)
-    .context("configuring relay TLS identity")?;
-    let mut websocket_tls = tls.clone();
-    websocket_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    tls.alpn_protocols = vec![MEDIA_ALPN.to_vec(), PACKET_RELAY_ALPN.to_vec()];
-    let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
-        quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
-    ));
-    Ok((
-        server_cfg,
-        Arc::new(websocket_tls),
-        RelayEndpointInfo {
-            relay_addr,
-            relay_spki_pin_hex,
-        },
-    ))
+    Ok(RelayEndpointInfo {
+        relay_addr,
+        relay_spki_pin_hex: identity.spki_sha256_hex.clone(),
+    })
 }
 
-async fn serve_api(
-    args: &Args,
-    storage: Arc<dyn ServerStorage>,
-    tickets: RelayTickets,
-    relay_info: RelayEndpointInfo,
-    relay_registry: RelayRegistry,
-    extra_nodes: Vec<RelayNodeDescriptor>,
-    websocket_tls: Option<Arc<rustls::ServerConfig>>,
-) -> Result<()> {
-    let admin_token = args.admin_token.clone();
+fn api_admin_token(args: &Args, data_dir: &Path) -> Result<Option<String>> {
+    let admin_token = match &args.admin_token {
+        Some(token) => Some(token.clone()),
+        None if args.tls_auto => Some(tls::load_or_generate_admin_token(data_dir)?),
+        None => None,
+    };
     ensure!(
         admin_token
             .as_ref()
@@ -223,38 +222,57 @@ async fn serve_api(
             "loopback management API has no operator token (--allow-insecure-local-admin); do NOT expose via reverse proxy"
         );
     }
-    let router = api::router_with_relay_registry(
-        storage.clone(),
-        SignalService::new(storage, tickets),
+    Ok(admin_token)
+}
+
+fn access_info(
+    args: &Args,
+    identity: &TlsIdentity,
+    admin_token: Option<&str>,
+    api_addr: SocketAddr,
+    relay_port: Option<u16>,
+    derp_port: Option<u16>,
+) -> String {
+    let host = args.public_ip.unwrap_or_else(|| {
+        if !api_addr.ip().is_unspecified() {
+            api_addr.ip()
+        } else if api_addr.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        }
+    });
+    tls::format_access_info_box(
+        SocketAddr::new(host, api_addr.port()),
+        Some(&identity.spki_sha256_hex),
         admin_token,
-        api::AuthPolicy {
-            allow_public_register: args.allow_public_register,
-            invite_code: args.invite_code.clone(),
-        },
-        relay_info,
-        relay_registry,
-        extra_nodes,
-    ).layer(axum::Extension(args.relay_settings()));
-    let listener = tokio::net::TcpListener::bind(args.api_bind)
-        .await
-        .context("binding HTTP API")?;
-    tracing::info!(addr = %listener.local_addr()?, "HTTP API listening");
-    if let Some(addr) = args.derp_bind {
-        let tls = websocket_tls.context("--derp-bind requires --mode all and relay TLS identity")?;
-        let websocket_listener = tokio::net::TcpListener::bind(addr).await.context("binding WebSocket TLS listener")?;
-        tokio::try_join!(
-            async { axum::serve(listener, router.clone()).await.context("serving HTTP API") },
-            relay::derp::serve_tls(websocket_listener, tls, router.clone()),
-        )?;
-        Ok(())
+        args.invite_code.as_deref(),
+        relay_port,
+        derp_port,
+    )
+}
+
+async fn serve_api(
+    listener: TcpListener,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    router: Router,
+) -> Result<()> {
+    if let Some(config) = tls {
+        tls::serve_https(listener, config, router).await
     } else {
-        axum::serve(listener, router).await.context("serving HTTP API")
+        axum::serve(listener, router)
+            .await
+            .context("serving HTTP API")
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    ensure!(
+        args.public_ip.is_none_or(|ip| !ip.is_unspecified()),
+        "--public-ip must be a specific IP address"
+    );
     if args.dry_run {
         println!(
             "mode={:?} api_bind={} relay_bind={} (dry run)",
@@ -263,70 +281,195 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    let data_dir = args.data_dir.as_deref().unwrap_or(Path::new("./data"));
+    if args.show_access_info {
+        let identity = tls::load_pem_tls(
+            &data_dir.join("tls/kfrs-cert.pem"),
+            &data_dir.join("tls/kfrs-key.pem"),
+        )?;
+        let stored_token;
+        let token = if let Some(token) = &args.admin_token {
+            token
+        } else {
+            stored_token = std::fs::read_to_string(data_dir.join("admin-token"))
+                .context("reading stored admin token")?;
+            stored_token.trim()
+        };
+        println!(
+            "{}",
+            access_info(
+                &args,
+                &identity,
+                Some(token),
+                args.api_bind,
+                (args.mode != Mode::Signal).then_some(args.relay_bind.port()),
+                args.derp_bind.map(|addr| addr.port()),
+            )
+        );
+        return Ok(());
+    }
+    let api_identity = if args.tls_auto {
+        let mut ips = vec![args.api_bind.ip(), args.relay_bind.ip()];
+        ips.extend(args.derp_bind.map(|addr| addr.ip()));
+        Some(tls::load_or_generate_auto_tls(
+            data_dir,
+            args.public_ip,
+            &ips,
+        )?)
+    } else if let (Some(cert), Some(key)) = (&args.tls_cert, &args.tls_key) {
+        Some(tls::load_pem_tls(cert, key)?)
+    } else {
+        None
+    };
+    ensure!(
+        args.derp_bind.is_none()
+            || args.mode == Mode::All
+            || (args.mode == Mode::Relay && api_identity.is_some()),
+        "--derp-bind requires --mode all or --mode relay with HTTPS enabled"
+    );
+    let relay_override = match (&args.relay_cert, &args.relay_key, args.mode) {
+        (_, _, Mode::Signal) | (None, None, _) => None,
+        (Some(cert), Some(key), _) => Some(tls::load_pem_tls(cert, key)?),
+        _ => anyhow::bail!("--relay-cert and --relay-key must be supplied together"),
+    };
+    let relay_identity = if args.mode == Mode::Signal {
+        None
+    } else {
+        Some(relay_override.as_ref().or(api_identity.as_ref()).context(
+            "live relay mode requires --relay-cert and --relay-key or an HTTPS TLS identity",
+        )?)
+    };
+    let relay_info = relay_identity
+        .map(|identity| relay_info(&args, identity, api_identity.as_ref()))
+        .transpose()?
+        .unwrap_or_default();
+    let endpoint = relay_identity
+        .map(|identity| relay::bind(args.relay_bind, identity.quic_config()?))
+        .transpose()?;
     let tickets = RelayTickets::new(args.mode == Mode::All);
     let relay_registry = RelayRegistry::new();
     let extra_nodes = parse_relay_nodes(&args.relay_nodes)?;
-    ensure!(args.derp_bind.is_none() || args.mode == Mode::All, "--derp-bind requires --mode all");
     let relay_cfg = args.relay_settings();
-    match args.mode {
-        Mode::All => {
-            let (config, websocket_tls, relay_info) = relay_config(&args)?;
-            let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
-            storage.ensure_default_tenant().await?;
-            let storage_dyn: Arc<dyn ServerStorage> = storage;
-            tokio::try_join!(
-                serve_api(
-                    &args,
-                    storage_dyn.clone(),
-                    tickets.clone(),
-                    relay_info,
-                    relay_registry.clone(),
-                    extra_nodes,
-                    Some(websocket_tls),
-                ),
-                relay::serve_with_options(
-                    args.relay_bind,
-                    config,
-                    tickets.clone(),
-                    Some(storage_dyn),
-                    relay_cfg,
-                    relay_registry.clone(),
-                ),
-            )?;
-        }
-        Mode::Signal => {
-            let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
-            storage.ensure_default_tenant().await?;
-            serve_api(
-                &args,
-                storage,
-                tickets,
-                RelayEndpointInfo::default(),
-                relay_registry,
-                extra_nodes,
-                None,
-            )
-            .await?;
-        }
-        Mode::Relay => {
-            let (config, _, _) = relay_config(&args)?;
-            tracing::warn!(
-                "standalone relay has no ticket issuer; use --mode all to relay sessions"
-            );
-            relay::serve_with_options(
-                args.relay_bind,
-                config,
+    if args.mode == Mode::Relay {
+        tracing::warn!("standalone relay has no ticket issuer; use --mode all to relay sessions");
+        if api_identity.is_none() {
+            let endpoint = endpoint.context("standalone relay endpoint is missing")?;
+            return relay::serve_endpoint_with_options(
+                endpoint,
                 tickets,
                 None,
                 relay_cfg,
                 relay_registry,
             )
-            .await?;
+            .await;
         }
     }
+
+    let admin_token = api_admin_token(&args, data_dir)?;
+    let storage = Arc::new(SqliteStorage::connect(&args.database_url).await?);
+    storage.ensure_default_tenant().await?;
+    let storage: Arc<dyn ServerStorage> = storage;
+    let router = api::router_with_relay_registry(
+        storage.clone(),
+        SignalService::new(storage.clone(), tickets.clone()),
+        admin_token.clone(),
+        api::AuthPolicy {
+            allow_public_register: args.allow_public_register,
+            invite_code: args.invite_code.clone(),
+        },
+        relay_info,
+        relay_registry.clone(),
+        extra_nodes,
+    )
+    .layer(axum::Extension(relay_cfg));
+    let listener = TcpListener::bind(args.api_bind)
+        .await
+        .context("binding API listener")?;
+    let api_addr = listener.local_addr()?;
+    let derp = if let Some(addr) = args.derp_bind {
+        let identity = relay_identity.context("--derp-bind requires a relay TLS identity")?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .context("binding WebSocket TLS listener")?;
+        Some((listener, identity.https_config()))
+    } else {
+        None
+    };
+    tracing::info!(addr = %api_addr, https = api_identity.is_some(), "API listening");
+    if let Some(identity) = &api_identity {
+        let relay_port = endpoint
+            .as_ref()
+            .map(quinn::Endpoint::local_addr)
+            .transpose()?
+            .map(|addr| addr.port());
+        let derp_port = derp
+            .as_ref()
+            .map(|(listener, _)| listener.local_addr())
+            .transpose()?
+            .map(|addr| addr.port());
+        println!(
+            "{}",
+            access_info(
+                &args,
+                identity,
+                admin_token.as_deref(),
+                api_addr,
+                relay_port,
+                derp_port,
+            )
+        );
+    }
+    tokio::try_join!(
+        serve_api(
+            listener,
+            api_identity.as_ref().map(TlsIdentity::https_config),
+            router.clone()
+        ),
+        async {
+            if let Some((listener, config)) = derp {
+                relay::derp::serve_tls(listener, config, router).await?;
+            }
+            Ok(())
+        },
+        async {
+            if let Some(endpoint) = endpoint {
+                let relay_storage = (args.mode == Mode::All).then_some(storage);
+                relay::serve_endpoint_with_options(
+                    endpoint,
+                    tickets,
+                    relay_storage,
+                    relay_cfg,
+                    relay_registry,
+                )
+                .await?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_ip_sets_default_relay_address_and_explicit_address_wins() {
+        for (ip, expected) in [
+            ("192.0.2.4", "192.0.2.4:5443"),
+            ("2001:db8::4", "[2001:db8::4]:5443"),
+        ] {
+            let mut args =
+                Args::try_parse_from(["kfrs", "--public-ip", ip, "--relay-bind", "0.0.0.0:5443"])
+                    .unwrap();
+            assert_eq!(args.relay_address(), expected);
+            args.relay_public_addr = Some("wss://example.test:8443".into());
+            assert_eq!(args.relay_address(), "wss://example.test:8443");
+        }
+    }
 }
