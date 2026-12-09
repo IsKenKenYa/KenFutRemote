@@ -54,11 +54,16 @@ struct SettingsSheetView: View {
                     Button {
                         dismiss()
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 17))
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .background(.quaternary, in: Circle())
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .accessibilityLabel("关闭设置")
                 }
             }
             .padding(.horizontal, 18)
@@ -196,9 +201,15 @@ struct SettingsSheetView: View {
 
             settingsCard {
                 VStack(spacing: 14) {
-                    Toggle("开机自启动（M2 SMAppService）", isOn: $launchAtLogin)
-                        .toggleStyle(.switch)
-                        .disabled(true)
+                    HStack {
+                        Text("开机自启动")
+                            .font(.system(size: 13.5))
+                        Spacer()
+                        Toggle("开机自启动", isOn: $launchAtLogin)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .disabled(true)
+                    }
 
                     Divider().opacity(0.4)
 
@@ -610,13 +621,18 @@ struct SettingsSheetView: View {
                                 Task {
                                     authBusy = true
                                     store.stopSignalRelayPoller()
-                                    await store.accountAuth.logout()
-                                    store.signedInUser = nil
+                                    defer { authBusy = false }
+                                    do {
+                                        try await store.accountAuth.logout()
+                                        store.signedInUser = nil
+                                        store.accountAuthStatus = "已退出并吊销刷新令牌"
+                                    } catch {
+                                        store.signedInUser = await store.accountAuth.loadStoredSession()?.user
+                                        store.accountAuthStatus = error.localizedDescription
+                                    }
                                     totpSetupSecret = ""
                                     totpSetupUri = ""
                                     totpManageCode = ""
-                                    store.accountAuthStatus = "已退出并吊销刷新令牌"
-                                    authBusy = false
                                 }
                             }
                             .controlSize(.small)
@@ -708,7 +724,7 @@ struct SettingsSheetView: View {
                                 .textFieldStyle(.roundedBorder)
                             TextField("2FA 动态码（可选）", text: $authTotpCode)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 120)
+                                .frame(width: 156)
                             TextField("邀请码（注册可选）", text: $authInviteCode)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 130)
@@ -740,7 +756,8 @@ struct SettingsSheetView: View {
                             .controlSize(.small)
                             .disabled(authBusy || authUsername.isEmpty || authPassword.isEmpty)
 
-                            Button("使用邀请码注册") {
+                            Button(authInviteCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? "注册新账号" : "使用邀请码注册") {
                                 Task {
                                     authBusy = true
                                     defer { authBusy = false }

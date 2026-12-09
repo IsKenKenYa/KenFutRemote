@@ -172,7 +172,7 @@ public struct StreamSettings: Codable, Sendable, Equatable {
     public var serverUrl: String
     public var captureResolution: CaptureResolutionPreset
 
-    public static let supportedFrameRates: [Int] = [60, 120, 144, 240]
+    public static let supportedFrameRates: [Int] = [60, 120, 144, 165, 240]
     public static let minBitrateMbps: Int = 4
     public static let maxBitrateMbps: Int = 500
     public static let bitratePresetsMbps: [Int] = [20, 80, 150, 300, 500]

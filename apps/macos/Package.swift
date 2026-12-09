@@ -14,9 +14,14 @@ let package = Package(
             targets: ["KenFutRemoteMac"]
         )
     ],
+    dependencies: [
+        // SwiftASN1（Apache-2.0）读取证书中的原始 SPKI。
+        .package(url: "https://github.com/apple/swift-asn1.git", exact: "1.6.0"),
+    ],
     targets: [
         .executableTarget(
             name: "KenFutRemoteMac",
+            dependencies: [.product(name: "SwiftASN1", package: "swift-asn1")],
             path: "Sources/KenFutRemoteMac",
             swiftSettings: [
                 .swiftLanguageMode(.v6)

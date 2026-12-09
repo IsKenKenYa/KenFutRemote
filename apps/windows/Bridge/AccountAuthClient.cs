@@ -2,6 +2,7 @@
 // Self-hosted `kfr-server` Account Auth client (Argon2id register/login, Access+Refresh token rotation,
 // `/api/v1/me/devices` sync) with Windows DPAPI (`crypt32.dll`) encrypted local token persistence.
 
+using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
@@ -138,9 +139,9 @@ public sealed class AccountAuthClient
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr hMem);
 
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(8) };
-
+    private readonly AccountServerTransport _transport;
     private readonly string _sessionPath;
+    private readonly object _sessionWriteLock = new();
     private string? _accessToken;
     private DateTimeOffset _accessTokenExpiresAt = DateTimeOffset.MinValue;
 
@@ -154,6 +155,7 @@ public sealed class AccountAuthClient
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "KenFutRemote");
         _sessionPath = Path.Combine(dir, "account-session.dpapi");
+        _transport = new AccountServerTransport(dir);
         CurrentSession = TryLoadDpapiSession();
     }
 
@@ -165,7 +167,7 @@ public sealed class AccountAuthClient
         string tenantId = "default",
         CancellationToken ct = default)
     {
-        string baseUrl = ValidateServerUrl(serverUrl);
+        var server = new AccountServerUrl(serverUrl);
         var payload = new
         {
             tenant_id = string.IsNullOrWhiteSpace(tenantId) ? "default" : tenantId.Trim(),
@@ -173,8 +175,8 @@ public sealed class AccountAuthClient
             password,
             invite_code = string.IsNullOrWhiteSpace(inviteCode) ? null : inviteCode.Trim(),
         };
-        var dto = await PostAuthAsync($"{baseUrl}/api/v1/auth/register", payload, ct);
-        PersistSession(baseUrl, dto);
+        var dto = await PostAuthAsync(server, "api/v1/auth/register", payload, ct);
+        await Task.Run(() => PersistSession(server.ConfiguredUrl, dto));
         return dto;
     }
 
@@ -186,7 +188,7 @@ public sealed class AccountAuthClient
         string? totpCode = null,
         CancellationToken ct = default)
     {
-        string baseUrl = ValidateServerUrl(serverUrl);
+        var server = new AccountServerUrl(serverUrl);
         var payload = new
         {
             tenant_id = string.IsNullOrWhiteSpace(tenantId) ? "default" : tenantId.Trim(),
@@ -194,23 +196,23 @@ public sealed class AccountAuthClient
             password,
             totp_code = string.IsNullOrWhiteSpace(totpCode) ? null : totpCode.Trim(),
         };
-        var dto = await PostAuthAsync($"{baseUrl}/api/v1/auth/token", payload, ct);
-        PersistSession(baseUrl, dto);
+        var dto = await PostAuthAsync(server, "api/v1/auth/token", payload, ct);
+        await Task.Run(() => PersistSession(server.ConfiguredUrl, dto));
         return dto;
     }
 
     public async Task<AuthTokenResponseDto> RefreshAsync(CancellationToken ct = default)
     {
-        if (CurrentSession is null || string.IsNullOrEmpty(CurrentSession.RefreshToken))
+        if (CurrentSession is not { } session || string.IsNullOrEmpty(session.RefreshToken))
         {
             throw new InvalidOperationException("当前未登录任何 kfr-server 账号。");
         }
-        string baseUrl = ValidateServerUrl(CurrentSession.ServerUrl);
+        var server = new AccountServerUrl(session.ServerUrl);
         var dto = await PostAuthAsync(
-            $"{baseUrl}/api/v1/auth/refresh",
-            new { refresh_token = CurrentSession.RefreshToken },
+            server, "api/v1/auth/refresh",
+            new { refresh_token = session.RefreshToken },
             ct);
-        PersistSession(baseUrl, dto);
+        await Task.Run(() => PersistSession(server.ConfiguredUrl, dto, session));
         return dto;
     }
 
@@ -225,20 +227,21 @@ public sealed class AccountAuthClient
         {
             try
             {
-                string baseUrl = ValidateServerUrl(sess.ServerUrl);
+                var server = new AccountServerUrl(sess.ServerUrl);
                 using var content = new StringContent(
                     JsonSerializer.Serialize(new { refresh_token = sess.RefreshToken }),
                     Encoding.UTF8,
                     "application/json");
-                using var resp = await Http.PostAsync($"{baseUrl}/api/v1/auth/logout", content, ct);
+                using var req = new HttpRequestMessage(HttpMethod.Post, server.Endpoint("api/v1/auth/logout")) { Content = content };
+                using var resp = await _transport.SendAsync(server, req, ct);
                 serverRevoked = resp.IsSuccessStatusCode;
             }
-            catch
+            catch (Exception ex)
             {
-                serverRevoked = false;
+                Trace.TraceWarning($"无法吊销服务器刷新令牌：{ex.GetType().Name}");
             }
         }
-        ClearLocalSession();
+        await Task.Run(ClearLocalSession);
         return serverRevoked;
     }
 
@@ -254,10 +257,10 @@ public sealed class AccountAuthClient
             await RefreshAsync(ct);
         }
 
-        string baseUrl = ValidateServerUrl(CurrentSession.ServerUrl);
-        using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/v1/me/devices");
+        var server = new AccountServerUrl(CurrentSession.ServerUrl);
+        using var req = new HttpRequestMessage(HttpMethod.Get, server.Endpoint("api/v1/me/devices"));
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
-        using var resp = await Http.SendAsync(req, ct);
+        using var resp = await _transport.SendAsync(server, req, ct);
         if (!resp.IsSuccessStatusCode)
         {
             throw new InvalidOperationException($"拉取账号设备失败：HTTP {(int)resp.StatusCode}");
@@ -334,10 +337,10 @@ public sealed class AccountAuthClient
 
     public async Task<List<AddressBookEntryDto>> ListAddressBookAsync(CancellationToken ct = default)
     {
-        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
-        using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/v1/me/address-book");
+        var (server, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Get, server.Endpoint("api/v1/me/address-book"));
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        using var resp = await Http.SendAsync(req, ct);
+        using var resp = await _transport.SendAsync(server, req, ct);
         if (!resp.IsSuccessStatusCode) return [];
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
         return await JsonSerializer.DeserializeAsync<List<AddressBookEntryDto>>(stream, cancellationToken: ct) ?? [];
@@ -352,8 +355,8 @@ public sealed class AccountAuthClient
         bool favorite = false,
         CancellationToken ct = default)
     {
-        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
-        using var req = new HttpRequestMessage(HttpMethod.Put, $"{baseUrl}/api/v1/me/address-book/{Uri.EscapeDataString(deviceId)}");
+        var (server, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Put, server.Endpoint($"api/v1/me/address-book/{Uri.EscapeDataString(deviceId)}"));
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         req.Content = new StringContent(
             JsonSerializer.Serialize(new
@@ -366,7 +369,7 @@ public sealed class AccountAuthClient
             }),
             Encoding.UTF8,
             "application/json");
-        using var resp = await Http.SendAsync(req, ct);
+        using var resp = await _transport.SendAsync(server, req, ct);
         if (!resp.IsSuccessStatusCode) return null;
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
         return await JsonSerializer.DeserializeAsync<AddressBookEntryDto>(stream, cancellationToken: ct);
@@ -374,10 +377,10 @@ public sealed class AccountAuthClient
 
     public async Task<bool> RevokeMyDeviceAsync(string deviceId, CancellationToken ct = default)
     {
-        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/me/devices/{Uri.EscapeDataString(deviceId)}/revoke");
+        var (server, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, server.Endpoint($"api/v1/me/devices/{Uri.EscapeDataString(deviceId)}/revoke"));
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        using var resp = await Http.SendAsync(req, ct);
+        using var resp = await _transport.SendAsync(server, req, ct);
         return resp.IsSuccessStatusCode;
     }
 
@@ -390,10 +393,10 @@ public sealed class AccountAuthClient
 
     public async Task<TotpSetupResponseDto> SetupTotpAsync(CancellationToken ct = default)
     {
-        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/me/totp/setup");
+        var (server, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, server.Endpoint("api/v1/me/totp/setup"));
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        using var resp = await Http.SendAsync(req, ct);
+        using var resp = await _transport.SendAsync(server, req, ct);
         string body = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"初始化 2FA 失败（HTTP {(int)resp.StatusCode}）：{body}");
@@ -403,22 +406,22 @@ public sealed class AccountAuthClient
 
     public async Task EnableTotpAsync(string code, CancellationToken ct = default)
     {
-        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/me/totp/enable");
+        var (server, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, server.Endpoint("api/v1/me/totp/enable"));
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         req.Content = new StringContent(JsonSerializer.Serialize(new { code = code.Trim() }), Encoding.UTF8, "application/json");
-        using var resp = await Http.SendAsync(req, ct);
+        using var resp = await _transport.SendAsync(server, req, ct);
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"启用 2FA 失败（HTTP {(int)resp.StatusCode}）：{await resp.Content.ReadAsStringAsync(ct)}");
     }
 
     public async Task DisableTotpAsync(string code, CancellationToken ct = default)
     {
-        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
-        using var req = new HttpRequestMessage(HttpMethod.Delete, $"{baseUrl}/api/v1/me/totp");
+        var (server, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Delete, server.Endpoint("api/v1/me/totp"));
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         req.Content = new StringContent(JsonSerializer.Serialize(new { code = code.Trim() }), Encoding.UTF8, "application/json");
-        using var resp = await Http.SendAsync(req, ct);
+        using var resp = await _transport.SendAsync(server, req, ct);
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"关闭 2FA 失败（HTTP {(int)resp.StatusCode}）：{await resp.Content.ReadAsStringAsync(ct)}");
     }
@@ -429,8 +432,8 @@ public sealed class AccountAuthClient
         string clientDeviceId,
         CancellationToken ct = default)
     {
-        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/relay/tickets");
+        var (server, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, server.Endpoint("api/v1/relay/tickets"));
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         req.Content = new StringContent(
             JsonSerializer.Serialize(new
@@ -441,7 +444,7 @@ public sealed class AccountAuthClient
             }),
             Encoding.UTF8,
             "application/json");
-        using var resp = await Http.SendAsync(req, ct);
+        using var resp = await _transport.SendAsync(server, req, ct);
         string body = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"申请中转票据失败（HTTP {(int)resp.StatusCode}）：{body}");
@@ -457,8 +460,8 @@ public sealed class AccountAuthClient
         string publicKeyEd25519,
         CancellationToken ct = default)
     {
-        var (baseUrl, token) = await EnsureAccessTokenAsync(ct);
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/me/devices/register");
+        var (server, token) = await EnsureAccessTokenAsync(ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, server.Endpoint("api/v1/me/devices/register"));
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         req.Content = new StringContent(
             JsonSerializer.Serialize(new
@@ -470,7 +473,7 @@ public sealed class AccountAuthClient
             }),
             Encoding.UTF8,
             "application/json");
-        using var resp = await Http.SendAsync(req, ct);
+        using var resp = await _transport.SendAsync(server, req, ct);
         if (!resp.IsSuccessStatusCode && (int)resp.StatusCode != 409)
             throw new InvalidOperationException($"注册本机设备失败：HTTP {(int)resp.StatusCode}");
     }
@@ -482,7 +485,7 @@ public sealed class AccountAuthClient
         CancellationToken ct = default)
     {
         if (CurrentSession is null) throw new InvalidOperationException("请先登录 kfr-server 账号。");
-        string baseUrl = ValidateServerUrl(CurrentSession.ServerUrl);
+        var server = new AccountServerUrl(CurrentSession.ServerUrl);
         using var chContent = new StringContent(
             JsonSerializer.Serialize(new
             {
@@ -492,7 +495,8 @@ public sealed class AccountAuthClient
             }),
             Encoding.UTF8,
             "application/json");
-        using var chResp = await Http.PostAsync($"{baseUrl}/api/v1/signal/challenge", chContent, ct);
+        using var chReq = new HttpRequestMessage(HttpMethod.Post, server.Endpoint("api/v1/signal/challenge")) { Content = chContent };
+        using var chResp = await _transport.SendAsync(server, chReq, ct);
         string chBody = await chResp.Content.ReadAsStringAsync(ct);
         if (!chResp.IsSuccessStatusCode)
             throw new InvalidOperationException($"请求信令挑战失败：HTTP {(int)chResp.StatusCode}");
@@ -513,7 +517,8 @@ public sealed class AccountAuthClient
             }),
             Encoding.UTF8,
             "application/json");
-        using var vResp = await Http.PostAsync($"{baseUrl}/api/v1/signal/verify", vContent, ct);
+        using var vReq = new HttpRequestMessage(HttpMethod.Post, server.Endpoint("api/v1/signal/verify")) { Content = vContent };
+        using var vResp = await _transport.SendAsync(server, vReq, ct);
         string vBody = await vResp.Content.ReadAsStringAsync(ct);
         if (!vResp.IsSuccessStatusCode)
             throw new InvalidOperationException($"信令身份校验失败：HTTP {(int)vResp.StatusCode}");
@@ -527,29 +532,30 @@ public sealed class AccountAuthClient
         CancellationToken ct = default)
     {
         if (CurrentSession is null) throw new InvalidOperationException("请先登录 kfr-server 账号。");
-        string baseUrl = ValidateServerUrl(CurrentSession.ServerUrl);
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/signal/events");
+        var server = new AccountServerUrl(CurrentSession.ServerUrl);
+        using var req = new HttpRequestMessage(HttpMethod.Post, server.Endpoint("api/v1/signal/events"));
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", presenceToken);
         req.Content = new StringContent(JsonSerializer.Serialize(new { device_id = deviceId }), Encoding.UTF8, "application/json");
-        using var resp = await Http.SendAsync(req, ct);
+        using var resp = await _transport.SendAsync(server, req, ct);
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"轮询信令队列失败：HTTP {(int)resp.StatusCode}");
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
         return await JsonSerializer.DeserializeAsync<List<SignalEventDto>>(stream, cancellationToken: ct) ?? [];
     }
 
-    private async Task<(string BaseUrl, string AccessToken)> EnsureAccessTokenAsync(CancellationToken ct)
+    private async Task<(AccountServerUrl Server, string AccessToken)> EnsureAccessTokenAsync(CancellationToken ct)
     {
         if (CurrentSession is null) throw new InvalidOperationException("请先登录 kfr-server 账号。");
         if (string.IsNullOrEmpty(_accessToken) || DateTimeOffset.UtcNow >= _accessTokenExpiresAt.AddSeconds(-30))
             await RefreshAsync(ct);
-        return (ValidateServerUrl(CurrentSession.ServerUrl), _accessToken ?? "");
+        return (new AccountServerUrl(CurrentSession.ServerUrl), _accessToken ?? "");
     }
 
-    private async Task<AuthTokenResponseDto> PostAuthAsync(string url, object payload, CancellationToken ct)
+    private async Task<AuthTokenResponseDto> PostAuthAsync(AccountServerUrl server, string path, object payload, CancellationToken ct)
     {
         using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-        using var resp = await Http.PostAsync(url, content, ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, server.Endpoint(path)) { Content = content };
+        using var resp = await _transport.SendAsync(server, req, ct);
         string body = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
         {
@@ -557,12 +563,14 @@ public sealed class AccountAuthClient
             try
             {
                 using var doc = JsonDocument.Parse(body);
-                if (doc.RootElement.TryGetProperty("error", out var errProp) && errProp.GetString() is string s)
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("error", out var errProp) &&
+                    errProp.ValueKind == JsonValueKind.String && errProp.GetString() is string s)
                 {
                     msg = s;
                 }
             }
-            catch { }
+            catch (JsonException) { msg = body; }
             throw new InvalidOperationException($"认证失败 (HTTP {(int)resp.StatusCode})：{msg}");
         }
 
@@ -571,36 +579,44 @@ public sealed class AccountAuthClient
         return dto;
     }
 
-    private void PersistSession(string serverUrl, AuthTokenResponseDto dto)
+    private void PersistSession(string serverUrl, AuthTokenResponseDto dto, SavedAccountSession? refreshSource = null)
     {
-        _accessToken = dto.AccessToken;
-        _accessTokenExpiresAt = DateTimeOffset.UtcNow.AddSeconds(Math.Max(60, dto.ExpiresInSecs));
-        CurrentSession = new SavedAccountSession
+        var session = new SavedAccountSession
         {
             ServerUrl = serverUrl,
             User = dto.User,
             RefreshToken = dto.RefreshToken,
         };
 
-        byte[] plain = JsonSerializer.SerializeToUtf8Bytes(CurrentSession);
-        byte[] encrypted = ProtectDpapi(plain);
-        string? dir = Path.GetDirectoryName(_sessionPath);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        string tmp = _sessionPath + ".tmp";
-        File.WriteAllBytes(tmp, encrypted);
-        File.Move(tmp, _sessionPath, overwrite: true);
+        lock (_sessionWriteLock)
+        {
+            if (refreshSource is not null && !ReferenceEquals(refreshSource, CurrentSession))
+                throw new InvalidOperationException("登录会话已更改，请重试。");
+            byte[] encrypted = ProtectDpapi(JsonSerializer.SerializeToUtf8Bytes(session));
+            string? dir = Path.GetDirectoryName(_sessionPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = _sessionPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllBytes(tmp, encrypted);
+                File.Move(tmp, _sessionPath, overwrite: true);
+            }
+            finally { File.Delete(tmp); }
+            _accessToken = dto.AccessToken;
+            _accessTokenExpiresAt = DateTimeOffset.UtcNow.AddSeconds(Math.Max(60, dto.ExpiresInSecs));
+            CurrentSession = session;
+        }
     }
 
     private void ClearLocalSession()
     {
-        _accessToken = null;
-        _accessTokenExpiresAt = DateTimeOffset.MinValue;
-        CurrentSession = null;
-        try
+        lock (_sessionWriteLock)
         {
-            if (File.Exists(_sessionPath)) File.Delete(_sessionPath);
+            File.Delete(_sessionPath);
+            _accessToken = null;
+            _accessTokenExpiresAt = DateTimeOffset.MinValue;
+            CurrentSession = null;
         }
-        catch { }
     }
 
     private SavedAccountSession? TryLoadDpapiSession()
@@ -674,21 +690,4 @@ public sealed class AccountAuthClient
         }
     }
 
-    private static string ValidateServerUrl(string serverUrl)
-    {
-        string trimmed = serverUrl.Trim().TrimEnd('/');
-        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
-        {
-            throw new InvalidOperationException("服务端地址格式无效。");
-        }
-        if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
-        {
-            return trimmed;
-        }
-        if (string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) && uri.IsLoopback)
-        {
-            return trimmed;
-        }
-        throw new InvalidOperationException("安全限制：非本机回环地址必须使用 https:// 连接 kfr-server，禁止明文 HTTP 传输账号密码与令牌。");
-    }
 }

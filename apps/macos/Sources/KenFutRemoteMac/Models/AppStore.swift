@@ -148,7 +148,7 @@ final class AppStore {
         sharedDevices = await client.listSharedDevices()
         diagnostics.refreshHardwareProfile(rustCore: rustCore)
 
-        if let saved = accountAuth.loadStoredSession() {
+        if let saved = await accountAuth.loadStoredSession() {
             signedInUser = saved.user
             settings.serverUrl = saved.serverUrl
             accountAuthStatus = "已登录：\(saved.user.username) (\(saved.tenantId))"

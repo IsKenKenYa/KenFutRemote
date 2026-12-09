@@ -270,6 +270,9 @@ public static partial class KfrStreamNative
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_timing_json")]
     public static partial IntPtr MediaClientTimingJson(IntPtr handle);
 
+    [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_route_tag")]
+    public static partial IntPtr MediaClientRouteTag(IntPtr handle);
+
     // 主机授予本次会话的权限位图；握手完成前为 0。
     [LibraryImport("kfr_core", EntryPoint = "kfr_core_media_client_granted_permissions")]
     public static partial ushort MediaClientGrantedPermissions(IntPtr handle);

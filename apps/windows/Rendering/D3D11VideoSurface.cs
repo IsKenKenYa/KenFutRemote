@@ -219,7 +219,8 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         finally { Marshal.Release(panelUnk); }
     }
 
-    public void InitializeForHwnd(IntPtr hwnd, uint width, uint height, bool allowTearing, bool bindPrimaryOutput)
+    public void InitializeForHwnd(IntPtr hwnd, uint width, uint height, bool allowTearing, bool bindPrimaryOutput,
+        bool videoSupport = false)
     {
         IsHwndMode = true;
         AllowTearing = allowTearing;
@@ -228,7 +229,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
         try
         {
-            InitDevice(bindPrimaryOutput, videoSupport: false);
+            InitDevice(bindPrimaryOutput, videoSupport);
 
             _swapFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
                          (allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);

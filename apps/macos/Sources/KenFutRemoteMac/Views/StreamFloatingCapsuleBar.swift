@@ -27,6 +27,7 @@ struct StreamFloatingCapsuleBar: View {
     let deviceName: String
     let isLocalMacLoopback: Bool
     let activeRoute: ConnectionRoute
+    let liveRouteTag: String?
     let measuredRenderFps: Double
     let presentedFrames: Int
     let liveTiming: MediaTimingSnapshotDTO?
@@ -88,8 +89,21 @@ struct StreamFloatingCapsuleBar: View {
     }
 
     private var collapsedSummaryText: String {
-        let path = isLocalMacLoopback ? "本机" : (activeRoute == .l1DirectUdp ? "P2P" : "Relay")
-        return "\(Int(measuredRenderFps.rounded())) FPS · \(compactLatencyText) · \(path)"
+        "\(Int(measuredRenderFps.rounded())) FPS · \(compactLatencyText) · \(routeLabel)"
+    }
+
+    private var routeLabel: String {
+        if isLocalMacLoopback { return "本机" }
+        switch liveRouteTag {
+        case "DERP-Relay-PQ", "DERP-Relay", "QUIC-Relay-PQ", "QUIC-Relay", "Relay":
+            return "Relay 中继"
+        case "WG-P2P-IPv6-PQ", "WG-P2P-IPv6", "IPv6": return "P2P 直连 (IPv6)"
+        case "WG-P2P-Cone-PQ", "WG-P2P-Cone", "WG-P2P-NAT4-PQ", "WG-P2P-NAT4", "WG":
+            return "P2P 直连 (WG)"
+        case "P2P", "Direct", "LAN": return "P2P 直连"
+        case let tag?: return tag
+        case nil: return activeRoute == .l1DirectUdp ? "P2P 直连" : "Relay 中继"
+        }
     }
 
     var body: some View {

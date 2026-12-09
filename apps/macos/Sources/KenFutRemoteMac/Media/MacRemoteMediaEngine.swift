@@ -1046,12 +1046,12 @@ public final class MacRemoteMediaClient: @unchecked Sendable {
     }
 
     /// 读取主控端逐阶段延迟分位统计（recv_to_assembly / decode / render / last_jank）。
-    public func timingSnapshot() -> MediaTimingSnapshotDTO? {
-        lock.lock()
-        let handle = clientHandle
-        lock.unlock()
-        guard let handle else { return nil }
-        return rustCore.mediaClientTimingSnapshot(handle: handle)
+    public func streamMetrics() -> (timing: MediaTimingSnapshotDTO?, routeTag: String?) {
+        lock.withLock {
+            guard let clientHandle else { return (nil, nil) }
+            return (rustCore.mediaClientTimingSnapshot(handle: clientHandle),
+                    rustCore.mediaClientRouteTag(handle: clientHandle))
+        }
     }
 
     public func connect(

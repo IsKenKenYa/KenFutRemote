@@ -390,7 +390,11 @@ internal static class SettingsView
         {
             body.Children.Add(UiFactory.KeyValueRow("服务器", sess.ServerUrl));
             body.Children.Add(UiFactory.KeyValueRow("账号", $"{sess.User.Username} ({sess.User.Role})"));
-            body.Children.Add(UiFactory.SecondaryButton("退出登录", async (_, _) => await onLogout()));
+            body.Children.Add(UiFactory.SecondaryButton("退出登录", async (_, _) =>
+            {
+                try { await onLogout(); }
+                catch (Exception ex) { await UiFactory.ShowMessageAsync(body.XamlRoot, "退出登录失败", ex.Message); }
+            }));
 
             body.Children.Add(UiFactory.Title(AppStrings.IsEnglish ? "Two-Factor Authentication (2FA / TOTP)" : "两步验证（2FA / TOTP）", 13.5));
             var totpStatus = UiFactory.Caption("");
@@ -457,25 +461,38 @@ internal static class SettingsView
             var userBox = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "Username" : "用户名" };
             var passBox = new PasswordBox { PlaceholderText = AppStrings.IsEnglish ? "Password" : "密码" };
             var totpBox = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "2FA code (optional)" : "2FA 动态码（未开启可留空）" };
-            var inviteBox = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "Invite code (for registration)" : "邀请码（仅注册时填写）" };
+            var inviteBox = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "Invite code (optional)" : "邀请码（注册可选）" };
             var status = UiFactory.Caption("");
             status.Visibility = Visibility.Collapsed;
 
+            bool submitting = false;
+            async Task SubmitAuthAsync(bool register)
+            {
+                if (submitting) return;
+                submitting = true;
+                try
+                {
+                    string serverUrl = urlBox.Text.Trim();
+                    state.Preferences.ServerUrl = serverUrl;
+                    onSave(state.Preferences);
+                    var (ok, msg) = await onAuth(serverUrl, userBox.Text.Trim(), passBox.Password,
+                        register ? inviteBox.Text.Trim() : null, register, register ? null : totpBox.Text.Trim());
+                    status.Text = msg;
+                    status.Foreground = ok ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71);
+                    status.Visibility = Visibility.Visible;
+                }
+                finally { submitting = false; }
+            }
+
             var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            btnRow.Children.Add(UiFactory.PrimaryButton(AppStrings.IsEnglish ? "Sign In" : "登录", async (_, _) =>
-            {
-                state.Preferences.ServerUrl = urlBox.Text.Trim();
-                onSave(state.Preferences);
-                var (ok, msg) = await onAuth(urlBox.Text.Trim(), userBox.Text.Trim(), passBox.Password, null, false, totpBox.Text.Trim());
-                status.Text = msg; status.Foreground = ok ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71); status.Visibility = Visibility.Visible;
-            }));
-            btnRow.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Register" : "注册账号", async (_, _) =>
-            {
-                state.Preferences.ServerUrl = urlBox.Text.Trim();
-                onSave(state.Preferences);
-                var (ok, msg) = await onAuth(urlBox.Text.Trim(), userBox.Text.Trim(), passBox.Password, inviteBox.Text.Trim(), true, null);
-                status.Text = msg; status.Foreground = ok ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71); status.Visibility = Visibility.Visible;
-            }));
+            btnRow.Children.Add(UiFactory.PrimaryButton(AppStrings.IsEnglish ? "Sign In" : "登录",
+                async (_, _) => await SubmitAuthAsync(register: false)));
+            string registerLabel = AppStrings.IsEnglish ? "Register Account" : "注册新账号";
+            var registerButton = UiFactory.SecondaryButton(registerLabel, async (_, _) => await SubmitAuthAsync(register: true));
+            inviteBox.TextChanged += (_, _) => registerButton.Content = string.IsNullOrWhiteSpace(inviteBox.Text)
+                ? registerLabel
+                : AppStrings.IsEnglish ? "Register with Invite Code" : "使用邀请码注册";
+            btnRow.Children.Add(registerButton);
 
             body.Children.Add(urlBox);
             body.Children.Add(userBox);
