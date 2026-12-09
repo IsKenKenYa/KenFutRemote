@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/rustdesk-fusion, swarm/rd-engine]
+    branches: [main, feat/rustdesk-fusion, swarm/rd-engine, swarm/rd-bridge]
   pull_request:
 
 env:
@@ -16,13 +16,16 @@ jobs:
         include:
           - os: ubuntu-latest
             triplet: x64-linux
+            bridge: libkfr_rd_bridge.so
           - os: macos-latest
             triplet: arm64-osx
+            bridge: libkfr_rd_bridge.dylib
           - os: windows-latest
             triplet: x64-windows-static
+            bridge: kfr_rd_bridge.dll
     runs-on: ${{ matrix.os }}
     env:
-      VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite;files,${{ github.workspace }}/.scratch/vcpkg-binary-cache,readwrite"
+      VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.scratch/vcpkg-binary-cache,readwrite"
       VCPKG_BINARY_CACHE_DIR: ${{ github.workspace }}/.scratch/vcpkg-binary-cache
       VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
     steps:
@@ -45,14 +48,6 @@ jobs:
         run: |
           HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm nasm pkgconf
           echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@v8
-        with:
-          script: |
-            const token = process.env.ACTIONS_RUNTIME_TOKEN || '';
-            if (token) core.setSecret(token);
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', token);
       # 指定版本的 vcpkg 已停止使用 x-gha，使用 Actions 缓存保存二进制包目录。
       - name: Restore vcpkg binary packages
         uses: actions/cache@v4
@@ -61,6 +56,8 @@ jobs:
           key: vcpkg-9e593bb-${{ matrix.triplet }}-${{ hashFiles('engine/rustdesk/vcpkg.json', 'engine/rustdesk/res/vcpkg/**', 'engine/rustdesk/res/vcpkg-triplets/**') }}
           restore-keys: vcpkg-9e593bb-${{ matrix.triplet }}-
       - uses: lukka/run-vcpkg@v11
+        env:
+          VCPKG_INSTALLED_DIR: ${{ runner.temp }}/vcpkg/installed
         with:
           vcpkgDirectory: ${{ runner.temp }}/vcpkg
           vcpkgGitCommitId: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
@@ -72,9 +69,16 @@ jobs:
         run: |
           bash -n scripts/setup-vcpkg-prebuilt.sh
       - name: Check RustDesk library
-        run: cargo --config engine/rustdesk/.cargo/config.toml check --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-default
+        run: cargo --config engine/rustdesk/.cargo/config.toml check --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-default,kfr-embedded
       - name: Run KenFutRemote engine tests
-        run: cargo --config engine/rustdesk/.cargo/config.toml test --locked --manifest-path engine/rustdesk/Cargo.toml --lib kfr_
+        run: cargo --config engine/rustdesk/.cargo/config.toml test --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-embedded kfr_
+      - name: Test RustDesk bridge
+        run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml test --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
+      - name: Build RustDesk bridge
+        run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml build --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
+      - name: Verify RustDesk bridge library
+        shell: bash
+        run: test -s "engine/kfr-rd-bridge/target/debug/${{ matrix.bridge }}"
 
   macos-swift:
     runs-on: macos-latest

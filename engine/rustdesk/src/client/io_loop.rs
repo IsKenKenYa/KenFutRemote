@@ -124,6 +124,23 @@ impl ParsedPeerInfo {
 }
 
 impl<T: InvokeUiSession> Remote<T> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn notify_text_clipboard(&self, clipboard: &Clipboard) {
+        if clipboard.format.enum_value() != Ok(ClipboardFormat::Text) {
+            return;
+        }
+        let decompressed;
+        let bytes = if clipboard.compress {
+            decompressed = hbb_common::compress::decompress(&clipboard.content);
+            decompressed.as_slice()
+        } else {
+            clipboard.content.as_ref()
+        };
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            self.handler.text_clipboard_received(text);
+        }
+    }
+
     pub fn new(
         handler: Session<T>,
         receiver: mpsc::UnboundedReceiver<Data>,
@@ -1407,6 +1424,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let speed = (transferred - last_transferred) as f64 / (elapsed as f64 / 1000.);
         let file_num = job.file_num() - 1;
         handler.job_progress(job.id(), file_num, speed, job.finished_size() as f64);
+        handler.transfer_progress(job.id(), job.finished_size() as u64, job.total_size() as u64);
     }
 
     fn update_jobs_status(&mut self) {
@@ -1898,6 +1916,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
                             self.initial_clipboard_pending = false;
+                            self.notify_text_clipboard(&cb);
                             update_clipboard(vec![cb], ClipboardSide::Client);
                         }
                         #[cfg(target_os = "ios")]
@@ -1936,6 +1955,11 @@ impl<T: InvokeUiSession> Remote<T> {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
                             self.initial_clipboard_pending = false;
+                            if let Some(cb) = _mcb.clipboards.iter().find(|cb| {
+                                cb.format.enum_value() == Ok(ClipboardFormat::Text)
+                            }) {
+                                self.notify_text_clipboard(cb);
+                            }
                             update_clipboard(_mcb.clipboards, ClipboardSide::Client);
                         }
                         #[cfg(target_os = "ios")]

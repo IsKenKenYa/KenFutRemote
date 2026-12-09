@@ -521,29 +521,22 @@ impl Config2 {
     }
 
     fn store(&self) {
+        if let Err(err) = self.try_store() {
+            log::error!("Failed to store config2: {err}");
+        }
+    }
+
+    fn try_store(&self) -> crate::ResultType<()> {
         let mut config = self.clone();
-        let stored = match try_load_path_for_store::<Self>(Self::file()) {
-            Ok(mut stored) => {
-                if stored.trusted_devices_v2().is_err() {
-                    crate::throttled_log!(
-                        CONFIG_STORE_LOG_INTERVAL,
-                        warn,
-                        "Invalid trusted-device grants field; saving settings without V2 trust credentials"
-                    );
-                    stored.trusted_devices_v2 = None;
-                }
-                stored
-            }
-            Err(err) => {
-                crate::throttled_log!(
-                    CONFIG_STORE_LOG_INTERVAL,
-                    error,
-                    "Failed to read config2; skipping save: {}",
-                    err
-                );
-                return;
-            }
-        };
+        let mut stored = try_load_path_for_store::<Self>(Self::file())?;
+        if stored.trusted_devices_v2().is_err() {
+            crate::throttled_log!(
+                CONFIG_STORE_LOG_INTERVAL,
+                warn,
+                "Invalid trusted-device grants field; saving settings without V2 trust credentials"
+            );
+            stored.trusted_devices_v2 = None;
+        }
         // Ordinary settings must not restore grants from a stale snapshot.
         config.trusted_devices_v2 = stored.trusted_devices_v2;
         config.trusted_devices = stored.trusted_devices;
@@ -559,7 +552,7 @@ impl Config2 {
         }
         config.unlock_pin =
             keep_encrypted_storage_if_plaintext_unchanged(&config.unlock_pin, &stored.unlock_pin);
-        Config::store_(&config, "2");
+        store_path(Self::file(), config)
     }
 
     pub fn get_trusted_devices_v2() -> crate::ResultType<String> {
@@ -939,11 +932,13 @@ impl Config {
     }
 
     pub fn path<P: AsRef<Path>>(p: P) -> PathBuf {
+        let app_dir = APP_DIR.read().unwrap();
+        if !app_dir.is_empty() {
+            return Path::new(app_dir.as_str()).join(p);
+        }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            let mut path: PathBuf = APP_DIR.read().unwrap().clone().into();
-            path.push(p);
-            return path;
+            return p.as_ref().to_path_buf();
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
@@ -1398,6 +1393,25 @@ impl Config {
         }
         config.options = v;
         config.store();
+    }
+
+    pub fn update_options(updates: &[(&str, &str)]) -> crate::ResultType<()> {
+        let mut current = CONFIG2.write().unwrap();
+        let mut next = current.clone();
+        for &(key, value) in updates {
+            if !value.is_empty()
+                && is_option_can_save(&OVERWRITE_SETTINGS, key, &DEFAULT_SETTINGS, value)
+            {
+                next.options.insert(key.to_owned(), value.to_owned());
+            } else {
+                next.options.remove(key);
+            }
+        }
+        if next.options != current.options {
+            next.try_store()?;
+            current.options = next.options;
+        }
+        Ok(())
     }
 
     /// Replaces the options while keeping each preserved key's stored value or absence.
@@ -1908,6 +1922,14 @@ impl PeerConfig {
         fs::remove_file(Self::path(id)).ok();
     }
 
+    pub fn remove_checked(id: &str) -> std::io::Result<()> {
+        let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        match fs::remove_file(Self::path(id)) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     fn path(id: &str) -> PathBuf {
         //If the id contains invalid chars, encode it
         let forbidden_paths = Regex::new(r".*[<>:/\\|\?\*].*");
@@ -2300,6 +2322,19 @@ pub struct LocalConfig {
 }
 
 impl LocalConfig {
+    pub fn update_options(
+        update: impl FnOnce(&mut HashMap<String, String>, &mut Vec<String>),
+    ) -> crate::ResultType<()> {
+        let mut current = LOCAL_CONFIG.write().unwrap();
+        let mut next = current.clone();
+        update(&mut next.options, &mut next.fav);
+        if next.options != current.options || next.fav != current.fav {
+            store_path(Config::file_("_local"), &next)?;
+            *current = next;
+        }
+        Ok(())
+    }
+
     fn load() -> LocalConfig {
         Config::load_::<LocalConfig>("_local")
     }

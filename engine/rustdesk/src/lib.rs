@@ -16,11 +16,17 @@ pub use self::server::*;
 mod client;
 #[cfg(feature = "kfr-zero-copy")]
 pub use client::{
-    register_video_egress, D3d11Frame, FrameContext, VideoEgressCodec, VideoEgressFrame,
-    VideoEgressRegistration, VideoEgressTarget,
+    peer_online, register_video_egress, D3d11Frame, Data, FrameContext, QualityStatus,
+    VideoEgressCodec, VideoEgressFrame, VideoEgressRegistration, VideoEgressTarget,
 };
 #[cfg(feature = "kfr-zero-copy")]
+pub use common::input as session_input;
+#[cfg(feature = "kfr-zero-copy")]
+pub use ui_interface::get_login_device_info_json;
+#[cfg(feature = "kfr-zero-copy")]
 pub use ui_session_interface::{InvokeUiSession, Session};
+#[cfg(feature = "kfr-embedded")]
+pub use ui_session_interface::run_embedded_session;
 #[cfg(feature = "kfr-tailscale-ipv6")]
 mod kfr_direct_race;
 mod lan;
@@ -63,7 +69,7 @@ mod lang;
 mod port_forward;
 mod port_forward_mux;
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", feature = "kfr-embedded")))]
 mod tray;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

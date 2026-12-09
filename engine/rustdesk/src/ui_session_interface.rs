@@ -1763,6 +1763,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     );
     fn update_block_input_state(&self, on: bool);
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
+    fn text_clipboard_received(&self, _text: &str) {}
+    fn transfer_progress(&self, _id: i32, _finished: u64, _total: u64) {}
     fn adapt_size(&self);
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
@@ -1993,12 +1995,37 @@ impl<T: InvokeUiSession> Session<T> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
     let (sender, receiver) = mpsc::unbounded_channel::<Data>();
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
     *handler.sender.write().unwrap() = Some(sender.clone());
     let token = LocalConfig::get_option("access_token");
+    run_session(handler, round, sender, receiver, token).await;
+}
+
+#[cfg(feature = "kfr-embedded")]
+#[tokio::main(flavor = "current_thread")]
+pub async fn run_embedded_session<T: InvokeUiSession>(
+    handler: Session<T>,
+    round: u32,
+    sender: mpsc::UnboundedSender<Data>,
+    receiver: mpsc::UnboundedReceiver<Data>,
+    token: String,
+    pending_connect: hbb_common::tokio_util::sync::CancellationToken,
+) {
+    tokio::select! {
+        _ = pending_connect.cancelled() => {}
+        _ = run_session(handler, round, sender, receiver, token) => {}
+    }
+}
+
+async fn run_session<T: InvokeUiSession>(
+    handler: Session<T>,
+    round: u32,
+    sender: mpsc::UnboundedSender<Data>,
+    receiver: mpsc::UnboundedReceiver<Data>,
+    token: String,
+) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let mut receiver = receiver;
     let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {

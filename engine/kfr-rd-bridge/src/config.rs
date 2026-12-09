@@ -1,0 +1,206 @@
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::CString,
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
+
+use hbb_common::{
+    config::{self, APP_DIR, APP_NAME, Config},
+    tokio::{self, runtime::Runtime, sync::mpsc},
+};
+use librustdesk::RendezvousMediator;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    ffi::{EventCallback, INVALID, UNAVAILABLE},
+    session::Connection,
+};
+
+pub(crate) static LIFECYCLE: Mutex<()> = Mutex::new(());
+pub(crate) static RPC: Mutex<()> = Mutex::new(());
+pub(crate) static STATE: Mutex<Option<Bridge>> = Mutex::new(None);
+
+pub(crate) type Callback<T> = RwLock<Option<(T, usize)>>;
+
+pub(crate) struct Bridge {
+    pub(crate) sessions: HashMap<u64, Arc<Connection>>,
+    pub(crate) runtime: Runtime,
+    pub(crate) events: Events,
+    pub(crate) online_peers: Arc<RwLock<HashSet<String>>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Events {
+    callback: Arc<Callback<EventCallback>>,
+    sender: Option<mpsc::UnboundedSender<Value>>,
+}
+
+impl Events {
+    pub(crate) fn emit(&self, event: Value) {
+        if let Some(sender) = &self.sender {
+            // 接收方关闭时表示桥接正在退出。
+            sender.send(event).ok();
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ServerConfig {
+    pub(crate) id_server: String,
+    pub(crate) relay_server: String,
+    pub(crate) api_server: String,
+    pub(crate) key: String,
+}
+
+impl ServerConfig {
+    pub(crate) fn get() -> Self {
+        let mut options = Config::get_options();
+        Self {
+            id_server: options
+                .remove("custom-rendezvous-server")
+                .unwrap_or_default(),
+            relay_server: options.remove("relay-server").unwrap_or_default(),
+            api_server: options.remove("api-server").unwrap_or_default(),
+            key: options.remove("key").unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn save(&self) -> Result<Self, &'static str> {
+        let options = [
+            ("custom-rendezvous-server", self.id_server.trim()),
+            ("relay-server", self.relay_server.trim()),
+            ("api-server", self.api_server.trim()),
+            ("key", self.key.trim()),
+        ];
+        if options
+            .iter()
+            .any(|(_, value)| value.contains('\0') || value.len() > 4096)
+        {
+            return Err("Invalid server configuration");
+        }
+        Config::update_options(&options).map_err(|_| "Could not save server configuration")?;
+        Config::reset_online();
+        RendezvousMediator::restart();
+        Ok(Self::get())
+    }
+}
+
+pub(crate) fn init(path: &str) -> Result<(), i32> {
+    let _lifecycle = LIFECYCLE.lock().unwrap();
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(INVALID);
+    }
+    std::fs::create_dir_all(&path).map_err(|_| UNAVAILABLE)?;
+    let path = std::fs::canonicalize(path).map_err(|_| UNAVAILABLE)?;
+    #[cfg(windows)]
+    let path = {
+        // 本地配置使用普通 Windows 路径，保留非磁盘根路径的原有前缀。
+        use std::path::{Component, Prefix};
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) => {
+                PathBuf::from(path.to_str().ok_or(INVALID)?.trim_start_matches(r"\\?\"))
+            }
+            _ => path,
+        }
+    };
+    let path = path.to_str().ok_or(INVALID)?;
+    {
+        // RustDesk 在进程中缓存身份和配置，目录必须在第一次访问前固定。
+        let mut directory = APP_DIR.write().unwrap();
+        if !directory.is_empty() && directory.as_str() != path {
+            return Err(UNAVAILABLE);
+        }
+        *directory = path.to_owned();
+    }
+    let mut state = STATE.lock().unwrap();
+    if state.is_some() {
+        return Ok(());
+    }
+    *APP_NAME.write().unwrap() = "KenFutRemote".to_owned();
+    if Config::get_id().is_empty() {
+        return Err(UNAVAILABLE);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .thread_name("kfr-rd")
+        .build()
+        .map_err(|_| UNAVAILABLE)?;
+    let (sender, mut receiver) = mpsc::unbounded_channel::<Value>();
+    let events = Events {
+        sender: Some(sender),
+        ..Events::default()
+    };
+    let callback = events.callback.clone();
+    runtime.spawn(async move {
+        while let Some(event) = receiver.recv().await {
+            if let Some((callback, context)) = *callback.read().unwrap() {
+                if let Ok(json) = CString::new(event.to_string()) {
+                    unsafe { callback(json.as_ptr(), context as *mut _) };
+                }
+            }
+        }
+    });
+    let status_events = events.clone();
+    runtime.spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        let mut previous = online_state();
+        loop {
+            timer.tick().await;
+            let status = online_state();
+            if previous != status {
+                status_events.emit(json!({"type": "online_state", "online_state": status}));
+                previous = status;
+            }
+        }
+    });
+    runtime.spawn(RendezvousMediator::start_embedded());
+    *state = Some(Bridge {
+        runtime,
+        events,
+        sessions: HashMap::new(),
+        online_peers: Arc::default(),
+    });
+    Ok(())
+}
+
+pub(crate) fn shutdown() {
+    let _lifecycle = LIFECYCLE.lock().unwrap();
+    let _rpc = RPC.lock().unwrap();
+    let bridge = STATE.lock().unwrap().take();
+    if let Some(bridge) = bridge {
+        *bridge.events.callback.write().unwrap() = None;
+        for session in bridge.sessions.into_values() {
+            session.stop();
+        }
+        drop(bridge.runtime);
+        Config::reset_online();
+    }
+}
+
+pub(crate) fn set_event_callback(callback: Option<EventCallback>, context: usize) {
+    let _lifecycle = LIFECYCLE.lock().unwrap();
+    let events = STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|bridge| bridge.events.clone());
+    if let Some(events) = events {
+        *events.callback.write().unwrap() = callback.map(|callback| (callback, context));
+        if callback.is_some() {
+            events.emit(json!({"type": "online_state", "online_state": online_state()}));
+        }
+    }
+}
+
+pub(crate) fn online_state() -> &'static str {
+    match config::get_online_state() {
+        1.. => "online",
+        0 => "connecting",
+        _ => "offline",
+    }
+}

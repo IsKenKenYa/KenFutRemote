@@ -3,9 +3,17 @@ set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 package_dir="$repo_dir/apps/macos"
+bridge_dir="$repo_dir/engine/kfr-rd-bridge"
 app_path="$package_dir/.build/KenFutRemote.app"
 info_plist="$package_dir/Info.plist"
 minimum_macos="$(plutil -extract LSMinimumSystemVersion raw -o - "$info_plist")"
+
+export VCPKG_ROOT="${VCPKG_ROOT:-$HOME/.cache/kfr-vcpkg}"
+if [[ ! -d "$VCPKG_ROOT" || -z "$(ls -A "$VCPKG_ROOT")" ]]; then
+    "$repo_dir/scripts/setup-vcpkg-prebuilt.sh"
+fi
+export LIBCLANG_PATH="${LIBCLANG_PATH:-$(brew --prefix llvm)/lib}"
+cargo --config "$bridge_dir/.cargo/config.toml" build --release --manifest-path "$bridge_dir/Cargo.toml"
 
 build_config="${KFR_BUILD_CONFIG:-release}"
 swift build -c "$build_config" --package-path "$package_dir" --product KenFutRemoteMac
@@ -29,6 +37,8 @@ if [[ ! -f "$repo_dir/target/release/libkfr_core.dylib" ]]; then
     exit 1
 fi
 cp "$repo_dir/target/release/libkfr_core.dylib" "$frameworks/"
+cp "$bridge_dir/target/release/libkfr_rd_bridge.dylib" "$frameworks/"
+install_name_tool -id @rpath/libkfr_rd_bridge.dylib "$frameworks/libkfr_rd_bridge.dylib"
 
 xcrun actool --compile "$resources" --platform macosx \
     --minimum-deployment-target "$minimum_macos" --app-icon AppIcon \
@@ -59,6 +69,7 @@ fi
 
 echo "Signing KenFutRemote.app with identity: $codesign_identity" >&2
 codesign --force --sign "$codesign_identity" "$frameworks/libkfr_core.dylib"
+codesign --force --sign "$codesign_identity" "$frameworks/libkfr_rd_bridge.dylib"
 codesign --force --sign "$codesign_identity" "$staged_app"
 rm -rf "$app_path"
 ditto "$staged_app" "$app_path"
