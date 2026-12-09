@@ -15,7 +15,6 @@ use crate::store::KfrStateStore;
 use crate::c_api::kfr_core_string_free;
 use crate::unified::client::direct_connect;
 use crate::unified::host::KfrCoreHostHandle;
-use crate::unified::media::media_runtime;
 use crate::unified::sidecar_ffi::kfr_core_sidecar_clipboard_stage;
 
 #[test]
@@ -56,7 +55,7 @@ fn unified_port_sidecar_serves_files_clipboard_pty_and_port_forward() {
     let sid = conn.session_id.expect("session_id");
     let spki = conn.spki_sha256_hex;
 
-    // 2) File roots, list dir, upload & download via kfr-sidecar-v1
+    // 2) File roots, list dir, upload and download over Sidecar
     let roots = sidecar_list_roots(&addr, &spki, &sid).unwrap();
     assert!(!roots.is_empty());
 
@@ -65,20 +64,51 @@ fn unified_port_sidecar_serves_files_clipboard_pty_and_port_forward() {
     let local_src = work_dir.join("upload.txt");
     let remote_dst = work_dir.join("uploaded.txt");
     let local_dl = work_dir.join("downloaded.txt");
-    std::fs::write(&local_src, b"hello-kfr-sidecar-payload").unwrap();
+    let contents: Vec<_> = (0..MAX_READ_CHUNK_BYTES + 17).map(|i| i as u8).collect();
+    std::fs::write(&local_src, &contents).unwrap();
 
     let up_bytes =
         sidecar_upload_file(&addr, &spki, &sid, &local_src, remote_dst.to_str().unwrap()).unwrap();
-    assert_eq!(up_bytes, 25);
+    assert_eq!(up_bytes, contents.len() as u64);
     let entries = sidecar_list_dir(&addr, &spki, &sid, work_dir.to_str().unwrap(), false).unwrap();
     assert!(entries.iter().any(|e| e.name == "uploaded.txt"));
     let dl_bytes =
         sidecar_download_file(&addr, &spki, &sid, remote_dst.to_str().unwrap(), &local_dl).unwrap();
-    assert_eq!(dl_bytes, 25);
-    assert_eq!(std::fs::read(&local_dl).unwrap(), b"hello-kfr-sidecar-payload");
+    assert_eq!(dl_bytes, contents.len() as u64);
+    assert_eq!(std::fs::read(&local_dl).unwrap(), contents);
 
-    // 3) Clipboard stage & materialize via kfr-sidecar-v1
-    let rt = media_runtime().unwrap();
+    // 3) Clipboard stage and materialize over Sidecar
+    let rt = sidecar_runtime().unwrap();
+    rt.block_on(async {
+        let (_ep, conn) = dial_alpn(&addr, &spki, SIDECAR_ALPN).await.unwrap();
+        let payload = [0, 10, 255];
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        write_json_line(&mut send, &SidecarRequest::FsReadChunk {
+            session_id: sid.clone(),
+            path: remote_dst.to_str().unwrap().to_owned(),
+            offset: 255,
+            length: 3,
+        }).await.unwrap();
+        send.finish().unwrap();
+        let mut reader = BufReader::new(recv);
+        let header: SidecarResponse = read_json_line(&mut reader, 256).await.unwrap();
+        assert!(matches!(header, SidecarResponse::FileChunk { offset: 255, byte_len: 3, .. }));
+        let mut raw = Vec::new();
+        reader.read_to_end(&mut raw).await.unwrap();
+        assert_eq!(raw, [255, 0, 1]);
+
+        for byte_len in [2, 4, MAX_READ_CHUNK_BYTES + 1] {
+            let response = send_sidecar_request_with_payload(conn.open_bi().await.unwrap(), &SidecarRequest::FsWriteChunk {
+                session_id: sid.clone(),
+                path: remote_dst.to_str().unwrap().to_owned(),
+                offset: 0,
+                byte_len,
+                truncate: true,
+            }, &payload).await.unwrap();
+            assert!(matches!(response, SidecarResponse::Error { code, .. } if code == "invalid_payload"));
+        }
+        assert_eq!(std::fs::read(&remote_dst).unwrap(), contents);
+    });
     let offer = FileOfferList {
         session_token: sid.clone(),
         revision: 1,
@@ -107,10 +137,9 @@ fn unified_port_sidecar_serves_files_clipboard_pty_and_port_forward() {
     let clip_out = root.join("clip-dest");
     std::fs::create_dir_all(&clip_out).unwrap();
     let materialized = rt
-        .block_on(sidecar_round_trip(
-            &addr,
-            &spki,
-            &SidecarRequest::ClipboardMaterialize {
+        .block_on(async {
+            let (_ep, conn) = dial_alpn(&addr, &spki, SIDECAR_ALPN).await?;
+            send_sidecar_request_with_payload(conn.open_bi().await?, &SidecarRequest::ClipboardMaterialize {
                 session_id: sid.clone(),
                 pull: FilePullRequest {
                     session_token: sid.clone(),
@@ -118,10 +147,11 @@ fn unified_port_sidecar_serves_files_clipboard_pty_and_port_forward() {
                     file_id: 7,
                     attempt_id: 1,
                 },
-                data: b"clip-data".to_vec(),
+                byte_len: 9,
                 target_dir: clip_out.to_str().unwrap().to_owned(),
             },
-        ))
+            b"clip-data").await
+        })
         .unwrap();
     let SidecarResponse::ClipboardMaterialized { final_path } = materialized else {
         panic!("expected ClipboardMaterialized, got {materialized:?}");
@@ -129,7 +159,7 @@ fn unified_port_sidecar_serves_files_clipboard_pty_and_port_forward() {
     assert_eq!(std::fs::read(&final_path).unwrap(), b"clip-data");
     assert!(!clip_out.join("clip.txt").exists());
 
-    // 4) Remote PTY via kfr-sidecar-v1
+    // 4) Remote PTY over Sidecar
     let pty = RemotePtyClient::open(&addr, &spki, &sid, 100, 30).unwrap();
     pty.write(b"echo KFR_REMOTE_PTY_OK\r\nexit\r\n").unwrap();
     let mut collected = String::new();

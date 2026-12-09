@@ -1,20 +1,21 @@
-//! Single-port (`:52888`) Sidecar (`kfr-sidecar-v1`) & PortForward (`kfr-portfwd-v1`)
+//! Single-port (`:52888`) Sidecar and PortForward
 //! host dispatchers and SPKI-pinned QUIC client dialers.
 
 mod clipboard;
 mod fs;
 mod port_forward;
 mod pty;
+mod transport;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use kfr_protocol::extensions::media::SessionPermissions;
 use kfr_protocol::extensions::sidecar::{SIDECAR_ALPN, SidecarRequest, SidecarResponse};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, crypto::rustls::QuicClientConfig};
@@ -24,7 +25,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::time::timeout;
+use tokio::{runtime::Runtime, time::timeout};
 
 use crate::extensions::clipboard::materializer;
 use crate::store::{decode_hex_fixed, spki_sha256};
@@ -36,10 +37,25 @@ pub use fs::{sidecar_download_file, sidecar_list_dir, sidecar_list_roots, sideca
 pub(crate) use port_forward::handle_port_forward_connection;
 pub use port_forward::RemotePortForwardClient;
 pub use pty::RemotePtyClient;
+pub(crate) use transport::{CONTROL_STREAM, MediaRegistration, MediaSidecar, PORT_FORWARD_STREAM, SIDECAR_STREAM};
+use transport::SidecarTransport;
 
 pub(super) const MAX_SIDECAR_LINE_BYTES: usize = 20 * 1024 * 1024;
 pub(super) const MAX_READ_CHUNK_BYTES: u32 = 256 * 1024;
 pub(super) const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(crate) fn sidecar_runtime() -> Result<&'static Runtime> {
+    static RT: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("kfr-sidecar")
+            .build()
+    })
+    .as_ref()
+    .map_err(|err| anyhow!("failed to start kfr-sidecar runtime: {err}"))
+}
 
 /// Per-host mutable state for Sidecar clipboard materialization (isolated per session).
 pub(crate) struct SidecarHostState {
@@ -93,11 +109,18 @@ impl SidecarHostState {
             .unwrap_or(false)
     }
 
-    pub(crate) fn remove_session(&self, session_id: &str) {
-        if let Ok(mut map) = self.materializers.lock() {
-            map.remove(session_id);
-        }
-        let _ = std::fs::remove_dir_all(self.staging_root.join(format!("received-{session_id}")));
+    pub(crate) async fn remove_session(self: &Arc<Self>, session_id: &str) -> Result<()> {
+        let state = Arc::clone(self);
+        let session_id = session_id.to_owned();
+        sidecar_runtime()?.spawn_blocking(move || {
+            state.materializers.lock().map_err(|_| anyhow!("materializer lock poisoned"))?
+                .remove(&session_id);
+            match std::fs::remove_dir_all(state.staging_root.join(format!("received-{session_id}"))) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.into()),
+            }
+        }).await?
     }
 }
 
@@ -113,6 +136,15 @@ pub(super) fn authorize_sidecar_any(
     media: &MediaHostContext,
     session_id: &str,
     any_of: &[SessionPermissions],
+) -> std::result::Result<(), (&'static str, &'static str)> {
+    check_sidecar_permissions(media, session_id, any_of, true)
+}
+
+fn check_sidecar_permissions(
+    media: &MediaHostContext,
+    session_id: &str,
+    any_of: &[SessionPermissions],
+    renew: bool,
 ) -> std::result::Result<(), (&'static str, &'static str)> {
     if session_id.trim().is_empty() {
         return Err(("unauthorized", "missing session_id"));
@@ -132,7 +164,9 @@ pub(super) fn authorize_sidecar_any(
         return Err(("permission_denied", "required session permission not granted"));
     }
     // 授权通过后再滑动续期，且保留晚于 300 秒的原到期时间，避免缩短已签发的长会话有效期。
-    entry.expires = entry.expires.max(now + Duration::from_secs(300));
+    if renew {
+        entry.expires = entry.expires.max(now + Duration::from_secs(300));
+    }
     Ok(())
 }
 
@@ -161,7 +195,7 @@ pub(super) fn is_forbidden_identity_path(path: &Path) -> bool {
         .any(|w| w[0] == "kenfutremote" && w[1] == "identity")
 }
 
-/// Host handler for `SIDECAR_ALPN` (`kfr-sidecar-v1`) on the unified `:52888` endpoint.
+/// 处理统一端口上的 Sidecar 连接。
 pub(crate) async fn handle_sidecar_connection(conn: Connection, media: Arc<MediaHostContext>) {
     loop {
         let stream = tokio::select! {
@@ -174,8 +208,24 @@ pub(crate) async fn handle_sidecar_connection(conn: Connection, media: Arc<Media
         let media = Arc::clone(&media);
         let conn_clone = conn.clone();
         tokio::spawn(async move {
-            let _ = handle_sidecar_stream(conn_clone, stream.0, stream.1, &media).await;
+            if let Err(err) = handle_sidecar_stream(conn_clone, stream.0, stream.1, &media, None).await {
+                tracing::trace!(%err, "sidecar stream failed");
+            }
         });
+    }
+}
+
+pub(crate) async fn handle_media_stream(
+    kind: [u8; 4],
+    conn: Connection,
+    stream: (SendStream, RecvStream),
+    media: &MediaHostContext,
+    session_id: &str,
+) -> Result<()> {
+    if &kind == SIDECAR_STREAM {
+        handle_sidecar_stream(conn, stream.0, stream.1, media, Some(session_id)).await
+    } else {
+        port_forward::handle_port_forward_stream(conn, stream.0, stream.1, media, Some(session_id)).await
     }
 }
 
@@ -184,6 +234,7 @@ async fn handle_sidecar_stream(
     mut send: SendStream,
     recv: RecvStream,
     media: &MediaHostContext,
+    bound_session: Option<&str>,
 ) -> Result<()> {
     let mut reader = BufReader::new(recv);
     let req: SidecarRequest = timeout(
@@ -192,6 +243,10 @@ async fn handle_sidecar_stream(
     )
     .await
     .context("sidecar request timed out")??;
+
+    if bound_session.is_some_and(|id| id != req.session_id()) {
+        return send_error_and_finish(&mut send, "unauthorized", "sidecar session mismatch").await;
+    }
 
     match req {
         SidecarRequest::FsListRoots { session_id } => {
@@ -212,9 +267,18 @@ async fn handle_sidecar_stream(
             session_id,
             path,
             offset,
-            data,
+            byte_len,
             truncate,
         } => {
+            if let Err((code, msg)) =
+                check_sidecar_permissions(media, &session_id, &[SessionPermissions::FILE_TRANSFER], false)
+            {
+                return send_error_and_finish(&mut send, code, msg).await;
+            }
+            let data = match read_binary_payload(&mut reader, byte_len, MAX_READ_CHUNK_BYTES).await {
+                Ok(data) => data,
+                Err(err) => return send_error_and_finish(&mut send, "invalid_payload", &err.to_string()).await,
+            };
             fs::handle_fs_write_chunk(&mut send, media, &session_id, path, offset, data, truncate)
                 .await
         }
@@ -224,9 +288,18 @@ async fn handle_sidecar_stream(
         SidecarRequest::ClipboardMaterialize {
             session_id,
             pull,
-            data,
+            byte_len,
             target_dir,
         } => {
+            if let Err((code, msg)) =
+                check_sidecar_permissions(media, &session_id, &[SessionPermissions::CLIPBOARD], false)
+            {
+                return send_error_and_finish(&mut send, code, msg).await;
+            }
+            let data = match read_binary_payload(&mut reader, byte_len, clipboard::MAX_CLIPBOARD_STAGE_FILE_BYTES).await {
+                Ok(data) => data,
+                Err(err) => return send_error_and_finish(&mut send, "invalid_payload", &err.to_string()).await,
+            };
             clipboard::handle_clipboard_materialize(
                 &mut send,
                 media,
@@ -334,7 +407,7 @@ pub(super) async fn dial_alpn(
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     };
-    let mut ep = Endpoint::client(bind_addr)?;
+    let mut ep = crate::udp::bind_quic_endpoint(bind_addr, None)?;
     ep.set_default_client_config(quic_cfg);
     let conn = timeout(STREAM_IO_TIMEOUT, ep.connect(addr, &addr.ip().to_string())?)
         .await
@@ -347,20 +420,23 @@ pub(super) async fn sidecar_round_trip(
     spki_hex: &str,
     request: &SidecarRequest,
 ) -> Result<SidecarResponse> {
-    let (ep, conn) = dial_alpn(endpoint_str, spki_hex, SIDECAR_ALPN).await?;
-    let resp = send_sidecar_request(&conn, request).await;
-    conn.close(0u8.into(), b"done");
-    ep.wait_idle().await;
-    resp
+    let transport = SidecarTransport::connect(endpoint_str, spki_hex, request.session_id(), SIDECAR_ALPN).await?;
+    send_sidecar_request(&transport, request).await
 }
 
-pub(super) async fn send_sidecar_request(
-    conn: &Connection,
+async fn send_sidecar_request(
+    transport: &SidecarTransport,
     request: &SidecarRequest,
 ) -> Result<SidecarResponse> {
-    let (mut send, recv) = conn.open_bi().await?;
-    write_json_line(&mut send, request).await?;
-    let _ = send.finish();
+    send_sidecar_request_with_payload(transport.open().await?, request, &[]).await
+}
+
+pub(super) async fn send_sidecar_request_with_payload(
+    (mut send, recv): (SendStream, RecvStream),
+    request: &SidecarRequest,
+    payload: &[u8],
+) -> Result<SidecarResponse> {
+    write_binary_frame(&mut send, request, payload).await?;
     let mut reader = BufReader::new(recv);
     timeout(
         STREAM_IO_TIMEOUT,
@@ -383,8 +459,39 @@ pub(super) async fn send_error_and_finish(
         },
     )
     .await?;
-    let _ = send.finish();
+    send.finish()?;
     Ok(())
+}
+
+pub(super) async fn write_binary_frame<T: Serialize>(
+    send: &mut SendStream,
+    header: &T,
+    payload: &[u8],
+) -> Result<()> {
+    timeout(STREAM_IO_TIMEOUT, async {
+        write_json_line(send, header).await?;
+        send.write_all(payload).await?;
+        send.finish()?;
+        Ok(())
+    })
+    .await
+    .context("sidecar frame write timed out")?
+}
+
+pub(super) async fn read_binary_payload(
+    reader: &mut BufReader<RecvStream>,
+    byte_len: u32,
+    limit: u32,
+) -> Result<Vec<u8>> {
+    ensure!(byte_len <= limit, "sidecar binary payload exceeds limit");
+    timeout(STREAM_IO_TIMEOUT, async {
+        let mut bytes = vec![0; byte_len as usize];
+        reader.read_exact(&mut bytes).await.context("incomplete sidecar binary payload")?;
+        ensure!(reader.fill_buf().await?.is_empty(), "extra bytes after sidecar binary payload");
+        Ok(bytes)
+    })
+    .await
+    .context("sidecar binary payload timed out")?
 }
 
 pub(super) async fn write_json_line<T: Serialize>(send: &mut SendStream, value: &T) -> Result<()> {

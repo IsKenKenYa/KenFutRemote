@@ -1,26 +1,27 @@
 //! Sidecar filesystem browsing and chunked file transfer handlers & dialers.
 
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use kfr_protocol::extensions::media::SessionPermissions;
 use kfr_protocol::extensions::sidecar::{
     SIDECAR_ALPN, SidecarFsEntry, SidecarRequest, SidecarResponse, SidecarRootVolume,
 };
 use quinn::SendStream;
-use tokio::io::BufReader;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
 use crate::extensions::file_transfer::browser;
-use crate::unified::media::{MediaHostContext, media_runtime};
+use crate::unified::media::MediaHostContext;
 
 use super::{
     MAX_READ_CHUNK_BYTES, MAX_SIDECAR_LINE_BYTES, STREAM_IO_TIMEOUT, authorize_sidecar_session,
-    dial_alpn, is_forbidden_identity_path, read_json_line, send_error_and_finish,
-    sidecar_round_trip, write_json_line,
+    SidecarTransport, is_forbidden_identity_path, read_binary_payload, read_json_line, send_error_and_finish,
+    send_sidecar_request_with_payload, sidecar_round_trip, sidecar_runtime, write_binary_frame,
+    write_json_line,
 };
 
 pub(super) async fn handle_fs_list_roots(
@@ -43,7 +44,7 @@ pub(super) async fn handle_fs_list_roots(
         })
         .collect();
     write_json_line(send, &SidecarResponse::Roots { volumes }).await?;
-    let _ = send.finish();
+    send.finish()?;
     Ok(())
 }
 
@@ -108,7 +109,7 @@ pub(super) async fn handle_fs_list_dir(
             .await?;
         }
     }
-    let _ = send.finish();
+    send.finish()?;
     Ok(())
 }
 
@@ -161,42 +162,30 @@ pub(super) async fn handle_fs_read_chunk(
                 ));
             }
         }
-        let total_bytes = std::fs::metadata(&file_path)
+        let mut file = File::open(&file_path).map_err(|e| ("io_error", e.to_string()))?;
+        let total_bytes = file.metadata()
             .map_err(|e| ("io_error", e.to_string()))?
             .len();
-        let chunk = browser::read_file_chunk(&file_path, offset, chunk_len)
+        let data = browser::read_file_bytes(&mut file, offset, chunk_len)
             .map_err(|e| ("io_error", e.to_string()))?;
-        let eof = offset.saturating_add(chunk.data.len() as u64) >= total_bytes
-            || chunk.data.is_empty();
-        Ok((chunk, total_bytes, eof))
+        let eof = offset.saturating_add(data.len() as u64) >= total_bytes || data.is_empty();
+        Ok((data, total_bytes, eof))
     })
     .await
     .context("read_file_chunk panicked")?;
     match res {
-        Ok((chunk, total_bytes, eof)) => {
-            write_json_line(
-                send,
-                &SidecarResponse::FileChunk {
-                    chunk,
-                    total_bytes,
-                    eof,
-                },
-            )
-            .await?;
-        }
-        Err((code, message)) => {
-            write_json_line(
-                send,
-                &SidecarResponse::Error {
-                    code: code.to_owned(),
-                    message,
-                },
-            )
-            .await?;
-        }
+        Ok((data, total_bytes, eof)) => write_binary_frame(
+            send,
+            &SidecarResponse::FileChunk {
+                offset,
+                byte_len: data.len() as u32,
+                total_bytes,
+                eof,
+            },
+            &data,
+        ).await,
+        Err((code, message)) => send_error_and_finish(send, code, &message).await,
     }
-    let _ = send.finish();
-    Ok(())
 }
 
 pub(super) async fn handle_fs_write_chunk(
@@ -255,7 +244,7 @@ pub(super) async fn handle_fs_write_chunk(
             .await?;
         }
     }
-    let _ = send.finish();
+    send.finish()?;
     Ok(())
 }
 
@@ -264,7 +253,7 @@ pub fn sidecar_list_roots(
     spki_hex: &str,
     session_id: &str,
 ) -> Result<Vec<SidecarRootVolume>> {
-    let rt = media_runtime()?;
+    let rt = sidecar_runtime()?;
     let resp = rt.block_on(sidecar_round_trip(
         endpoint,
         spki_hex,
@@ -286,7 +275,7 @@ pub fn sidecar_list_dir(
     path: &str,
     include_hidden: bool,
 ) -> Result<Vec<SidecarFsEntry>> {
-    let rt = media_runtime()?;
+    let rt = sidecar_runtime()?;
     let resp = rt.block_on(sidecar_round_trip(
         endpoint,
         spki_hex,
@@ -310,13 +299,13 @@ pub fn sidecar_download_file(
     remote_path: &str,
     local_path: &Path,
 ) -> Result<u64> {
-    let rt = media_runtime()?;
+    let rt = sidecar_runtime()?;
     rt.block_on(async {
-        let (ep, conn) = dial_alpn(endpoint, spki_hex, SIDECAR_ALPN).await?;
+        let transport = SidecarTransport::connect(endpoint, spki_hex, session_id, SIDECAR_ALPN).await?;
         if let Some(parent) = local_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
         static DL_SEQ: AtomicU64 = AtomicU64::new(1);
         let tmp_name = format!(
@@ -328,14 +317,14 @@ pub fn sidecar_download_file(
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(tmp_name);
-        let mut out = OpenOptions::new()
+        let mut out = tokio::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&tmp_path)?;
+            .open(&tmp_path).await?;
         let mut offset = 0u64;
         let transfer_res: Result<u64> = async {
             loop {
-                let (mut send, recv) = conn.open_bi().await?;
+                let (mut send, recv) = transport.open().await?;
                 write_json_line(
                     &mut send,
                     &SidecarRequest::FsReadChunk {
@@ -346,7 +335,7 @@ pub fn sidecar_download_file(
                     },
                 )
                 .await?;
-                let _ = send.finish();
+                send.finish()?;
                 let mut reader = BufReader::new(recv);
                 let resp: SidecarResponse = timeout(
                     STREAM_IO_TIMEOUT,
@@ -355,9 +344,12 @@ pub fn sidecar_download_file(
                 .await
                 .context("file download chunk timed out")??;
                 match resp {
-                    SidecarResponse::FileChunk { chunk, eof, .. } => {
-                        out.write_all(&chunk.data)?;
-                        offset = offset.saturating_add(chunk.data.len() as u64);
+                    SidecarResponse::FileChunk { offset: received_offset, byte_len, eof, .. } => {
+                        ensure!(received_offset == offset, "unexpected file download offset");
+                        ensure!(byte_len > 0 || eof, "empty non-final file download chunk");
+                        let data = read_binary_payload(&mut reader, byte_len, MAX_READ_CHUNK_BYTES).await?;
+                        out.write_all(&data).await?;
+                        offset += u64::from(byte_len);
                         if eof {
                             break;
                         }
@@ -366,24 +358,22 @@ pub fn sidecar_download_file(
                     other => bail!("unexpected response: {other:?}"),
                 }
             }
-            out.flush()?;
-            out.sync_all()?;
+            out.flush().await?;
+            out.sync_all().await?;
             Ok(offset)
         }
         .await;
         drop(out);
-        conn.close(0u8.into(), b"done");
-        ep.wait_idle().await;
-        match transfer_res {
-            Ok(total) => {
-                std::fs::rename(&tmp_path, local_path)?;
-                Ok(total)
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                Err(err)
-            }
+        let result = match transfer_res {
+            Ok(total) => tokio::fs::rename(&tmp_path, local_path).await.map(|()| total).map_err(Into::into),
+            Err(err) => Err(err),
+        };
+        if result.is_err()
+            && let Err(cleanup) = tokio::fs::remove_file(&tmp_path).await
+        {
+            tracing::trace!(%cleanup, "sidecar download cleanup failed");
         }
+        result
     })
 }
 
@@ -394,58 +384,41 @@ pub fn sidecar_upload_file(
     local_path: &Path,
     remote_path: &str,
 ) -> Result<u64> {
-    let rt = media_runtime()?;
+    let rt = sidecar_runtime()?;
     rt.block_on(async {
-        let (ep, conn) = dial_alpn(endpoint, spki_hex, SIDECAR_ALPN).await?;
-        let mut file = std::fs::File::open(local_path)?;
+        let transport = SidecarTransport::connect(endpoint, spki_hex, session_id, SIDECAR_ALPN).await?;
+        let mut file = tokio::fs::File::open(local_path).await?;
         let mut buf = vec![0u8; MAX_READ_CHUNK_BYTES as usize];
         let mut offset = 0u64;
         loop {
-            let n = file.read(&mut buf)?;
+            let n = file.read(&mut buf).await?;
             if n == 0 && offset > 0 {
                 break;
             }
-            let (mut send, recv) = conn.open_bi().await?;
-            write_json_line(
-                &mut send,
+            let resp = send_sidecar_request_with_payload(
+                transport.open().await?,
                 &SidecarRequest::FsWriteChunk {
                     session_id: session_id.to_owned(),
                     path: remote_path.to_owned(),
                     offset,
-                    data: buf[..n].to_vec(),
+                    byte_len: n as u32,
                     truncate: offset == 0,
                 },
+                &buf[..n],
             )
             .await?;
-            let _ = send.finish();
-            let mut reader = BufReader::new(recv);
-            let resp: SidecarResponse = timeout(
-                STREAM_IO_TIMEOUT,
-                read_json_line(&mut reader, MAX_SIDECAR_LINE_BYTES),
-            )
-            .await
-            .context("file upload chunk timed out")??;
             match resp {
                 SidecarResponse::WriteAck { bytes_written } => {
-                    offset = offset.saturating_add(bytes_written);
+                    ensure!(bytes_written == n as u64, "unexpected file upload acknowledgment length");
+                    offset += bytes_written;
                     if n == 0 {
                         break;
                     }
                 }
-                SidecarResponse::Error { code, message } => {
-                    conn.close(1u8.into(), b"err");
-                    ep.wait_idle().await;
-                    bail!("{code}: {message}");
-                }
-                other => {
-                    conn.close(1u8.into(), b"unexpected");
-                    ep.wait_idle().await;
-                    bail!("unexpected response: {other:?}");
-                }
+                SidecarResponse::Error { code, message } => bail!("{code}: {message}"),
+                other => bail!("unexpected response: {other:?}"),
             }
         }
-        conn.close(0u8.into(), b"done");
-        ep.wait_idle().await;
         Ok(offset)
     })
 }

@@ -150,23 +150,19 @@ fn walk_dir_inner(
 /// 按偏移量读取单个文件分块并计算 IEEE CRC32，配合 `FileTransfer::write_chunk` 实现断点续传。
 pub fn read_file_chunk(path: &Path, offset: u64, chunk_size: u32) -> io::Result<FileTransferChunk> {
     let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; chunk_size as usize];
-    let mut read_total = 0usize;
-    while read_total < buf.len() {
-        let n = file.read(&mut buf[read_total..])?;
-        if n == 0 {
-            break;
-        }
-        read_total += n;
-    }
-    buf.truncate(read_total);
-    let checksum = crc32(&buf);
+    let data = read_file_bytes(&mut file, offset, chunk_size)?;
     Ok(FileTransferChunk {
         offset,
-        crc32: checksum,
-        data: buf,
+        crc32: crc32(&data),
+        data,
     })
+}
+
+pub(crate) fn read_file_bytes(file: &mut File, offset: u64, chunk_size: u32) -> io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::with_capacity(chunk_size as usize);
+    file.take(u64::from(chunk_size)).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 #[cfg(test)]

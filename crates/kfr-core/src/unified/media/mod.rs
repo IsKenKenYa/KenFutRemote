@@ -45,6 +45,7 @@ mod session;
 mod client;
 mod ffi;
 mod ffi_timing;
+mod ffi_signal;
 mod frame_window;
 mod host;
 mod video_receive;
@@ -55,7 +56,7 @@ pub(crate) use audio::{OpusAudioDecoder, OpusAudioEncoder, encoder_for_bitrate};
 pub use client::{ClientMediaPreferences, KfrMediaClientHandle};
 pub use ffi::{
     kfr_core_host_attach_relay, kfr_core_media_client_connect, kfr_core_media_client_connect_relay,
-    kfr_core_media_client_disconnect, kfr_core_media_client_granted_permissions,
+    kfr_core_media_client_disconnect, kfr_core_media_client_granted_permissions, kfr_core_media_client_punch_json,
     kfr_core_media_client_route_tag, kfr_core_media_client_send_input, kfr_core_media_host_authorize_session,
     kfr_core_media_host_send_frame, kfr_core_media_host_start, kfr_core_media_host_stop,
     kfr_core_prepare_relay_identity,
@@ -63,6 +64,10 @@ pub use ffi::{
 pub use ffi_timing::{
     kfr_core_media_client_report_present, kfr_core_media_client_timing_json,
     kfr_core_media_host_send_frame_timed, kfr_core_media_host_timing_json, kfr_core_media_timing_now_us,
+};
+pub use ffi_signal::{
+    KfrSignalSessionHandle, kfr_core_signal_ws_poll, kfr_core_signal_ws_send,
+    kfr_core_signal_ws_start, kfr_core_signal_ws_state, kfr_core_signal_ws_stop,
 };
 pub use host::KfrMediaHostHandle;
 pub(crate) use accept::{BootstrapContext, MediaHostContext, accept_connections};
@@ -81,7 +86,6 @@ const E2EE_DATAGRAM_AAD: &[u8] = b"kfr-media-dgram-v1";
 const SESSION_TOKEN_TTL: Duration = Duration::from_secs(60);
 const MAX_AUTHORIZED_SESSIONS: usize = 32;
 const HOST_FRAME_QUEUE_CAPACITY: usize = 8;
-const MAX_INFLIGHT_P_FRAMES: usize = 2;
 const FRAME_EXPIRED_RESET_CODE: u32 = 0x10;
 const STREAM_RECV_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const CONN_RECV_WINDOW_BYTES: u32 = 32 * 1024 * 1024;

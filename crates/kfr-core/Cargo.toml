@@ -39,5 +39,9 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+axum.workspace = true
+kfr-server = { path = "../kfr-server" }
+
 [build-dependencies]
 cc.workspace = true

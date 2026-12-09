@@ -1381,6 +1381,7 @@ name = "kfr-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "boringtun",
  "bytes",
  "cc",
@@ -1391,6 +1392,7 @@ dependencies = [
  "igd-next",
  "kfr-auth",
  "kfr-protocol",
+ "kfr-server",
  "ml-kem",
  "natpmp",
  "opus",

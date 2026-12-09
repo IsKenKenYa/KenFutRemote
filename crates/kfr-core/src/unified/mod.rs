@@ -12,3 +12,5 @@ pub mod sidecar_ffi;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wan_tests;

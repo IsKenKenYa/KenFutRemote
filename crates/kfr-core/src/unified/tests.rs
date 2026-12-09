@@ -117,6 +117,9 @@ fn single_port_pair_once_then_unattended_zero_code_stream_and_revoke() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(cctx.connected.load(Ordering::SeqCst));
+    assert!(!super::sidecar::sidecar_list_roots("0.0.0.0:1", &unatt.spki_sha256_hex, &sid)
+        .unwrap()
+        .is_empty());
     assert_eq!(host.send_frame(1, 1000, 2, 1, 1920, 1080, &[0, 0, 0, 1, 0x67, 0x42]), 0);
     for _ in 0..50 {
         if cctx.frames.load(Ordering::SeqCst) > 0 { break; }

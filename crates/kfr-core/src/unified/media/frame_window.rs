@@ -5,6 +5,10 @@ use std::{
 
 use tokio::sync::Notify;
 
+pub(super) const MAX_INFLIGHT_FRAMES: usize = 24;
+const FRAME_RTT_MARGIN: Duration = Duration::from_millis(5);
+const MAX_FRAME_BUDGET: Duration = Duration::from_secs(2);
+
 pub(crate) struct InflightFrame {
     pub(crate) frame_id: u64,
     pub(crate) is_idr: bool,
@@ -19,8 +23,20 @@ pub(crate) enum WindowDecision {
     ExpireOld(u64),
 }
 
-pub(crate) fn frame_budget(target_fps: u16) -> Duration {
-    Duration::from_secs_f64(2.0 / f64::from(target_fps.clamp(1, 240)))
+pub(super) fn max_inflight_p_frames(rtt: Duration, target_fps: u16, bitrate_kbps: u32) -> usize {
+    let frames_per_rtt = rtt.as_secs_f64() * f64::from(target_fps.clamp(1, 240));
+    // 按码率给帧大小波动留出余量，再给正在提交的帧留一个位置。
+    let headroom = 1.0 + f64::from(bitrate_kbps.min(100_000)) / 200_000.0;
+    (1.0 + (frames_per_rtt * headroom).ceil()).clamp(2.0, MAX_INFLIGHT_FRAMES as f64) as usize
+}
+
+pub(crate) fn frame_budget(rtt: Duration, target_fps: u16) -> Duration {
+    let two_frames = Duration::from_secs_f64(2.0 / f64::from(target_fps.clamp(1, 240)));
+    two_frames.max(
+        rtt.saturating_mul(2)
+            .saturating_add(FRAME_RTT_MARGIN)
+            .min(MAX_FRAME_BUDGET),
+    )
 }
 
 pub(crate) fn decide_new_frame(
@@ -49,12 +65,11 @@ pub(crate) fn expired_frames(
     inflight: &[InflightFrame],
     now: Instant,
     budget: Duration,
-) -> Vec<u64> {
+) -> impl Iterator<Item = (usize, &InflightFrame)> {
     inflight
         .iter()
-        .filter(|frame| frame.is_expired(now, budget))
-        .map(|frame| frame.frame_id)
-        .collect()
+        .enumerate()
+        .filter(move |(_, frame)| frame.is_expired(now, budget))
 }
 
 impl InflightFrame {
