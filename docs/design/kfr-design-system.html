@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light" data-os="mac">
+<html lang="zh-CN" data-theme="light" data-os="mac" data-thumb="icon">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -36,7 +36,7 @@
   --success: #16A34A; --success-text: #15803D; --warning: #D97706; --warning-bg: rgba(217, 119, 6, .10);
   --danger: #DC2626; --danger-bg: rgba(220, 38, 38, .08);
   --shadow-1: 0 1px 2px rgba(0, 0, 0, .06); --shadow-2: 0 8px 24px rgba(0, 0, 0, .12);
-  --hero-a: #2D3E6E; --hero-b: #18213D;
+  --hero-a: #2D3E6E; --hero-b: #18213D; --hero-off-a: #9A9EA8; --hero-off-b: #6E727C;
 }
 [data-theme="dark"] {
   --bg-window: #161618; --bg-sidebar: #1C1C1F; --bg-content: #1E1E21; --bg-elevated: #26262A;
@@ -47,7 +47,7 @@
   --success: #34C759; --success-text: #4ADE80; --warning: #FBBF24; --warning-bg: rgba(251, 191, 36, .12);
   --danger: #F87171; --danger-bg: rgba(248, 113, 113, .12);
   --shadow-1: 0 1px 2px rgba(0, 0, 0, .4); --shadow-2: 0 8px 24px rgba(0, 0, 0, .45);
-  --hero-a: #2A3A66; --hero-b: #121829;
+  --hero-a: #2A3A66; --hero-b: #121829; --hero-off-a: #3A3C42; --hero-off-b: #26272B;
 }
 
 /* ===== 文档页面骨架 ===== */
@@ -153,12 +153,21 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 /* 设备卡片 */
 .dcard { border-radius: var(--r-card); overflow: hidden; background: var(--bg-elevated); border: 1px solid var(--border-hairline); box-shadow: var(--shadow-1); transition: box-shadow var(--dur-base) var(--ease), transform var(--dur-base) var(--ease); cursor: pointer; }
 .dcard:hover { box-shadow: var(--shadow-2); transform: translateY(-1px); }
-.dthumb { aspect-ratio: 16 / 9; position: relative; display: grid; place-items: center; background: linear-gradient(135deg, var(--hero-a), var(--hero-b)); color: rgba(255, 255, 255, .38); font-size: 34px; }
-.dthumb.shot { background: linear-gradient(160deg, #6b8fd6 0%, #3b5aa8 45%, #1d2a52 100%); }
-.dthumb.shot::after { content: ""; position: absolute; inset: 14% 10% 22% 10%; border-radius: 6px; background: rgba(255, 255, 255, .14); box-shadow: inset 0 14px 0 rgba(255, 255, 255, .12); }
-.dcard.off .dthumb { filter: grayscale(1); opacity: .55; }
-.dthumb .badge { position: absolute; top: 8px; left: 8px; z-index: 1; }
-.dthumb .fav { position: absolute; top: 8px; right: 10px; color: var(--brand-gold); font-size: 15px; z-index: 1; }
+/* 设备画面：统一背景 + 品牌标志；设置可切换实时画面 / 实时画面 + 高斯模糊 */
+.dthumb { aspect-ratio: 16 / 9; position: relative; overflow: hidden; display: grid; place-items: center; background: linear-gradient(135deg, var(--hero-a), var(--hero-b)); }
+.dthumb .live { position: absolute; inset: 0; opacity: 0; background: linear-gradient(160deg, #6b8fd6 0%, #3b5aa8 45%, #1d2a52 100%); transition: opacity var(--dur-base) var(--ease), filter var(--dur-base) var(--ease), transform var(--dur-base) var(--ease); }
+.dthumb .live::after { content: ""; position: absolute; inset: 14% 10% 22% 10%; border-radius: 6px; background: rgba(255, 255, 255, .22); box-shadow: inset 0 14px 0 rgba(255, 255, 255, .16); }
+.dthumb .live.win { background: linear-gradient(160deg, #3f7fd0 0%, #1f5fae 55%, #12325f 100%); }
+.dthumb .live.win::before { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 9%; background: rgba(20, 24, 34, .55); }
+.dthumb .logo { position: relative; z-index: 1; font-size: 40px; color: rgba(255, 255, 255, .86); transition: opacity var(--dur-base) var(--ease); }
+.dthumb.off { background: linear-gradient(135deg, var(--hero-off-a), var(--hero-off-b)); }
+.dthumb.off .logo { color: rgba(255, 255, 255, .5); }
+[data-thumb="live"] .dthumb:not(.off) .live, [data-thumb="blur"] .dthumb:not(.off) .live { opacity: 1; }
+[data-thumb="live"] .dthumb:not(.off) .logo { opacity: 0; }
+[data-thumb="blur"] .dthumb:not(.off) .live { filter: blur(14px) saturate(1.3) brightness(.85); transform: scale(1.2); }
+[data-thumb="blur"] .dthumb:not(.off) .logo { filter: drop-shadow(0 2px 8px rgba(0, 0, 0, .35)); }
+.dthumb .badge { position: absolute; top: 8px; left: 8px; z-index: 2; }
+.dthumb .fav { position: absolute; top: 8px; right: 10px; color: var(--brand-gold); font-size: 15px; z-index: 2; }
 .dmeta { display: flex; align-items: center; gap: 8px; padding: 10px 12px; }
 .dmeta .brand { font-size: 15px; color: var(--text-secondary); }
 .dmeta .nm { font-weight: 600; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -186,8 +195,8 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 
 .hero { max-width: 600px; margin: 0 auto; border-radius: var(--r-panel); overflow: hidden; border: 1px solid var(--border-hairline); box-shadow: var(--shadow-2); background: var(--bg-elevated); }
 .hero .shot { aspect-ratio: 2.2; position: relative; display: grid; place-items: center; cursor: pointer; }
-.hero .shot .go { position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); }
-.hero .shot .bl { position: absolute; font-size: 56px; color: rgba(255, 255, 255, .22); }
+.hero .shot .go { position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 2; }
+.hero .shot .logo { font-size: 56px; margin-top: -28px; }
 .hero .info { display: flex; align-items: center; gap: 16px; padding: 12px 16px; border-bottom: 1px solid var(--border-hairline); font-size: var(--fs-footnote); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .hero .info span { display: inline-flex; align-items: center; gap: 5px; }
 .hero .strip { display: grid; grid-template-columns: repeat(4, 1fr); }
@@ -204,7 +213,7 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 .stream { position: relative; height: 560px; border-radius: 12px; overflow: hidden; background: radial-gradient(120% 90% at 30% 20%, #3E5FA8 0%, #1E2C55 45%, #0B1022 100%); border: 1px solid rgba(0, 0, 0, .4); }
 .stream .remote-win { position: absolute; left: 12%; top: 20%; width: 56%; height: 52%; border-radius: 10px; background: rgba(255, 255, 255, .9); box-shadow: 0 20px 60px rgba(0, 0, 0, .4); }
 .stream .remote-win::before { content: ""; display: block; height: 28px; border-bottom: 1px solid rgba(0, 0, 0, .08); background: rgba(240, 240, 243, .95); border-radius: 10px 10px 0 0; }
-.capsule { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; padding: 5px; border-radius: var(--r-pill);
+.capsule { white-space: nowrap; position: absolute; top: 14px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; padding: 5px; border-radius: var(--r-pill);
   background: var(--overlay-bg); backdrop-filter: blur(24px) saturate(1.6); border: 1px solid var(--overlay-border); box-shadow: 0 12px 32px rgba(0, 0, 0, .35); color: var(--overlay-text); font-size: var(--fs-footnote); }
 .capsule .cb { height: 28px; min-width: 28px; padding: 0 9px; border-radius: var(--r-pill); display: inline-flex; align-items: center; gap: 6px; background: transparent; border: 0; color: var(--overlay-text); font: 500 var(--fs-footnote) var(--font-ui); cursor: pointer; font-variant-numeric: tabular-nums; }
 .capsule .cb:hover { background: var(--overlay-btn); }
@@ -214,8 +223,21 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 .capsule .div { width: 1px; height: 16px; background: rgba(255, 255, 255, .18); margin: 0 3px; }
 .capsule .m { color: var(--overlay-muted); }
 .capsule .live { width: 6px; height: 6px; border-radius: 50%; background: #4ADE80; }
-.osd { position: absolute; left: 14px; bottom: 14px; padding: 8px 10px; border-radius: var(--r-row); background: var(--overlay-bg); border: 1px solid var(--overlay-border); color: var(--overlay-muted); font: var(--fs-caption) / 1.6 var(--font-mono); backdrop-filter: blur(16px); }
-.osd b { color: var(--overlay-text); font-weight: 500; }
+/* 右侧连接质量面板：收起时只留边缘把手 */
+.perf { position: absolute; top: 50%; right: 0; transform: translateY(-50%); display: flex; align-items: center; color: var(--overlay-text); }
+.perf .handle { width: 22px; height: 72px; display: grid; place-items: center; align-content: center; gap: 6px; border: 1px solid var(--overlay-border); border-right: 0; border-radius: 10px 0 0 10px;
+  background: var(--overlay-bg); backdrop-filter: blur(24px); color: var(--overlay-text); cursor: pointer; font-size: 13px; }
+.perf .handle:hover { background: rgba(40, 40, 46, .85); }
+.perf .sheet { width: 0; overflow: hidden; transition: width var(--dur-slow) var(--ease); }
+.perf.open .sheet { width: 252px; }
+.perf.open .handle .chev { transform: rotate(180deg); }
+.perf .card { width: 240px; margin-right: 12px; padding: 12px 14px; border-radius: var(--r-card); background: var(--overlay-bg); border: 1px solid var(--overlay-border); backdrop-filter: blur(24px) saturate(1.6); box-shadow: 0 12px 32px rgba(0, 0, 0, .35); }
+.perf .card h6 { margin: 0 0 8px; font-size: var(--fs-footnote); display: flex; align-items: center; gap: 6px; }
+.perf .card h6 .pill { margin-left: auto; height: 20px; font-size: var(--fs-caption); background: rgba(74, 222, 128, .16); color: #4ADE80; border: 0; }
+.perf dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; margin: 0; font-size: var(--fs-caption); }
+.perf dt { color: var(--overlay-muted); white-space: nowrap; }
+.perf dd { margin: 0; text-align: right; font-family: var(--font-mono); white-space: nowrap; }
+.perf hr { border: 0; border-top: 1px solid var(--overlay-border); margin: 8px 0; grid-column: 1 / -1; width: 100%; }
 
 /* 令牌展示 */
 .sw { border-radius: var(--r-card); overflow: hidden; border: 1px solid var(--border-hairline); background: var(--bg-elevated); }
@@ -279,7 +301,8 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
   <tr><td>两端强调色不一致：<code>#3A7BFC</code> 与 <code>#0A84FF</code></td><td><code>CcTheme.swift</code> · <code>App.xaml</code></td><td>统一为 <code>accent</code> 令牌</td></tr>
   <tr><td>在线绿不一致：<code>#33DD36</code>、<code>#22C55E</code>、<code>#4ADE80</code></td><td>同上 · <code>StreamFloatingCapsuleBar.cs</code></td><td>统一为 <code>success</code> 令牌</td></tr>
   <tr><td>Windows 设备用 <code>square.grid.2x2.fill</code> 近似，Linux 用 <code>terminal.fill</code> 代替</td><td><code>MainSidebarView.swift</code> <code>platformSymbol</code></td><td>使用 Font Awesome Brands 品牌标志</td></tr>
-  <tr><td>Hero 卡片按平台使用不同的多色渐变，两端颜色也不同</td><td><code>heroGradient</code> · <code>DeviceStageView.cs</code></td><td>显示最后一帧缩略图；无缩略图时用统一的 <code>hero</code> 渐变 + 品牌标志</td></tr>
+  <tr><td>Hero 卡片按平台使用不同的多色渐变，两端颜色也不同</td><td><code>heroGradient</code> · <code>DeviceStageView.cs</code></td><td>默认统一 <code>hero</code> 背景 + 品牌标志；设置里可切换实时画面或实时画面 + 高斯模糊</td></tr>
+  <tr><td>串流性能信息固定压在画面左下角</td><td>串流窗口 OSD</td><td>移到右侧边缘面板，可展开和收起</td></tr>
   <tr><td>字号散落：11.5 / 12.5 / 13.5 / 14 / 16 等</td><td>多个 SwiftUI 视图</td><td>收敛到 8 级字号</td></tr>
   <tr><td>Segoe 字形码点直接写在 8 个文件里</td><td><code>MainWindow.xaml</code>、<code>DeviceStageView.cs</code> 等</td><td>集中到 <code>KfrGlyph</code> 语义常量</td></tr>
   <tr><td>悬浮栏颜色在代码里用 <code>FromArgb</code> 直接写死；诊断按钮单独使用 <code>#60A5FA</code></td><td><code>StreamFloatingCapsuleBar.cs</code> · <code>MainWindow.xaml</code></td><td>使用 <code>overlay-*</code> 令牌；工具按钮统一单色</td></tr>
@@ -294,7 +317,7 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
   <div class="sw"><div class="c" style="background:linear-gradient(135deg,var(--brand-blue-1),var(--brand-blue-2))"></div><div class="t"><b>brand-blue</b><code>#668DFF → #2346CD</code><br>只用于标志与启动图</div></div>
   <div class="sw"><div class="c" style="background:linear-gradient(135deg,#FED71A,#FCA106)"></div><div class="t"><b>brand-gold</b><code>#FED71A → #FCA106</code><br>标志与收藏星标</div></div>
   <div class="sw"><div class="c" style="background:var(--accent)"></div><div class="t"><b>accent</b><code>#3563E9 / #3D6CF0</code><br>主按钮、选中、焦点；白字对比 ≥ 4.5</div></div>
-  <div class="sw"><div class="c" style="background:linear-gradient(135deg,var(--hero-a),var(--hero-b))"></div><div class="t"><b>hero</b><code>#2D3E6E → #18213D</code><br>无缩略图时的设备画面底色</div></div>
+  <div class="sw"><div class="c" style="background:linear-gradient(135deg,var(--hero-a),var(--hero-b))"></div><div class="t"><b>hero</b><code>#2D3E6E → #18213D</code><br>所有平台统一的设备画面背景</div></div>
 </div>
 
 <h3>界面语义色</h3>
@@ -469,11 +492,18 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 </div>
 
 <h3>设备卡片</h3>
+<p class="lead" style="font-size:var(--fs-body)">所有平台使用同一个 <code>hero</code> 背景，中间显示品牌标志。画面模式在「设置 → 通用」里切换，下方的设置项可以直接点击预览，页面里所有设备画面会同步变化。</p>
+<div class="panel" style="display:flex;align-items:center;gap:16px;padding:14px 20px;margin-bottom:16px">
+  <div style="flex:1"><b>设备卡片画面</b><p style="font-size:var(--fs-caption);margin-top:2px">实时画面只用于在线且已配对的设备；离线和从未连接过的设备始终显示品牌标志。刷新间隔由 <code>kfr-policy</code> 统一配置。</p></div>
+  <div class="seg" role="group" aria-label="设备卡片画面">
+    <button class="on" data-thumb-btn="icon">品牌标志</button><button data-thumb-btn="live">实时画面</button><button data-thumb-btn="blur">实时画面 + 模糊</button>
+  </div>
+</div>
 <div class="grid g4">
-  <div class="dcard"><div class="dthumb shot"><span class="pill online badge" style="background:rgba(0,0,0,.55);color:#fff"><span class="dot" style="background:#4ADE80"></span>12 ms</span><iconify-icon class="fav" icon="lucide:star"></iconify-icon></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:apple"></iconify-icon><span class="nm">Studio MacBook Pro</span><span class="sub">直连</span></div></div>
-  <div class="dcard"><div class="dthumb"><iconify-icon icon="fa6-brands:windows"></iconify-icon><span class="pill online badge" style="background:rgba(0,0,0,.55);color:#fff"><span class="dot" style="background:#4ADE80"></span>24 ms</span></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:windows"></iconify-icon><span class="nm">Office-PC</span><span class="sub">中转</span></div></div>
-  <div class="dcard off"><div class="dthumb"><iconify-icon icon="fa6-brands:linux"></iconify-icon></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:linux"></iconify-icon><span class="nm" style="color:var(--text-secondary)">homelab-ubuntu</span><span class="sub">3 天前</span></div></div>
-  <div class="dcard"><div class="dthumb"><iconify-icon icon="fa6-brands:android"></iconify-icon><span class="pill online badge" style="background:rgba(0,0,0,.55);color:#fff"><span class="dot" style="background:#4ADE80"></span>41 ms</span></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:android"></iconify-icon><span class="nm">Pixel 9</span><span class="sub">好友共享</span></div></div>
+  <div class="dcard"><div class="dthumb"><div class="live"></div><iconify-icon class="logo" icon="fa6-brands:apple"></iconify-icon><span class="pill online badge" style="background:rgba(0,0,0,.55);color:#fff"><span class="dot" style="background:#4ADE80"></span>12 ms</span><iconify-icon class="fav" icon="lucide:star"></iconify-icon></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:apple"></iconify-icon><span class="nm">Studio MacBook Pro</span><span class="sub">直连</span></div></div>
+  <div class="dcard"><div class="dthumb"><div class="live win"></div><iconify-icon class="logo" icon="fa6-brands:windows"></iconify-icon><span class="pill online badge" style="background:rgba(0,0,0,.55);color:#fff"><span class="dot" style="background:#4ADE80"></span>24 ms</span></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:windows"></iconify-icon><span class="nm">Office-PC</span><span class="sub">中转</span></div></div>
+  <div class="dcard"><div class="dthumb off"><iconify-icon class="logo" icon="fa6-brands:linux"></iconify-icon></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:linux"></iconify-icon><span class="nm" style="color:var(--text-secondary)">homelab-ubuntu</span><span class="sub">离线 · 3 天前</span></div></div>
+  <div class="dcard"><div class="dthumb"><iconify-icon class="logo" icon="fa6-brands:android"></iconify-icon><span class="pill online badge" style="background:rgba(0,0,0,.55);color:#fff"><span class="dot" style="background:#4ADE80"></span>41 ms</span></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:android"></iconify-icon><span class="nm">Pixel 9</span><span class="sub">从未连接</span></div></div>
 </div>
 
 <!-- ================= 界面样机 ================= -->
@@ -509,7 +539,8 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
     </div>
     <div class="body">
       <div class="hero">
-        <div class="shot dthumb shot" style="aspect-ratio:2.2">
+        <div class="shot dthumb" style="aspect-ratio:2.2">
+          <div class="live"></div><iconify-icon class="logo" icon="fa6-brands:apple"></iconify-icon>
           <button class="btn btn-primary btn-lg go">进入桌面 <iconify-icon icon="lucide:arrow-right"></iconify-icon></button>
         </div>
         <div class="info">
@@ -538,8 +569,8 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
           <div class="tools"><button class="icon-btn" aria-label="搜索"><iconify-icon icon="lucide:search"></iconify-icon></button><button class="icon-btn" aria-label="刷新"><iconify-icon icon="lucide:refresh-cw"></iconify-icon></button></div></div>
         <div class="body" style="padding:20px">
           <div class="grid g2" style="gap:12px">
-            <div class="dcard"><div class="dthumb shot"></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:apple"></iconify-icon><span class="nm">Studio MacBook Pro</span><span class="s-on" style="width:6px;height:6px;border-radius:50%;background:var(--success)"></span></div></div>
-            <div class="dcard"><div class="dthumb"><iconify-icon icon="fa6-brands:windows"></iconify-icon></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:windows"></iconify-icon><span class="nm">Office-PC</span><span style="width:6px;height:6px;border-radius:50%;background:var(--success)"></span></div></div>
+            <div class="dcard"><div class="dthumb"><div class="live"></div><iconify-icon class="logo" icon="fa6-brands:apple"></iconify-icon></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:apple"></iconify-icon><span class="nm">Studio MacBook Pro</span><span class="s-on" style="width:6px;height:6px;border-radius:50%;background:var(--success)"></span></div></div>
+            <div class="dcard"><div class="dthumb"><div class="live win"></div><iconify-icon class="logo" icon="fa6-brands:windows"></iconify-icon></div><div class="dmeta"><iconify-icon class="brand" icon="fa6-brands:windows"></iconify-icon><span class="nm">Office-PC</span><span style="width:6px;height:6px;border-radius:50%;background:var(--success)"></span></div></div>
           </div>
         </div>
       </section>
@@ -582,9 +613,27 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
     <span class="div"></span>
     <button class="cb end"><iconify-icon icon="lucide:unplug"></iconify-icon>断开</button>
   </div>
-  <div class="osd"><b>H.265 · VideoToolbox</b><br>RTT 12 ms · 抖动 1.4 ms · 丢帧 0<br>解码 2.1 ms · 呈现 4.3 ms</div>
+  <aside class="perf open" id="perf">
+    <button class="handle" aria-label="展开或收起连接质量面板" aria-expanded="true" aria-controls="perf-sheet"><iconify-icon icon="lucide:activity"></iconify-icon><iconify-icon class="chev" icon="lucide:chevron-left"></iconify-icon></button>
+    <div class="sheet" id="perf-sheet"><div class="card">
+      <h6><iconify-icon icon="lucide:activity"></iconify-icon>连接质量<span class="pill">流畅</span></h6>
+      <dl>
+        <dt>路径</dt><dd>直连 · 加密</dd>
+        <dt>编码</dt><dd>H.265 · VideoToolbox</dd>
+        <dt>分辨率</dt><dd>3024×1964 · 60 Hz</dd>
+        <hr>
+        <dt>RTT</dt><dd>12 ms</dd>
+        <dt>抖动</dt><dd>1.4 ms</dd>
+        <dt>码率</dt><dd>18.2 Mbps</dd>
+        <dt>丢帧</dt><dd>0</dd>
+        <hr>
+        <dt>解码</dt><dd>2.1 ms</dd>
+        <dt>呈现</dt><dd>4.3 ms</dd>
+      </dl>
+    </div></div>
+  </aside>
 </div>
-<p class="lead" style="font-size:12px;margin-top:10px">胶囊默认折叠为「状态点 + 设备名」，鼠标移到顶部 24px 区域展开；开关类按钮用 <code>accent</code> 底色表示开启；断开按钮固定在最右侧。</p>
+<p class="lead" style="font-size:12px;margin-top:10px">胶囊默认折叠为「状态点 + 设备名」，鼠标移到顶部 24px 区域展开；开关类按钮用 <code>accent</code> 底色表示开启；断开按钮固定在最右侧。连接质量面板贴在画面右侧，点击边缘把手展开或收起，收起后只留 22px 宽的把手，不遮挡画面。</p>
 
 <!-- ================= 代码映射 ================= -->
 <h2 id="mapping">代码映射</h2>
@@ -666,6 +715,15 @@ const setGroup = (attr, val) => {
 };
 document.querySelectorAll("[data-theme-btn]").forEach(b => b.onclick = () => setGroup("theme", b.dataset.themeBtn));
 document.querySelectorAll("[data-os-btn]").forEach(b => b.onclick = () => setGroup("os", b.dataset.osBtn));
+document.querySelectorAll("[data-thumb-btn]").forEach(b => b.onclick = () => {
+  document.documentElement.dataset.thumb = b.dataset.thumbBtn;
+  document.querySelectorAll("[data-thumb-btn]").forEach(x => x.classList.toggle("on", x === b));
+});
+const perf = document.getElementById("perf");
+perf.querySelector(".handle").onclick = e => {
+  const open = perf.classList.toggle("open");
+  e.currentTarget.setAttribute("aria-expanded", open);
+};
 if (matchMedia("(prefers-color-scheme: dark)").matches) setGroup("theme", "dark");
 </script>
 </body>
