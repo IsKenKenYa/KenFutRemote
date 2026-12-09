@@ -328,6 +328,7 @@ struct MainSidebarView: View {
                     onRefresh: { refreshDevices() },
                     onSelect: { device in store.selectedDestination = .device(device.id) },
                     onConnect: { device in Task { await launchSession(device: device, viewOnly: false) } },
+                    onWatch: { device in Task { await launchSession(device: device, viewOnly: true) } },
                     onFileTransfer: { device in activeFileTransferDevice = device },
                     onTerminal: { device in activeTerminalDevice = device },
                     onToggleFavorite: { device in toggleFavorite(device) },
@@ -567,7 +568,7 @@ struct MainSidebarView: View {
                             activeFileTransferDevice = device
                         }
                         toolVerticalDivider
-                        toolStripItem(icon: "play.rectangle", label: "观看模式", enabled: device.isOnline) {
+                        toolStripItem(icon: "eye", label: "观看模式", enabled: device.isOnline) {
                             Task { await launchSession(device: device, viewOnly: true) }
                         }
                         toolVerticalDivider
@@ -596,15 +597,10 @@ struct MainSidebarView: View {
                         }
                     }
                     .frame(height: 43)
-                    .background(CcPalette.cardPureBg)
                 }
                 .frame(width: cardWidth)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(CcPalette.cardBorder, lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.04), radius: 10, y: 2)
+                .clipShape(RoundedRectangle(cornerRadius: CcRadius.outer))
+                .modifier(CcCardModifier(pureBackground: true, radius: CcRadius.outer))
                 .padding(.top, 30)
                 .padding(.bottom, 28)
                 .frame(maxWidth: .infinity)
@@ -681,7 +677,7 @@ struct MainSidebarView: View {
 
             Picker("目标帧率", selection: $store.settings.targetFps) {
                 ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
-                    Text("\(fps) FPS").tag(fps)
+                    Text("\(fps) FPS").monospacedDigit().tag(fps)
                 }
             }
             .pickerStyle(.segmented)
@@ -956,13 +952,7 @@ private struct CcSidebarRow: View {
 
 private struct CcToolbarPillModifier: ViewModifier {
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content.glassEffect(.regular.interactive(), in: Capsule())
-        } else {
-            content
-                .background(CcPalette.cardPureBg, in: Capsule())
-                .overlay(Capsule().strokeBorder(CcPalette.cardBorder, lineWidth: 1))
-                .shadow(color: .black.opacity(0.04), radius: 6, y: 2)
-        }
+        content.modifier(CcGlassSurface(shape: RoundedRectangle(cornerRadius: CcRadius.inner),
+                                        material: .ultraThinMaterial, interactive: true, shadowOpacity: 0.06))
     }
 }

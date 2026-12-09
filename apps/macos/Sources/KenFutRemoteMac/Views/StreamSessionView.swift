@@ -10,6 +10,8 @@ import SwiftUI
 
 struct StreamSessionView: View {
     let session: ActiveStreamSession
+    let input: StreamInputRouter
+    @Binding var keyboardSettings: StreamKeyboardSettings
     let permissions: MacPermissionsManager
     let diagnostics: MacDiagnosticsManager
     let rustCore: RustCoreDynamicClient?
@@ -45,15 +47,16 @@ struct StreamSessionView: View {
     @State private var statusText: String = "正在初始化画面管线…"
     @State private var showNoFrameTimeoutHint = false
     @State private var isStartingCapture = false
-    @State private var swapCtrlCmd: Bool = true
     @State private var localKeyMonitor: Any?
     @State private var streamWindowRef = StreamWindowRef()
     @State private var didNotifyDisconnect = false
     @State private var activeLanSessionId: String?
+    @State private var sidecarContext: SidecarSessionContext?
     @State private var activeRoute: ConnectionRoute
     @State private var liveTiming: MediaTimingSnapshotDTO?
     @State private var timingPollTask: Task<Void, Never>?
     @State private var remoteConnectTask: Task<Void, Never>?
+    @State private var mediaAttempt: UUID?
 
     // P0 Control Center state (audio, clipboard, cursor shape, multi-display, quality, privacy)
     @State private var clipboardSync = MacClipboardSyncController()
@@ -74,6 +77,8 @@ struct StreamSessionView: View {
 
     init(
         session: ActiveStreamSession,
+        input: StreamInputRouter,
+        keyboardSettings: Binding<StreamKeyboardSettings>,
         permissions: MacPermissionsManager,
         diagnostics: MacDiagnosticsManager,
         rustCore: RustCoreDynamicClient? = nil,
@@ -85,6 +90,8 @@ struct StreamSessionView: View {
         onDisconnect: @escaping () -> Void
     ) {
         self.session = session
+        self.input = input
+        _keyboardSettings = keyboardSettings
         self.permissions = permissions
         self.diagnostics = diagnostics
         self.rustCore = rustCore
@@ -96,7 +103,6 @@ struct StreamSessionView: View {
         self.onDisconnect = onDisconnect
         _activeResolution = State(initialValue: session.settings.captureResolution)
         _activeTargetFps = State(initialValue: session.settings.targetFps)
-        _swapCtrlCmd = State(initialValue: session.device.platform == .windows)
         _activeLanSessionId = State(initialValue: session.device.lanSessionId)
         _activeRoute = State(initialValue: session.negotiatedRoute)
         _activeBitrateKbps = State(initialValue: UInt32(max(4_000, session.settings.bitrateKbps)))
@@ -152,34 +158,17 @@ struct StreamSessionView: View {
                     }
                 }
             )
+            .ignoresSafeArea()
 
-            // Transparent pointer/scroll capture layer active ONLY for remote control sessions
-            // (never interferes with local loopback, view-only mode, or window focus switching).
-            if !isLocalMacLoopback && session.effectivePermission != .viewOnly, let remote = remoteClient {
+            if !isLocalMacLoopback {
                 RemotePointerInputCaptureView(
                     windowRef: streamWindowRef,
                     videoWidth: captureWidth,
                     videoHeight: captureHeight,
-                    cursorShape: syncRemoteCursorShape ? remoteCursorShape : "arrow",
-                    onMove: { nx, ny in remote.sendMouseAbs(normX: nx, normY: ny) },
-                    onButton: { btn, down in remote.sendMouseButton(button: btn, pressed: down) },
-                    onWheel: { dx, dy in remote.sendMouseWheel(dx: dx, dy: dy) },
-                    onFocusLost: {
-                        let swapFlag: UInt8 = swapCtrlCmd ? 0x10 : 0
-                        for modKey in [
-                            MacKeycodeMapper.set1LeftShift,
-                            MacKeycodeMapper.set1RightShift,
-                            MacKeycodeMapper.set1LeftCtrl,
-                            MacKeycodeMapper.set1RightCtrl,
-                            MacKeycodeMapper.set1LeftAlt,
-                            MacKeycodeMapper.set1RightAlt,
-                            MacKeycodeMapper.set1LeftWin,
-                            MacKeycodeMapper.set1RightWin,
-                        ] {
-                            remote.sendKey(keyCode: modKey, pressed: false, modifiers: swapFlag)
-                        }
-                    }
+                    cursorShape: input.acceptsInput && syncRemoteCursorShape ? remoteCursorShape : "arrow",
+                    input: input
                 )
+                .ignoresSafeArea()
             }
 
             if showTelemetryOsd {
@@ -249,16 +238,11 @@ struct StreamSessionView: View {
                 deviceName: session.device.displayName,
                 isLocalMacLoopback: isLocalMacLoopback,
                 activeRoute: activeRoute,
-                codecName: session.settings.codec.displayName,
                 measuredRenderFps: measuredRenderFps,
-                measuredCaptureFps: measuredCaptureFps,
-                displayRefreshHz: displayRefreshHz,
-                captureWidth: captureWidth,
-                captureHeight: captureHeight,
                 presentedFrames: presentedFrames,
                 liveTiming: liveTiming,
                 remoteGrantedPermissions: remoteGrantedPermissions,
-                statusText: statusText,
+                hasSidecar: sidecarContext != nil,
                 remoteDisplays: remoteDisplays,
                 activeDisplayIndex: activeDisplayIndex,
                 activeResolution: $activeResolution,
@@ -271,7 +255,8 @@ struct StreamSessionView: View {
                 remoteAudioEnabled: $remoteAudioEnabled,
                 localAudioMuted: $localAudioMuted,
                 clipboardSyncEnabled: $clipboardSyncEnabled,
-                swapCtrlCmd: $swapCtrlCmd,
+                input: input,
+                keyboardSettings: $keyboardSettings,
                 syncRemoteCursorShape: $syncRemoteCursorShape,
                 onSelectDisplay: { idx in sendLiveReconfigure(displayIndex: idx) },
                 onSelectPreset: { fps, kbps in sendLiveReconfigure(fps: fps, bitrateKbps: kbps) },
@@ -313,6 +298,13 @@ struct StreamSessionView: View {
                 onDisconnect: { triggerDisconnect() }
             )
         }
+        .modifier(StreamDragDropOverlay(
+            enabled: !isLocalMacLoopback,
+            rustCore: rustCore,
+            context: sidecarContext,
+            platform: session.device.platform,
+            allowsTransfer: remoteGrantedPermissions & HostPermission.fileTransfer.rawValue != 0
+        ))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showFileTransferSheet) {
             FileTransferSplitView(
@@ -411,31 +403,31 @@ struct StreamSessionView: View {
     }
 
     private func sendSystemKeyChord(_ chord: StreamKeyChord) {
-        guard session.effectivePermission != .viewOnly, let client = remoteClient else { return }
+        guard input.acceptsInput else { return }
         switch chord {
         case .sas:
-            client.sendControl(.sendSas)
+            input.send(.sas)
         case .winOrCmd:
-            client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: true, modifiers: 0x08)
-            client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: false, modifiers: 0)
+            input.send(.key(MacKeycodeMapper.set1LeftWin, true, 0x08))
+            input.send(.key(MacKeycodeMapper.set1LeftWin, false, 0))
         case .altTab:
-            client.sendKey(keyCode: MacKeycodeMapper.set1LeftAlt, pressed: true, modifiers: 0x04)
-            client.sendKey(keyCode: 0x000F, pressed: true, modifiers: 0x04)
-            client.sendKey(keyCode: 0x000F, pressed: false, modifiers: 0x04)
-            client.sendKey(keyCode: MacKeycodeMapper.set1LeftAlt, pressed: false, modifiers: 0)
+            input.send(.key(MacKeycodeMapper.set1LeftAlt, true, 0x04))
+            input.send(.key(0x000F, true, 0x04))
+            input.send(.key(0x000F, false, 0x04))
+            input.send(.key(MacKeycodeMapper.set1LeftAlt, false, 0))
         case .lockScreen:
             if session.device.platform == .macos {
-                client.sendKey(keyCode: MacKeycodeMapper.set1LeftCtrl, pressed: true, modifiers: 0x02)
-                client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: true, modifiers: 0x0A)
-                client.sendKey(keyCode: 0x0010, pressed: true, modifiers: 0x0A)
-                client.sendKey(keyCode: 0x0010, pressed: false, modifiers: 0x0A)
-                client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: false, modifiers: 0x02)
-                client.sendKey(keyCode: MacKeycodeMapper.set1LeftCtrl, pressed: false, modifiers: 0)
+                input.send(.key(MacKeycodeMapper.set1LeftCtrl, true, 0x02))
+                input.send(.key(MacKeycodeMapper.set1LeftWin, true, 0x0A))
+                input.send(.key(0x0010, true, 0x0A))
+                input.send(.key(0x0010, false, 0x0A))
+                input.send(.key(MacKeycodeMapper.set1LeftWin, false, 0x02))
+                input.send(.key(MacKeycodeMapper.set1LeftCtrl, false, 0))
             } else {
-                client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: true, modifiers: 0x08)
-                client.sendKey(keyCode: 0x0026, pressed: true, modifiers: 0x08)
-                client.sendKey(keyCode: 0x0026, pressed: false, modifiers: 0x08)
-                client.sendKey(keyCode: MacKeycodeMapper.set1LeftWin, pressed: false, modifiers: 0)
+                input.send(.key(MacKeycodeMapper.set1LeftWin, true, 0x08))
+                input.send(.key(0x0026, true, 0x08))
+                input.send(.key(0x0026, false, 0x08))
+                input.send(.key(MacKeycodeMapper.set1LeftWin, false, 0))
             }
         }
     }
@@ -561,6 +553,8 @@ struct StreamSessionView: View {
                 }
             )
             guard !Task.isCancelled else { return }
+            let fps = UInt16(activeTargetFps)
+            let bitrate = activeBitrateKbps
             switch plan {
             case .failed(let reason):
                 captureError = reason
@@ -571,8 +565,9 @@ struct StreamSessionView: View {
                     return
                 }
                 activeRoute = .l1DirectUdp
+                sidecarContext = SidecarSessionContext(endpoint: mediaEndpoint, spkiSha256Hex: spkiPin, sessionId: lanSessionId)
                 statusText = "正在通过 QUIC/TLS 1.3 直连 \(mediaEndpoint)…"
-                launchRemoteMediaClient(rustCore: rustCore) { client in
+                await launchRemoteMediaClient(rustCore: rustCore) { client in
                     // 局域网直连默认 enableE2ee = false（TLS 1.3 + TOFU 指纹已提供传输加密）。
                     client.connect(
                         endpointAddr: mediaEndpoint,
@@ -580,8 +575,8 @@ struct StreamSessionView: View {
                         sessionId: lanSessionId,
                         preferredWidth: 0,
                         preferredHeight: 0,
-                        preferredFps: UInt16(activeTargetFps),
-                        bitrateKbps: activeBitrateKbps,
+                        preferredFps: fps,
+                        bitrateKbps: bitrate,
                         enableE2ee: false
                     )
                 }
@@ -591,16 +586,17 @@ struct StreamSessionView: View {
                     return
                 }
                 activeRoute = .l1DirectUdp
+                sidecarContext = SidecarSessionContext(endpoint: punchedEndpoint, spkiSha256Hex: spkiPin, sessionId: lanSessionId)
                 statusText = "STUN 打洞成功，正在直连 \(punchedEndpoint)…"
-                launchRemoteMediaClient(rustCore: rustCore) { client in
+                await launchRemoteMediaClient(rustCore: rustCore) { client in
                     client.connect(
                         endpointAddr: punchedEndpoint,
                         spkiPinHex: spkiPin,
                         sessionId: lanSessionId,
                         preferredWidth: 0,
                         preferredHeight: 0,
-                        preferredFps: UInt16(activeTargetFps),
-                        bitrateKbps: activeBitrateKbps,
+                        preferredFps: fps,
+                        bitrateKbps: bitrate,
                         enableE2ee: true
                     )
                 }
@@ -617,7 +613,7 @@ struct StreamSessionView: View {
                         return
                     }
                 }
-                launchRemoteMediaClient(rustCore: rustCore) { client in
+                await launchRemoteMediaClient(rustCore: rustCore) { client in
                     client.connectRelay(
                         relayAddr: granted.relay_addr,
                         ticketIdHex: granted.client_ticket.ticket_id,
@@ -625,8 +621,8 @@ struct StreamSessionView: View {
                         sessionId: granted.session_id,
                         preferredWidth: 0,
                         preferredHeight: 0,
-                        preferredFps: UInt16(activeTargetFps),
-                        bitrateKbps: activeBitrateKbps
+                        preferredFps: fps,
+                        bitrateKbps: bitrate
                     )
                 }
             }
@@ -635,14 +631,16 @@ struct StreamSessionView: View {
 
     private func launchRemoteMediaClient(
         rustCore: RustCoreDynamicClient,
-        dial: (MacRemoteMediaClient) -> Bool
-    ) {
+        dial: @escaping @Sendable (MacRemoteMediaClient) -> Bool
+    ) async {
+        let attempt = UUID()
+        mediaAttempt = attempt
         let client = MacRemoteMediaClient(
             rustCore: rustCore,
             renderController: renderController,
             onControlMessage: { json in
                 Task { @MainActor in
-                    guard let msg = SessionControlPayload.decodeJson(json) else { return }
+                    guard mediaAttempt == attempt, let msg = SessionControlPayload.decodeJson(json) else { return }
                     switch msg {
                     case .clipboardText(_, let text):
                         clipboardSync.applyRemoteText(text)
@@ -692,12 +690,15 @@ struct StreamSessionView: View {
             },
             onGrantedPermissionsChange: { permissions in
                 Task { @MainActor in
+                    guard mediaAttempt == attempt else { return }
                     remoteGrantedPermissions = permissions
+                    input.grantInput(permissions & HostPermission.input.rawValue != 0)
                 }
             }
         ) { state, detail in
             let localized = MediaStatusMapper.localizedMessage(for: detail)
             Task { @MainActor in
+                guard mediaAttempt == attempt else { return }
                 switch state {
                 case 1:
                     statusText = localized
@@ -716,10 +717,27 @@ struct StreamSessionView: View {
             }
         }
 
-        if dial(client) {
+        let started = await Task.detached { dial(client) }.value
+        guard mediaAttempt == attempt, !Task.isCancelled else {
+            await Task.detached { client.disconnect() }.value
+            return
+        }
+        if started {
             client.setAudioMuted(localAudioMuted)
             remoteClient = client
-            installRemoteKeyboardMonitor(client: client)
+            input.attach { [weak client] event in
+                guard let client else { return }
+                switch event {
+                case .move(let x, let y): client.sendMouseAbs(normX: x, normY: y)
+                case .button(let button, let pressed): client.sendMouseButton(button: button, pressed: pressed)
+                case .wheel(let x, let y): client.sendMouseWheel(dx: x, dy: y)
+                case .key(let code, let pressed, let flags): client.sendKey(keyCode: code, pressed: pressed, modifiers: flags)
+                case .sas: client.sendControl(.sendSas)
+                }
+            }
+            localKeyMonitor = monitorStreamKeyboard(windowRef: streamWindowRef, input: input, target: session.device.platform) {
+                keyboardSettings
+            }
             clipboardSync.start(
                 enabled: clipboardSyncEnabled,
                 onLocalTextChanged: { seq, text in
@@ -782,72 +800,6 @@ struct StreamSessionView: View {
                     liveTiming = snap
                 }
             }
-        }
-    }
-
-    private func installRemoteKeyboardMonitor(client: MacRemoteMediaClient) {
-        guard session.effectivePermission != .viewOnly else { return }
-        removeRemoteKeyboardMonitor()
-        let windowRef = streamWindowRef
-        var previousMods: NSEvent.ModifierFlags = []
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { event in
-            // Only forward keyboard input when THIS stream window is the active key window.
-            // Never intercept keys destined for MainSidebarView, Settings, dialogs, or other windows.
-            guard let targetWindow = windowRef.window,
-                  event.window === targetWindow,
-                  targetWindow.isKeyWindow
-            else {
-                return event
-            }
-
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            var mods: UInt8 = 0
-            if flags.contains(.shift) { mods |= 0x01 }
-            if flags.contains(.control) { mods |= 0x02 }
-            if flags.contains(.option) { mods |= 0x04 }
-            if flags.contains(.command) { mods |= 0x08 }
-            if swapCtrlCmd { mods |= 0x10 }
-
-            if event.type == .flagsChanged {
-                guard let set1 = MacKeycodeMapper.macKeyCodeToSet1Scancode(event.keyCode) else {
-                    previousMods = flags
-                    return event
-                }
-                let isPressed: Bool = switch set1 {
-                case MacKeycodeMapper.set1LeftShift, MacKeycodeMapper.set1RightShift:
-                    flags.contains(.shift)
-                case MacKeycodeMapper.set1LeftCtrl, MacKeycodeMapper.set1RightCtrl:
-                    flags.contains(.control)
-                case MacKeycodeMapper.set1LeftAlt, MacKeycodeMapper.set1RightAlt:
-                    flags.contains(.option)
-                case MacKeycodeMapper.set1LeftWin, MacKeycodeMapper.set1RightWin:
-                    flags.contains(.command)
-                case MacKeycodeMapper.set1CapsLock:
-                    flags.contains(.capsLock)
-                default:
-                    flags.rawValue > previousMods.rawValue
-                }
-                previousMods = flags
-                client.sendKey(keyCode: set1, pressed: isPressed, modifiers: mods)
-                return event
-            }
-
-            // Always let macOS system / window-switching shortcuts pass through cleanly:
-            // Cmd+` (switch windows), Cmd+H (hide), Cmd+M (minimize), Cmd+W (close),
-            // Cmd+Q (quit), Cmd+, (settings), Cmd+Tab (app switcher).
-            if flags.contains(.command) && !flags.contains(.control) {
-                let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
-                if chars == "`" || chars == "h" || chars == "m" || chars == "w" || chars == "q" || chars == "," || event.keyCode == 48 {
-                    return event
-                }
-            }
-
-            guard let set1 = MacKeycodeMapper.macKeyCodeToSet1Scancode(event.keyCode) else {
-                return nil
-            }
-            let pressed = (event.type == .keyDown)
-            client.sendKey(keyCode: set1, pressed: pressed, modifiers: mods)
-            return nil
         }
     }
 
@@ -925,13 +877,17 @@ struct StreamSessionView: View {
         timingPollTask?.cancel()
         timingPollTask = nil
         liveTiming = nil
+        mediaAttempt = nil
+        input.detach()
+        remoteGrantedPermissions = 0
+        sidecarContext = nil
         removeRemoteKeyboardMonitor()
         clipboardSync.stop()
         fileClipboardOffer.clear()
         renderController.clearPendingFrame()
         if let rc = remoteClient {
             remoteClient = nil
-            rc.disconnect()
+            await Task.detached { rc.disconnect() }.value
         }
         if let source = captureSource {
             captureSource = nil

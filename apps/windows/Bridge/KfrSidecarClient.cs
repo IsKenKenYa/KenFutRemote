@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -49,6 +50,53 @@ public sealed class SidecarPortForwardStatusDto
 public static class KfrSidecarClient
 {
     private const string DllName = "kfr_core";
+
+    internal static string ResolveRemoteHome(SidecarSessionContext context, DevicePlatform platform, CancellationToken cancellation)
+    {
+        if (platform != DevicePlatform.Windows)
+        {
+            var (roots, error) = ListRoots(context);
+            if (error is not null) throw new IOException(error);
+            return roots.FirstOrDefault(volume => volume.Label == "个人目录")?.Path
+                ?? throw new IOException("远端未提供个人目录，请从文件传输面板选择目标目录。");
+        }
+
+        // Windows 的目录列表只提供盘符，从同一个认证会话读取远端用户目录。
+        IntPtr pty = OpenPty(context, cols: 512);
+        if (pty == IntPtr.Zero) throw new IOException("无法读取 Windows 用户目录，请检查远端控制权限。");
+        try
+        {
+            string marker = $"KFR_HOME_{Guid.NewGuid():N}=";
+            const string endMarker = ":END_KFR_HOME";
+            if (!WritePty(pty, $"chcp 65001>nul & echo {marker}%USERPROFILE%{endMarker}\r\n"))
+                throw new IOException("无法向远端读取用户目录，请检查连接。");
+
+            var output = new StringBuilder();
+            var deadline = Stopwatch.StartNew();
+            while (deadline.Elapsed < TimeSpan.FromSeconds(4) && output.Length < 16_384)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var poll = PollPty(pty, 200);
+                if (poll is not { Ok: true }) break;
+                output.Append(poll.Output);
+                string response = output.ToString();
+                int start = response.IndexOf(marker, StringComparison.Ordinal);
+                while (start >= 0)
+                {
+                    start += marker.Length;
+                    int end = response.IndexOf(endMarker, start, StringComparison.Ordinal);
+                    if (end < 0) break;
+                    string home = response[start..end];
+                    if (Path.IsPathFullyQualified(home) && !home.Any(char.IsControl) &&
+                        !home.Contains('%') && !home.Contains('\uFFFD')) return home;
+                    start = response.IndexOf(marker, end + endMarker.Length, StringComparison.Ordinal);
+                }
+                if (poll.Exited) break;
+            }
+            throw new IOException("远端未返回有效的 Windows 用户目录，请从文件传输面板选择目标目录。");
+        }
+        finally { ClosePty(pty); }
+    }
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void kfr_core_string_free(IntPtr ptr);

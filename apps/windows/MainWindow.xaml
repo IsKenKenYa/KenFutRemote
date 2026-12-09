@@ -9,17 +9,17 @@
         <MicaBackdrop Kind="BaseAlt" />
     </Window.SystemBackdrop>
 
-    <Grid RequestedTheme="Dark" Background="#1E1E1E">
+    <Grid x:Name="ShellRoot">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="258" />
+            <ColumnDefinition Width="240" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
         <!-- Full-Height Left Sidebar (matching macOS MainSidebarView.swift) -->
         <Grid
             Grid.Column="0"
-            Background="#212121"
-            BorderBrush="#303030"
+            Background="{ThemeResource KfrSidebarBrush}"
+            BorderBrush="{ThemeResource KfrHighlightBrush}"
             BorderThickness="0,0,1,0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="44" />
@@ -43,7 +43,7 @@
                         Text="KenFutRemote"
                         FontSize="12.5"
                         FontWeight="SemiBold"
-                        Foreground="#D4D4D8"
+                        Foreground="{ThemeResource KfrTextBrush}"
                         VerticalAlignment="Center" />
                 </StackPanel>
             </Grid>
@@ -73,7 +73,7 @@
                                     Grid.Column="0"
                                     Glyph="&#xE7F4;"
                                     FontSize="13"
-                                    Foreground="#9CA3AF"
+                                    Foreground="{ThemeResource KfrMutedBrush}"
                                     Margin="0,0,8,0" />
                                 <TextBlock
                                     x:Name="OwnedSectionTitle"
@@ -81,13 +81,13 @@
                                     Text="我的设备"
                                     FontSize="13"
                                     FontWeight="SemiBold"
-                                    Foreground="#E4E4E7" />
+                                    Foreground="{ThemeResource KfrTextBrush}" />
                                 <FontIcon
                                     x:Name="OwnedChevron"
                                     Grid.Column="2"
                                     Glyph="&#xE70E;"
                                     FontSize="10"
-                                    Foreground="#71717A" />
+                                    Foreground="{ThemeResource KfrMutedBrush}" />
                             </Grid>
                         </Button>
                         <StackPanel x:Name="OwnedDevicesPanel" Spacing="2" />
@@ -112,7 +112,7 @@
                                     Grid.Column="0"
                                     Glyph="&#xE716;"
                                     FontSize="13"
-                                    Foreground="#9CA3AF"
+                                    Foreground="{ThemeResource KfrMutedBrush}"
                                     Margin="0,0,8,0" />
                                 <TextBlock
                                     x:Name="SharedSectionTitle"
@@ -120,13 +120,13 @@
                                     Text="好友共享"
                                     FontSize="13"
                                     FontWeight="SemiBold"
-                                    Foreground="#E4E4E7" />
+                                    Foreground="{ThemeResource KfrTextBrush}" />
                                 <FontIcon
                                     x:Name="SharedChevron"
                                     Grid.Column="2"
                                     Glyph="&#xE70E;"
                                     FontSize="10"
-                                    Foreground="#71717A" />
+                                    Foreground="{ThemeResource KfrMutedBrush}" />
                             </Grid>
                         </Button>
                         <StackPanel x:Name="SharedDevicesPanel" Spacing="2" />
@@ -151,7 +151,7 @@
                                     Grid.Column="0"
                                     Glyph="&#xE753;"
                                     FontSize="13"
-                                    Foreground="#9CA3AF"
+                                    Foreground="{ThemeResource KfrMutedBrush}"
                                     Margin="0,0,8,0" />
                                 <TextBlock
                                     x:Name="AssistSectionTitle"
@@ -159,13 +159,13 @@
                                     Text="远程协助"
                                     FontSize="13"
                                     FontWeight="SemiBold"
-                                    Foreground="#E4E4E7" />
+                                    Foreground="{ThemeResource KfrTextBrush}" />
                                 <FontIcon
                                     x:Name="AssistChevron"
                                     Grid.Column="2"
                                     Glyph="&#xE70E;"
                                     FontSize="10"
-                                    Foreground="#71717A" />
+                                    Foreground="{ThemeResource KfrMutedBrush}" />
                             </Grid>
                         </Button>
                         <StackPanel x:Name="AssistPanel" Spacing="2" />
@@ -176,7 +176,7 @@
         </Grid>
 
         <!-- Right Main Stage -->
-        <Grid Grid.Column="1" Background="#252526">
+        <Grid Grid.Column="1" Background="{ThemeResource KfrStageBrush}">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
@@ -187,7 +187,7 @@
                 x:Name="StageHeaderBar"
                 Grid.Row="0"
                 Padding="24,14,148,12"
-                BorderBrush="#333336"
+                BorderBrush="{ThemeResource KfrHighlightBrush}"
                 BorderThickness="0,0,0,1"
                 Background="Transparent">
                 <Grid.ColumnDefinitions>
@@ -196,7 +196,7 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <!-- Left: [● 在线] DeviceName ... or Page Title -->
+                <!-- 设备状态与标题 -->
                 <StackPanel
                     x:Name="HeaderLeftHost"
                     Grid.Column="0"
@@ -210,9 +210,9 @@
                 <!-- Right: Floating Pill Utility Group (4 icons, matching macOS) -->
                 <Border
                     Grid.Column="2"
-                    CornerRadius="16"
-                    Background="#1C1C1E"
-                    BorderBrush="#38383A"
+                    CornerRadius="{StaticResource KfrOuterRadius}"
+                    Background="{ThemeResource KfrCardBrush}"
+                    BorderBrush="{ThemeResource KfrHighlightBrush}"
                     BorderThickness="1"
                     Padding="4,3"
                     VerticalAlignment="Center">
@@ -222,25 +222,25 @@
                             ToolTipService.ToolTip="全部设备"
                             Background="Transparent"
                             BorderThickness="0"
-                            CornerRadius="12"
+                            CornerRadius="{StaticResource KfrInnerRadius}"
                             Padding="8,5">
-                            <FontIcon Glyph="&#xF0E2;" FontSize="13" Foreground="#D4D4D8" />
+                            <FontIcon Glyph="&#xF0E2;" FontSize="13" Foreground="{ThemeResource KfrMutedBrush}" />
                         </Button>
                         <Button
                             Click="OnSyncClick"
                             ToolTipService.ToolTip="同步 kfr-server 设备"
                             Background="Transparent"
                             BorderThickness="0"
-                            CornerRadius="12"
+                            CornerRadius="{StaticResource KfrInnerRadius}"
                             Padding="8,5">
-                            <FontIcon Glyph="&#xE72C;" FontSize="13" Foreground="#D4D4D8" />
+                            <FontIcon Glyph="&#xE72C;" FontSize="13" Foreground="{ThemeResource KfrMutedBrush}" />
                         </Button>
                         <Button
                             Click="OnGpuDiagnosticsClick"
                             ToolTipService.ToolTip="硬件与 Intel 显卡诊断"
                             Background="Transparent"
                             BorderThickness="0"
-                            CornerRadius="12"
+                            CornerRadius="{StaticResource KfrInnerRadius}"
                             Padding="8,5">
                             <FontIcon Glyph="&#xE950;" FontSize="13" Foreground="#60A5FA" />
                         </Button>
@@ -249,9 +249,9 @@
                             ToolTipService.ToolTip="打开设置面板"
                             Background="Transparent"
                             BorderThickness="0"
-                            CornerRadius="12"
+                            CornerRadius="{StaticResource KfrInnerRadius}"
                             Padding="8,5">
-                            <FontIcon Glyph="&#xE700;" FontSize="13" Foreground="#D4D4D8" />
+                            <FontIcon Glyph="&#xE700;" FontSize="13" Foreground="{ThemeResource KfrMutedBrush}" />
                         </Button>
                     </StackPanel>
                 </Border>

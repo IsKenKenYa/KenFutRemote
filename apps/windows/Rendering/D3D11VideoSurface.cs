@@ -96,11 +96,12 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     private uint _swapFlags;
     private uint _desiredW = 1280, _desiredH = 720;
     private float _scaleX = 1.0f, _scaleY = 1.0f;
-    private bool _resizePending;
+    private sealed record ResizeRequest(uint Width, uint Height, float ScaleX, float ScaleY);
+    private ResizeRequest? _resizeRequest;
 
     public static bool TryFindPrimaryHardwareOutput(
         out IntPtr factory2, out IntPtr adapter1, out IntPtr output1,
-        out string gpuName, out int width, out int height)
+        out string gpuName, out int width, out int height, IntPtr monitor = default)
     {
         factory2 = adapter1 = output1 = IntPtr.Zero;
         gpuName = "Unknown GPU";
@@ -136,7 +137,8 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
                     var oVtbl = *(IntPtr**)out1;
                     var getOutDesc = (delegate* unmanaged[Stdcall]<IntPtr, DXGI_OUTPUT_DESC*, int>)oVtbl[7];
                     DXGI_OUTPUT_DESC od = default;
-                    if (getOutDesc(out1, &od) >= 0 && od.AttachedToDesktop != 0)
+                    if (getOutDesc(out1, &od) >= 0 && od.AttachedToDesktop != 0 &&
+                        (monitor == IntPtr.Zero || od.Monitor == monitor))
                     {
                         adapter1 = cand;
                         output1 = out1;
@@ -159,8 +161,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         return false;
     }
 
-    public void InitializeForSwapChainPanel(
-        Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
+    internal void InitializeForComposition(
         uint width,
         uint height,
         float scaleX,
@@ -190,20 +191,6 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
             _swapChain1 = sc1;
             InitSwapChain2(_desiredW, _desiredH);
 
-            IntPtr panelUnk = WinRT.MarshalInspectable<Microsoft.UI.Xaml.Controls.SwapChainPanel>.FromManaged(panel);
-            try
-            {
-                if (Marshal.QueryInterface(panelUnk, in IID_ISwapChainPanelNative, out IntPtr nativePanel) < 0 || nativePanel == IntPtr.Zero)
-                    throw new InvalidOperationException("QueryInterface(ISwapChainPanelNative) failed");
-                try
-                {
-                    var pVtbl = *(IntPtr**)nativePanel;
-                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)pVtbl[3])(nativePanel, _swapChain1);
-                }
-                finally { Marshal.Release(nativePanel); }
-            }
-            finally { Marshal.Release(panelUnk); }
-
             ApplyScaleTransform(_scaleX, _scaleY);
             CreatePipeline();
         }
@@ -212,6 +199,24 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
             Dispose();
             throw;
         }
+    }
+
+    internal void AttachToPanel(Microsoft.UI.Xaml.Controls.SwapChainPanel panel)
+    {
+        IntPtr panelUnk = WinRT.MarshalInspectable<Microsoft.UI.Xaml.Controls.SwapChainPanel>.FromManaged(panel);
+        try
+        {
+            if (Marshal.QueryInterface(panelUnk, in IID_ISwapChainPanelNative, out IntPtr nativePanel) < 0 || nativePanel == IntPtr.Zero)
+                throw new InvalidOperationException("QueryInterface(ISwapChainPanelNative) failed");
+            try
+            {
+                var vtable = *(IntPtr**)nativePanel;
+                int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)vtable[3])(nativePanel, _swapChain1);
+                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+            }
+            finally { Marshal.Release(nativePanel); }
+        }
+        finally { Marshal.Release(panelUnk); }
     }
 
     public void InitializeForHwnd(IntPtr hwnd, uint width, uint height, bool allowTearing, bool bindPrimaryOutput)
@@ -249,17 +254,18 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
     public void RequestResize(uint width, uint height, float scaleX = 1.0f, float scaleY = 1.0f)
     {
-        _desiredW = Math.Max(64u, width);
-        _desiredH = Math.Max(64u, height);
-        _scaleX = scaleX > 0 ? scaleX : 1.0f;
-        _scaleY = scaleY > 0 ? scaleY : 1.0f;
-        _resizePending = true;
+        Volatile.Write(ref _resizeRequest, new ResizeRequest(
+            Math.Max(64u, width), Math.Max(64u, height),
+            scaleX > 0 ? scaleX : 1.0f, scaleY > 0 ? scaleY : 1.0f));
     }
 
     public bool ApplyPendingResize()
     {
-        if (!_resizePending || _swapChain1 == IntPtr.Zero) return false;
-        _resizePending = false;
+        if (_swapChain1 == IntPtr.Zero || Interlocked.Exchange(ref _resizeRequest, null) is not { } requested) return false;
+        _desiredW = requested.Width;
+        _desiredH = requested.Height;
+        _scaleX = requested.ScaleX;
+        _scaleY = requested.ScaleY;
         if (_desiredW == SwapWidth && _desiredH == SwapHeight)
         {
             ApplyScaleTransform(_scaleX, _scaleY);

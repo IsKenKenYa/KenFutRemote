@@ -15,13 +15,11 @@ struct StreamFpsPreset: Identifiable, Hashable {
     let id: Int
     let fps: Int
     let bitrateKbps: UInt32
-    let title: String
-
     static let remotePresets: [StreamFpsPreset] = [
-        StreamFpsPreset(id: 60, fps: 60, bitrateKbps: 14_000, title: "60 FPS (省流)"),
-        StreamFpsPreset(id: 120, fps: 120, bitrateKbps: 30_000, title: "120 FPS"),
-        StreamFpsPreset(id: 144, fps: 144, bitrateKbps: 45_000, title: "144 FPS"),
-        StreamFpsPreset(id: 165, fps: 165, bitrateKbps: 60_000, title: "165+ FPS (极速原画)"),
+        StreamFpsPreset(id: 60, fps: 60, bitrateKbps: 14_000),
+        StreamFpsPreset(id: 120, fps: 120, bitrateKbps: 30_000),
+        StreamFpsPreset(id: 144, fps: 144, bitrateKbps: 45_000),
+        StreamFpsPreset(id: 165, fps: 165, bitrateKbps: 60_000),
     ]
 }
 
@@ -29,16 +27,11 @@ struct StreamFloatingCapsuleBar: View {
     let deviceName: String
     let isLocalMacLoopback: Bool
     let activeRoute: ConnectionRoute
-    let codecName: String
     let measuredRenderFps: Double
-    let measuredCaptureFps: Double
-    let displayRefreshHz: Double
-    let captureWidth: Int
-    let captureHeight: Int
     let presentedFrames: Int
     let liveTiming: MediaTimingSnapshotDTO?
     let remoteGrantedPermissions: UInt16
-    let statusText: String
+    let hasSidecar: Bool
     let remoteDisplays: [RemoteDisplayDescriptor]
     let activeDisplayIndex: UInt32
 
@@ -52,7 +45,8 @@ struct StreamFloatingCapsuleBar: View {
     @Binding var remoteAudioEnabled: Bool
     @Binding var localAudioMuted: Bool
     @Binding var clipboardSyncEnabled: Bool
-    @Binding var swapCtrlCmd: Bool
+    let input: StreamInputRouter
+    @Binding var keyboardSettings: StreamKeyboardSettings
     @Binding var syncRemoteCursorShape: Bool
 
     let onSelectDisplay: (UInt32) -> Void
@@ -74,6 +68,8 @@ struct StreamFloatingCapsuleBar: View {
     @Namespace private var capsuleGlassNamespace
     @State private var isExpanded = false
     @State private var isHovering = false
+    @State private var isDimmed = false
+    @State private var isBreathing = false
     @State private var collapseTask: Task<Void, Never>?
 
     private var healthColor: Color {
@@ -88,17 +84,12 @@ struct StreamFloatingCapsuleBar: View {
             let totalUs = timing.recv_to_assembly.p50 + timing.decode.p50 + timing.render.p50
             return "\(MediaTimingSnapshotDTO.formatUsAsMs(totalUs)) ms"
         }
-        return activeRoute.shortLabel
+        return "— ms"
     }
 
     private var collapsedSummaryText: String {
-        if measuredRenderFps > 0 {
-            return "\(Int(measuredRenderFps.rounded())) FPS · \(compactLatencyText) · \(codecName)"
-        }
-        if presentedFrames > 0 {
-            return "\(captureWidth)×\(captureHeight) · \(codecName)"
-        }
-        return statusText
+        let path = isLocalMacLoopback ? "本机" : (activeRoute == .l1DirectUdp ? "P2P" : "Relay")
+        return "\(Int(measuredRenderFps.rounded())) FPS · \(compactLatencyText) · \(path)"
     }
 
     var body: some View {
@@ -110,8 +101,9 @@ struct StreamFloatingCapsuleBar: View {
                 if hovering {
                     collapseTask?.cancel()
                     collapseTask = nil
+                    isDimmed = false
                     if !isExpanded {
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.16)) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
                             isExpanded = true
                         }
                     }
@@ -119,44 +111,45 @@ struct StreamFloatingCapsuleBar: View {
                     scheduleAutoCollapse()
                 }
             }
+            .onAppear(perform: scheduleAutoCollapse)
             .onDisappear {
                 collapseTask?.cancel()
                 collapseTask = nil
             }
     }
 
-    @ViewBuilder
     private var capsuleContainer: some View {
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: 12) {
-                if isExpanded {
-                    expandedDock
-                        .glassEffectID("stream-capsule", in: capsuleGlassNamespace)
-                } else {
-                    collapsedPill
-                        .glassEffectID("stream-capsule", in: capsuleGlassNamespace)
+        Group {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                GlassEffectContainer(spacing: 12) {
+                    if isExpanded {
+                        expandedDock.glassEffectID("stream-capsule", in: capsuleGlassNamespace)
+                    } else {
+                        collapsedPill.glassEffectID("stream-capsule", in: capsuleGlassNamespace)
+                    }
                 }
+            } else {
+                capsuleContent
             }
-        } else {
-            VStack(spacing: 0) {
-                if isExpanded {
-                    expandedDock
-                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-                } else {
-                    collapsedPill
-                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-                }
-            }
+            #else
+            capsuleContent
+            #endif
         }
+    }
+
+    @ViewBuilder private var capsuleContent: some View {
+        if isExpanded { expandedDock } else { collapsedPill }
     }
 
     private func scheduleAutoCollapse() {
         collapseTask?.cancel()
         collapseTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(2500))
+            try? await Task.sleep(for: .milliseconds(2200))
             guard !Task.isCancelled, !isHovering else { return }
             withAnimation(reduceMotion ? nil : .snappy(duration: 0.16)) {
                 isExpanded = false
+                isDimmed = true
             }
         }
     }
@@ -164,16 +157,24 @@ struct StreamFloatingCapsuleBar: View {
     private var collapsedPill: some View {
         Button {
             collapseTask?.cancel()
+            isDimmed = false
             withAnimation(reduceMotion ? nil : .snappy(duration: 0.16)) {
                 isExpanded = true
             }
+            if !isHovering { scheduleAutoCollapse() }
         } label: {
             HStack(spacing: 7) {
-                Circle()
-                    .fill(healthColor)
-                    .frame(width: 7, height: 7)
+                CcStatusDot(color: healthColor)
+                    .opacity(isBreathing && !reduceMotion ? 0.5 : 1)
+                    .onAppear {
+                        guard !reduceMotion else { return }
+                        isBreathing = false
+                        withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
+                            isBreathing = true
+                        }
+                    }
                 Text(collapsedSummaryText)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.95))
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
@@ -181,51 +182,68 @@ struct StreamFloatingCapsuleBar: View {
                     .foregroundStyle(.white.opacity(0.72))
             }
             .padding(.horizontal, 13)
-            .padding(.vertical, 6.5)
-            .modifier(StreamGlassSurfaceModifier(cornerRadius: nil, tintOpacity: 0.34, interactive: true))
+            .frame(height: 30)
+            .modifier(CcGlassSurface(shape: Capsule(), material: .ultraThinMaterial,
+                                     tint: .black.opacity(0.73), interactive: true, dark: true))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("展开远控悬浮控制栏")
+        .opacity(isDimmed ? 0.58 : 1)
+        .accessibilityLabel("展开远控悬浮控制栏，\(collapsedSummaryText)")
     }
 
     private var expandedDock: some View {
+        VStack(spacing: 7) {
+            dockHeader
+            HStack(spacing: 7) {
+                if isLocalMacLoopback { localLoopbackControlsRow } else { remoteControlsRow }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .modifier(CcGlassSurface(shape: RoundedRectangle(cornerRadius: CcRadius.outer),
+                                 tint: .black.opacity(0.78), dark: true))
+    }
+
+    private var dockHeader: some View {
         HStack(spacing: 8) {
-            // 左侧状态摘要与收起按钮
             Button {
                 collapseTask?.cancel()
-                withAnimation(.snappy(duration: 0.14)) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
                     isExpanded = false
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(healthColor)
-                        .frame(width: 7, height: 7)
+                    CcStatusDot(color: healthColor)
                     Text(deviceName)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    Text(activeRoute.shortLabel)
-                        .font(.system(size: 10.5, weight: .medium))
+                        .frame(maxWidth: 150)
+                    Text(collapsedSummaryText)
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.85))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.white.opacity(0.14), in: Capsule())
-                    if measuredRenderFps > 0 {
-                        Text("\(Int(measuredRenderFps.rounded())) FPS · \(compactLatencyText)")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(healthColor)
-                    }
+                    Image(systemName: "chevron.up").font(.caption2).foregroundStyle(.white)
                 }
             }
             .buttonStyle(.plain)
 
-            capsuleDivider
-
             if !isLocalMacLoopback {
-                remoteControlsRow
-            } else {
-                localLoopbackControlsRow
+                let viewing = input.isViewOnly || !input.canControl
+                capsuleIconPill(title: viewing ? "观看模式" : "控制模式",
+                                systemImage: viewing ? "eye" : "cursorarrow",
+                                active: viewing) {
+                    input.setViewOnly(!input.isViewOnly)
+                }
+                .disabled(!input.canControl)
+                .help(input.canControl ? "切换观看或控制模式" : "远端未授予控制权限")
+                Menu {
+                    StreamKeyboardControls(settings: $keyboardSettings)
+                } label: {
+                    Label("键盘映射", systemImage: "keyboard")
+                        .foregroundStyle(.white)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
             }
 
             capsuleDivider
@@ -235,7 +253,7 @@ struct StreamFloatingCapsuleBar: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.92))
                     .frame(width: 26, height: 24)
-                    .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: CcRadius.inner))
             }
             .buttonStyle(.plain)
             .help("进入 / 退出全屏")
@@ -247,13 +265,10 @@ struct StreamFloatingCapsuleBar: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 4.5)
-                    .background(Color(red: 0.86, green: 0.16, blue: 0.18), in: Capsule())
+                    .background(Color(red: 0.86, green: 0.16, blue: 0.18), in: RoundedRectangle(cornerRadius: CcRadius.inner))
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .modifier(StreamGlassSurfaceModifier(cornerRadius: 18, tintOpacity: 0.44, interactive: false))
     }
 
     @ViewBuilder
@@ -261,18 +276,27 @@ struct StreamFloatingCapsuleBar: View {
         // 1. 多屏切换胶囊 + 虚拟屏开关
         HStack(spacing: 4) {
             if remoteDisplays.isEmpty {
-                capsulePillButton(title: "屏1", active: true) {
-                    onSelectDisplay(0)
-                }
+                Text("屏 1").font(.caption.monospacedDigit()).foregroundStyle(.white)
             } else {
                 ForEach(Array(remoteDisplays.prefix(4).enumerated()), id: \.element.id) { idx, disp in
-                    capsulePillButton(title: "屏\(idx + 1)", active: disp.index == activeDisplayIndex) {
+                    capsulePillButton(title: "屏 \(idx + 1)", active: disp.index == activeDisplayIndex) {
                         onSelectDisplay(disp.index)
                     }
                 }
             }
+            if remoteDisplays.count > 4 {
+                Menu("更多屏幕") {
+                    ForEach(Array(remoteDisplays.dropFirst(4).enumerated()), id: \.element.id) { idx, display in
+                        Button { onSelectDisplay(display.index) } label: {
+                            Text("屏 \(idx + 5)").monospacedDigit()
+                        }
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
             capsulePillButton(
-                title: remoteVirtualDisplayEnabled ? "虚拟屏✓" : "+虚拟屏",
+                title: remoteVirtualDisplayEnabled ? "关闭虚拟屏" : "+ 虚拟屏",
                 active: remoteVirtualDisplayEnabled,
                 activeColor: Color(red: 0.15, green: 0.56, blue: 0.98)
             ) {
@@ -282,20 +306,16 @@ struct StreamFloatingCapsuleBar: View {
 
         capsuleDivider
 
-        // 2. 帧率与画质档位
-        Menu {
+        HStack(spacing: 3) {
             ForEach(StreamFpsPreset.remotePresets) { preset in
-                Button {
+                capsulePillButton(title: "\(preset.fps)", active: activeTargetFps == preset.fps) {
                     onSelectPreset(preset.fps, preset.bitrateKbps)
-                } label: {
-                    if activeTargetFps == preset.fps {
-                        Label(preset.title, systemImage: "checkmark")
-                    } else {
-                        Text(preset.title)
-                    }
                 }
+                .accessibilityLabel("\(preset.fps) Hz")
             }
-            Divider()
+            Text("Hz").font(.caption2).foregroundStyle(.white.opacity(0.8))
+        }
+        Menu {
             ForEach([
                 ("极致 60M", UInt32(60_000)),
                 ("原画 30M", UInt32(30_000)),
@@ -306,19 +326,19 @@ struct StreamFloatingCapsuleBar: View {
                     onSelectPreset(activeTargetFps, kbps)
                 } label: {
                     if activeBitrateKbps == kbps {
-                        Label(label, systemImage: "checkmark")
+                        Label(label, systemImage: "checkmark").monospacedDigit()
                     } else {
-                        Text(label)
+                        Text(label).monospacedDigit()
                     }
                 }
             }
         } label: {
-            Text("\(activeTargetFps) FPS")
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            Text("\(activeBitrateKbps / 1000) Mbps")
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.95))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: CcRadius.inner))
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -331,13 +351,15 @@ struct StreamFloatingCapsuleBar: View {
             activeColor: Color(red: 0.92, green: 0.52, blue: 0.14),
             action: onTogglePrivacy
         )
+        .disabled(remoteGrantedPermissions & HostPermission.privacyMode.rawValue == 0)
         capsuleIconPill(
-            title: localAudioMuted ? "已静音" : "声音",
-            systemImage: localAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-            active: localAudioMuted,
+            title: remoteAudioEnabled ? "远端声音" : "远端已静音",
+            systemImage: remoteAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
+            active: !remoteAudioEnabled,
             activeColor: Color(red: 0.92, green: 0.52, blue: 0.14),
-            action: onToggleLocalMute
+            action: onToggleRemoteAudio
         )
+        .disabled(remoteGrantedPermissions & HostPermission.audio.rawValue == 0)
 
         // 4. 系统组合键菜单
         Menu {
@@ -351,17 +373,21 @@ struct StreamFloatingCapsuleBar: View {
                 .foregroundStyle(.white.opacity(0.94))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: CcRadius.inner))
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
+        .disabled(!input.acceptsInput)
 
         capsuleDivider
 
         // 5. 协同工具
         capsuleIconPill(title: "文件", systemImage: "folder", active: false, action: onOpenFileTransfer)
+            .disabled(!hasSidecar || remoteGrantedPermissions & HostPermission.fileTransfer.rawValue == 0)
         capsuleIconPill(title: "终端", systemImage: "terminal", active: false, action: onOpenTerminal)
+            .disabled(!hasSidecar || !input.acceptsInput)
         capsuleIconPill(title: "端口", systemImage: "network", active: false, action: onOpenPortForward)
+            .disabled(!hasSidecar || remoteGrantedPermissions & HostPermission.portForward.rawValue == 0)
 
         // 6. 更多选项（OSD、关键帧、外设开关）
         Menu {
@@ -380,16 +406,11 @@ struct StreamFloatingCapsuleBar: View {
                 Label("刷新画面 (PLI 关键帧)", systemImage: "arrow.clockwise")
             }
             Divider()
-            Button(action: onToggleRemoteAudio) {
-                Label("远端系统声音", systemImage: remoteAudioEnabled ? "checkmark" : "speaker.wave.2")
+            Button(action: onToggleLocalMute) {
+                Label("本机播放静音", systemImage: localAudioMuted ? "checkmark" : "speaker.slash")
             }
             Button(action: onToggleClipboardSync) {
                 Label("双向剪贴板同步", systemImage: clipboardSyncEnabled ? "checkmark" : "doc.on.clipboard")
-            }
-            Button {
-                swapCtrlCmd.toggle()
-            } label: {
-                Label("Ctrl ↔ Cmd 互换", systemImage: swapCtrlCmd ? "checkmark" : "keyboard")
             }
             Button {
                 syncRemoteCursorShape.toggle()
@@ -401,7 +422,7 @@ struct StreamFloatingCapsuleBar: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.92))
                 .frame(width: 26, height: 24)
-                .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: CcRadius.inner))
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -428,7 +449,7 @@ struct StreamFloatingCapsuleBar: View {
 
         Picker("", selection: $activeTargetFps) {
             ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
-                Text("\(fps)").tag(fps)
+                Text("\(fps)").monospacedDigit().tag(fps)
             }
         }
         .labelsHidden()
@@ -451,13 +472,13 @@ struct StreamFloatingCapsuleBar: View {
     ) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                .font(.system(size: 11.5, weight: active ? .semibold : .medium).monospacedDigit())
                 .foregroundStyle(.white)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(
                     active ? activeColor : Color.white.opacity(0.13),
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: CcRadius.inner)
                 )
         }
         .buttonStyle(.plain)
@@ -482,7 +503,7 @@ struct StreamFloatingCapsuleBar: View {
             .padding(.vertical, 4)
             .background(
                 active ? activeColor : Color.white.opacity(0.13),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: CcRadius.inner)
             )
         }
         .buttonStyle(.plain)
@@ -545,7 +566,9 @@ struct StreamTelemetryOsdPanel: View {
             }
         }
         .padding(10)
-        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .monospacedDigit()
+        .modifier(CcGlassSurface(shape: RoundedRectangle(cornerRadius: CcRadius.outer),
+                                 tint: .black.opacity(0.76), dark: true))
     }
 }
 
@@ -579,7 +602,7 @@ struct StreamWaitingOverlay: View {
             }
         }
         .padding(24)
-        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .modifier(CcCardModifier(pureBackground: true, radius: CcRadius.outer))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -616,44 +639,9 @@ struct StreamDiagnosticOverlay: View {
             }
         }
         .padding(28)
-        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .modifier(CcCardModifier(pureBackground: true, radius: CcRadius.outer))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
 /// 统一封装 macOS 26+ 原生 Liquid Glass 与 macOS 14/15 `.ultraThinMaterial` 表面。
-private struct StreamGlassSurfaceModifier: ViewModifier {
-    let cornerRadius: CGFloat?
-    let tintOpacity: Double
-    let interactive: Bool
-
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            let glass: Glass = interactive
-                ? .regular.tint(.black.opacity(tintOpacity)).interactive()
-                : .regular.tint(.black.opacity(tintOpacity))
-            if let cornerRadius {
-                content.glassEffect(glass, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            } else {
-                content.glassEffect(glass, in: Capsule())
-            }
-        } else {
-            if let cornerRadius {
-                content
-                    .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(.white.opacity(0.18), lineWidth: 0.8)
-                    )
-                    .shadow(color: .black.opacity(0.36), radius: 14, y: 6)
-            } else {
-                content
-                    .background(Color.black.opacity(0.68), in: Capsule())
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.8))
-                    .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
-            }
-        }
-    }
-}

@@ -1,7 +1,6 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
 // Thin WinUI 3 navigation container & lifecycle shell (strictly <= 200 lines per AGENTS.md Rule 1).
 
-using System.Runtime.InteropServices;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Localization;
 using KenFutRemote.WinUI.Models;
@@ -10,18 +9,17 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Graphics;
-using WinRT.Interop;
 
 namespace KenFutRemote.WinUI;
 
 public sealed partial class MainWindow : Window
 {
-    private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
-    [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
-
     private enum RouteKind { DeviceDetail, DirectDevices, AllDevices, RemoteAssist, Settings }
+    private enum SidecarTool { Files, Terminal, Ports }
 
-    private readonly AppShellController _ctrl = new();
+    private readonly AppShellController _ctrl;
+    private bool _closed;
+    private bool _allowClose;
     private RouteKind _route = RouteKind.DeviceDetail;
     private string _selectedDeviceId = AppShellController.LocalSelfId;
     private int _settingsTab;
@@ -29,12 +27,24 @@ public sealed partial class MainWindow : Window
     private ActiveStreamSession? _activeSession;
     private StreamSessionWindow? _streamWindow;
 
-    public MainWindow()
+    internal MainWindow(AppShellController controller)
     {
+        _ctrl = controller;
         InitializeComponent();
         ConfigureWindowChrome();
         RefreshAll();
-        Closed += (_, _) => { _streamWindow?.Close(); _streamWindow = null; _ctrl.Dispose(); };
+        AppWindow.Closing += async (_, args) =>
+        {
+            if (_allowClose) return;
+            args.Cancel = true;
+            if (_closed) return;
+            _closed = true;
+            var stream = _streamWindow;
+            _streamWindow = null;
+            if (stream is not null) await stream.RequestCloseAsync();
+            try { await Task.Run(_ctrl.Dispose); }
+            finally { _allowClose = true; Close(); }
+        };
     }
 
     private void ConfigureWindowChrome()
@@ -42,22 +52,29 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(HeaderDragSpacer);
         AppWindow.Resize(new SizeInt32(1140, 720));
-        string ico = Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
-        if (File.Exists(ico)) AppWindow.SetIcon(ico);
-        string logo = Path.Combine(AppContext.BaseDirectory, "Assets", "logo.svg");
-        if (File.Exists(logo)) BrandLogoImage.Source = new SvgImageSource(new Uri(logo));
-        int dark = 1;
-        DwmSetWindowAttribute(WindowNative.GetWindowHandle(this), DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+        AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"));
+        BrandLogoImage.Source = new SvgImageSource(new Uri("ms-appx:///Assets/logo.svg"));
+        ShellRoot.ActualThemeChanged += (_, _) =>
+        {
+            ApplyTitleBarTheme();
+            RebuildSidebar();
+            RenderStage();
+        };
+        ApplyTitleBarTheme();
+    }
+
+    private void ApplyTitleBarTheme()
+    {
         if (AppWindow.TitleBar is { } tb)
         {
             tb.ButtonBackgroundColor = tb.ButtonInactiveBackgroundColor = Windows.UI.Color.FromArgb(0, 0, 0, 0);
-            tb.ButtonForegroundColor = Windows.UI.Color.FromArgb(255, 220, 220, 225);
+            tb.ButtonForegroundColor = UiFactory.SubtleText.Color;
         }
     }
 
     private void RefreshAll()
     {
-        _ctrl.RefreshState();
+        if (_closed) return;
         OwnedSectionTitle.Text = AppStrings.T("nav.my_devices");
         SharedSectionTitle.Text = AppStrings.T("nav.shared_devices");
         AssistSectionTitle.Text = AppStrings.T("nav.remote_assist");
@@ -80,9 +97,9 @@ public sealed partial class MainWindow : Window
         if (_ownedExpanded)
         {
             foreach (var d in _ctrl.BuildOwnedDevices())
-                OwnedDevicesPanel.Children.Add(SidebarRenderer.NavButton(d.DisplayName, "\uE7F4", _route == RouteKind.DeviceDetail && _selectedDeviceId == d.Id, true, () => SelectDevice(d.Id)));
-            OwnedDevicesPanel.Children.Add(SidebarRenderer.NavButton(AppStrings.T("nav.add_direct"), "\uE710", _route == RouteKind.DirectDevices, false, () => Navigate(RouteKind.DirectDevices)));
-            OwnedDevicesPanel.Children.Add(SidebarRenderer.NavButton(AppStrings.T("nav.all_devices"), "\uF0E2", _route == RouteKind.AllDevices, false, () => Navigate(RouteKind.AllDevices)));
+                OwnedDevicesPanel.Children.Add(SidebarRenderer.NavButton(d.DisplayName, "\uE7F4", _route == RouteKind.DeviceDetail && _selectedDeviceId == d.Id, d.IsOnline, () => SelectDevice(d.Id)));
+            OwnedDevicesPanel.Children.Add(SidebarRenderer.NavButton(AppStrings.T("nav.add_direct"), "\uE710", _route == RouteKind.DirectDevices, null, () => Navigate(RouteKind.DirectDevices)));
+            OwnedDevicesPanel.Children.Add(SidebarRenderer.NavButton(AppStrings.T("nav.all_devices"), "\uF0E2", _route == RouteKind.AllDevices, null, () => Navigate(RouteKind.AllDevices)));
         }
 
         SharedDevicesPanel.Children.Clear();
@@ -98,8 +115,8 @@ public sealed partial class MainWindow : Window
         AssistPanel.Children.Clear();
         if (_assistExpanded)
         {
-            AssistPanel.Children.Add(SidebarRenderer.NavButton(AppStrings.T("nav.start_assist"), "\uE710", _route == RouteKind.RemoteAssist, false, () => Navigate(RouteKind.RemoteAssist)));
-            AssistPanel.Children.Add(SidebarRenderer.NavButton(AppStrings.T("nav.settings"), "\uE713", _route == RouteKind.Settings, false, () => Navigate(RouteKind.Settings)));
+            AssistPanel.Children.Add(SidebarRenderer.NavButton(AppStrings.T("nav.start_assist"), "\uE710", _route == RouteKind.RemoteAssist, null, () => Navigate(RouteKind.RemoteAssist)));
+            AssistPanel.Children.Add(SidebarRenderer.NavButton(AppStrings.T("nav.settings"), "\uE713", _route == RouteKind.Settings, null, () => Navigate(RouteKind.Settings)));
         }
     }
 
@@ -116,14 +133,15 @@ public sealed partial class MainWindow : Window
         {
             case RouteKind.DeviceDetail:
                 var dev = allOwned.Concat(_ctrl.SharedDevices).FirstOrDefault(d => d.Id == _selectedDeviceId) ?? _ctrl.LocalDeviceItem;
-                HeaderLeftHost.Children.Add(UiFactory.Pill(AppStrings.T("status.online"), UiFactory.Brush(0x14, 0x53, 0x2D), UiFactory.Brush(0x86, 0xEF, 0xAC)));
+                HeaderLeftHost.Children.Add(UiFactory.Status(
+                    AppStrings.T(dev.IsOnline ? "status.online" : "status.offline"), "\uE7F4", dev.IsOnline));
                 HeaderLeftHost.Children.Add(UiFactory.Title(dev.DisplayName, 16));
                 bool paired = dev.ObservedAddress is not null && _ctrl.State.SavedHosts.Any(h => h.Endpoint == dev.ObservedAddress && h.Paired);
                 MainStageHost.Children.Add(DeviceStageView.BuildDetail(
                     dev, _activeSession?.Device.Id == dev.Id ? _activeSession : null, _ctrl.CurrentStreamSettings(), paired, dev.Id == AppShellController.LocalSelfId, banner,
-                    (d, p) => _ = MainWindowDialogs.ConnectDeviceAsync(Content.XamlRoot, _ctrl, d, p, RefreshAll, OpenStreamWindow),
+                    (d, p) => _ = ConnectDeviceAsync(d, p),
                     () => _streamWindow?.Activate(), DisconnectActiveSession,
-                    d => { if (d.ObservedAddress is not null) _ctrl.Store.RemoveHost(d.ObservedAddress); _selectedDeviceId = AppShellController.LocalSelfId; RefreshAll(); },
+                    d => _ = RemoveHostAsync(d.ObservedAddress, selectLocal: true),
                     onToggleFavorite: _ctrl.AccountAuth.IsSignedIn ? d =>
                     {
                         bool isFav = d.DisplayName.StartsWith("★ ", StringComparison.Ordinal);
@@ -171,8 +189,10 @@ public sealed partial class MainWindow : Window
                             }
                         });
                     } : null,
-                    onFileTransfer: d => _ = OpenSidecarToolForDeviceAsync(d, openTerminal: false),
-                    onTerminal: d => _ = OpenSidecarToolForDeviceAsync(d, openTerminal: true)));
+                    onFileTransfer: d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Files),
+                    onTerminal: d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Terminal),
+                    onPortForward: d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Ports),
+                    onStreamSettings: () => { _settingsTab = 2; Navigate(RouteKind.Settings); }));
                 break;
 
             case RouteKind.DirectDevices:
@@ -180,8 +200,8 @@ public sealed partial class MainWindow : Window
                 MainStageHost.Children.Add(DirectDevicesView.Build(_ctrl.State, banner,
                     async (ep, code, alias) => { var r = await _ctrl.PairAndSaveHostAsync(ep, code, alias); RefreshAll(); return r; },
                     h => { SelectDevice(h.Id); var item = _ctrl.BuildOwnedDevices().FirstOrDefault(d => d.Id == h.Id); if (item is not null) _ = MainWindowDialogs.ConnectDeviceAsync(Content.XamlRoot, _ctrl, item, SharePermission.Control, RefreshAll, OpenStreamWindow); },
-                    ep => { _ctrl.Store.RemoveHost(ep); RefreshAll(); },
-                    pub => { if (!_ctrl.Store.RevokePairedClient(pub)) _ = UiFactory.ShowMessageAsync(Content.XamlRoot, "撤销失败", "无法写入状态文件，请重试。", AppStrings.T("action.ok")); RefreshAll(); }));
+                    ep => _ = RemoveHostAsync(ep, selectLocal: false),
+                    pub => _ = UpdateStateAsync(() => _ctrl.Store.RevokePairedClient(pub), "撤销配对")));
                 break;
 
             case RouteKind.AllDevices:
@@ -191,21 +211,21 @@ public sealed partial class MainWindow : Window
                     allOwned,
                     pairedSet,
                     d => SelectDevice(d.Id),
-                    (d, p) => _ = MainWindowDialogs.ConnectDeviceAsync(Content.XamlRoot, _ctrl, d, p, RefreshAll, OpenStreamWindow),
-                    d => _ = OpenSidecarToolForDeviceAsync(d, openTerminal: false),
-                    d => _ = OpenSidecarToolForDeviceAsync(d, openTerminal: true)));
+                    (d, p) => _ = ConnectDeviceAsync(d, p),
+                    d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Files),
+                    d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Terminal)));
                 break;
 
             case RouteKind.RemoteAssist:
                 HeaderLeftHost.Children.Add(UiFactory.Title(AppStrings.T("nav.remote_assist"), 16));
                 MainStageHost.Children.Add(RemoteAssistView.Build(
-                    _ctrl.State, $"{AppShellController.DetectLocalLanIp()}:52888", _ctrl.UnifiedHost.IsRunning, _ctrl.UnifiedHost.LastError,
+                    _ctrl.State, _ctrl.LanAddress, _ctrl.UnifiedHost.IsRunning, _ctrl.UnifiedHost.LastError,
                     _ctrl.TempAssistCode, _ctrl.ShowAssistCode, banner,
-                    on => { _ctrl.State.Preferences.AllowRemoteAssist = on; _ctrl.SavePreferences(_ctrl.State.Preferences); RefreshAll(); },
-                    on => { _ctrl.State.Preferences.AllowUnattendedPaired = on; _ctrl.SavePreferences(_ctrl.State.Preferences); RefreshAll(); },
+                    on => { _ctrl.State.Preferences.AllowRemoteAssist = on; _ = SavePreferencesAsync(_ctrl.State.Preferences); },
+                    on => { _ctrl.State.Preferences.AllowUnattendedPaired = on; _ = SavePreferencesAsync(_ctrl.State.Preferences); },
                     () => { _ctrl.ShowAssistCode = !_ctrl.ShowAssistCode; RenderStage(); },
                     () => { _ctrl.RotateTempCode(); RenderStage(); },
-                    pol => { _ctrl.State.Preferences.AssistCodePolicy = pol; _ctrl.SavePreferences(_ctrl.State.Preferences); RefreshAll(); },
+                    pol => { _ctrl.State.Preferences.AssistCodePolicy = pol; _ = SavePreferencesAsync(_ctrl.State.Preferences); },
                     () => _ = MainWindowDialogs.EditCustomCodeAsync(Content.XamlRoot, _ctrl, RefreshAll),
                     async (ep, code) => { var (ok, msg, t) = await _ctrl.TemporaryAssistAuthAsync(ep, code); if (ok && t is not null) OpenStreamWindow(t, SharePermission.Control); return (ok, msg); }));
                 break;
@@ -217,12 +237,13 @@ public sealed partial class MainWindow : Window
                     BuildHostLiveState(), _ctrl.GpuReport, _ctrl.ClientPolicy, _ctrl.HostPolicy,
                     _ctrl.AccountAuth, _ctrl.Diagnostics,
                     tab => { _settingsTab = tab; RenderStage(); },
-                    prefs => { _ctrl.SavePreferences(prefs); RefreshAll(); },
+                    prefs => _ = SavePreferencesAsync(prefs),
                     async clean => { var r = await _ctrl.RunSystemFixAsync(clean); RefreshAll(); return r; },
-                    () => { _ctrl.SystemSetup.RefreshFast(); _ctrl.StartHostIfStopped(); RefreshAll(); },
+                    () => _ = RefreshSystemAsync(),
                     async (u, n, p, i, reg, totp) => { var r = await _ctrl.AccountAuthAsync(u, n, p, i, reg, totp); RefreshAll(); return r; },
                     async () => { await _ctrl.AccountAuth.LogoutAsync(); _ctrl.ServerOwned.Clear(); _ctrl.SharedDevices.Clear(); RefreshAll(); },
-                    () => Task.FromResult(_ctrl.Diagnostics.ExportDiagnosticBundle(_ctrl.GpuReport, _ctrl.RustCore))));
+                    () => Task.Run(() => _ctrl.Diagnostics.ExportDiagnosticBundle(_ctrl.GpuReport, _ctrl.RustCore)),
+                    () => _ctrl.KeyboardMapping, _ctrl.SetKeyboardMapping));
                 break;
         }
     }
@@ -237,46 +258,105 @@ public sealed partial class MainWindow : Window
         _ctrl.UnifiedHost.GrantedPermissions(),
         _ctrl.UnifiedHost.StaticFps,
         _ctrl.UnifiedHost.LastAudioError,
-        mask =>
+        async mask =>
         {
-            ushort revoked = _ctrl.UnifiedHost.SetPermissions(mask);
-            RenderStage();
-            return revoked;
+            await UpdateStateAsync(() =>
+            {
+                if (!_ctrl.UnifiedHost.IsRunning) return false;
+                _ctrl.UnifiedHost.SetPermissions(mask);
+                return true;
+            }, "更新远端权限");
         },
         fps =>
         {
             _ctrl.UnifiedHost.StaticFps = fps;
             _ctrl.State.Preferences.StaticFps = fps;
-            _ctrl.SavePreferences(_ctrl.State.Preferences);
-            RefreshAll();
+            _ = SavePreferencesAsync(_ctrl.State.Preferences);
         });
+
+    private async Task SavePreferencesAsync(KfrPreferencesDto preferences)
+    {
+        if (!await _ctrl.SavePreferencesAsync(preferences) && !_closed)
+            await UiFactory.ShowMessageAsync(Content.XamlRoot, "保存设置失败", "请检查状态目录权限后重试。");
+        RefreshAll();
+    }
+
+    private async Task<bool> UpdateStateAsync(Func<bool> action, string title)
+    {
+        bool ok = await _ctrl.WithStateStoreAsync(action);
+        if (!ok && !_closed)
+            await UiFactory.ShowMessageAsync(Content.XamlRoot, $"{title}失败", "请检查状态目录权限后重试。");
+        RefreshAll();
+        return ok;
+    }
+
+    private async Task RemoveHostAsync(string? endpoint, bool selectLocal)
+    {
+        if (endpoint is null) return;
+        if (await UpdateStateAsync(() => _ctrl.Store.RemoveHost(endpoint), "移除设备") && selectLocal && !_closed)
+            SelectDevice(AppShellController.LocalSelfId);
+    }
+
+    private async Task RefreshSystemAsync()
+    {
+        await Task.Run(() =>
+        {
+            _ctrl.SystemSetup.RefreshFast();
+            _ctrl.StartHostIfStopped();
+            _ctrl.RefreshLanAddress();
+        });
+        RefreshAll();
+    }
+
+    private Task ConnectDeviceAsync(DeviceItem device, SharePermission permission)
+    {
+        if (_activeSession?.Device.Id == device.Id && _streamWindow is { } live)
+        {
+            live.SetViewOnly(permission == SharePermission.ViewOnly);
+            live.Activate();
+            return Task.CompletedTask;
+        }
+        return MainWindowDialogs.ConnectDeviceAsync(Content.XamlRoot, _ctrl, device, permission, RefreshAll, OpenStreamWindow);
+    }
 
     private void OpenStreamWindow(DeviceItem device, SharePermission permission)
     {
+        if (_closed) return;
         DisconnectActiveSession();
         var settings = _ctrl.CurrentStreamSettings();
         string sid = device.LanDirectSessionId ?? Guid.NewGuid().ToString("N");
         _activeSession = new ActiveStreamSession { Id = sid, Device = device, Settings = settings, EffectivePermission = permission, NegotiatedRoute = ConnectionRoute.L1DirectUdp };
         _ctrl.RustCore.BeginLocalSession(device.Id, sid, ConnectionRoute.L1DirectUdp, settings, Math.Max(1280, _ctrl.GpuReport.PrimaryDisplay.Width), Math.Max(720, _ctrl.GpuReport.PrimaryDisplay.Height));
-        _streamWindow = new StreamSessionWindow(
+        StreamSessionWindow? window = null;
+        window = new StreamSessionWindow(
             _activeSession,
             _ctrl.GpuReport.AllowTearingDirectFlipReady,
             _ctrl.GpuReport.PrimaryDisplay.RefreshHz,
             _ctrl.RustCore,
             _ctrl.ClientPolicy,
             _ctrl.Diagnostics,
-            _ => DispatcherQueue.TryEnqueue(DisconnectActiveSession),
+            _ => DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!ReferenceEquals(_streamWindow, window)) return;
+                _streamWindow = null;
+                DisconnectActiveSession();
+            }),
+            _ctrl,
             _ctrl.Store,
             _ctrl.AccountAuth,
             _ctrl.State.Preferences.ForceRelay);
-        _streamWindow.Activate();
+        _streamWindow = window;
+        window.Activate();
+        RebuildSidebar();
         RenderStage();
     }
 
     private void DisconnectActiveSession()
     {
+        if (_closed) return;
         if (_activeSession is { } s) { _ctrl.RustCore.Disconnect(s.Id); _activeSession = null; }
-        if (_streamWindow is { } w) { _streamWindow = null; try { w.Close(); } catch { } }
+        if (_streamWindow is { } w) { _streamWindow = null; _ = w.RequestCloseAsync(); }
+        RebuildSidebar();
         RenderStage();
     }
 
@@ -336,31 +416,31 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task OpenSidecarToolForDeviceAsync(DeviceItem d, bool openTerminal)
+    private async Task OpenSidecarToolForDeviceAsync(DeviceItem d, SidecarTool tool)
     {
         bool isLocal = string.Equals(d.Id, AppShellController.LocalSelfId, StringComparison.Ordinal);
+        string title = tool switch
+        {
+            SidecarTool.Terminal => "远程终端",
+            SidecarTool.Ports => "端口映射",
+            _ => "文件传输",
+        };
         SidecarSessionContext? ctx = null;
         if (!isLocal)
         {
-            if (_activeSession is not null
-                && string.Equals(_activeSession.Device.Id, d.Id, StringComparison.Ordinal)
-                && !string.IsNullOrWhiteSpace(_activeSession.Device.ObservedAddress)
-                && !string.IsNullOrWhiteSpace(_activeSession.Device.LanDirectSpkiPin)
-                && !string.IsNullOrWhiteSpace(_activeSession.Device.LanDirectSessionId))
+            if (_activeSession?.Device.Id == d.Id && _streamWindow?.CurrentSidecarContext() is { } active)
             {
-                ctx = new SidecarSessionContext(
-                    _activeSession.Device.ObservedAddress,
-                    _activeSession.Device.LanDirectSpkiPin,
-                    _activeSession.Device.LanDirectSessionId);
+                ctx = active;
             }
             else if (!string.IsNullOrWhiteSpace(d.ObservedAddress))
             {
                 var res = await _ctrl.Store.DirectConnectAsync(d.ObservedAddress, null, false, Environment.MachineName);
+                if (_closed) return;
                 if (!res.Ok || !res.Accepted || string.IsNullOrWhiteSpace(res.SessionId) || string.IsNullOrWhiteSpace(res.SpkiSha256Hex))
                 {
                     await UiFactory.ShowMessageAsync(
                         Content.XamlRoot,
-                        openTerminal ? "无法打开远程终端" : "无法打开双栏文件管理",
+                        $"无法打开{title}",
                         AppShellController.FormatConnectError(res),
                         AppStrings.T("action.ok"));
                     return;
@@ -371,18 +451,34 @@ public sealed partial class MainWindow : Window
             {
                 await UiFactory.ShowMessageAsync(
                     Content.XamlRoot,
-                    openTerminal ? "无法打开远程终端" : "无法打开双栏文件管理",
+                    $"无法打开{title}",
                     "该设备尚无可用的直连地址，请先完成直连配对后再使用。",
                     AppStrings.T("action.ok"));
                 return;
             }
         }
-        var win = openTerminal
-            ? new Window { Title = $"远程终端 · {d.DisplayName}", Content = new TerminalSessionView(d.DisplayName, ctx) }
-            : new Window { Title = $"双栏文件管理 · {d.DisplayName}", Content = new FileTransferSplitView(d.DisplayName, ctx, isLocal) };
-        win.AppWindow.Resize(new SizeInt32(openTerminal ? 820 : 960, openTerminal ? 540 : 620));
+        UIElement content = tool switch
+        {
+            SidecarTool.Terminal => new TerminalSessionView(d.DisplayName, ctx),
+            SidecarTool.Ports => new PortForwardPanelView(d.DisplayName, ctx),
+            _ => new FileTransferSplitView(d.DisplayName, ctx, isLocal),
+        };
+        var win = new Window { Title = $"{title} · {d.DisplayName}", Content = content };
+        win.AppWindow.Resize(tool == SidecarTool.Files ? new SizeInt32(960, 620) : new SizeInt32(820, 540));
         win.Activate();
     }
 
-    private async void OnSyncClick(object sender, RoutedEventArgs e) { AppShellController.InvalidateLanIpCache(); try { await _ctrl.SyncAccountDevicesAsync(); } catch { } _ctrl.SystemSetup.RefreshFast(); _ctrl.StartHostIfStopped(); RefreshAll(); }
+    private async void OnSyncClick(object sender, RoutedEventArgs e)
+    {
+        AppShellController.InvalidateLanIpCache();
+        try
+        {
+            await _ctrl.SyncAccountDevicesAsync();
+            await RefreshSystemAsync();
+        }
+        catch (Exception ex)
+        {
+            await UiFactory.ShowMessageAsync(Content.XamlRoot, "同步设备失败", ex.Message, AppStrings.T("action.ok"));
+        }
+    }
 }

@@ -12,6 +12,7 @@ struct DeviceGridView: View {
     let onRefresh: () -> Void
     let onSelect: (DeviceItem) -> Void
     let onConnect: (DeviceItem) -> Void
+    let onWatch: (DeviceItem) -> Void
     let onFileTransfer: (DeviceItem) -> Void
     let onTerminal: (DeviceItem) -> Void
     let onToggleFavorite: (DeviceItem) -> Void
@@ -65,6 +66,7 @@ struct DeviceGridView: View {
                                 isPaired: isPaired,
                                 onSelect: { onSelect(device) },
                                 onConnect: { onConnect(device) },
+                                onWatch: { onWatch(device) },
                                 onFileTransfer: { onFileTransfer(device) },
                                 onTerminal: { onTerminal(device) },
                                 onToggleFavorite: { onToggleFavorite(device) },
@@ -89,6 +91,7 @@ private struct CcDeviceListRow: View {
     let isPaired: Bool
     let onSelect: () -> Void
     let onConnect: () -> Void
+    let onWatch: () -> Void
     let onFileTransfer: () -> Void
     let onTerminal: () -> Void
     let onToggleFavorite: () -> Void
@@ -155,6 +158,7 @@ private struct CcDeviceListRow: View {
 
             if device.isOnline {
                 rowIconButton("play.rectangle", tip: isPaired ? "免码秒连" : "进入远控", action: onConnect)
+                if !isLocalMac { rowIconButton("eye", tip: "观看模式", action: onWatch) }
                 rowIconButton("folder", tip: "文件传输", action: onFileTransfer)
                 rowIconButton("terminal", tip: "远程终端", action: onTerminal)
             }
@@ -162,6 +166,7 @@ private struct CcDeviceListRow: View {
             if !isLocalMac {
                 Menu {
                     Button("进入远控", action: onConnect).disabled(!device.isOnline)
+                    Button("观看模式", action: onWatch).disabled(!device.isOnline)
                     Button("文件传输", action: onFileTransfer).disabled(!device.isOnline)
                     Button("远程终端", action: onTerminal).disabled(!device.isOnline)
                     Divider()

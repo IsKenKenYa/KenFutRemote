@@ -3,12 +3,11 @@
 
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Media;
+using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Input;
 using Windows.Foundation;
-using Windows.System;
-using Windows.UI.Core;
 
 namespace KenFutRemote.WinUI.Views;
 
@@ -17,15 +16,32 @@ internal sealed class StreamInputRouter
     private readonly FrameworkElement _surface;
     private readonly DevicePlatform _targetPlatform;
     private bool _leftHeld, _rightHeld, _middleHeld;
-    private readonly Dictionary<ushort, byte> _pressedKeys = new();
+    private readonly Dictionary<ushort, ushort> _pressedKeys = new();
+    private KeyboardMapping _mapping;
 
+    public bool IsViewOnly { get; private set; }
     public int RemoteVideoWidth { get; set; } = 1920;
     public int RemoteVideoHeight { get; set; } = 1080;
 
-    public StreamInputRouter(FrameworkElement surface, DevicePlatform targetPlatform)
+    public StreamInputRouter(FrameworkElement surface, DevicePlatform targetPlatform, KeyboardMapping mapping, bool isViewOnly)
     {
         _surface = surface;
         _targetPlatform = targetPlatform;
+        _mapping = mapping;
+        IsViewOnly = isViewOnly;
+    }
+
+    public void SetViewOnly(bool value, WindowsRemoteMediaClient? client)
+    {
+        if (value == IsViewOnly) return;
+        if (client is not null) ReleaseAllInputs(client);
+        IsViewOnly = value;
+    }
+
+    public void SetMapping(KeyboardMapping mapping, WindowsRemoteMediaClient? client)
+    {
+        if (client is not null) ReleaseKeys(client);
+        _mapping = mapping;
     }
 
     private bool TryMapPointer(Point pt, bool isDragging, out double normX, out double normY)
@@ -58,6 +74,7 @@ internal sealed class StreamInputRouter
 
     public void OnPointerMoved(WindowsRemoteMediaClient client, PointerRoutedEventArgs e)
     {
+        if (IsViewOnly) return;
         bool dragging = _leftHeld || _rightHeld || _middleHeld;
         if (TryMapPointer(e.GetCurrentPoint(_surface).Position, dragging, out double nx, out double ny))
             client.SendMouseAbs(nx, ny);
@@ -65,6 +82,7 @@ internal sealed class StreamInputRouter
 
     public void OnPointerPressed(WindowsRemoteMediaClient client, PointerRoutedEventArgs e)
     {
+        if (IsViewOnly) return;
         _surface.Focus(FocusState.Pointer);
         var pt = e.GetCurrentPoint(_surface);
         if (!TryMapPointer(pt.Position, isDragging: false, out double nx, out double ny)) return;
@@ -79,6 +97,7 @@ internal sealed class StreamInputRouter
 
     public void OnPointerReleased(WindowsRemoteMediaClient client, PointerRoutedEventArgs e)
     {
+        if (IsViewOnly || !(_leftHeld || _rightHeld || _middleHeld)) return;
         var pt = e.GetCurrentPoint(_surface);
         if (TryMapPointer(pt.Position, isDragging: true, out double nx, out double ny))
             client.SendMouseAbs(nx, ny);
@@ -97,6 +116,7 @@ internal sealed class StreamInputRouter
 
     public void OnPointerCaptureLost(WindowsRemoteMediaClient client)
     {
+        if (IsViewOnly) return;
         if (_leftHeld) { _leftHeld = false; client.SendMouseButton(0, false); }
         if (_rightHeld) { _rightHeld = false; client.SendMouseButton(1, false); }
         if (_middleHeld) { _middleHeld = false; client.SendMouseButton(2, false); }
@@ -104,6 +124,7 @@ internal sealed class StreamInputRouter
 
     public void OnPointerWheelChanged(WindowsRemoteMediaClient client, PointerRoutedEventArgs e)
     {
+        if (IsViewOnly) return;
         var props = e.GetCurrentPoint(_surface).Properties;
         if (props.IsHorizontalMouseWheel) client.SendMouseWheel(props.MouseWheelDelta, 0);
         else client.SendMouseWheel(0, props.MouseWheelDelta);
@@ -115,30 +136,43 @@ internal sealed class StreamInputRouter
             (uint)e.Key,
             e.KeyStatus.ScanCode,
             e.KeyStatus.IsExtendedKey);
-        if (sc == 0) return;
-        byte mods = 0;
-        if (IsDown(VirtualKey.Shift)) mods |= 0x01;
-        if (IsDown(VirtualKey.Control)) mods |= 0x02;
-        if (IsDown(VirtualKey.Menu)) mods |= 0x04;
-        if (IsDown(VirtualKey.LeftWindows) || IsDown(VirtualKey.RightWindows)) mods |= 0x08;
-        if (_targetPlatform == DevicePlatform.Macos) mods |= 0x10;
-        if (pressed) _pressedKeys[sc] = mods;
-        else _pressedKeys.Remove(sc);
-        client.SendKey(sc, pressed, mods);
+        OnKey(client, sc, pressed);
+    }
+
+    public void OnKey(WindowsRemoteMediaClient client, ushort scancode, bool pressed)
+    {
+        if (IsViewOnly || scancode == 0) return;
+        ushort mapped;
+        if (pressed)
+        {
+            mapped = _mapping.Map(scancode, _targetPlatform);
+            if (_pressedKeys.TryAdd(scancode, mapped) &&
+                KeyboardMapping.Flag(mapped) != 0 &&
+                _pressedKeys.Values.Count(code => code == mapped) > 1) return;
+        }
+        else if (!_pressedKeys.Remove(scancode, out mapped) || _pressedKeys.ContainsValue(mapped))
+        {
+            return;
+        }
+
+        byte modifiers = 0;
+        foreach (ushort held in _pressedKeys.Values)
+            modifiers |= KeyboardMapping.Flag(held);
+        client.SendKey(mapped, pressed, modifiers);
     }
 
     /// 窗口失焦（Alt-Tab / Win 键切走）或会话关闭时主动释放所有已按下键鼠，避免远端修饰键粘住。
     public void ReleaseAllInputs(WindowsRemoteMediaClient client)
     {
         OnPointerCaptureLost(client);
-        if (_pressedKeys.Count == 0) return;
-        foreach (var (sc, mods) in _pressedKeys.ToArray())
-        {
-            client.SendKey(sc, false, mods);
-        }
-        _pressedKeys.Clear();
+        _surface.ReleasePointerCaptures();
+        ReleaseKeys(client);
     }
 
-    private static bool IsDown(VirtualKey key) =>
-        (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
+    private void ReleaseKeys(WindowsRemoteMediaClient client)
+    {
+        foreach (ushort code in _pressedKeys.Values.Distinct())
+            client.SendKey(code, false, 0);
+        _pressedKeys.Clear();
+    }
 }

@@ -2,10 +2,12 @@
 // UU-style two-state floating glass capsule HUD for `StreamSessionWindow`.
 // Every button enforces `IsTabStop = false` and immediately returns focus to the video surface.
 
+using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.UI;
 
@@ -21,9 +23,7 @@ internal enum StreamKeyChord
 
 internal sealed class StreamFloatingCapsuleBar
 {
-    private static readonly SolidColorBrush PillBg = new(Color.FromArgb(0xC2, 0x12, 0x14, 0x19));
-    private static readonly SolidColorBrush DockBg = new(Color.FromArgb(0xDC, 0x12, 0x14, 0x19));
-    private static readonly SolidColorBrush CapsuleBorder = new(Color.FromArgb(0x36, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush CapsuleBorder = new(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush BtnBg = new(Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush ActiveBlueBg = new(Color.FromArgb(0xFF, 0x25, 0x63, 0xEB));
     private static readonly SolidColorBrush ActiveAmberBg = new(Color.FromArgb(0xFF, 0xD9, 0x77, 0x06));
@@ -42,6 +42,7 @@ internal sealed class StreamFloatingCapsuleBar
     private readonly TextBlock _collapsedText;
     private readonly TextBlock _routeBadge;
     private readonly TextBlock _expandedTelemetry;
+    private readonly TextBlock _notice;
     private readonly StackPanel _displaysPanel = new() { Orientation = Orientation.Horizontal, Spacing = 4 };
     private readonly Button? _fpsPresetBtn;
     private readonly Button? _privacyBtn;
@@ -49,16 +50,21 @@ internal sealed class StreamFloatingCapsuleBar
     private readonly Button? _muteBtn;
     private readonly Button? _excludeSelfBtn;
     private readonly Button? _osdLocalBtn;
+    private readonly Button? _modeButton;
+    private readonly Button? _chordButton;
+    private readonly Button? _mappingButton;
     private readonly DispatcherTimer _autoCollapseTimer;
+    private readonly Storyboard _pulse = new();
     private readonly Action _onReturnFocus;
+    private readonly Action<bool> _onMenuOpenChanged;
     private readonly Action<uint> _onSelectDisplay;
 
     private bool _isExpanded;
     private bool _isPointerInside;
+    private bool _menuOpen;
+    private readonly bool _localPreview;
     private int _targetFps;
-    private uint _bitrateKbps;
     private uint _activeDisplayIndex;
-    private string _codecName;
     private IReadOnlyList<(uint Index, string Label)> _displays = [];
 
     public UIElement RootElement => _root;
@@ -68,7 +74,6 @@ internal sealed class StreamFloatingCapsuleBar
         string initialRouteLabel,
         string codecName,
         int initialTargetFps,
-        uint initialBitrateKbps,
         bool isLocalPreview,
         Action<uint> onSelectDisplay,
         Action<int, uint> onSelectPreset,
@@ -85,23 +90,42 @@ internal sealed class StreamFloatingCapsuleBar
         Action onOpenDirectFlip,
         Action onToggleFullscreen,
         Action onDisconnect,
-        Action onReturnFocus)
+        Action onReturnFocus,
+        bool mayControl,
+        bool isViewOnly,
+        Action onToggleViewOnly,
+        Func<KeyboardMapping> readMapping,
+        Action<KeyboardMapping> onMappingChanged,
+        Action<bool> onMenuOpenChanged)
     {
-        _codecName = codecName;
         _targetFps = initialTargetFps;
-        _bitrateKbps = initialBitrateKbps;
         _onReturnFocus = onReturnFocus;
+        _onMenuOpenChanged = onMenuOpenChanged;
         _onSelectDisplay = onSelectDisplay;
+        _localPreview = isLocalPreview;
 
-        _autoCollapseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2500) };
+        _autoCollapseTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.2) };
         _autoCollapseTimer.Tick += (_, _) =>
         {
             _autoCollapseTimer.Stop();
-            if (!_isPointerInside) SetExpanded(false);
+            if (!_isPointerInside && !_menuOpen)
+            {
+                SetExpanded(false);
+                _collapsedPill.Opacity = 0.68;
+            }
         };
 
         // Collapsed Pill (default state)
         _collapsedDot = new Ellipse { Width = 7, Height = 7, Fill = OrangeDot, VerticalAlignment = VerticalAlignment.Center };
+        var breathe = new DoubleAnimation
+        {
+            From = 1, To = 0.45, Duration = new Duration(TimeSpan.FromSeconds(1.1)),
+            AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever,
+        };
+        Storyboard.SetTarget(breathe, _collapsedDot);
+        Storyboard.SetTargetProperty(breathe, nameof(UIElement.Opacity));
+        _pulse.Children.Add(breathe);
+        _root.Loaded += (_, _) => _pulse.Begin();
         _collapsedText = new TextBlock
         {
             Text = $"{codecName} · 连接中…",
@@ -112,9 +136,10 @@ internal sealed class StreamFloatingCapsuleBar
             MaxWidth = 360,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
-        var chevron = new TextBlock
+        UiFactory.Tabular(_collapsedText);
+        var chevron = new FontIcon
         {
-            Text = "▾",
+            Glyph = "\uE70D",
             FontSize = 11,
             Foreground = MutedBrush,
             VerticalAlignment = VerticalAlignment.Center,
@@ -128,10 +153,12 @@ internal sealed class StreamFloatingCapsuleBar
         {
             Content = pillStack,
             IsTabStop = false,
+            AllowFocusOnInteraction = false,
             Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
             BorderThickness = new Thickness(0),
-            Padding = new Thickness(12, 5, 12, 5),
-            CornerRadius = new CornerRadius(16),
+            Padding = new Thickness(12, 0, 12, 0),
+            CornerRadius = new CornerRadius(15),
+            Height = 28,
         };
         pillBtn.Click += (_, _) =>
         {
@@ -141,10 +168,11 @@ internal sealed class StreamFloatingCapsuleBar
 
         _collapsedPill = new Border
         {
-            Background = PillBg,
+            Background = UiFactory.VideoGlass(),
             BorderBrush = CapsuleBorder,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(16),
+            CornerRadius = new CornerRadius(15),
+            Height = 30,
             HorizontalAlignment = HorizontalAlignment.Center,
             Child = pillBtn,
         };
@@ -169,6 +197,7 @@ internal sealed class StreamFloatingCapsuleBar
             MaxWidth = 200,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
+        UiFactory.Tabular(_expandedTelemetry);
 
         var headerInner = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
         headerInner.Children.Add(_expandedDot);
@@ -196,6 +225,7 @@ internal sealed class StreamFloatingCapsuleBar
         {
             Content = headerInner,
             IsTabStop = false,
+            AllowFocusOnInteraction = false,
             Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
             BorderThickness = new Thickness(0),
             Padding = new Thickness(4, 2, 4, 2),
@@ -213,17 +243,26 @@ internal sealed class StreamFloatingCapsuleBar
             RebuildDisplayButtons();
             dockStack.Children.Add(_displaysPanel);
 
-            _virtualDisplayBtn = MakePillButton("+虚拟屏", () => { onToggleVirtualDisplay(); _onReturnFocus(); });
+            _virtualDisplayBtn = MakePillButton("+ 虚拟屏", onToggleVirtualDisplay);
             dockStack.Children.Add(_virtualDisplayBtn);
             dockStack.Children.Add(MakeDivider());
 
-            _fpsPresetBtn = MakeFlyoutButton($"{initialTargetFps} FPS", BuildQualityFlyout(onSelectPreset));
+            _fpsPresetBtn = MakeFlyoutButton($"{initialTargetFps} Hz", BuildQualityFlyout(onSelectPreset));
+            UiFactory.SetMetricLabel(_fpsPresetBtn, $"{initialTargetFps} Hz");
             dockStack.Children.Add(_fpsPresetBtn);
+
+            _modeButton = MakePillButton("观看模式", onToggleViewOnly);
+            _modeButton.IsEnabled = mayControl;
+            dockStack.Children.Add(_modeButton);
+
+            var keyboardMenu = SettingsView.BuildKeyboardMenu(readMapping, onMappingChanged, isTabStop: false);
+            _mappingButton = MakeFlyoutButton("键盘映射", keyboardMenu);
+            dockStack.Children.Add(_mappingButton);
 
             _privacyBtn = MakePillButton("隐私屏", () => { onTogglePrivacy(); _onReturnFocus(); });
             dockStack.Children.Add(_privacyBtn);
 
-            _muteBtn = MakePillButton("声音", () => { onToggleMute(); _onReturnFocus(); });
+            _muteBtn = MakePillButton("静音", onToggleMute);
             dockStack.Children.Add(_muteBtn);
 
             var chordFlyout = new MenuFlyout();
@@ -231,7 +270,9 @@ internal sealed class StreamFloatingCapsuleBar
             AddFlyoutItem(chordFlyout, "发送 Win / Command", () => onSendKeyChord(StreamKeyChord.WinOrCmd));
             AddFlyoutItem(chordFlyout, "发送 Alt+Tab", () => onSendKeyChord(StreamKeyChord.AltTab));
             AddFlyoutItem(chordFlyout, "远端锁屏", () => onSendKeyChord(StreamKeyChord.LockScreen));
-            dockStack.Children.Add(MakeFlyoutButton("快捷键", chordFlyout));
+            _chordButton = MakeFlyoutButton("快捷键", chordFlyout);
+            dockStack.Children.Add(_chordButton);
+            SetViewOnly(isViewOnly);
 
             dockStack.Children.Add(MakeDivider());
             dockStack.Children.Add(MakePillButton("文件", () => { onOpenFileTransfer(); _onReturnFocus(); }));
@@ -254,18 +295,34 @@ internal sealed class StreamFloatingCapsuleBar
 
         dockStack.Children.Add(MakeDivider());
         dockStack.Children.Add(MakePillButton("全屏", () => { onToggleFullscreen(); _onReturnFocus(); }));
-        dockStack.Children.Add(MakePillButton("断开", () => onDisconnect(), DangerRedBg, FontWeights.SemiBold));
+        dockStack.Children.Add(MakePillButton("断开", onDisconnect, DangerRedBg, FontWeights.SemiBold));
 
+        _notice = new TextBlock
+        {
+            Foreground = WhiteBrush, FontSize = 12, TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(6, 2, 6, 1), Visibility = Visibility.Collapsed,
+        };
+        var dock = new StackPanel { Spacing = 4 };
+        dock.Children.Add(new ScrollViewer
+        {
+            Content = dockStack,
+            HorizontalScrollMode = ScrollMode.Enabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollMode = ScrollMode.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            IsTabStop = false,
+        });
+        dock.Children.Add(_notice);
         _expandedDock = new Border
         {
-            Background = DockBg,
+            Background = UiFactory.VideoGlass(),
             BorderBrush = CapsuleBorder,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(16),
             Padding = new Thickness(10, 6, 10, 6),
             HorizontalAlignment = HorizontalAlignment.Center,
             Visibility = Visibility.Collapsed,
-            Child = dockStack,
+            Child = dock,
         };
 
         _root.Children.Add(_collapsedPill);
@@ -274,18 +331,51 @@ internal sealed class StreamFloatingCapsuleBar
         _root.PointerEntered += (_, _) =>
         {
             _isPointerInside = true;
+            _collapsedPill.Opacity = 1;
             _autoCollapseTimer.Stop();
             if (!_isExpanded) SetExpanded(true);
         };
         _root.PointerExited += (_, _) =>
         {
             _isPointerInside = false;
-            if (_isExpanded)
+            if (!_menuOpen)
             {
                 _autoCollapseTimer.Stop();
                 _autoCollapseTimer.Start();
             }
         };
+    }
+
+    public void Stop()
+    {
+        _autoCollapseTimer.Stop();
+        _pulse.Stop();
+    }
+
+    public void SetViewOnly(bool value)
+    {
+        if (_modeButton is null || _chordButton is null) return;
+        _modeButton.Content = value ? "观看中 · 切换控制" : "控制中 · 切换观看";
+        if (!_modeButton.IsEnabled) _modeButton.Content = "仅可观看";
+        _modeButton.Background = value ? ActiveAmberBg : BtnBg;
+        _chordButton.IsEnabled = !value;
+    }
+
+    public void SetShortcutCaptureUnavailable()
+    {
+        if (_mappingButton is not null)
+            ToolTipService.SetToolTip(_mappingButton, "系统快捷键透传不可用。重新打开串流窗口可重试。");
+    }
+
+    public void SetControlAvailable(bool enabled)
+    {
+        if (_modeButton is not null) _modeButton.IsEnabled = enabled;
+    }
+
+    public void SetNotice(string? message)
+    {
+        _notice.Text = message ?? "";
+        _notice.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     public void SetRouteLabel(string routeLabel) => _routeBadge.Text = routeLabel;
@@ -305,8 +395,10 @@ internal sealed class StreamFloatingCapsuleBar
         var dot = healthy ? GreenDot : OrangeDot;
         _collapsedDot.Fill = dot;
         _expandedDot.Fill = dot;
-        string latencyPart = latencyMs > 0 ? $"{latencyMs:F1}ms" : _routeBadge.Text;
-        _collapsedText.Text = $"{renderFps:F0} FPS · {latencyPart} · {_codecName}";
+        string latencyPart = latencyMs > 0 ? $"{latencyMs:F1} ms" : "— ms";
+        string route = _localPreview ? "本机" :
+            _routeBadge.Text.StartsWith("L1", StringComparison.Ordinal) ? "P2P" : "Relay";
+        _collapsedText.Text = $"{renderFps:F0} FPS · {latencyPart} · {route}";
         _expandedTelemetry.Text = string.IsNullOrWhiteSpace(extraDetail)
             ? $"{renderFps:F0} FPS · {latencyPart}"
             : extraDetail;
@@ -329,22 +421,21 @@ internal sealed class StreamFloatingCapsuleBar
     public void SetVirtualDisplayActive(bool enabled)
     {
         if (_virtualDisplayBtn is null) return;
-        _virtualDisplayBtn.Content = enabled ? "虚拟屏✓" : "+虚拟屏";
+        _virtualDisplayBtn.Content = enabled ? "关闭虚拟屏" : "+ 虚拟屏";
         _virtualDisplayBtn.Background = enabled ? ActiveBlueBg : BtnBg;
     }
 
     public void SetMuted(bool muted)
     {
         if (_muteBtn is null) return;
-        _muteBtn.Content = muted ? "已静音" : "声音";
+        _muteBtn.Content = muted ? "取消静音" : "静音";
         _muteBtn.Background = muted ? ActiveAmberBg : BtnBg;
     }
 
-    public void SetTargetPreset(int fps, uint bitrateKbps)
+    public void SetTargetPreset(int fps)
     {
         _targetFps = fps;
-        _bitrateKbps = bitrateKbps;
-        if (_fpsPresetBtn is not null) _fpsPresetBtn.Content = $"{fps} FPS";
+        if (_fpsPresetBtn is not null && _fpsPresetBtn.Content is TextBlock label) label.Text = $"{fps} Hz";
     }
 
     public void SetOsdVisible(bool visible)
@@ -369,20 +460,17 @@ internal sealed class StreamFloatingCapsuleBar
         _displaysPanel.Children.Clear();
         if (_displays.Count == 0)
         {
-            _displaysPanel.Children.Add(MakePillButton("屏1", () => { _onSelectDisplay(0); _onReturnFocus(); }, ActiveBlueBg));
             return;
         }
-        int limit = Math.Min(4, _displays.Count);
+        int limit = _displays.Count;
         for (int i = 0; i < limit; i++)
         {
             var disp = _displays[i];
             bool active = disp.Index == _activeDisplayIndex;
             _displaysPanel.Children.Add(MakePillButton(
-                $"屏{i + 1}",
+                $"屏 {i + 1}",
                 () =>
                 {
-                    _activeDisplayIndex = disp.Index;
-                    RebuildDisplayButtons();
                     _onSelectDisplay(disp.Index);
                     _onReturnFocus();
                 },
@@ -393,21 +481,22 @@ internal sealed class StreamFloatingCapsuleBar
     private MenuFlyout BuildQualityFlyout(Action<int, uint> onSelectPreset)
     {
         var flyout = new MenuFlyout();
-        AddFlyoutItem(flyout, "60 FPS (省流 14M)", () => { SetTargetPreset(60, 14_000); onSelectPreset(60, 14_000); });
-        AddFlyoutItem(flyout, "120 FPS (原画 30M)", () => { SetTargetPreset(120, 30_000); onSelectPreset(120, 30_000); });
-        AddFlyoutItem(flyout, "144 FPS (高刷 45M)", () => { SetTargetPreset(144, 45_000); onSelectPreset(144, 45_000); });
-        AddFlyoutItem(flyout, "165+ FPS (极速原画 60M)", () => { SetTargetPreset(165, 60_000); onSelectPreset(165, 60_000); });
+        AddFlyoutItem(flyout, "60 Hz · 14 Mbps", () => onSelectPreset(60, 14_000));
+        AddFlyoutItem(flyout, "120 Hz · 30 Mbps", () => onSelectPreset(120, 30_000));
+        AddFlyoutItem(flyout, "144 Hz · 45 Mbps", () => onSelectPreset(144, 45_000));
+        AddFlyoutItem(flyout, "165 Hz · 60 Mbps", () => onSelectPreset(165, 60_000));
         flyout.Items.Add(new MenuFlyoutSeparator());
-        AddFlyoutItem(flyout, "画质：极致 60M", () => { SetTargetPreset(_targetFps, 60_000); onSelectPreset(_targetFps, 60_000); });
-        AddFlyoutItem(flyout, "画质：原画 30M", () => { SetTargetPreset(_targetFps, 30_000); onSelectPreset(_targetFps, 30_000); });
-        AddFlyoutItem(flyout, "画质：超清 14M", () => { SetTargetPreset(_targetFps, 14_000); onSelectPreset(_targetFps, 14_000); });
-        AddFlyoutItem(flyout, "画质：高清 8M", () => { SetTargetPreset(_targetFps, 8_000); onSelectPreset(_targetFps, 8_000); });
+        AddFlyoutItem(flyout, "60 Mbps", () => onSelectPreset(_targetFps, 60_000));
+        AddFlyoutItem(flyout, "30 Mbps", () => onSelectPreset(_targetFps, 30_000));
+        AddFlyoutItem(flyout, "14 Mbps", () => onSelectPreset(_targetFps, 14_000));
+        AddFlyoutItem(flyout, "8 Mbps", () => onSelectPreset(_targetFps, 8_000));
         return flyout;
     }
 
     private void AddFlyoutItem(MenuFlyout flyout, string text, Action action)
     {
-        var item = new MenuFlyoutItem { Text = text };
+        var item = new MenuFlyoutItem { Text = text, IsTabStop = false, AllowFocusOnInteraction = false };
+        UiFactory.Tabular(item);
         item.Click += (_, _) =>
         {
             action();
@@ -416,7 +505,7 @@ internal sealed class StreamFloatingCapsuleBar
         flyout.Items.Add(item);
     }
 
-    private static Button MakePillButton(
+    private Button MakePillButton(
         string text,
         Action onClick,
         SolidColorBrush? background = null,
@@ -426,6 +515,7 @@ internal sealed class StreamFloatingCapsuleBar
         {
             Content = text,
             IsTabStop = false,
+            AllowFocusOnInteraction = false,
             FontSize = 11.5,
             FontWeight = weight ?? FontWeights.Medium,
             Background = background ?? BtnBg,
@@ -435,17 +525,30 @@ internal sealed class StreamFloatingCapsuleBar
             Padding = new Thickness(9, 4, 9, 4),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        btn.Click += (_, _) => onClick();
+        btn.Click += (_, _) => { _onReturnFocus(); onClick(); };
         return btn;
     }
 
-    private static Button MakeFlyoutButton(string text, MenuFlyout flyout)
+    private Button MakeFlyoutButton(string text, MenuFlyout flyout)
     {
+        flyout.Opening += (_, _) =>
+        {
+            _menuOpen = true;
+            _autoCollapseTimer.Stop();
+            _onMenuOpenChanged(true);
+        };
+        flyout.Closed += (_, _) =>
+        {
+            _menuOpen = false;
+            _onMenuOpenChanged(false);
+            if (!_isPointerInside) _autoCollapseTimer.Start();
+        };
         return new Button
         {
             Content = text,
             Flyout = flyout,
             IsTabStop = false,
+            AllowFocusOnInteraction = false,
             FontSize = 11.5,
             FontWeight = FontWeights.Medium,
             Background = BtnBg,

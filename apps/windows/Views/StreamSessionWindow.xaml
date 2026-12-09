@@ -11,13 +11,13 @@
             x:Name="VideoInputSurface"
             Background="Transparent"
             IsTabStop="True"
+            AllowDrop="True"
+            LostFocus="OnVideoLostFocus"
             PointerMoved="OnVideoPointerMoved"
             PointerPressed="OnVideoPointerPressed"
             PointerReleased="OnVideoPointerReleased"
             PointerCaptureLost="OnVideoPointerCaptureLost"
-            PointerWheelChanged="OnVideoPointerWheelChanged"
-            KeyDown="OnVideoKeyDown"
-            KeyUp="OnVideoKeyUp">
+            PointerWheelChanged="OnVideoPointerWheelChanged">
             <SwapChainPanel
                 x:Name="StreamSwapChainPanel"
                 HorizontalAlignment="Stretch"
@@ -48,24 +48,30 @@
                         x:Name="OsdFpsLine"
                         FontSize="11.5"
                         FontFamily="Cascadia Mono, Consolas"
+                        Typography.NumeralAlignment="Tabular"
                         Foreground="#4ADE80" />
                     <TextBlock
                         x:Name="OsdTimingLine"
                         FontSize="11.5"
                         FontFamily="Cascadia Mono, Consolas"
+                        Typography.NumeralAlignment="Tabular"
                         Foreground="#E4E4E7" />
                     <TextBlock
                         x:Name="OsdBottleneckLine"
                         FontSize="11.5"
                         FontFamily="Cascadia Mono, Consolas"
+                        Typography.NumeralAlignment="Tabular"
                         Foreground="#22D3EE" />
                     <TextBlock
                         x:Name="OsdPolicyLine"
                         FontSize="11"
                         FontFamily="Cascadia Mono, Consolas"
+                        Typography.NumeralAlignment="Tabular"
                         Foreground="#A1A1AA" />
                 </StackPanel>
             </Border>
+
+        </Grid>
 
             <!-- Actionable Error Overlay (hidden unless capture fails) -->
             <Border
@@ -100,6 +106,7 @@
                     <Button
                         Content="重试连接"
                         IsTabStop="False"
+                        AllowFocusOnInteraction="False"
                         Click="OnRetryCaptureClick"
                         HorizontalAlignment="Center"
                         Background="#0A84FF"
@@ -108,13 +115,22 @@
                         Padding="18,8" />
                 </StackPanel>
             </Border>
-        </Grid>
+        <Grid
+            x:Name="ToolDrawerHost"
+            HorizontalAlignment="Right"
+            VerticalAlignment="Stretch"
+            Margin="16,60,16,56" />
 
-        <!-- UU-style Two-State Floating Glass Capsule HUD (top-center, collapsed by default) -->
         <Grid
             x:Name="FloatingCapsuleHost"
-            HorizontalAlignment="Center"
             VerticalAlignment="Top"
             Margin="12,10,12,0" />
+        <Grid
+            x:Name="TransferProgressHost"
+            HorizontalAlignment="Right"
+            VerticalAlignment="Bottom"
+            IsHitTestVisible="False"
+            Visibility="Collapsed"
+            Margin="16" />
     </Grid>
 </Window>

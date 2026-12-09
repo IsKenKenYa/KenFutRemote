@@ -31,7 +31,6 @@ public sealed unsafe class LocalSurfacePreview : IDisposable
         public uint TotalMetadataBufferSize, PointerShapeBufferSize;
     }
 
-    private readonly object _lock = new();
     private D3D11VideoSurface? _surface;
     private IntPtr _dupl, _tex, _srv;
     private uint _texW, _texH;
@@ -49,15 +48,11 @@ public sealed unsafe class LocalSurfacePreview : IDisposable
     public event Action<LoopbackTelemetry>? TelemetryUpdated;
     public event Action<string>? ErrorOccurred;
 
-    public void StartForSwapChainPanel(
-        Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
-        uint w, uint h, float sx, float sy, int targetFps)
+    internal void StartForComposition(D3D11VideoSurface surface, int targetFps)
     {
         Stop();
         _targetFps = Math.Clamp(targetFps, 30, 240);
-        var surf = new D3D11VideoSurface();
-        surf.InitializeForSwapChainPanel(panel, w, h, sx, sy, bindPrimaryOutput: true, videoSupport: false);
-        _surface = surf;
+        _surface = surface;
         EnsureDuplication();
         StartThread();
     }
@@ -73,7 +68,8 @@ public sealed unsafe class LocalSurfacePreview : IDisposable
         StartThread();
     }
 
-    public void RequestResize(uint w, uint h, float sx = 1.0f, float sy = 1.0f) { lock (_lock) _surface?.RequestResize(w, h, sx, sy); }
+    public void RequestResize(uint w, uint h, float sx = 1.0f, float sy = 1.0f) =>
+        Volatile.Read(ref _surface)?.RequestResize(w, h, sx, sy);
     public void UpdateTargetFps(int fps) => _targetFps = Math.Clamp(fps, 30, 240);
 
     public void Stop()
@@ -116,7 +112,7 @@ public sealed unsafe class LocalSurfacePreview : IDisposable
         {
             try
             {
-                bool resized; lock (_lock) resized = _surface.ApplyPendingResize();
+                bool resized = _surface.ApplyPendingResize();
                 if (_dupl == IntPtr.Zero) { Thread.Sleep(60); EnsureDuplication(); continue; }
 
                 var dVtbl = *(IntPtr**)_dupl;

@@ -4,6 +4,7 @@
 // (0xE000 high byte marks extended scancodes, matching Windows `KEYEVENTF_EXTENDEDKEY` /
 // `WindowsInputInjector.cs` and `StreamInputRouter.cs`).
 
+import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
@@ -229,5 +230,94 @@ public enum MacKeycodeMapper {
             }
         }
         return mapped.map { CGKeyCode($0) }
+    }
+}
+
+enum StreamModifier: String, CaseIterable, Identifiable {
+    case control = "Ctrl"
+    case command = "Cmd / Win"
+    case alt = "Alt / Opt"
+
+    var id: Self { self }
+
+    var flag: NSEvent.ModifierFlags {
+        switch self {
+        case .control: .control
+        case .command: .command
+        case .alt: .option
+        }
+    }
+
+    var wireFlag: UInt8 {
+        switch self {
+        case .control: 0x02
+        case .command: 0x08
+        case .alt: 0x04
+        }
+    }
+
+    var scanCodes: (left: UInt16, right: UInt16) {
+        switch self {
+        case .control: (MacKeycodeMapper.set1LeftCtrl, MacKeycodeMapper.set1RightCtrl)
+        case .command: (MacKeycodeMapper.set1LeftWin, MacKeycodeMapper.set1RightWin)
+        case .alt: (MacKeycodeMapper.set1LeftAlt, MacKeycodeMapper.set1RightAlt)
+        }
+    }
+}
+
+struct MappedStreamKey: Equatable {
+    let scanCode: UInt16
+    let modifiers: UInt8
+}
+
+struct StreamKeyboardSettings: Equatable {
+    var smartMatch = true
+    var control: StreamModifier = .control
+    var command: StreamModifier = .command
+    var alt: StreamModifier = .alt
+    var systemShortcutPassthrough = false
+
+    func map(_ scanCode: UInt16, flags: NSEvent.ModifierFlags,
+             source: DevicePlatform = .macos, target: DevicePlatform) -> MappedStreamKey {
+        var outputCode = scanCode
+        var outputFlags: UInt8 = flags.contains(.shift) ? 0x01 : 0
+        for modifier in StreamModifier.allCases {
+            let output = destination(for: modifier, source: source, target: target)
+            if flags.contains(modifier.flag) { outputFlags |= output.wireFlag }
+            if scanCode == modifier.scanCodes.left { outputCode = output.scanCodes.left }
+            if scanCode == modifier.scanCodes.right { outputCode = output.scanCodes.right }
+        }
+        return MappedStreamKey(scanCode: outputCode, modifiers: outputFlags)
+    }
+
+    func keepsShortcutLocal(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
+        guard !systemShortcutPassthrough, flags.contains(.command), !flags.contains(.control) else {
+            return false
+        }
+        switch Int(keyCode) {
+        case kVK_ANSI_Grave, kVK_ANSI_H, kVK_ANSI_M, kVK_ANSI_W, kVK_ANSI_Q, kVK_ANSI_Comma, kVK_Tab:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func destination(for modifier: StreamModifier, source: DevicePlatform,
+                             target: DevicePlatform) -> StreamModifier {
+        if smartMatch {
+            guard (source == .macos && target == .windows) || (source == .windows && target == .macos) else {
+                return modifier
+            }
+            switch modifier {
+            case .control: return .command
+            case .command: return .control
+            case .alt: return .alt
+            }
+        }
+        switch modifier {
+        case .control: return control
+        case .command: return command
+        case .alt: return alt
+        }
     }
 }

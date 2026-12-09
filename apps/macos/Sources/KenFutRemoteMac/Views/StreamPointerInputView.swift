@@ -15,10 +15,7 @@ struct RemotePointerInputCaptureView: NSViewRepresentable {
     let videoWidth: Int
     let videoHeight: Int
     let cursorShape: String
-    let onMove: (Double, Double) -> Void
-    let onButton: (Int32, Bool) -> Void
-    let onWheel: (Int32, Int32) -> Void
-    let onFocusLost: () -> Void
+    let input: StreamInputRouter
 
     func makeNSView(context: Context) -> PointerCaptureNSView {
         let v = PointerCaptureNSView()
@@ -26,10 +23,7 @@ struct RemotePointerInputCaptureView: NSViewRepresentable {
         v.videoWidth = videoWidth
         v.videoHeight = videoHeight
         v.updateCursorShape(cursorShape)
-        v.onMove = onMove
-        v.onButton = onButton
-        v.onWheel = onWheel
-        v.onFocusLost = onFocusLost
+        v.input = input
         return v
     }
 
@@ -38,10 +32,7 @@ struct RemotePointerInputCaptureView: NSViewRepresentable {
         nsView.videoWidth = videoWidth
         nsView.videoHeight = videoHeight
         nsView.updateCursorShape(cursorShape)
-        nsView.onMove = onMove
-        nsView.onButton = onButton
-        nsView.onWheel = onWheel
-        nsView.onFocusLost = onFocusLost
+        nsView.input = input
     }
 }
 
@@ -49,10 +40,7 @@ final class PointerCaptureNSView: NSView {
     weak var windowRef: StreamWindowRef?
     var videoWidth: Int = 0
     var videoHeight: Int = 0
-    var onMove: ((Double, Double) -> Void)?
-    var onButton: ((Int32, Bool) -> Void)?
-    var onWheel: ((Int32, Int32) -> Void)?
-    var onFocusLost: (() -> Void)?
+    weak var input: StreamInputRouter?
 
     private var activeCursorShape: String = "arrow"
     private var leftHeld = false
@@ -60,7 +48,11 @@ final class PointerCaptureNSView: NSView {
     private var middleHeld = false
     private var focusObservers: [NSObjectProtocol] = []
 
-    override var acceptsFirstResponder: Bool { true }
+    override var acceptsFirstResponder: Bool { input?.acceptsInput == true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        input?.acceptsInput == true ? super.hitTest(point) : nil
+    }
 
     func updateCursorShape(_ shape: String) {
         guard shape != activeCursorShape else { return }
@@ -112,10 +104,10 @@ final class PointerCaptureNSView: NSView {
     }
 
     private func releaseHeldButtons() {
-        if leftHeld { leftHeld = false; onButton?(0, false) }
-        if rightHeld { rightHeld = false; onButton?(1, false) }
-        if middleHeld { middleHeld = false; onButton?(2, false) }
-        onFocusLost?()
+        leftHeld = false
+        rightHeld = false
+        middleHeld = false
+        input?.releaseHeldInput()
     }
 
     override func updateTrackingAreas() {
@@ -170,8 +162,8 @@ final class PointerCaptureNSView: NSView {
     }
 
     private func sendNormalizedPos(_ event: NSEvent, isDragging: Bool) {
-        if let (nx, ny) = mapNormalizedPos(event, isDragging: isDragging) {
-            onMove?(nx, ny)
+        if input?.acceptsInput == true, let (nx, ny) = mapNormalizedPos(event, isDragging: isDragging) {
+            input?.send(.move(nx, ny))
         }
     }
 
@@ -194,14 +186,14 @@ final class PointerCaptureNSView: NSView {
         guard window?.isKeyWindow == true else { super.mouseDown(with: event); return }
         sendNormalizedPos(event, isDragging: false)
         leftHeld = true
-        onButton?(0, true)
+        input?.send(.button(0, true))
     }
 
     override func mouseUp(with event: NSEvent) {
         if leftHeld {
             sendNormalizedPos(event, isDragging: true)
             leftHeld = false
-            onButton?(0, false)
+            input?.send(.button(0, false))
         }
     }
 
@@ -209,14 +201,14 @@ final class PointerCaptureNSView: NSView {
         guard window?.isKeyWindow == true else { super.rightMouseDown(with: event); return }
         sendNormalizedPos(event, isDragging: false)
         rightHeld = true
-        onButton?(1, true)
+        input?.send(.button(1, true))
     }
 
     override func rightMouseUp(with event: NSEvent) {
         if rightHeld {
             sendNormalizedPos(event, isDragging: true)
             rightHeld = false
-            onButton?(1, false)
+            input?.send(.button(1, false))
         }
     }
 
@@ -224,19 +216,55 @@ final class PointerCaptureNSView: NSView {
         guard window?.isKeyWindow == true else { super.otherMouseDown(with: event); return }
         sendNormalizedPos(event, isDragging: false)
         middleHeld = true
-        onButton?(2, true)
+        input?.send(.button(2, true))
     }
 
     override func otherMouseUp(with event: NSEvent) {
         if middleHeld {
             sendNormalizedPos(event, isDragging: true)
             middleHeld = false
-            onButton?(2, false)
+            input?.send(.button(2, false))
         }
     }
 
     override func scrollWheel(with event: NSEvent) {
         guard window?.isKeyWindow == true else { super.scrollWheel(with: event); return }
-        onWheel?(Int32(event.scrollingDeltaX.rounded()), Int32(event.scrollingDeltaY.rounded()))
+        input?.send(.wheel(Int32(event.scrollingDeltaX.rounded()), Int32(event.scrollingDeltaY.rounded())))
+    }
+}
+
+@MainActor
+func monitorStreamKeyboard(windowRef: StreamWindowRef, input: StreamInputRouter,
+                           target: DevicePlatform, settings: @escaping () -> StreamKeyboardSettings) -> Any? {
+    NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { event in
+        guard let window = windowRef.window, event.window === window,
+              window.isKeyWindow, window.attachedSheet == nil, input.acceptsInput else { return event }
+
+        let settings = settings()
+        let flags = event.modifierFlags
+        let keyCode = event.keyCode
+        let isHeld = input.isHoldingPhysicalKey(keyCode)
+        if event.type != .flagsChanged,
+           !isHeld, settings.keepsShortcutLocal(keyCode: keyCode, flags: flags) {
+            return event
+        }
+        guard let scanCode = MacKeycodeMapper.macKeyCodeToSet1Scancode(keyCode) else { return event }
+        let mapped = settings.map(scanCode, flags: flags, target: target)
+        if event.type == .flagsChanged {
+            let flag: NSEvent.ModifierFlags
+            switch scanCode {
+            case MacKeycodeMapper.set1LeftShift, MacKeycodeMapper.set1RightShift: flag = .shift
+            case MacKeycodeMapper.set1LeftCtrl, MacKeycodeMapper.set1RightCtrl: flag = .control
+            case MacKeycodeMapper.set1LeftAlt, MacKeycodeMapper.set1RightAlt: flag = .option
+            case MacKeycodeMapper.set1LeftWin, MacKeycodeMapper.set1RightWin: flag = .command
+            case MacKeycodeMapper.set1CapsLock: flag = .capsLock
+            default: return event
+            }
+            input.sendPhysicalKey(keyCode, pressed: flags.contains(flag) && !isHeld, mapped: mapped)
+            return event
+        }
+        if event.type == .keyUp && !isHeld { return event }
+        input.sendPhysicalKey(keyCode, pressed: event.type == .keyDown, mapped: mapped)
+        return nil
     }
 }

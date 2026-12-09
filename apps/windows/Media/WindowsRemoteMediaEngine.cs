@@ -101,6 +101,13 @@ public sealed class WindowsUnifiedHost : IDisposable
     private readonly object _captureLock = new();
     private Thread? _captureThread;
     private Thread? _peripheralsThread;
+    private WindowsDisplayTopology? _displayTopology;
+    private sealed record CapturedDisplay(WindowsDisplayTopology Topology, WindowsDisplay Display);
+    private CapturedDisplay? _captureDisplay;
+    private WindowsDisplay? _selectedDisplay;
+    private readonly object _displayLock = new();
+    private int _captureRequest;
+    private ulong _lastEncodedFrame;
     private byte _curCodec = 2;
     private uint _curW = 2560, _curH = 1440, _curBitrateKbps = 24_000;
     private ushort _curFps = 120;
@@ -114,6 +121,8 @@ public sealed class WindowsUnifiedHost : IDisposable
     // _audioLock 保护采集对象、代次号及音频 FFI 对主机句柄的使用。
     private int _audioGeneration;
     private bool _audioSessionActive;
+    private bool _audioTransmissionEnabled = true;
+    private int _audioRequest;
 
     public bool IsRunning { get { lock (_lock) return _hostHandle != IntPtr.Zero; } }
     public string? LastError { get; private set; }
@@ -356,7 +365,13 @@ public sealed class WindowsUnifiedHost : IDisposable
         MarkInputActivity();
         switch (type)
         {
-            case 0x01: WindowsInputInjector.InjectMouseAbs((ushort)Math.Clamp(a, 0, 65535), (ushort)Math.Clamp(b, 0, 65535)); break;
+            case 0x01:
+                if (Volatile.Read(ref _captureDisplay) is { } current)
+                {
+                    var (x, y) = current.Topology.Map(current.Display, a, b);
+                    WindowsInputInjector.InjectMouseAbs(x, y);
+                }
+                break;
             case 0x02: WindowsInputInjector.InjectMouseRel((short)Math.Clamp(a, short.MinValue, short.MaxValue), (short)Math.Clamp(b, short.MinValue, short.MaxValue)); break;
             case 0x03: WindowsInputInjector.InjectMouseButton((byte)a, b != 0); break;
             case 0x04: WindowsInputInjector.InjectMouseWheel((short)Math.Clamp(a, short.MinValue, short.MaxValue), (short)Math.Clamp(b, short.MinValue, short.MaxValue)); break;
@@ -368,6 +383,13 @@ public sealed class WindowsUnifiedHost : IDisposable
     {
         if (state == 1)
         {
+            Interlocked.Increment(ref _captureRequest);
+            lock (_displayLock)
+            {
+                _selectedDisplay = null;
+                _displayTopology = null;
+                Volatile.Write(ref _captureDisplay, null);
+            }
             _curCodec = codec; _curW = w; _curH = h; _curFps = fps; _curBitrateKbps = bitrateKbps;
             _onLog?.Invoke($"远端设备已接入 ({w}×{h} @ {fps} FPS, {bitrateKbps / 1000} Mbps)");
             StartCaptureThread(codec, w, h, fps, bitrateKbps);
@@ -378,6 +400,8 @@ public sealed class WindowsUnifiedHost : IDisposable
                 lock (_lock) hostHandle = _hostHandle;
                 if (hostHandle == IntPtr.Zero) return;
                 _audioSessionActive = true;
+                _audioTransmissionEnabled = true;
+                Interlocked.Increment(ref _audioRequest);
                 ++_audioGeneration;
                 StopAudioCaptureLocked();
                 QueueAudioCaptureLocked(hostHandle);
@@ -385,12 +409,14 @@ public sealed class WindowsUnifiedHost : IDisposable
         }
         else if (state == 2)
         {
+            Interlocked.Increment(ref _captureRequest);
             _onLog?.Invoke("远端设备已断开，停止采集与硬件编码并释放残余键鼠状态");
             WindowsInputInjector.ReleaseAllInputs();
             _fileClipboardOffer.Clear();
             lock (_audioLock)
             {
                 _audioSessionActive = false;
+                Interlocked.Increment(ref _audioRequest);
                 ++_audioGeneration;
                 StopAudioCaptureLocked();
             }
@@ -456,9 +482,16 @@ public sealed class WindowsUnifiedHost : IDisposable
                 uint h = doc.RootElement.TryGetProperty("height", out var hp) && hp.GetUInt32() >= 360 ? hp.GetUInt32() : _curH;
                 ushort fps = doc.RootElement.TryGetProperty("fps", out var fp) ? (ushort)Math.Clamp((int)fp.GetUInt16(), 30, 240) : _curFps;
                 uint br = doc.RootElement.TryGetProperty("bitrate_kbps", out var bp) ? Math.Clamp(bp.GetUInt32(), 2000u, 500_000u) : _curBitrateKbps;
-                _curW = w; _curH = h; _curFps = fps; _curBitrateKbps = br;
-                _onLog?.Invoke($"远端动态调整流参数：{w}×{h} @ {fps} FPS, {br / 1000} Mbps");
-                ThreadPool.QueueUserWorkItem(_ => StartCaptureThread(_curCodec, _curW, _curH, _curFps, _curBitrateKbps));
+                uint? display = doc.RootElement.TryGetProperty("display_index", out var dp) && dp.TryGetUInt32(out uint index) ? index : null;
+                int request = Interlocked.Increment(ref _captureRequest);
+                ThreadPool.QueueUserWorkItem(_ => ReconfigureCapture(w, h, fps, br, display, request));
+            }
+            else if (type == "audio_config" && doc.RootElement.TryGetProperty("enabled", out var audioEnabled) &&
+                audioEnabled.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                bool enabled = audioEnabled.GetBoolean();
+                int request = Interlocked.Increment(ref _audioRequest);
+                ThreadPool.QueueUserWorkItem(_ => SetRemoteAudio(enabled, request));
             }
             else if (type == "privacy_mode")
             {
@@ -484,18 +517,66 @@ public sealed class WindowsUnifiedHost : IDisposable
         catch (Exception ex) { Trace.WriteLine($"[kfr-host] ignored malformed control JSON: {ex.Message}"); }
     }
 
-    private void StartCaptureThread(byte codec, uint targetW, uint targetH, ushort fps, uint bitrateKbps)
+    private void ReconfigureCapture(uint width, uint height, ushort fps, uint bitrate, uint? displayIndex, int? request = null)
+    {
+        lock (_captureLock)
+        {
+            if (!_captureRunning || (request.HasValue && request.Value != Volatile.Read(ref _captureRequest))) return;
+            WindowsDisplay? display = null;
+            CaptureSetup? prepared = null;
+            if (displayIndex is uint index)
+            {
+                WindowsDisplayTopology? topology;
+                lock (_displayLock)
+                {
+                    topology = _displayTopology;
+                    if (topology is not null && index < topology.Displays.Length)
+                        display = topology.Displays[(int)index];
+                }
+                if (topology is null || display is null)
+                {
+                    ReportDisplayFailure("选中的显示器已断开，请重新选择。");
+                    return;
+                }
+                width = (uint)display.Width;
+                height = (uint)display.Height;
+                if (Volatile.Read(ref _captureDisplay)?.Display.Handle != display.Handle)
+                {
+                    try { prepared = PrepareCapture(topology, (int)index, _curCodec, width, height, fps, bitrate); }
+                    catch (Exception ex)
+                    {
+                        ReportDisplayFailure(ex.Message);
+                        return;
+                    }
+                }
+                if (request.HasValue && request.Value != Volatile.Read(ref _captureRequest))
+                {
+                    prepared?.Dispose();
+                    return;
+                }
+                lock (_displayLock) _selectedDisplay = display;
+            }
+            _curW = width; _curH = height; _curFps = fps; _curBitrateKbps = bitrate;
+            StartCaptureThread(_curCodec, width, height, fps, bitrate, prepared);
+        }
+    }
+
+    private void StartCaptureThread(byte codec, uint targetW, uint targetH, ushort fps, uint bitrateKbps, CaptureSetup? prepared = null)
     {
         lock (_captureLock)
         {
             lock (_lock)
             {
-                if (_hostHandle == IntPtr.Zero) return;
+                if (_hostHandle == IntPtr.Zero)
+                {
+                    prepared?.Dispose();
+                    return;
+                }
             }
             StopCaptureThread();
             _captureRunning = true;
             Interlocked.Exchange(ref _forceIdrFlag, 1);
-            _captureThread = new Thread(() => CaptureAndEncodeLoop(codec, targetW, targetH, fps, bitrateKbps))
+            _captureThread = new Thread(() => CaptureAndEncodeLoop(codec, targetW, targetH, fps, bitrateKbps, prepared))
             {
                 IsBackground = true, Name = "KenFutRemote.HostEncoder", Priority = ThreadPriority.Highest,
             };
@@ -647,6 +728,26 @@ public sealed class WindowsUnifiedHost : IDisposable
         ThreadPool.QueueUserWorkItem(_ => StartAudioCaptureIfPermitted(host, generation));
     }
 
+    private void SetRemoteAudio(bool enabled, int request)
+    {
+        lock (_audioLock)
+        {
+            if (request != Volatile.Read(ref _audioRequest) || !_audioSessionActive ||
+                _audioTransmissionEnabled == enabled) return;
+            _audioTransmissionEnabled = enabled;
+            ++_audioGeneration;
+            if (!enabled)
+            {
+                StopAudioCaptureLocked();
+                return;
+            }
+            lock (_lock)
+            {
+                if (_hostHandle != IntPtr.Zero) QueueAudioCaptureLocked(_hostHandle);
+            }
+        }
+    }
+
     /// <summary>
     /// 会话建立后按主机权限决定是否启动系统声音采集。没有声音权限只是不发声音，但失败原因必须留给界面。
     /// </summary>
@@ -655,7 +756,7 @@ public sealed class WindowsUnifiedHost : IDisposable
         WasapiLoopbackAudioCapture capture;
         lock (_audioLock)
         {
-            if (!_audioSessionActive || generation != _audioGeneration || _audioCapture is not null) return;
+            if (!_audioSessionActive || !_audioTransmissionEnabled || generation != _audioGeneration || _audioCapture is not null) return;
             lock (_lock)
             {
                 if (_hostHandle != host) return;
@@ -705,7 +806,6 @@ public sealed class WindowsUnifiedHost : IDisposable
 
     private void PeripheralsLoop()
     {
-        SendHostControlJson($"{{\"type\":\"display_list\",\"active_index\":0,\"displays\":[{{\"index\":0,\"name\":\"主显示器\",\"width\":{_curW},\"height\":{_curH},\"refresh_hz\":{_curFps},\"is_primary\":true}}]}}");
         IntPtr hArrow = LoadCursorW(IntPtr.Zero, (IntPtr)32512);
         IntPtr hIBeam = LoadCursorW(IntPtr.Zero, (IntPtr)32513);
         IntPtr hWait = LoadCursorW(IntPtr.Zero, (IntPtr)32514);
@@ -783,11 +883,68 @@ public sealed class WindowsUnifiedHost : IDisposable
         }
     }
 
+    internal void RefreshDisplayTopology(bool? virtualDisplayEnabled = null, string? notice = null)
+    {
+        try
+        {
+            var topology = WindowsDisplayTopology.Read();
+            WindowsDisplay? selected;
+            lock (_displayLock) selected = _selectedDisplay;
+            int index = Array.FindIndex(topology.Displays, display => display.Handle == selected?.Handle);
+            if (selected is not null && index < 0)
+            {
+                lock (_displayLock) _selectedDisplay = null;
+                ReconfigureCapture(_curW, _curH, _curFps, _curBitrateKbps, null);
+                PublishDisplays(topology, 0, notice, virtualDisplayEnabled);
+                return;
+            }
+            int active = index < 0 ? 0 : index;
+            if (Volatile.Read(ref _captureDisplay) is { } capture &&
+                capture.Display.Handle == topology.Displays[active].Handle)
+                Volatile.Write(ref _captureDisplay, new CapturedDisplay(topology, topology.Displays[active]));
+            PublishDisplays(topology, active, notice, virtualDisplayEnabled);
+        }
+        catch (Exception ex)
+        {
+            _onLog?.Invoke($"无法刷新显示器列表：{ex.Message}");
+        }
+    }
+
+    private void ReportDisplayFailure(string message)
+    {
+        if (Volatile.Read(ref _captureDisplay) is { } current)
+            PublishDisplays(current.Topology, Array.IndexOf(current.Topology.Displays, current.Display), message);
+        else
+            SendHostControlJson(JsonSerializer.Serialize(new
+            {
+                type = "display_list", active_index = 0, displays = Array.Empty<object>(), notice = message,
+            }));
+        _onLog?.Invoke(message);
+    }
+
+    private void PublishDisplays(WindowsDisplayTopology topology, int active,
+        string? notice = null, bool? virtualDisplayEnabled = null)
+    {
+        lock (_displayLock) _displayTopology = topology;
+        SendHostControlJson(JsonSerializer.Serialize(new
+        {
+            type = "display_list", active_index = Math.Max(0, active),
+            notice, virtual_display_enabled = virtualDisplayEnabled,
+            displays = topology.Displays.Select((display, index) => new
+            {
+                index, name = display.Primary ? "主显示器" : $"显示器 {index + 1}",
+                width = display.Width, height = display.Height, refresh_hz = _curFps, is_primary = display.Primary,
+            }),
+        }));
+    }
+
     private void SendHostControlJson(string json)
     {
-        IntPtr h;
-        lock (_lock) h = _hostHandle;
-        if (h != IntPtr.Zero) KfrStreamNative.CoreHostSendControlJson(h, json);
+        lock (_lock)
+        {
+            if (_hostHandle != IntPtr.Zero && !_stoppingHost)
+                KfrStreamNative.CoreHostSendControlJson(_hostHandle, json);
+        }
     }
 
     internal static uint CurrentClipboardSequenceNumber() => GetClipboardSequenceNumber();
@@ -936,46 +1093,102 @@ public sealed class WindowsUnifiedHost : IDisposable
         return false;
     }
 
-    private unsafe void CaptureAndEncodeLoop(byte codec, uint reqW, uint reqH, ushort fps, uint bitrateKbps)
+    private sealed class CaptureSetup(WindowsDisplayTopology topology, int active) : IDisposable
     {
-        IntPtr factory2 = IntPtr.Zero, adapter = IntPtr.Zero, output1 = IntPtr.Zero;
-        IntPtr device = IntPtr.Zero, context = IntPtr.Zero, dupl = IntPtr.Zero, enc = IntPtr.Zero;
-        IntPtr stillTex = IntPtr.Zero;
+        public WindowsDisplayTopology Topology { get; } = topology;
+        public int Active { get; } = active;
+        public WindowsDisplay Display => Topology.Displays[Active];
+        public IntPtr Factory, Adapter, Output, Device, Context, Encoder, Duplication;
+        public uint Width, Height;
+        public byte Codec;
+
+        public unsafe int Duplicate(out IntPtr duplication)
+        {
+            var vtable = *(IntPtr**)Output;
+            var duplicate = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, int>)vtable[IDXGIOutput1_DuplicateOutput];
+            IntPtr handle = IntPtr.Zero;
+            int result = duplicate(Output, Device, &handle);
+            duplication = handle;
+            return result;
+        }
+
+        public void Dispose()
+        {
+            if (Encoder != IntPtr.Zero) KfrStreamNative.WinEncDestroy(Encoder);
+            if (Duplication != IntPtr.Zero) Marshal.Release(Duplication);
+            if (Context != IntPtr.Zero) Marshal.Release(Context);
+            if (Device != IntPtr.Zero) Marshal.Release(Device);
+            if (Output != IntPtr.Zero) Marshal.Release(Output);
+            if (Adapter != IntPtr.Zero) Marshal.Release(Adapter);
+            if (Factory != IntPtr.Zero) Marshal.Release(Factory);
+        }
+    }
+
+    private unsafe CaptureSetup PrepareCapture(WindowsDisplayTopology topology, int active, byte codec,
+        uint reqW, uint reqH, ushort fps, uint bitrateKbps)
+    {
+        var setup = new CaptureSetup(topology, active);
         try
         {
-            if (!D3D11VideoSurface.TryFindPrimaryHardwareOutput(out factory2, out adapter, out output1, out _, out int deskW, out int deskH))
-            {
-                _onLog?.Invoke("推流失败：未找到活动硬件显示器输出");
-                return;
-            }
-            uint* levels = stackalloc uint[] { 0xb100, 0xb000 };
-            if (D3D11VideoSurface.D3D11CreateDevice(adapter, D3D11VideoSurface.D3D_DRIVER_TYPE_UNKNOWN, IntPtr.Zero,
-                    D3D11VideoSurface.D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11VideoSurface.D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                    levels, 2, D3D11VideoSurface.D3D11_SDK_VERSION, out device, out _, out context) < 0 || device == IntPtr.Zero)
-            {
-                _onLog?.Invoke("推流失败：无法在显卡适配器上创建支持 D3D11 视频的硬件设备");
-                return;
-            }
+            if (!D3D11VideoSurface.TryFindPrimaryHardwareOutput(out setup.Factory, out setup.Adapter, out setup.Output,
+                out _, out int deskW, out int deskH, setup.Display.Handle))
+                throw new InvalidOperationException("选中的显示器无法采集，请检查远端显示器和显卡驱动。");
 
-            uint encW = Math.Min((uint)Math.Max(640, deskW), Math.Max(640u, reqW)) & ~1u;
-            uint encH = Math.Min((uint)Math.Max(360, deskH), Math.Max(360u, reqH)) & ~1u;
-            enc = KfrStreamNative.WinEncCreate(device, codec, encW, encH, fps, bitrateKbps);
-            if (enc == IntPtr.Zero && codec == 2)
+            uint* levels = stackalloc uint[] { 0xb100, 0xb000 };
+            if (D3D11VideoSurface.D3D11CreateDevice(setup.Adapter, D3D11VideoSurface.D3D_DRIVER_TYPE_UNKNOWN, IntPtr.Zero,
+                    D3D11VideoSurface.D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11VideoSurface.D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    levels, 2, D3D11VideoSurface.D3D11_SDK_VERSION, out setup.Device, out _, out setup.Context) < 0 || setup.Device == IntPtr.Zero)
+                throw new InvalidOperationException("无法为选中的显示器创建 D3D11 视频设备。");
+
+            setup.Width = Math.Min((uint)Math.Max(640, deskW), Math.Max(640u, reqW)) & ~1u;
+            setup.Height = Math.Min((uint)Math.Max(360, deskH), Math.Max(360u, reqH)) & ~1u;
+            setup.Encoder = KfrStreamNative.WinEncCreate(setup.Device, codec, setup.Width, setup.Height, fps, bitrateKbps);
+            if (setup.Encoder == IntPtr.Zero && codec == 2)
             {
                 codec = 1;
-                enc = KfrStreamNative.WinEncCreate(device, codec, encW, encH, fps, bitrateKbps);
+                setup.Encoder = KfrStreamNative.WinEncCreate(setup.Device, codec, setup.Width, setup.Height, fps, bitrateKbps);
             }
-            if (enc == IntPtr.Zero)
+            if (setup.Encoder == IntPtr.Zero)
+                throw new InvalidOperationException("无法启动选中显示器的编码器，请检查远端显卡驱动。");
+            int hr = setup.Duplicate(out setup.Duplication);
+            if (hr < 0 || setup.Duplication == IntPtr.Zero)
+                throw new InvalidOperationException($"无法采集选中的显示器（0x{hr:X8}）。");
+            setup.Codec = codec;
+            return setup;
+        }
+        catch
+        {
+            setup.Dispose();
+            throw;
+        }
+    }
+
+    private unsafe void CaptureAndEncodeLoop(byte codec, uint reqW, uint reqH, ushort fps, uint bitrateKbps, CaptureSetup? setup)
+    {
+        IntPtr dupl = IntPtr.Zero;
+        IntPtr stillTex = IntPtr.Zero;
+        ulong frameId = _lastEncodedFrame;
+        bool publishedDisplay = false;
+        try
+        {
+            if (setup is null)
             {
-                _onLog?.Invoke($"硬件编码器创建失败（codec={codec}，{encW}×{encH} @ {fps} FPS），请更新显卡驱动后重试");
-                return;
+                var topology = WindowsDisplayTopology.Read();
+                WindowsDisplay? selected;
+                lock (_displayLock) selected = _selectedDisplay;
+                int active = selected is null ? 0 : Array.FindIndex(topology.Displays, display => display.Handle == selected.Handle);
+                if (active < 0) throw new InvalidOperationException("选中的显示器已断开，请重新选择。");
+                setup = PrepareCapture(topology, active, codec, reqW, reqH, fps, bitrateKbps);
             }
+            IntPtr device = setup.Device, context = setup.Context, enc = setup.Encoder;
+            uint encW = setup.Width, encH = setup.Height;
+            codec = setup.Codec;
+            dupl = setup.Duplication;
+            setup.Duplication = IntPtr.Zero;
             LogEncoderDiagnostic(enc);
 
-            var dupOutput = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, int>)(*(IntPtr**)output1)[IDXGIOutput1_DuplicateOutput];
             byte[] outBuf = new byte[4 * 1024 * 1024];
             var sw = Stopwatch.StartNew();
-            ulong frameId = 0;
             ulong lastPresentTime = 0;
             bool hasBaseline = false;
             long lastChangeMs = sw.ElapsedMilliseconds;
@@ -989,8 +1202,7 @@ public sealed class WindowsUnifiedHost : IDisposable
                 {
                     if (dupl == IntPtr.Zero)
                     {
-                        IntPtr d = IntPtr.Zero;
-                        int dupHr = dupOutput(output1, device, &d);
+                        int dupHr = setup.Duplicate(out IntPtr d);
                         if (dupHr < 0 || d == IntPtr.Zero)
                         {
                             _onLog?.Invoke($"桌面复制初始化失败（HRESULT 0x{dupHr:X8}），1 秒后重试");
@@ -1074,9 +1286,16 @@ public sealed class WindowsUnifiedHost : IDisposable
                             bool forceIdrPending = Volatile.Read(ref _forceIdrFlag) != 0;
                             if (changed || !staticMode)
                             {
-                                if (EncodeAndSendFrame(enc, codec, srcTex, encW, encH, ptsUs, pOut, outBuf.Length, ref frameId, ref _forceIdrFlag, captureStartUs, captureDoneUs) == -1)
+                                int sent = EncodeAndSendFrame(enc, codec, srcTex, encW, encH, ptsUs, pOut, outBuf.Length, ref frameId, ref _forceIdrFlag, captureStartUs, captureDoneUs);
+                                if (sent == -1)
                                 {
                                     _onLog?.Invoke("硬件编码失败，下一轮重新请求关键帧");
+                                }
+                                else if (sent == 1 && !publishedDisplay)
+                                {
+                                    publishedDisplay = true;
+                                    Volatile.Write(ref _captureDisplay, new CapturedDisplay(setup.Topology, setup.Display));
+                                    PublishDisplays(setup.Topology, setup.Active);
                                 }
                             }
                             else if (stillTex != IntPtr.Zero && (nowMs >= nextStaticMs || forceIdrPending))
@@ -1091,17 +1310,13 @@ public sealed class WindowsUnifiedHost : IDisposable
                 }
             }
         }
-        catch (Exception ex) { _onLog?.Invoke($"推流异常：{ex.Message}"); }
+        catch (Exception ex) { ReportDisplayFailure($"推流异常：{ex.Message}"); }
         finally
         {
+            _lastEncodedFrame = frameId;
             if (stillTex != IntPtr.Zero) Marshal.Release(stillTex);
-            if (enc != IntPtr.Zero) KfrStreamNative.WinEncDestroy(enc);
             if (dupl != IntPtr.Zero) Marshal.Release(dupl);
-            if (context != IntPtr.Zero) Marshal.Release(context);
-            if (device != IntPtr.Zero) Marshal.Release(device);
-            if (output1 != IntPtr.Zero) Marshal.Release(output1);
-            if (adapter != IntPtr.Zero) Marshal.Release(adapter);
-            if (factory2 != IntPtr.Zero) Marshal.Release(factory2);
+            setup?.Dispose();
         }
     }
 }

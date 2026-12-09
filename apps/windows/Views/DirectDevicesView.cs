@@ -127,10 +127,8 @@ internal static class DirectDevicesView
                 titleRow.Children.Add(UiFactory.Title(host.DisplayName, 14));
                 if (host.Paired)
                 {
-                    titleRow.Children.Add(UiFactory.Pill(
-                        AppStrings.IsEnglish ? "Unattended Paired" : "已配对 · 免码",
-                        UiFactory.Brush(0x14, 0x53, 0x2D, 200),
-                        UiFactory.Brush(0x86, 0xEF, 0xAC)));
+                    titleRow.Children.Add(UiFactory.Status(
+                        AppStrings.IsEnglish ? "Paired" : "已配对 · 免码", "\uE72E", active: true));
                 }
                 left.Children.Add(titleRow);
                 left.Children.Add(UiFactory.Caption($"{host.Platform} · {host.Endpoint}"));
@@ -142,7 +140,10 @@ internal static class DirectDevicesView
                 Grid.SetColumn(btns, 1);
                 row.Children.Add(btns);
 
-                savedBody.Children.Add(UiFactory.Card(row, new Thickness(14, 12, 14, 12), UiFactory.Brush(0x25, 0x25, 0x29)));
+                var card = UiFactory.Card(row, new Thickness(12, 5, 12, 5), UiFactory.HoverBg);
+                card.Height = 56;
+                card.CornerRadius = UiFactory.InnerRadius;
+                savedBody.Children.Add(card);
             }
         }
         root.Children.Add(UiFactory.Card(savedBody));
@@ -177,7 +178,10 @@ internal static class DirectDevicesView
                 Grid.SetColumn(revokeBtn, 1);
                 row.Children.Add(revokeBtn);
 
-                pairedBody.Children.Add(UiFactory.Card(row, new Thickness(14, 10, 14, 10), UiFactory.Brush(0x25, 0x25, 0x29)));
+                var card = UiFactory.Card(row, new Thickness(12, 5, 12, 5), UiFactory.HoverBg);
+                card.Height = 56;
+                card.CornerRadius = UiFactory.InnerRadius;
+                pairedBody.Children.Add(card);
             }
         }
         root.Children.Add(UiFactory.Card(pairedBody));

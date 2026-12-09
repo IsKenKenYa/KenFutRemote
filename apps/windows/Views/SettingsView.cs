@@ -5,6 +5,7 @@ using System.Diagnostics;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Diagnostics;
 using KenFutRemote.WinUI.Localization;
+using KenFutRemote.WinUI.Models;
 using KenFutRemote.WinUI.SystemSetup;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -21,7 +22,7 @@ internal sealed record HostLiveState(
     ushort GrantedPermissions,
     ushort StaticFps,
     string? AudioError,
-    Func<ushort, ushort> SetPermissions,
+    Func<ushort, Task> SetPermissions,
     Action<ushort> SetStaticFps);
 
 internal static class SettingsView
@@ -43,7 +44,9 @@ internal static class SettingsView
         Action onRefreshSystem,
         Func<string, string, string, string?, bool, string?, Task<(bool Ok, string Msg)>> onAccountAuth,
         Func<Task> onAccountLogout,
-        Func<Task<string>> onExportDiagnostics)
+        Func<Task<string>> onExportDiagnostics,
+        Func<KeyboardMapping> readMapping,
+        Action<KeyboardMapping> onMappingChanged)
     {
         var root = new StackPanel { Spacing = 16 };
 
@@ -77,6 +80,9 @@ internal static class SettingsView
                 break;
             case 2:
                 root.Children.Add(BuildStreamTab(state, host, onSavePrefs));
+                var keyboard = UiFactory.SecondaryButton("键盘映射");
+                keyboard.Flyout = BuildKeyboardMenu(readMapping, onMappingChanged, isTabStop: true);
+                root.Children.Add(keyboard);
                 break;
             case 3:
                 root.Children.Add(BuildAccountTab(state, accountAuth, onSavePrefs, onAccountAuth, onAccountLogout));
@@ -87,6 +93,55 @@ internal static class SettingsView
         }
 
         return root;
+    }
+
+    internal static MenuFlyout BuildKeyboardMenu(
+        Func<KeyboardMapping> read, Action<KeyboardMapping> change, bool isTabStop)
+    {
+        var menu = new MenuFlyout();
+        var smart = new ToggleMenuFlyoutItem { Text = "智能匹配目标系统", IsTabStop = isTabStop };
+        var shortcuts = new ToggleMenuFlyoutItem { Text = "系统快捷键透传", IsTabStop = isTabStop };
+        smart.Click += (_, _) => change(read() with { SmartMatch = smart.IsChecked });
+        shortcuts.Click += (_, _) => change(read() with { PassSystemShortcuts = shortcuts.IsChecked });
+        menu.Items.Add(smart);
+        menu.Items.Add(shortcuts);
+        menu.Items.Add(new MenuFlyoutSeparator());
+
+        string[] labels = ["Ctrl", "Cmd / Win", "Alt / Opt"];
+        var choices = new RadioMenuFlyoutItem[labels.Length, labels.Length];
+        for (int source = 0; source < labels.Length; source++)
+        {
+            int input = source;
+            var submenu = new MenuFlyoutSubItem { Text = labels[input], IsTabStop = isTabStop };
+            for (int target = 0; target < labels.Length; target++)
+            {
+                var modifier = (StreamModifier)target;
+                var item = new RadioMenuFlyoutItem
+                {
+                    Text = labels[target], GroupName = $"modifier-{input}", IsTabStop = isTabStop,
+                };
+                item.Click += (_, _) => change(input switch
+                {
+                    0 => read() with { SmartMatch = false, Ctrl = modifier },
+                    1 => read() with { SmartMatch = false, Cmd = modifier },
+                    _ => read() with { SmartMatch = false, Alt = modifier },
+                });
+                choices[input, target] = item;
+                submenu.Items.Add(item);
+            }
+            menu.Items.Add(submenu);
+        }
+
+        menu.Opening += (_, _) =>
+        {
+            var mapping = read();
+            smart.IsChecked = mapping.SmartMatch;
+            shortcuts.IsChecked = mapping.PassSystemShortcuts;
+            choices[0, (int)mapping.Ctrl].IsChecked = true;
+            choices[1, (int)mapping.Cmd].IsChecked = true;
+            choices[2, (int)mapping.Alt].IsChecked = true;
+        };
+        return menu;
     }
 
     private static UIElement BuildGeneralTab(KfrAppStateDto state, StoreInfoDto info, Action<KfrPreferencesDto> onSave)
@@ -205,11 +260,11 @@ internal static class SettingsView
         foreach ((ushort bit, string key) in entries)
         {
             bool granted = (current & bit) != 0;
-            body.Children.Add(ToggleRow(AppStrings.T(key), granted, isOn =>
+            body.Children.Add(ToggleRow(AppStrings.T(key), granted, async isOn =>
             {
                 ushort updated = isOn ? (ushort)(current | bit) : (ushort)(current & ~bit);
                 current = updated;
-                host.SetPermissions(updated);
+                await host.SetPermissions(updated);
             }));
         }
 
@@ -258,9 +313,10 @@ internal static class SettingsView
         foreach (ushort fps in new ushort[] { 60, 120, 144, 165, 240 })
         {
             bool selected = state.Preferences.TargetFps == fps;
-            fpsRow.Children.Add(selected
-                ? UiFactory.PrimaryButton($"{fps} FPS", (_, _) => { state.Preferences.TargetFps = fps; onSave(state.Preferences); })
-                : UiFactory.SecondaryButton($"{fps} FPS", (_, _) => { state.Preferences.TargetFps = fps; onSave(state.Preferences); }));
+            RoutedEventHandler apply = (_, _) => { state.Preferences.TargetFps = fps; onSave(state.Preferences); };
+            var button = selected ? UiFactory.PrimaryButton("", apply) : UiFactory.SecondaryButton("", apply);
+            UiFactory.SetMetricLabel(button, $"{fps} FPS");
+            fpsRow.Children.Add(button);
         }
         body.Children.Add(fpsRow);
 

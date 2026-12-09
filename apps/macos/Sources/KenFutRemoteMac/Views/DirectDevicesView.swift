@@ -141,30 +141,12 @@ struct DirectDevicesView: View {
                         let probe = store.hostReachabilityByEndpoint[host.endpoint]
                         let isOnline = probe?.online ?? false
                         HStack(spacing: 12) {
-                            Circle()
-                                .fill(isOnline ? Color.green : Color.secondary.opacity(0.4))
-                                .frame(width: 8, height: 8)
-
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 8) {
                                     Text(host.display_name.isEmpty ? host.endpoint : host.display_name)
                                         .font(.system(size: 14, weight: .semibold))
                                         .foregroundStyle(isOnline ? .primary : .secondary)
-                                    if isOnline, let rtt = probe?.rtt_ms {
-                                        Text("在线 · \(rtt) ms")
-                                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                                            .foregroundStyle(.green)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2)
-                                            .background(Color.green.opacity(0.14), in: Capsule())
-                                    } else {
-                                        Text("离线")
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .foregroundStyle(.secondary)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2)
-                                            .background(Color.secondary.opacity(0.14), in: Capsule())
-                                    }
+                                    CcStatusPill(online: isOnline, rttMs: probe?.rtt_ms.map(Int.init))
                                     if host.paired {
                                         Text("已配对 · 免码")
                                             .font(.system(size: 10.5, weight: .semibold))
