@@ -205,29 +205,4 @@ struct UpstreamPortedSubsystemTests {
             Issue.record("Expected .clipboardFileOffer payload")
         }
     }
-
-    @Test("MacAccountAuthClient merges address book aliases/favorites and selects lowest-latency healthy relay")
-    func addressBookMergeAndRelayNodeSelection() {
-        let devices = [
-            DeviceItem(id: "dev-a", displayName: "Alpha", platform: .macos, isOnline: true, route: .l1DirectUdp),
-            DeviceItem(id: "dev-b", displayName: "Beta", platform: .windows, isOnline: true, route: .l1DirectUdp),
-        ]
-        let entries = [
-            AddressBookEntryDTO(
-                user_id: "u1",
-                device_id: "dev-b",
-                alias: "主力工作站",
-                group_name: "研发组",
-                tags: ["4K", "Win11"],
-                notes: "",
-                favorite: true,
-                updated_at_unix: 100
-            )
-        ]
-        let merged = MacAccountAuthClient.mergeAddressBook(devices: devices, entries: entries)
-        #expect(merged.count == 2)
-        #expect(merged[0].id == "dev-b")
-        #expect(merged[0].displayName == "★ 主力工作站")
-        #expect(merged[0].resolutionHint == "研发组 · 4K / Win11")
-    }
 }

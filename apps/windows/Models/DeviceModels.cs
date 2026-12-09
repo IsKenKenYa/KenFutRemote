@@ -90,6 +90,7 @@ public sealed class StreamSettings
 
 public sealed class ActiveStreamSession
 {
+    public KfrRdTarget? RdTarget { get; init; }
     public required string Id { get; init; }
     public required DeviceItem Device { get; init; }
     public required StreamSettings Settings { get; init; }

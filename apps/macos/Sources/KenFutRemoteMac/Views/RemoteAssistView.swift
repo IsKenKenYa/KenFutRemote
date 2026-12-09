@@ -37,10 +37,15 @@ struct RemoteAssistView: View {
     @State private var smartPasteHint = false
     @State private var isConnecting = false
     @State private var statusBanner: (isError: Bool, title: String, detail: String)?
+    @State private var rustDeskPeer = ""
+    @State private var rustDeskPassword = ""
+    @State private var rustDeskPlatform = DevicePlatform.windows
+    @State private var rustDeskViewOnly = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                rustDeskCard
                 localHostCard
                 temporaryAssistConnectCard
 
@@ -63,6 +68,49 @@ struct RemoteAssistView: View {
         .sheet(isPresented: $showCustomCodeSheet) {
             customCodeEditorSheet
         }
+    }
+
+    private var rustDeskCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("RustDesk 远程协助").font(.headline)
+            if let identity = store.rdIdentity {
+                LabeledContent("本机 ID", value: identity.deviceId).textSelection(.enabled)
+                LabeledContent("一次性密码") {
+                    HStack {
+                        Text(identity.oneTimePassword).monospaced().textSelection(.enabled)
+                        Button("刷新") { Task { await store.refreshRustDeskIdentity(rotatePassword: true) } }
+                    }
+                }
+            }
+            if let error = store.rdIdentityError {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+            }
+            TextField("对方设备 ID", text: $rustDeskPeer)
+            SecureField("对方设备密码", text: $rustDeskPassword)
+            HStack {
+                Picker("对方系统", selection: $rustDeskPlatform) {
+                    ForEach(DevicePlatform.allCases, id: \.self) { platform in
+                        Text(platform.displayName).tag(platform)
+                    }
+                }
+                Toggle("仅查看", isOn: $rustDeskViewOnly)
+                Spacer()
+                Button("连接") {
+                    let session = store.openRustDeskSession(
+                        peerId: rustDeskPeer.trimmingCharacters(in: .whitespacesAndNewlines),
+                        password: rustDeskPassword, platform: rustDeskPlatform, viewOnly: rustDeskViewOnly
+                    )
+                    rustDeskPassword = ""
+                    openWindow(id: "stream-session", value: session.id)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(rustDeskPeer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .padding(22)
+        .modifier(CcCardModifier(pureBackground: true, radius: 8, shadowOpacity: 0.03))
+        .task { await store.refreshRustDeskIdentity() }
     }
 
     // MARK: - Card 1: 本设备（单端口 :52888 统一主机）

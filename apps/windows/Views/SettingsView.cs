@@ -36,14 +36,12 @@ internal static class SettingsView
         GpuDiagnosticReport gpuReport,
         RustPolicyVerdictDto? clientPolicy,
         RustPolicyVerdictDto? hostPolicy,
-        AccountAuthClient accountAuth,
+        KfrRdBridgeClient rustDesk,
         WindowsDiagnosticsManager diagnostics,
         Action<int> onTabSelect,
         Action<KfrPreferencesDto> onSavePrefs,
         Func<bool, Task<ElevatedActionResult>> onRunSystemFix,
         Action onRefreshSystem,
-        Func<string, string, string, string?, bool, string?, Task<(bool Ok, string Msg)>> onAccountAuth,
-        Func<Task> onAccountLogout,
         Func<Task<string>> onExportDiagnostics,
         Func<KeyboardMapping> readMapping,
         Action<KeyboardMapping> onMappingChanged)
@@ -85,7 +83,7 @@ internal static class SettingsView
                 root.Children.Add(keyboard);
                 break;
             case 3:
-                root.Children.Add(BuildAccountTab(state, accountAuth, onSavePrefs, onAccountAuth, onAccountLogout));
+                root.Children.Add(BuildServerTab(rustDesk));
                 break;
             default:
                 root.Children.Add(BuildDiagnosticsTab(state, gpuReport, clientPolicy, hostPolicy, diagnostics, onSavePrefs, onExportDiagnostics));
@@ -362,146 +360,133 @@ internal static class SettingsView
         return block;
     }
 
-    private static UIElement BuildAccountTab(
-        KfrAppStateDto state,
-        AccountAuthClient auth,
-        Action<KfrPreferencesDto> onSave,
-        Func<string, string, string, string?, bool, string?, Task<(bool Ok, string Msg)>> onAuth,
-        Func<Task> onLogout)
+    private static UIElement BuildServerTab(KfrRdBridgeClient bridge)
     {
         var body = new StackPanel { Spacing = 12 };
-        body.Children.Add(UiFactory.Title(AppStrings.IsEnglish ? "Optional Self-Hosted Server" : "可选自建信令服务器（无登录墙）", 15));
-        body.Children.Add(UiFactory.Caption(AppStrings.IsEnglish
-            ? "LAN and mesh direct devices work completely offline without any account. Sign in only if you run your own kfr-server."
-            : "局域网与组网直连完全免账号运行。仅在自建 kfr-server 需要跨网同步设备时登录。"));
-
-        body.Children.Add(ToggleRow(
-            AppStrings.IsEnglish
-                ? "Force Relay (Debug): skip 2.5s direct probe and stream via encrypted relay"
-                : "强制走中转调试（Force Relay）：跳过 2.5s 直连探测，直接申请中转票据并启用内层 E2EE",
-            state.Preferences.ForceRelay,
-            isOn =>
-            {
-                state.Preferences.ForceRelay = isOn;
-                onSave(state.Preferences);
-            }));
-
-        if (auth.IsSignedIn && auth.CurrentSession is { } sess)
+        body.Children.Add(UiFactory.Title("RustDesk 兼容四件套服务器配置", 15));
+        var idServer = new TextBox { Header = "ID 服务器" };
+        var relayServer = new TextBox { Header = "中继服务器" };
+        var apiServer = new TextBox { Header = "API 服务器" };
+        var key = new TextBox { Header = "公钥 Key" };
+        var status = UiFactory.Caption("");
+        bool busy = false;
+        void ShowStatus(string message, bool success = false)
         {
-            body.Children.Add(UiFactory.KeyValueRow("服务器", sess.ServerUrl));
-            body.Children.Add(UiFactory.KeyValueRow("账号", $"{sess.User.Username} ({sess.User.Role})"));
-            body.Children.Add(UiFactory.SecondaryButton("退出登录", async (_, _) =>
-            {
-                try { await onLogout(); }
-                catch (Exception ex) { await UiFactory.ShowMessageAsync(body.XamlRoot, "退出登录失败", ex.Message); }
-            }));
-
-            body.Children.Add(UiFactory.Title(AppStrings.IsEnglish ? "Two-Factor Authentication (2FA / TOTP)" : "两步验证（2FA / TOTP）", 13.5));
-            var totpStatus = UiFactory.Caption("");
-            totpStatus.Visibility = Visibility.Collapsed;
-            var totpCodeInput = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "6-digit TOTP code" : "输入 6 位动态码" };
-            var totpBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            totpBtnRow.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Generate Secret" : "生成 2FA 密钥", async (_, _) =>
-            {
-                try
-                {
-                    var setup = await auth.SetupTotpAsync();
-                    totpStatus.Text = $"密钥：{setup.SecretBase32}\nURI：{setup.OtpauthUri}";
-                    totpStatus.Foreground = UiFactory.SubtleText;
-                    totpStatus.Visibility = Visibility.Visible;
-                }
-                catch (Exception ex)
-                {
-                    totpStatus.Text = ex.Message;
-                    totpStatus.Foreground = UiFactory.Brush(0xF8, 0x71, 0x71);
-                    totpStatus.Visibility = Visibility.Visible;
-                }
-            }));
-            totpBtnRow.Children.Add(UiFactory.PrimaryButton(AppStrings.IsEnglish ? "Enable 2FA" : "启用 2FA", async (_, _) =>
-            {
-                try
-                {
-                    await auth.EnableTotpAsync(totpCodeInput.Text);
-                    totpCodeInput.Text = "";
-                    totpStatus.Text = "已启用 2FA 两步验证";
-                    totpStatus.Foreground = UiFactory.SuccessGreen;
-                    totpStatus.Visibility = Visibility.Visible;
-                }
-                catch (Exception ex)
-                {
-                    totpStatus.Text = ex.Message;
-                    totpStatus.Foreground = UiFactory.Brush(0xF8, 0x71, 0x71);
-                    totpStatus.Visibility = Visibility.Visible;
-                }
-            }));
-            totpBtnRow.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Disable 2FA" : "关闭 2FA", async (_, _) =>
-            {
-                try
-                {
-                    await auth.DisableTotpAsync(totpCodeInput.Text);
-                    totpCodeInput.Text = "";
-                    totpStatus.Text = "已关闭 2FA 两步验证";
-                    totpStatus.Foreground = UiFactory.SuccessGreen;
-                    totpStatus.Visibility = Visibility.Visible;
-                }
-                catch (Exception ex)
-                {
-                    totpStatus.Text = ex.Message;
-                    totpStatus.Foreground = UiFactory.Brush(0xF8, 0x71, 0x71);
-                    totpStatus.Visibility = Visibility.Visible;
-                }
-            }, UiFactory.DangerRed));
-            body.Children.Add(totpCodeInput);
-            body.Children.Add(totpBtnRow);
-            body.Children.Add(totpStatus);
+            status.Text = message;
+            status.Foreground = success ? UiFactory.SuccessGreen : UiFactory.SubtleText;
+            status.Visibility = Visibility.Visible;
         }
-        else
-        {
-            var urlBox = new TextBox { PlaceholderText = "https://your-kfr-server.example.com", Text = state.Preferences.ServerUrl };
-            var userBox = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "Username" : "用户名" };
-            var passBox = new PasswordBox { PlaceholderText = AppStrings.IsEnglish ? "Password" : "密码" };
-            var totpBox = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "2FA code (optional)" : "2FA 动态码（未开启可留空）" };
-            var inviteBox = new TextBox { PlaceholderText = AppStrings.IsEnglish ? "Invite code (optional)" : "邀请码（注册可选）" };
-            var status = UiFactory.Caption("");
-            status.Visibility = Visibility.Collapsed;
 
-            bool submitting = false;
-            async Task SubmitAuthAsync(bool register)
+        void Apply(RustDeskServerConfig config)
+        {
+            idServer.Text = config.IdServer;
+            relayServer.Text = config.RelayServer;
+            apiServer.Text = config.ApiServer;
+            key.Text = config.Key;
+        }
+
+        async Task UpdateAsync(bool save)
+        {
+            if (busy) return;
+            busy = true;
+            idServer.IsEnabled = relayServer.IsEnabled = apiServer.IsEnabled = key.IsEnabled = false;
+            try
             {
-                if (submitting) return;
-                submitting = true;
-                try
-                {
-                    string serverUrl = urlBox.Text.Trim();
-                    state.Preferences.ServerUrl = serverUrl;
-                    onSave(state.Preferences);
-                    var (ok, msg) = await onAuth(serverUrl, userBox.Text.Trim(), passBox.Password,
-                        register ? inviteBox.Text.Trim() : null, register, register ? null : totpBox.Text.Trim());
-                    status.Text = msg;
-                    status.Foreground = ok ? UiFactory.SuccessGreen : UiFactory.Brush(0xF8, 0x71, 0x71);
-                    status.Visibility = Visibility.Visible;
-                }
-                finally { submitting = false; }
+                var draft = new RustDeskServerConfig(idServer.Text.Trim(), relayServer.Text.Trim(),
+                    apiServer.Text.Trim(), key.Text.Trim());
+                var result = await Task.Run(() => save ? bridge.SetServerConfig(draft) : bridge.GetServerConfig());
+                Apply(result);
+                ShowStatus(save ? "已保存服务器配置。" : "已读取服务器配置。", success: true);
             }
-
-            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            btnRow.Children.Add(UiFactory.PrimaryButton(AppStrings.IsEnglish ? "Sign In" : "登录",
-                async (_, _) => await SubmitAuthAsync(register: false)));
-            string registerLabel = AppStrings.IsEnglish ? "Register Account" : "注册新账号";
-            var registerButton = UiFactory.SecondaryButton(registerLabel, async (_, _) => await SubmitAuthAsync(register: true));
-            inviteBox.TextChanged += (_, _) => registerButton.Content = string.IsNullOrWhiteSpace(inviteBox.Text)
-                ? registerLabel
-                : AppStrings.IsEnglish ? "Register with Invite Code" : "使用邀请码注册";
-            btnRow.Children.Add(registerButton);
-
-            body.Children.Add(urlBox);
-            body.Children.Add(userBox);
-            body.Children.Add(passBox);
-            body.Children.Add(totpBox);
-            body.Children.Add(inviteBox);
-            body.Children.Add(btnRow);
-            body.Children.Add(status);
+            catch (Exception error) { ShowStatus(error.Message); }
+            finally
+            {
+                idServer.IsEnabled = relayServer.IsEnabled = apiServer.IsEnabled = key.IsEnabled = true;
+                busy = false;
+            }
         }
+
+        body.Children.Add(UiFactory.SecondaryButton("一键粘贴配置", async (_, _) =>
+        {
+            if (busy) return;
+            try
+            {
+                var clipboard = Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
+                string? data = clipboard.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text)
+                    ? await clipboard.GetTextAsync() : null;
+                if (busy) return;
+                if (!RustDeskServerConfig.TryParse(data, out var parsed))
+                    throw new KfrRdBridgeException("配置格式不正确，请检查四项服务器配置。");
+                Apply(parsed);
+                ShowStatus("已填入服务器配置，请检查后保存。", success: true);
+            }
+            catch (Exception error) { ShowStatus(error.Message); }
+        }));
+        body.Children.Add(idServer);
+        body.Children.Add(relayServer);
+        body.Children.Add(apiServer);
+        body.Children.Add(key);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        actions.Children.Add(UiFactory.SecondaryButton("读取配置", async (_, _) => await UpdateAsync(false)));
+        actions.Children.Add(UiFactory.PrimaryButton("保存", async (_, _) => await UpdateAsync(true)));
+        body.Children.Add(actions);
+        body.Children.Add(status);
+        body.Loaded += async (_, _) => await UpdateAsync(false);
+        return new StackPanel { Spacing = 14, Children = { UiFactory.Card(body), BuildRustDeskAccountCard(bridge) } };
+    }
+
+    private static UIElement BuildRustDeskAccountCard(KfrRdBridgeClient bridge)
+    {
+        var body = new StackPanel { Spacing = 10 };
+        body.Children.Add(UiFactory.Title("RustDesk 账号", 15));
+        var username = new TextBox { Header = "用户名" };
+        var password = new PasswordBox { Header = "密码" };
+        var totp = new TextBox { Header = "动态验证码（可选）" };
+        var status = UiFactory.Caption("");
+        var login = UiFactory.PrimaryButton("登录", null!);
+        var logout = UiFactory.SecondaryButton("退出登录");
+        void DisplayAccount()
+        {
+            bool signedIn = bridge.AccountName is not null;
+            username.Visibility = password.Visibility = totp.Visibility = login.Visibility =
+                signedIn ? Visibility.Collapsed : Visibility.Visible;
+            logout.Visibility = signedIn ? Visibility.Visible : Visibility.Collapsed;
+            status.Text = bridge.AccountName is { } account ? $"已登录　{account}" : "";
+        }
+
+        async Task UpdateAccountAsync(bool signOut)
+        {
+            string user = username.Text.Trim();
+            string secret = password.Password;
+            string code = totp.Text.Trim();
+            if (!signOut && (user.Length == 0 || secret.Length == 0))
+            {
+                status.Text = "请输入用户名和密码。";
+                return;
+            }
+            login.IsEnabled = logout.IsEnabled = false;
+            try
+            {
+                await Task.Run(() =>
+                {
+                    if (signOut) bridge.Logout();
+                    else bridge.Login(user, secret, code);
+                });
+                password.Password = totp.Text = "";
+                DisplayAccount();
+            }
+            catch (Exception error) { status.Text = error.Message; }
+            finally { login.IsEnabled = logout.IsEnabled = true; }
+        }
+        login.Click += async (_, _) => await UpdateAccountAsync(false);
+        logout.Click += async (_, _) => await UpdateAccountAsync(true);
+        body.Children.Add(username);
+        body.Children.Add(password);
+        body.Children.Add(totp);
+        body.Children.Add(login);
+        body.Children.Add(logout);
+        body.Children.Add(status);
+        DisplayAccount();
         return UiFactory.Card(body);
     }
 

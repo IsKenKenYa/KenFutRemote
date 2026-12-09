@@ -4,16 +4,41 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Rendering;
 
 namespace KenFutRemote.WinUI.Media;
 
+public sealed class TimingPercentileDto
+{
+    [JsonPropertyName("p50")] public ulong P50 { get; set; }
+    [JsonPropertyName("p90")] public ulong P90 { get; set; }
+    [JsonPropertyName("p99")] public ulong P99 { get; set; }
+}
+
+public sealed class MediaTimingSnapshotDto
+{
+    [JsonPropertyName("samples")] public int Samples { get; set; }
+    [JsonPropertyName("accepted")] public uint Accepted { get; set; }
+    [JsonPropertyName("dropped")] public uint Dropped { get; set; }
+    [JsonPropertyName("capture")] public TimingPercentileDto Capture { get; set; } = new();
+    [JsonPropertyName("encode")] public TimingPercentileDto Encode { get; set; } = new();
+    [JsonPropertyName("packetize")] public TimingPercentileDto Packetize { get; set; } = new();
+    [JsonPropertyName("pacer")] public TimingPercentileDto Pacer { get; set; } = new();
+    [JsonPropertyName("recv_to_assembly")] public TimingPercentileDto RecvToAssembly { get; set; } = new();
+    [JsonPropertyName("decode")] public TimingPercentileDto Decode { get; set; } = new();
+    [JsonPropertyName("render")] public TimingPercentileDto Render { get; set; } = new();
+    [JsonPropertyName("last_jank")] public string LastJank { get; set; } = "Transport";
+
+    public static string FormatUsAsMs(ulong us) => (us / 1000.0).ToString("F2");
+}
+
 /// <summary>
 /// Remote media client using shared `D3D11VideoSurface` + D3D11VA hardware decode + QUIC E2EE datagram input.
 /// </summary>
-public sealed unsafe class WindowsRemoteMediaClient : IDisposable
+public sealed unsafe class WindowsRemoteMediaClient : IDisposable, KenFutRemote.WinUI.Views.IStreamInputSink
 {
     private const int DecodeQueueCapacity = 3;
     private sealed record EncodedFrame(ulong Id, ulong PtsUs, byte Codec, byte Flags, ushort Width, ushort Height, byte[] Payload)

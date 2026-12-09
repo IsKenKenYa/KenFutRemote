@@ -147,7 +147,7 @@ struct MacShellDiagnosticsTests {
         #expect(snap.transport_tier == "l1_direct_udp")
         rust.disconnectSession(sessionId: "swift-dylib-test")
 
-        // Verify M2 C ABI additions unconditionally (redaction, jank classification, P2P ranking, :47990 blocklist)
+        // 校验 C ABI 的日志脱敏、卡顿分类、P2P 排序和管理端口拦截。
         let redacted = try #require(rust.redactViaRust("Bearer secret_tok_999 passcode=001234 ticket_id=tkt_abc"))
         #expect(!redacted.contains("secret_tok_999"))
         #expect(!redacted.contains("001234"))
@@ -185,13 +185,6 @@ struct MacShellDiagnosticsTests {
         #expect(!redacted.contains("987654"))
         #expect(redacted.contains("<REDACTED>"))
         #expect(redacted.contains("<REDACTED_ARGON2ID>"))
-    }
-
-    @Test("Account auth enforces https:// for non-loopback hosts and allows local loopback dev")
-    func accountAuthHttpsEnforcement() {
-        #expect((try? MacAccountAuthClient.validateServerUrl("http://127.0.0.1:4432")) != nil)
-        #expect((try? MacAccountAuthClient.validateServerUrl("https://kfr.example.com:4432")) != nil)
-        #expect((try? MacAccountAuthClient.validateServerUrl("http://192.168.5.10:4432")) == nil)
     }
 
     @Test("KfrUnifiedCoreBridge runs real single-port :52888 pairing, zero-code PublicKeyAuth, and revocation via libkfr_core.dylib")

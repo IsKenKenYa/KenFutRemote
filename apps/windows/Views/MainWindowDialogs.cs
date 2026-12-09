@@ -21,32 +21,12 @@ internal static class MainWindowDialogs
         if (device.SharePermission == SharePermission.ViewOnly) permission = SharePermission.ViewOnly;
         if (device.Id == AppShellController.LocalSelfId) { openStream(device, permission); return; }
         string endpoint = device.ObservedAddress ?? "";
-        bool forceRelay = ctrl.State.Preferences.ForceRelay;
-        // 强制走中转或账号同步设备尚无直连地址时，跳过局域网配对框，直接交由串流窗口调度中转取票。
-        if (forceRelay || string.IsNullOrWhiteSpace(endpoint))
+        if (string.IsNullOrWhiteSpace(endpoint))
         {
-            if (ctrl.AccountAuth.IsSignedIn)
-            {
-                bool hasServerIdentity = ctrl.ServerOwned.Any(d => string.Equals(d.Id, device.Id, StringComparison.Ordinal))
-                    || ctrl.SharedDevices.Any(d => string.Equals(d.Id, device.Id, StringComparison.Ordinal));
-                if (!hasServerIdentity)
-                {
-                    await UiFactory.ShowMessageAsync(
-                        xamlRoot,
-                        "无法使用中转",
-                        "当前条目是本地局域网直连设备，未绑定账号设备 ID。请从已同步的「我的设备」或「共享设备」发起中转连接。",
-                        AppStrings.T("action.ok"));
-                    return;
-                }
-                openStream(device, permission);
-                return;
-            }
             await UiFactory.ShowMessageAsync(
                 xamlRoot,
                 "无法连接",
-                forceRelay
-                    ? "已开启「强制走中转调试」，请先在「设置 → 账户与网络」登录 kfr-server。"
-                    : "该设备缺少直连地址且尚未登录 kfr-server，无法建立连接。",
+                "该设备缺少直连地址，请在「添加直连设备」中检查连接信息。",
                 AppStrings.T("action.ok"));
             return;
         }

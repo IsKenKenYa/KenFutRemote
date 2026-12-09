@@ -16,6 +16,65 @@ internal static class RemoteAssistView
 {
     private static readonly List<string> RecentAssistEndpoints = [];
 
+    internal static UIElement BuildRustDesk(KfrRdBridgeClient bridge, Action<string, string, DevicePlatform, bool> connect)
+    {
+        var body = new StackPanel { Spacing = 12 };
+        body.Children.Add(UiFactory.Title("RustDesk 远程协助", 15));
+        var identity = UiFactory.Caption("");
+        var password = UiFactory.Caption("");
+        identity.IsTextSelectionEnabled = password.IsTextSelectionEnabled = true;
+        var status = UiFactory.Caption("");
+        bool loading = false;
+        async Task LoadIdentity(bool rotate)
+        {
+            if (loading) return;
+            loading = true;
+            try
+            {
+                if (rotate)
+                {
+                    string refreshed = await Task.Run(bridge.RefreshOneTimePassword);
+                    password.Text = $"一次性密码　{refreshed}";
+                }
+                else
+                {
+                    var local = await Task.Run(bridge.GetLocalIdentity);
+                    identity.Text = $"本机 ID　{local.DeviceId}";
+                    password.Text = $"一次性密码　{local.OneTimePassword}";
+                }
+                status.Text = "";
+            }
+            catch (Exception error) { status.Text = error.Message; }
+            finally { loading = false; }
+        }
+        body.Children.Add(identity);
+        var passwordRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        passwordRow.Children.Add(password);
+        passwordRow.Children.Add(UiFactory.SecondaryButton("刷新一次性密码", async (_, _) => await LoadIdentity(true)));
+        body.Children.Add(passwordRow);
+        body.Children.Add(status);
+
+        var peer = new TextBox { Header = "对方设备 ID" };
+        var secret = new PasswordBox { Header = "对方设备密码" };
+        var platform = new ComboBox { Header = "对方系统", ItemsSource = Enum.GetValues<DevicePlatform>(), SelectedIndex = 0 };
+        var viewOnly = new CheckBox { Content = "仅查看" };
+        var submit = UiFactory.PrimaryButton("连接", (_, _) =>
+        {
+            if (platform.SelectedItem is not DevicePlatform targetPlatform) return;
+            connect(peer.Text.Trim(), secret.Password, targetPlatform, viewOnly.IsChecked == true);
+            secret.Password = "";
+        });
+        submit.IsEnabled = false;
+        peer.TextChanged += (_, _) => submit.IsEnabled = !string.IsNullOrWhiteSpace(peer.Text);
+        body.Children.Add(peer);
+        body.Children.Add(secret);
+        body.Children.Add(platform);
+        body.Children.Add(viewOnly);
+        body.Children.Add(submit);
+        body.Loaded += async (_, _) => await LoadIdentity(false);
+        return UiFactory.Card(body);
+    }
+
     private static void RecordRecentEndpoint(string endpoint)
     {
         string clean = endpoint.Trim();

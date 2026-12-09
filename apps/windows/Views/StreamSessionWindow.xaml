@@ -3,11 +3,12 @@
     x:Class="KenFutRemote.WinUI.Views.StreamSessionWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:KenFutRemote.WinUI.Views"
     Title="远控画面">
 
     <!-- Full-bleed D3D11 SwapChainPanel with UU-style two-state floating glass capsule HUD at top center -->
     <Grid RequestedTheme="Dark" Background="#0A0D12" PreviewKeyDown="OnRootPreviewKeyDown" PreviewKeyUp="OnRootPreviewKeyUp">
-        <Grid
+        <local:StreamVideoInputGrid
             x:Name="VideoInputSurface"
             Background="Transparent"
             IsTabStop="True"
@@ -71,7 +72,7 @@
                 </StackPanel>
             </Border>
 
-        </Grid>
+        </local:StreamVideoInputGrid>
 
             <!-- Actionable Error Overlay (hidden unless capture fails) -->
             <Border

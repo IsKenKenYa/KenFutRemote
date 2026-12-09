@@ -33,12 +33,15 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         ConfigureWindowChrome();
         RefreshAll();
+        _ctrl.RustDesk.EventReceived += OnRustDeskEvent;
+        ShellRoot.Loaded += async (_, _) => await RefreshRustDeskPeersAsync(showError: false);
         AppWindow.Closing += async (_, args) =>
         {
             if (_allowClose) return;
             args.Cancel = true;
             if (_closed) return;
             _closed = true;
+            _ctrl.RustDesk.EventReceived -= OnRustDeskEvent;
             var stream = _streamWindow;
             _streamWindow = null;
             if (stream is not null) await stream.RequestCloseAsync();
@@ -76,7 +79,7 @@ public sealed partial class MainWindow : Window
     {
         if (_closed) return;
         OwnedSectionTitle.Text = AppStrings.T("nav.my_devices");
-        SharedSectionTitle.Text = AppStrings.T("nav.shared_devices");
+        SharedSectionTitle.Text = "RustDesk 设备";
         AssistSectionTitle.Text = AppStrings.T("nav.remote_assist");
         RebuildSidebar();
         RenderStage();
@@ -105,11 +108,9 @@ public sealed partial class MainWindow : Window
         SharedDevicesPanel.Children.Clear();
         if (_sharedExpanded)
         {
-            if (_ctrl.SharedDevices.Count == 0)
-                SharedDevicesPanel.Children.Add(new TextBlock { Text = AppStrings.T("nav.no_shared"), FontSize = 12, Foreground = UiFactory.MutedText, Margin = new Thickness(12, 4, 0, 4) });
-            else
-                foreach (var d in _ctrl.SharedDevices)
-                    SharedDevicesPanel.Children.Add(SidebarRenderer.NavButton(d.DisplayName, "\uE7F4", _route == RouteKind.DeviceDetail && _selectedDeviceId == d.Id, d.IsOnline, () => SelectDevice(d.Id)));
+            foreach (var peer in _ctrl.RustDeskPeers)
+                SharedDevicesPanel.Children.Add(SidebarRenderer.NavButton(peer.DisplayName, "\uE7F4",
+                    _route == RouteKind.DeviceDetail && _selectedDeviceId == peer.Id, peer.IsOnline, () => SelectDevice(peer.Id)));
         }
 
         AssistPanel.Children.Clear();
@@ -132,7 +133,8 @@ public sealed partial class MainWindow : Window
         switch (_route)
         {
             case RouteKind.DeviceDetail:
-                var dev = allOwned.Concat(_ctrl.SharedDevices).FirstOrDefault(d => d.Id == _selectedDeviceId) ?? _ctrl.LocalDeviceItem;
+                var dev = allOwned.Concat(_ctrl.RustDeskPeers).FirstOrDefault(d => d.Id == _selectedDeviceId) ?? _ctrl.LocalDeviceItem;
+                bool rustDeskPeer = _ctrl.RustDeskPeers.Any(peer => peer.Id == dev.Id);
                 HeaderLeftHost.Children.Add(UiFactory.Status(
                     AppStrings.T(dev.IsOnline ? "status.online" : "status.offline"), "\uE7F4", dev.IsOnline));
                 HeaderLeftHost.Children.Add(UiFactory.Title(dev.DisplayName, 16));
@@ -141,57 +143,18 @@ public sealed partial class MainWindow : Window
                     dev, _activeSession?.Device.Id == dev.Id ? _activeSession : null, _ctrl.CurrentStreamSettings(), paired, dev.Id == AppShellController.LocalSelfId, banner,
                     (d, p) => _ = ConnectDeviceAsync(d, p),
                     () => _streamWindow?.Activate(), DisconnectActiveSession,
-                    d => _ = RemoveHostAsync(d.ObservedAddress, selectLocal: true),
-                    onToggleFavorite: _ctrl.AccountAuth.IsSignedIn ? d =>
+                    d =>
                     {
-                        bool isFav = d.DisplayName.StartsWith("★ ", StringComparison.Ordinal);
-                        string fallbackAlias = isFav ? d.DisplayName[2..] : d.DisplayName;
-                        _ = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                var entries = await _ctrl.AccountAuth.ListAddressBookAsync();
-                                var existing = entries.FirstOrDefault(e => string.Equals(e.DeviceId, d.Id, StringComparison.Ordinal));
-                                string alias = !string.IsNullOrWhiteSpace(existing?.Alias) ? existing.Alias : fallbackAlias;
-                                string group = existing?.GroupName ?? "";
-                                var res = await _ctrl.AccountAuth.UpsertAddressBookEntryAsync(
-                                    d.Id, alias, group, tags: existing?.Tags, notes: existing?.Notes ?? "", favorite: !isFav);
-                                if (res is null) throw new InvalidOperationException("服务端拒绝更新地址簿收藏。");
-                                await _ctrl.SyncAccountDevicesAsync();
-                                DispatcherQueue.TryEnqueue(RefreshAll);
-                            }
-                            catch (Exception ex)
-                            {
-                                DispatcherQueue.TryEnqueue(() => _ = UiFactory.ShowMessageAsync(Content.XamlRoot, "收藏失败", ex.Message, AppStrings.T("action.ok")));
-                            }
-                        });
-                    } : null,
-                    onEditAddressBook: _ctrl.AccountAuth.IsSignedIn ? d => _ = EditAddressBookDialogAsync(d) : null,
-                    onRevokeAccountDevice: _ctrl.AccountAuth.IsSignedIn ? d =>
-                    {
-                        _ = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                bool ok = await _ctrl.RevokeAccountDeviceAsync(d.Id);
-                                if (ok)
-                                {
-                                    DispatcherQueue.TryEnqueue(() => { _selectedDeviceId = AppShellController.LocalSelfId; RefreshAll(); });
-                                }
-                                else
-                                {
-                                    DispatcherQueue.TryEnqueue(() => _ = UiFactory.ShowMessageAsync(Content.XamlRoot, "吊销失败", "服务端拒绝吊销该设备（仅账号自有设备可吊销）。", AppStrings.T("action.ok")));
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                DispatcherQueue.TryEnqueue(() => _ = UiFactory.ShowMessageAsync(Content.XamlRoot, "吊销失败", ex.Message, AppStrings.T("action.ok")));
-                            }
-                        });
-                    } : null,
-                    onFileTransfer: d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Files),
-                    onTerminal: d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Terminal),
-                    onPortForward: d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Ports),
+                        if (rustDeskPeer) _ = ChangeRustDeskPeerAsync("remove_peer", new { id = d.Id });
+                        else _ = RemoveHostAsync(d.ObservedAddress, selectLocal: true);
+                    },
+                    onToggleFavorite: rustDeskPeer ? d => _ = ChangeRustDeskPeerAsync("set_peer_favorite",
+                        new { id = d.Id, favorite = !d.DisplayName.StartsWith("★ ", StringComparison.Ordinal) }) : null,
+                    onEditAddressBook: rustDeskPeer ? d => _ = EditRustDeskAliasAsync(d) : null,
+                    onFileTransfer: rustDeskPeer ? null : d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Files),
+                    onTerminal: rustDeskPeer ? null : d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Terminal),
+                    onPortForward: rustDeskPeer ? null : d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Ports),
+                    isRustDesk: rustDeskPeer,
                     onStreamSettings: () => { _settingsTab = 2; Navigate(RouteKind.Settings); }));
                 break;
 
@@ -208,16 +171,19 @@ public sealed partial class MainWindow : Window
                 HeaderLeftHost.Children.Add(UiFactory.Title(AppStrings.T("nav.all_devices"), 16));
                 var pairedSet = _ctrl.State.SavedHosts.Where(h => h.Paired).Select(h => h.Endpoint).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 MainStageHost.Children.Add(DeviceStageView.BuildAllDevices(
-                    allOwned,
+                    allOwned.Concat(_ctrl.RustDeskPeers).ToArray(),
                     pairedSet,
                     d => SelectDevice(d.Id),
                     (d, p) => _ = ConnectDeviceAsync(d, p),
                     d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Files),
-                    d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Terminal)));
+                    d => _ = OpenSidecarToolForDeviceAsync(d, SidecarTool.Terminal),
+                    _ctrl.RustDeskPeers.Select(peer => peer.Id).ToHashSet()));
                 break;
 
             case RouteKind.RemoteAssist:
                 HeaderLeftHost.Children.Add(UiFactory.Title(AppStrings.T("nav.remote_assist"), 16));
+                MainStageHost.Children.Add(RemoteAssistView.BuildRustDesk(_ctrl.RustDesk, (id, password, platform, viewOnly) =>
+                    OpenStreamSession(_ctrl.ConnectRustDesk(id, password, platform, viewOnly))));
                 MainStageHost.Children.Add(RemoteAssistView.Build(
                     _ctrl.State, _ctrl.LanAddress, _ctrl.UnifiedHost.IsRunning, _ctrl.UnifiedHost.LastError,
                     _ctrl.TempAssistCode, _ctrl.ShowAssistCode, banner,
@@ -235,26 +201,11 @@ public sealed partial class MainWindow : Window
                 MainStageHost.Children.Add(SettingsView.Build(
                     _settingsTab, _ctrl.State, _ctrl.Store.Info, _ctrl.SystemSetup.Snapshot,
                     BuildHostLiveState(), _ctrl.GpuReport, _ctrl.ClientPolicy, _ctrl.HostPolicy,
-                    _ctrl.AccountAuth, _ctrl.Diagnostics,
+                    _ctrl.RustDesk, _ctrl.Diagnostics,
                     tab => { _settingsTab = tab; RenderStage(); },
                     prefs => _ = SavePreferencesAsync(prefs),
                     async clean => { var r = await _ctrl.RunSystemFixAsync(clean); RefreshAll(); return r; },
                     () => _ = RefreshSystemAsync(),
-                    async (url, user, password, invite, register, totp) =>
-                    {
-                        var result = await _ctrl.AccountAuthAsync(url, user, password, invite, register, totp);
-                        if (result.Ok) RefreshAll();
-                        return result;
-                    },
-                    async () =>
-                    {
-                        bool serverRevoked = await _ctrl.AccountAuth.LogoutAsync();
-                        _ctrl.ServerOwned.Clear();
-                        _ctrl.SharedDevices.Clear();
-                        RefreshAll();
-                        if (!serverRevoked)
-                            await UiFactory.ShowMessageAsync(Content.XamlRoot, "已退出本机账号", "服务器未确认吊销刷新令牌。");
-                    },
                     () => Task.Run(() => _ctrl.Diagnostics.ExportDiagnosticBundle(_ctrl.GpuReport, _ctrl.RustCore)),
                     () => _ctrl.KeyboardMapping, _ctrl.SetKeyboardMapping));
                 break;
@@ -321,25 +272,49 @@ public sealed partial class MainWindow : Window
         RefreshAll();
     }
 
-    private Task ConnectDeviceAsync(DeviceItem device, SharePermission permission)
+    private async Task ConnectDeviceAsync(DeviceItem device, SharePermission permission)
     {
         if (_activeSession?.Device.Id == device.Id && _streamWindow is { } live)
         {
             live.SetViewOnly(permission == SharePermission.ViewOnly);
             live.Activate();
-            return Task.CompletedTask;
+            return;
         }
-        return MainWindowDialogs.ConnectDeviceAsync(Content.XamlRoot, _ctrl, device, permission, RefreshAll, OpenStreamWindow);
+        if (_ctrl.RustDeskPeers.Any(peer => peer.Id == device.Id))
+        {
+            var password = new PasswordBox { Header = "设备密码" };
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Content.XamlRoot, Title = device.DisplayName, Content = password,
+                PrimaryButtonText = "连接", CloseButtonText = "取消",
+            };
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+                OpenStreamSession(_ctrl.ConnectRustDesk(device.Id, password.Password, device.Platform,
+                    permission == SharePermission.ViewOnly));
+            return;
+        }
+        await MainWindowDialogs.ConnectDeviceAsync(Content.XamlRoot, _ctrl, device, permission, RefreshAll, OpenStreamWindow);
     }
 
     private void OpenStreamWindow(DeviceItem device, SharePermission permission)
     {
-        if (_closed) return;
-        DisconnectActiveSession();
         var settings = _ctrl.CurrentStreamSettings();
         string sid = device.LanDirectSessionId ?? Guid.NewGuid().ToString("N");
-        _activeSession = new ActiveStreamSession { Id = sid, Device = device, Settings = settings, EffectivePermission = permission, NegotiatedRoute = ConnectionRoute.L1DirectUdp };
-        _ctrl.RustCore.BeginLocalSession(device.Id, sid, ConnectionRoute.L1DirectUdp, settings, Math.Max(1280, _ctrl.GpuReport.PrimaryDisplay.Width), Math.Max(720, _ctrl.GpuReport.PrimaryDisplay.Height));
+        OpenStreamSession(new ActiveStreamSession
+        {
+            Id = sid, Device = device, Settings = settings,
+            EffectivePermission = permission, NegotiatedRoute = ConnectionRoute.L1DirectUdp,
+        });
+    }
+
+    private void OpenStreamSession(ActiveStreamSession session)
+    {
+        if (_closed) return;
+        DisconnectActiveSession();
+        _activeSession = session;
+        if (session.RdTarget is null)
+            _ctrl.RustCore.BeginLocalSession(session.Device.Id, session.Id, ConnectionRoute.L1DirectUdp, session.Settings,
+                Math.Max(1280, _ctrl.GpuReport.PrimaryDisplay.Width), Math.Max(720, _ctrl.GpuReport.PrimaryDisplay.Height));
         StreamSessionWindow? window = null;
         window = new StreamSessionWindow(
             _activeSession,
@@ -354,10 +329,7 @@ public sealed partial class MainWindow : Window
                 _streamWindow = null;
                 DisconnectActiveSession();
             }),
-            _ctrl,
-            _ctrl.Store,
-            _ctrl.AccountAuth,
-            _ctrl.State.Preferences.ForceRelay);
+            _ctrl);
         _streamWindow = window;
         window.Activate();
         RebuildSidebar();
@@ -367,7 +339,8 @@ public sealed partial class MainWindow : Window
     private void DisconnectActiveSession()
     {
         if (_closed) return;
-        if (_activeSession is { } s) { _ctrl.RustCore.Disconnect(s.Id); _activeSession = null; }
+        if (_activeSession is { RdTarget: null } s) _ctrl.RustCore.Disconnect(s.Id);
+        _activeSession = null;
         if (_streamWindow is { } w) { _streamWindow = null; _ = w.RequestCloseAsync(); }
         RebuildSidebar();
         RenderStage();
@@ -381,53 +354,6 @@ public sealed partial class MainWindow : Window
     private void OnAllDevicesClick(object sender, RoutedEventArgs e) => Navigate(RouteKind.AllDevices);
     private void OnGpuDiagnosticsClick(object sender, RoutedEventArgs e) { _settingsTab = 4; Navigate(RouteKind.Settings); }
     private void OnSettingsClick(object sender, RoutedEventArgs e) => Navigate(RouteKind.Settings);
-    private async Task EditAddressBookDialogAsync(DeviceItem d)
-    {
-        try
-        {
-            bool isFav = d.DisplayName.StartsWith("★ ", StringComparison.Ordinal);
-            string fallbackAlias = isFav ? d.DisplayName[2..] : d.DisplayName;
-            var entries = await _ctrl.AccountAuth.ListAddressBookAsync();
-            var existing = entries.FirstOrDefault(e => string.Equals(e.DeviceId, d.Id, StringComparison.Ordinal));
-            var aliasBox = new TextBox
-            {
-                Header = AppStrings.IsEnglish ? "Device Alias" : "设备别名",
-                Text = !string.IsNullOrWhiteSpace(existing?.Alias) ? existing.Alias : fallbackAlias,
-            };
-            var groupBox = new TextBox
-            {
-                Header = AppStrings.IsEnglish ? "Group Name" : "所属分组",
-                Text = existing?.GroupName ?? "",
-            };
-            var panel = new StackPanel { Spacing = 10 };
-            panel.Children.Add(aliasBox);
-            panel.Children.Add(groupBox);
-            var dlg = new ContentDialog
-            {
-                XamlRoot = Content.XamlRoot,
-                Title = AppStrings.IsEnglish ? "Edit Address Book Entry" : "编辑地址簿备注与分组",
-                Content = panel,
-                PrimaryButtonText = AppStrings.T("action.save"),
-                CloseButtonText = AppStrings.T("action.cancel"),
-                DefaultButton = ContentDialogButton.Primary,
-            };
-            if (await dlg.ShowAsync() != ContentDialogResult.Primary) return;
-            var res = await _ctrl.AccountAuth.UpsertAddressBookEntryAsync(
-                d.Id,
-                aliasBox.Text.Trim(),
-                groupBox.Text.Trim(),
-                tags: existing?.Tags,
-                notes: existing?.Notes ?? "",
-                favorite: existing?.Favorite ?? isFav);
-            if (res is null) throw new InvalidOperationException("服务端拒绝更新地址簿条目。");
-            await _ctrl.SyncAccountDevicesAsync();
-            RefreshAll();
-        }
-        catch (Exception ex)
-        {
-            await UiFactory.ShowMessageAsync(Content.XamlRoot, "更新地址簿失败", ex.Message, AppStrings.T("action.ok"));
-        }
-    }
 
     private async Task OpenSidecarToolForDeviceAsync(DeviceItem d, SidecarTool tool)
     {
@@ -484,14 +410,60 @@ public sealed partial class MainWindow : Window
     private async void OnSyncClick(object sender, RoutedEventArgs e)
     {
         AppShellController.InvalidateLanIpCache();
+        await RefreshSystemAsync();
+        await RefreshRustDeskPeersAsync(showError: true);
+    }
+
+    private void OnRustDeskEvent(KfrRdEvent message)
+    {
+        if (message.Type == "peers_changed")
+            DispatcherQueue.TryEnqueue(() => _ = RefreshRustDeskPeersAsync(showError: false));
+    }
+
+    private async Task RefreshRustDeskPeersAsync(bool showError)
+    {
+        if (_closed) return;
         try
         {
-            await _ctrl.SyncAccountDevicesAsync();
-            await RefreshSystemAsync();
+            await _ctrl.RefreshRustDeskPeersAsync();
+            if (!_closed)
+            {
+                RebuildSidebar();
+                if (_route is RouteKind.AllDevices or RouteKind.DeviceDetail) RenderStage();
+            }
         }
-        catch (Exception ex)
+        catch (Exception error)
         {
-            await UiFactory.ShowMessageAsync(Content.XamlRoot, "同步设备失败", ex.Message, AppStrings.T("action.ok"));
+            if (showError && !_closed)
+                await UiFactory.ShowMessageAsync(Content.XamlRoot, "同步设备失败", error.Message, AppStrings.T("action.ok"));
+            else System.Diagnostics.Debug.WriteLine($"读取 RustDesk 设备失败（{error.GetType().Name}）。");
         }
+    }
+
+    private async Task ChangeRustDeskPeerAsync(string method, object parameters)
+    {
+        try
+        {
+            await _ctrl.ChangeRustDeskPeerAsync(method, parameters);
+            RefreshAll();
+        }
+        catch (Exception error)
+        {
+            await UiFactory.ShowMessageAsync(Content.XamlRoot, "更新设备失败", error.Message);
+        }
+    }
+
+    private async Task EditRustDeskAliasAsync(DeviceItem device)
+    {
+        string name = device.DisplayName;
+        if (name.StartsWith("★ ", StringComparison.Ordinal)) name = name[2..];
+        var alias = new TextBox { Header = "设备别名", Text = name };
+        var dialog = new ContentDialog
+        {
+            Title = "修改设备别名", XamlRoot = Content.XamlRoot, Content = alias,
+            PrimaryButtonText = "保存", CloseButtonText = "取消",
+        };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            await ChangeRustDeskPeerAsync("set_peer_alias", new { id = device.Id, alias = alias.Text.Trim() });
     }
 }

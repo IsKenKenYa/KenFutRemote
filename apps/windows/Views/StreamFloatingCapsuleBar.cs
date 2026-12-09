@@ -64,6 +64,7 @@ internal sealed class StreamFloatingCapsuleBar
     private bool _isPointerInside;
     private bool _menuOpen;
     private readonly bool _localPreview;
+    private readonly bool _usesRustDesk;
     private int _targetFps;
     private uint _activeDisplayIndex;
     private IReadOnlyList<(uint Index, string Label)> _displays = [];
@@ -97,13 +98,15 @@ internal sealed class StreamFloatingCapsuleBar
         Action onToggleViewOnly,
         Func<KeyboardMapping> readMapping,
         Action<KeyboardMapping> onMappingChanged,
-        Action<bool> onMenuOpenChanged)
+        Action<bool> onMenuOpenChanged,
+        bool usesRustDesk = false)
     {
         _targetFps = initialTargetFps;
         _onReturnFocus = onReturnFocus;
         _onMenuOpenChanged = onMenuOpenChanged;
         _onSelectDisplay = onSelectDisplay;
         _localPreview = isLocalPreview;
+        _usesRustDesk = usesRustDesk;
 
         _autoCollapseTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.2) };
         _autoCollapseTimer.Tick += (_, _) =>
@@ -244,12 +247,16 @@ internal sealed class StreamFloatingCapsuleBar
             RebuildDisplayButtons();
             dockStack.Children.Add(_displaysPanel);
 
-            _virtualDisplayBtn = MakePillButton("+ 虚拟屏", onToggleVirtualDisplay);
-            dockStack.Children.Add(_virtualDisplayBtn);
+            if (!usesRustDesk)
+            {
+                _virtualDisplayBtn = MakePillButton("+ 虚拟屏", onToggleVirtualDisplay);
+                dockStack.Children.Add(_virtualDisplayBtn);
+            }
             dockStack.Children.Add(MakeDivider());
 
-            _fpsPresetBtn = MakeFlyoutButton($"{initialTargetFps} Hz", BuildQualityFlyout(onSelectPreset));
-            UiFactory.SetMetricLabel(_fpsPresetBtn, $"{initialTargetFps} Hz");
+            string targetLabel = TargetLabel(initialTargetFps);
+            _fpsPresetBtn = MakeFlyoutButton(targetLabel, BuildQualityFlyout(onSelectPreset));
+            UiFactory.SetMetricLabel(_fpsPresetBtn, targetLabel);
             dockStack.Children.Add(_fpsPresetBtn);
 
             _modeButton = MakePillButton("观看模式", onToggleViewOnly);
@@ -276,13 +283,16 @@ internal sealed class StreamFloatingCapsuleBar
             SetViewOnly(isViewOnly);
 
             dockStack.Children.Add(MakeDivider());
-            dockStack.Children.Add(MakePillButton("文件", () => { onOpenFileTransfer(); _onReturnFocus(); }));
-            dockStack.Children.Add(MakePillButton("终端", () => { onOpenTerminal(); _onReturnFocus(); }));
-            dockStack.Children.Add(MakePillButton("端口", () => { onOpenPortForward(); _onReturnFocus(); }));
+            if (!usesRustDesk)
+            {
+                dockStack.Children.Add(MakePillButton("文件", () => { onOpenFileTransfer(); _onReturnFocus(); }));
+                dockStack.Children.Add(MakePillButton("终端", () => { onOpenTerminal(); _onReturnFocus(); }));
+                dockStack.Children.Add(MakePillButton("端口", () => { onOpenPortForward(); _onReturnFocus(); }));
+            }
 
             var moreFlyout = new MenuFlyout();
             AddFlyoutItem(moreFlyout, "性能归因 OSD", onToggleOsd);
-            AddFlyoutItem(moreFlyout, "刷新画面 (PLI 关键帧)", onRefreshKeyframe);
+            if (!usesRustDesk) AddFlyoutItem(moreFlyout, "刷新画面 (PLI 关键帧)", onRefreshKeyframe);
             dockStack.Children.Add(MakeFlyoutButton("···", moreFlyout));
         }
         else
@@ -457,7 +467,7 @@ internal sealed class StreamFloatingCapsuleBar
     public void SetTargetPreset(int fps)
     {
         _targetFps = fps;
-        if (_fpsPresetBtn is not null && _fpsPresetBtn.Content is TextBlock label) label.Text = $"{fps} Hz";
+        if (_fpsPresetBtn is not null && _fpsPresetBtn.Content is TextBlock label) label.Text = TargetLabel(fps);
     }
 
     public void SetOsdVisible(bool visible)
@@ -503,6 +513,12 @@ internal sealed class StreamFloatingCapsuleBar
     private MenuFlyout BuildQualityFlyout(Action<int, uint> onSelectPreset)
     {
         var flyout = new MenuFlyout();
+        if (_usesRustDesk)
+        {
+            foreach (int fps in new[] { 60, 120, 144, 165 })
+                AddFlyoutItem(flyout, TargetLabel(fps), () => onSelectPreset(fps, 0));
+            return flyout;
+        }
         AddFlyoutItem(flyout, "60 Hz · 14 Mbps", () => onSelectPreset(60, 14_000));
         AddFlyoutItem(flyout, "120 Hz · 30 Mbps", () => onSelectPreset(120, 30_000));
         AddFlyoutItem(flyout, "144 Hz · 45 Mbps", () => onSelectPreset(144, 45_000));
@@ -514,6 +530,8 @@ internal sealed class StreamFloatingCapsuleBar
         AddFlyoutItem(flyout, "8 Mbps", () => onSelectPreset(_targetFps, 8_000));
         return flyout;
     }
+
+    private string TargetLabel(int fps) => _usesRustDesk ? $"{fps} FPS" : $"{fps} Hz";
 
     private void AddFlyoutItem(MenuFlyout flyout, string text, Action action)
     {

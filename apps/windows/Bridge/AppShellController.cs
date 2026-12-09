@@ -23,14 +23,13 @@ internal sealed class AppShellController : IDisposable
     public WindowsUnifiedHost UnifiedHost { get; }
     public WindowsSystemSetupManager SystemSetup { get; }
     public WindowsDiagnosticsManager Diagnostics { get; }
-    public AccountAuthClient AccountAuth { get; }
+    public KfrRdBridgeClient RustDesk { get; }
     public GpuDiagnosticReport GpuReport { get; }
     public RustPolicyVerdictDto? ClientPolicy { get; }
     public RustPolicyVerdictDto? HostPolicy { get; }
 
     public KfrAppStateDto State { get; private set; }
-    public List<DeviceItem> ServerOwned { get; } = [];
-    public List<DeviceItem> SharedDevices { get; } = [];
+    public IReadOnlyList<DeviceItem> RustDeskPeers { get; private set; } = [];
     public string TempAssistCode { get; private set; }
     public bool ShowAssistCode { get; set; } = true;
     public KeyboardMapping KeyboardMapping { get; private set; } = new();
@@ -43,7 +42,6 @@ internal sealed class AppShellController : IDisposable
         KeyboardMappingChanged?.Invoke(mapping);
     }
 
-    private CancellationTokenSource? _signalPollerCts;
     private readonly SemaphoreSlim _storeGate = new(1, 1);
     private bool _disposed;
     public string LanAddress { get; private set; }
@@ -58,7 +56,7 @@ internal sealed class AppShellController : IDisposable
         RustCore = new RustCoreControllerClient();
         SystemSetup = new WindowsSystemSetupManager();
         Diagnostics = new WindowsDiagnosticsManager(Store.Info.DataDir, State.Preferences.DiagnosticsOptIn);
-        AccountAuth = new AccountAuthClient(Store.Info.DataDir);
+        RustDesk = new KfrRdBridgeClient();
         GpuReport = IntelGpuDiagnostics.Run();
 
         string gpuName = GpuReport.PrimaryGpu?.Description ?? "Unknown GPU";
@@ -74,7 +72,6 @@ internal sealed class AppShellController : IDisposable
         // 静态画面帧率跟随偏好设置，越界值按 1..15 夹紧，避免把非法参数交给核心。
         UnifiedHost.StaticFps = (ushort)Math.Clamp((int)State.Preferences.StaticFps, 1, 15);
         StartHostIfStopped();
-        StartSignalRelayPollerIfSignedIn();
     }
 
     private readonly SemaphoreSlim _hostControlGate = new(1, 1);
@@ -255,11 +252,45 @@ internal sealed class AppShellController : IDisposable
                 ResolutionHint = h.Paired ? "已配对 · 免码直连" : "局域网直连",
             });
         }
-        foreach (var s in ServerOwned)
-        {
-            if (list.All(x => !string.Equals(x.Id, s.Id, StringComparison.OrdinalIgnoreCase))) list.Add(s);
-        }
         return list;
+    }
+
+    public async Task RefreshRustDeskPeersAsync()
+    {
+        var result = await Task.Run(() => RustDesk.Call<RustDeskPeerList>("list_peers", "读取设备列表"));
+        var peers = result.Peers.Select(peer =>
+        {
+            if (string.IsNullOrWhiteSpace(peer.Id)) throw new InvalidDataException("设备列表包含空设备 ID。");
+            return new DeviceItem
+            {
+                Id = peer.Id, DisplayName = peer.Label, Platform = ParsePlatform(peer.Platform),
+                IsOnline = peer.Online, Route = ConnectionRoute.L1DirectUdp, ResolutionHint = "RustDesk 设备",
+            };
+        }).ToList();
+        RustDeskPeers = peers;
+    }
+
+    public async Task ChangeRustDeskPeerAsync(string method, object parameters)
+    {
+        await Task.Run(() => RustDesk.Call<System.Text.Json.JsonElement>(method, "更新设备列表", parameters));
+        await RefreshRustDeskPeersAsync();
+    }
+
+    public ActiveStreamSession ConnectRustDesk(string peerId, string password, DevicePlatform platform, bool viewOnly)
+    {
+        if (string.IsNullOrWhiteSpace(peerId)) throw new InvalidOperationException("请输入设备 ID。");
+        var device = RustDeskPeers.FirstOrDefault(peer => peer.Id == peerId) ?? new DeviceItem
+        {
+            Id = peerId, DisplayName = peerId, Platform = platform,
+            IsOnline = false, Route = ConnectionRoute.L1DirectUdp,
+        };
+        return new ActiveStreamSession
+        {
+            Id = Guid.NewGuid().ToString("N"), Device = device, Settings = CurrentStreamSettings(),
+            EffectivePermission = viewOnly ? SharePermission.ViewOnly : SharePermission.Control,
+            NegotiatedRoute = ConnectionRoute.L1DirectUdp,
+            RdTarget = new KfrRdTarget(peerId, password, viewOnly ? KfrRdSessionMode.ViewOnly : KfrRdSessionMode.Control),
+        };
     }
 
     public StreamSettings CurrentStreamSettings() => new()
@@ -322,115 +353,6 @@ internal sealed class AppShellController : IDisposable
         return res;
     }
 
-    public async Task<(bool Ok, string Msg)> AccountAuthAsync(string url, string user, string pass, string? invite, bool register, string? totpCode = null)
-    {
-        try
-        {
-            if (register) await AccountAuth.RegisterAsync(url, user, pass, invite);
-            else await AccountAuth.LoginAsync(url, user, pass, totpCode: totpCode);
-            await SyncAccountDevicesAsync();
-            StartSignalRelayPollerIfSignedIn();
-            return (true, "登录并同步设备成功");
-        }
-        catch (Exception ex) { return (false, ex.Message); }
-    }
-
-    public async Task<bool> RevokeAccountDeviceAsync(string deviceId)
-    {
-        if (!AccountAuth.IsSignedIn) return false;
-        bool ok = await AccountAuth.RevokeMyDeviceAsync(deviceId);
-        if (ok) await SyncAccountDevicesAsync();
-        return ok;
-    }
-
-    public async Task SyncAccountDevicesAsync()
-    {
-        if (!AccountAuth.IsSignedIn) return;
-        var (owned, shared) = await AccountAuth.ListMyDevicesAsync();
-        ServerOwned.Clear(); ServerOwned.AddRange(owned);
-        SharedDevices.Clear(); SharedDevices.AddRange(shared);
-    }
-
-    public void StopSignalRelayPoller()
-    {
-        _signalPollerCts?.Cancel();
-        _signalPollerCts?.Dispose();
-        _signalPollerCts = null;
-    }
-
-    public void StartSignalRelayPollerIfSignedIn()
-    {
-        StopSignalRelayPoller();
-        if (!AccountAuth.IsSignedIn || !Store.IsOpen || string.IsNullOrWhiteSpace(Store.Info.Ed25519PubHex)) return;
-
-        var cts = new CancellationTokenSource();
-        _signalPollerCts = cts;
-        string deviceId = Store.Info.LocalDeviceId;
-        string pubHex = Store.Info.Ed25519PubHex;
-        _ = Task.Run(async () =>
-        {
-            PresenceTokenDto? presence = null;
-            try
-            {
-                await AccountAuth.RegisterMyDeviceAsync(deviceId, Environment.MachineName, "windows", pubHex, cts.Token);
-            }
-            catch (Exception ex) { Diagnostics.Log("WARN", "signal", $"注册设备失败：{ex.Message}", RustCore); }
-
-            while (!cts.Token.IsCancellationRequested && AccountAuth.IsSignedIn)
-            {
-                try
-                {
-                    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                    if (presence is null || presence.ExpiresAtUnix <= now + 15)
-                    {
-                        presence = await AccountAuth.AuthenticateDevicePresenceAsync(
-                            deviceId,
-                            pubHex,
-                            ch => Store.SignSignalChallengeHex(ch.DeviceId, ch.NonceHex, ch.ExpiresAtUnix),
-                            cts.Token);
-                    }
-                    var events = await AccountAuth.PollSignalEventsAsync(deviceId, presence.Token, cts.Token);
-                    foreach (var ev in events)
-                    {
-                        if (!string.Equals(ev.Message.Type, "relay_ticket_issued", StringComparison.Ordinal)) continue;
-                        if (string.IsNullOrWhiteSpace(ev.Message.TicketId) ||
-                            string.IsNullOrWhiteSpace(ev.Message.SessionId) ||
-                            string.IsNullOrWhiteSpace(ev.Message.ClientDeviceId) ||
-                            string.IsNullOrWhiteSpace(ev.PeerPublicKeyEd25519) ||
-                            string.IsNullOrWhiteSpace(ev.RelayAddr) ||
-                            string.IsNullOrWhiteSpace(ev.RelaySpkiPinHex)) continue;
-                        ushort? maxPerms = ev.Access?.IsOwner == true
-                            ? (ushort)0x01FF
-                            : ev.Access?.EffectivePermission?.ToLowerInvariant() switch
-                            {
-                                "view_only" => (ushort)0x0001,
-                                "control" => (ushort)0x004F,
-                                "admin" => (ushort)0x01FF,
-                                _ => null,
-                            };
-                        if (maxPerms is null || !AccountAuth.IsSignedIn || cts.Token.IsCancellationRequested) continue;
-                        _ = UnifiedHost.AuthorizeAndAttachRelayAsync(
-                            ev.Message.SessionId,
-                            ev.Message.ClientDeviceId,
-                            ev.PeerPublicKeyEd25519,
-                            ev.RelayAddr,
-                            ev.Message.TicketId,
-                            ev.RelaySpkiPinHex,
-                            maxPerms.Value);
-                    }
-                }
-                catch (OperationCanceledException) { break; }
-                catch (Exception ex)
-                {
-                    presence = null;
-                    Diagnostics.Log("WARN", "signal", $"信令中转轮询异常：{ex.Message}", RustCore);
-                }
-                try { await Task.Delay(TimeSpan.FromSeconds(2), cts.Token); }
-                catch (OperationCanceledException) { break; }
-            }
-        }, cts.Token);
-    }
-
     public static DeviceItem ToStreamDevice(
         string id, string fallbackName, DirectConnectResultDto res, SharePermission? sharePermission = null) => new()
     {
@@ -457,7 +379,7 @@ internal sealed class AppShellController : IDisposable
 
     public static DevicePlatform ParsePlatform(string? p) => (p ?? "").ToLowerInvariant() switch
     {
-        "macos" => DevicePlatform.Macos,
+        "macos" or "mac os" => DevicePlatform.Macos,
         "linux" => DevicePlatform.Linux,
         "ios" => DevicePlatform.Ios,
         "android" => DevicePlatform.Android,
@@ -513,9 +435,7 @@ internal sealed class AppShellController : IDisposable
 
     private void DisposeResources()
     {
-        _signalPollerCts?.Cancel();
-        _signalPollerCts?.Dispose();
-        _signalPollerCts = null;
+        RustDesk.Dispose();
         _privacyOverlay.Dispose();
         UnifiedHost.Dispose();
         RustCore.Dispose();

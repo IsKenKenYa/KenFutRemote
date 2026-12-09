@@ -2,19 +2,14 @@
 
 Licensed under **AGPL-3.0-only**.
 
-## Architecture Split (Why Two Window Technologies?)
+## Windows 客户端
 
-1. **Main UI (`MainWindow.xaml`, WinUI 3 / Windows App SDK)**:
-   - Handles device list, friend-shared devices (with permission & relay bandwidth quota badges), account sign-in, and streaming settings.
-   - Delivers authentic Windows 11 Mica/Acrylic native desktop ergonomics without writing GUI in Rust.
-2. **Active Streaming Window (`NativeStream/DirectFlipStreamWindow.cs`)**:
-   - **Never renders high-FPS video inside the WinUI XAML compositor.**
-   - Opens an independent Win32 `HWND` and hands it across the minimal C ABI (`kfr_stream.h`) to `kfr-core`'s D3D11 `DXGI_SWAP_EFFECT_FLIP_DISCARD` same-swapchain renderer (validated in `examples/d3d11-overlay/`), preserving DirectFlip / Independent Flip zero-composition latency at 60/120/144 FPS.
+WinUI 3 负责设备列表、RustDesk 账号与网络设置。远程会话通过 `kfr_rd_bridge.dll` 接收 D3D11 共享纹理，嵌入窗口和独立 DirectFlip 窗口共用 `D3D11VideoSurface`。已有局域网配对与本机预览使用 `kfr_core.dll`。
 
 ## Build (Windows 10/11)
 
-Requires .NET 8 SDK + Windows App SDK + Rust MSVC toolchain for `kfr-core`:
+使用 .NET 10 SDK 和 Windows App SDK。将与应用架构一致的 ABI 1 bridge 放在可执行文件同级，或在构建时传入 DLL 的路径。
 
 ```powershell
-dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Release -r win-x64
+dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Release -r win-x64 -p:KfrRdBridgePath=C:\build\kfr_rd_bridge.dll
 ```

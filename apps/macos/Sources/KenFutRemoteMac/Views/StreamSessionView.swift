@@ -1,9 +1,7 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
 // Live streaming window:
 // - Local Mac loopback (`local-this-mac`): ScreenCaptureKit NV12 -> CAMetalDisplayLink zero-copy loop
-// - Remote cross-machine host (Windows / macOS): 单端口 UDP `:52888` 上按 ALPN 多路复用
-//   `kfr-lan-direct-v1`（配对认证）与 `kfr-media-v1`（E2EE 音视频/键鼠），共用同一张 TLS 1.3 证书 ->
-//   VideoToolbox hardware Annex-B decode -> CAMetalDisplayLink zero-copy render + mouse/key DATAGRAM input.
+// - RustDesk 设备由 kfr_rd_bridge 提供 GPU 帧或 Annex-B 视频。
 
 import AppKit
 import SwiftUI
@@ -16,15 +14,19 @@ struct StreamSessionView: View {
     let diagnostics: MacDiagnosticsManager
     let rustCore: RustCoreDynamicClient?
     let unifiedCore: KfrUnifiedCoreBridge?
-    let forceRelay: Bool
-    let hasRelayAccount: Bool
+    let rdService: KfrRdService
     let onRefreshSessionId: (() async -> String?)?
-    let onRequestRelayTicket: (@MainActor @Sendable (String) async throws -> RelayTicketPairResponseDTO)?
     let onDisconnect: () -> Void
 
     @State private var renderController = StreamRenderController()
     @State private var captureSource: LocalScreenCaptureSource?
     @State private var remoteClient: MacRemoteMediaClient?
+    @State private var rdConnection: KfrRdBridge?
+    @State private var rdHandle: UInt64?
+    @State private var rdVideo: KfrRdMacVideo?
+    @State private var rdStats: KfrRdSessionStats?
+    @State private var rdEventObserver: UUID?
+    @State private var rdFileProgress: Int?
     @State private var activeResolution: CaptureResolutionPreset
     @State private var activeTargetFps: Int
     @State private var filterMode: CaptureFilterMode = .sckWindowFilter
@@ -84,10 +86,8 @@ struct StreamSessionView: View {
         diagnostics: MacDiagnosticsManager,
         rustCore: RustCoreDynamicClient? = nil,
         unifiedCore: KfrUnifiedCoreBridge? = nil,
-        forceRelay: Bool = false,
-        hasRelayAccount: Bool = false,
+        rdService: KfrRdService,
         onRefreshSessionId: (() async -> String?)? = nil,
-        onRequestRelayTicket: (@MainActor @Sendable (String) async throws -> RelayTicketPairResponseDTO)? = nil,
         onDisconnect: @escaping () -> Void
     ) {
         self.session = session
@@ -97,10 +97,8 @@ struct StreamSessionView: View {
         self.diagnostics = diagnostics
         self.rustCore = rustCore
         self.unifiedCore = unifiedCore
-        self.forceRelay = forceRelay
-        self.hasRelayAccount = hasRelayAccount
+        self.rdService = rdService
         self.onRefreshSessionId = onRefreshSessionId
-        self.onRequestRelayTicket = onRequestRelayTicket
         self.onDisconnect = onDisconnect
         _activeResolution = State(initialValue: session.settings.captureResolution)
         _activeTargetFps = State(initialValue: session.settings.targetFps)
@@ -131,6 +129,9 @@ struct StreamSessionView: View {
                         captureWidth = stats.width
                         captureHeight = stats.height
                         presentedFrames = stats.totalPresentedFrames
+                        if rdHandle != nil, captureError == nil {
+                            input.grantInput(session.effectivePermission != .viewOnly)
+                        }
                         showNoFrameTimeoutHint = false
                         let cause = Self.inferLoopbackJankCause(
                             rustCore: rustCore,
@@ -186,6 +187,7 @@ struct StreamSessionView: View {
                     idleCallbacksPerSec: idleCallbacksPerSec,
                     captureWidth: captureWidth,
                     captureHeight: captureHeight,
+                    rdStats: rdStats,
                     pixelFormatLabel: pixelFormatLabel
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -237,12 +239,15 @@ struct StreamSessionView: View {
             // UU 风格双态悬浮毛玻璃胶囊控制栏（顶部居中，默认收起不遮挡视频内容）
             StreamFloatingCapsuleBar(
                 deviceName: session.device.displayName,
+                usesRustDesk: session.rdTarget != nil,
                 isLocalMacLoopback: isLocalMacLoopback,
                 activeRoute: activeRoute,
                 liveRouteTag: liveRouteTag,
                 measuredRenderFps: measuredRenderFps,
                 presentedFrames: presentedFrames,
                 liveTiming: liveTiming,
+                rustDeskRttMs: rdStats?.rttMs,
+                rustDeskReady: rdHandle != nil && presentedFrames > 0 && captureError == nil,
                 remoteGrantedPermissions: remoteGrantedPermissions,
                 hasSidecar: sidecarContext != nil,
                 remoteDisplays: remoteDisplays,
@@ -263,8 +268,14 @@ struct StreamSessionView: View {
                 onSelectDisplay: { idx in sendLiveReconfigure(displayIndex: idx) },
                 onSelectPreset: { fps, kbps in sendLiveReconfigure(fps: fps, bitrateKbps: kbps) },
                 onTogglePrivacy: {
-                    remotePrivacyEnabled.toggle()
-                    remoteClient?.sendControl(.privacyMode(enabled: remotePrivacyEnabled))
+                    let enabled = !remotePrivacyEnabled
+                    if let bridge = rdConnection, let handle = rdHandle {
+                        runRustDeskCommand { try bridge.setPrivacyMode(handle, enabled) }
+                        guard captureError == nil else { return }
+                    } else {
+                        remoteClient?.sendControl(.privacyMode(enabled: enabled))
+                    }
+                    remotePrivacyEnabled = enabled
                 },
                 onToggleVirtualDisplay: {
                     remoteVirtualDisplayEnabled.toggle()
@@ -280,12 +291,24 @@ struct StreamSessionView: View {
                     )
                 },
                 onToggleRemoteAudio: {
-                    remoteAudioEnabled.toggle()
-                    remoteClient?.sendControl(.audioConfig(enabled: remoteAudioEnabled))
+                    let enabled = !remoteAudioEnabled
+                    if let bridge = rdConnection, let handle = rdHandle {
+                        runRustDeskCommand { try bridge.setAudioMute(handle, !enabled || localAudioMuted) }
+                        guard captureError == nil else { return }
+                    } else {
+                        remoteClient?.sendControl(.audioConfig(enabled: enabled))
+                    }
+                    remoteAudioEnabled = enabled
                 },
                 onToggleLocalMute: {
-                    localAudioMuted.toggle()
-                    remoteClient?.setAudioMuted(localAudioMuted)
+                    let muted = !localAudioMuted
+                    if let bridge = rdConnection, let handle = rdHandle {
+                        runRustDeskCommand { try bridge.setAudioMute(handle, muted || !remoteAudioEnabled) }
+                        guard captureError == nil else { return }
+                    } else {
+                        remoteClient?.setAudioMuted(muted)
+                    }
+                    localAudioMuted = muted
                 },
                 onToggleClipboardSync: {
                     clipboardSyncEnabled.toggle()
@@ -305,7 +328,9 @@ struct StreamSessionView: View {
             rustCore: rustCore,
             context: sidecarContext,
             platform: session.device.platform,
-            allowsTransfer: remoteGrantedPermissions & HostPermission.fileTransfer.rawValue != 0
+            allowsTransfer: remoteGrantedPermissions & HostPermission.fileTransfer.rawValue != 0,
+            sendRustDeskFiles: rdFileSender,
+            rustDeskProgress: rdFileProgress
         ))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showFileTransferSheet) {
@@ -341,6 +366,8 @@ struct StreamSessionView: View {
         .task(id: session.id) {
             if isLocalMacLoopback {
                 await startLocalLoopbackIfApplicable(bypassPreflight: false)
+            } else if let target = session.rdTarget {
+                await startRustDesk(target)
             } else {
                 startRemoteMediaSession()
             }
@@ -386,6 +413,19 @@ struct StreamSessionView: View {
         bitrateKbps: UInt32? = nil,
         displayIndex: UInt32? = nil
     ) {
+        if let bridge = rdConnection, let handle = rdHandle {
+            runRustDeskCommand {
+                if let fps {
+                    try bridge.setFps(handle, UInt32(fps))
+                    activeTargetFps = fps
+                }
+                if let displayIndex {
+                    try bridge.switchDisplay(handle, displayIndex)
+                    activeDisplayIndex = displayIndex
+                }
+            }
+            return
+        }
         if let fps { activeTargetFps = fps }
         if let bitrateKbps { activeBitrateKbps = bitrateKbps }
         if let displayIndex { activeDisplayIndex = displayIndex }
@@ -497,6 +537,10 @@ struct StreamSessionView: View {
             await startLocalLoopbackIfApplicable(bypassPreflight: true)
             return
         }
+        if let target = session.rdTarget {
+            await startRustDesk(target)
+            return
+        }
         statusText = "正在重新验证免码凭证并建立 E2EE 串流…"
         if let refreshed = await onRefreshSessionId?() {
             activeLanSessionId = refreshed
@@ -507,127 +551,151 @@ struct StreamSessionView: View {
     private func startRemoteMediaSession() {
         guard remoteClient == nil else { return }
         guard let rustCore, rustCore.isMediaTransportSupported else {
-            captureError = "共享 Rust 核心 libkfr_core.dylib 未加载 kfr-media-v1 传输模块，请重新运行 ./scripts/build-macos.sh。"
+            captureError = "无法加载局域网传输组件，请检查应用安装。"
             return
         }
-
-        let observed = session.device.observedAddress
-        let spkiPin = session.device.lanSpkiPin
-        let lanSessionId = activeLanSessionId ?? session.device.lanSessionId
-        let hasDirect = observed != nil && spkiPin != nil && lanSessionId != nil
-        let hostIp = observed?.split(separator: ":").first.map(String.init) ?? (observed ?? "")
-        let mediaPort = session.device.mediaPort ?? 52_888
-        let mediaEndpoint = hasDirect ? "\(hostIp):\(mediaPort)" : ""
-
-        statusText = forceRelay
-            ? "已启用强制中转模式，正在向服务器申请 RelayTicket…"
-            : "正在探测直连路径（最长 2.5 秒），失败将自动切换中转…"
+        guard let observed = session.device.observedAddress, !observed.isEmpty,
+              let pin = session.device.lanSpkiPin,
+              let sessionId = activeLanSessionId else {
+            captureError = "缺少直连会话凭证，请重新验证远端设备。"
+            return
+        }
+        let endpoint: String
+        if let port = session.device.mediaPort, let separator = observed.lastIndex(of: ":") {
+            endpoint = "\(observed[...separator])\(port)"
+        } else {
+            endpoint = observed
+        }
+        activeRoute = .l1DirectUdp
+        sidecarContext = SidecarSessionContext(endpoint: endpoint, spkiSha256Hex: pin, sessionId: sessionId)
+        statusText = "正在连接局域网设备…"
         showNoFrameTimeoutHint = false
+        let fps = UInt16(activeTargetFps)
+        let bitrate = activeBitrateKbps
+        remoteConnectTask = Task {
+            await launchRemoteMediaClient(rustCore: rustCore) { client in
+                client.connect(
+                    endpointAddr: endpoint,
+                    spkiPinHex: pin,
+                    sessionId: sessionId,
+                    preferredWidth: 0,
+                    preferredHeight: 0,
+                    preferredFps: fps,
+                    bitrateKbps: bitrate,
+                    enableE2ee: false
+                )
+            }
+        }
+    }
 
-        remoteConnectTask?.cancel()
-        remoteConnectTask = Task { @MainActor in
-            let relaySessionId = "relay-\(UUID().uuidString.lowercased())"
-            let unified = unifiedCore
-            let reqTicket = onRequestRelayTicket
-            let plan = await MacRelayFallbackScheduler.decideRoute(
-                forceRelay: forceRelay,
-                hasDirectEndpoint: hasDirect,
-                hasRelayAccount: hasRelayAccount && reqTicket != nil,
-                probeDirect: { timeoutMs in
-                    guard let unified, !mediaEndpoint.isEmpty else { return true }
-                    let res = await unified.probeHost(endpointAddr: mediaEndpoint, timeoutMs: timeoutMs)
-                    return res.online
-                },
-                attemptStunPunch: {
-                    guard let unified, !mediaEndpoint.isEmpty else { return nil }
-                    let res = await unified.directConnectWithCandidates(
-                        endpointAddr: mediaEndpoint,
-                        stunCandidates: [mediaEndpoint],
-                        timeoutMs: 2_500
-                    )
-                    return (res.ok && res.accepted && !res.media_endpoint.isEmpty) ? res.media_endpoint : nil
-                },
-                requestRelayTicket: {
-                    guard let reqTicket else {
-                        throw AccountAuthError.serverError(401, "未配置中转取票回调")
-                    }
-                    return try await reqTicket(relaySessionId)
-                }
-            )
-            guard !Task.isCancelled else { return }
-            let fps = UInt16(activeTargetFps)
-            let bitrate = activeBitrateKbps
-            switch plan {
-            case .failed(let reason):
-                captureError = reason
-                diagnostics.log(level: "ERROR", category: "relay-scheduler", reason)
-            case .direct:
-                guard let spkiPin, let lanSessionId, !mediaEndpoint.isEmpty else {
-                    captureError = "该设备缺少已验证的 :52888 会话凭证与 SPKI 指纹，请先在「添加直连设备」或「发起或接受协助」完成认证后再进入远控。"
-                    return
-                }
-                activeRoute = .l1DirectUdp
-                sidecarContext = SidecarSessionContext(endpoint: mediaEndpoint, spkiSha256Hex: spkiPin, sessionId: lanSessionId)
-                statusText = "正在通过 QUIC/TLS 1.3 直连 \(mediaEndpoint)…"
-                await launchRemoteMediaClient(rustCore: rustCore) { client in
-                    // 局域网直连默认 enableE2ee = false（TLS 1.3 + TOFU 指纹已提供传输加密）。
-                    client.connect(
-                        endpointAddr: mediaEndpoint,
-                        spkiPinHex: spkiPin,
-                        sessionId: lanSessionId,
-                        preferredWidth: 0,
-                        preferredHeight: 0,
-                        preferredFps: fps,
-                        bitrateKbps: bitrate,
-                        enableE2ee: false
-                    )
-                }
-            case .stunDirect(let punchedEndpoint):
-                guard let spkiPin, let lanSessionId else {
-                    captureError = "STUN 打洞成功但缺少会话凭证与 SPKI 指纹，无法建立加密媒体流。"
-                    return
-                }
-                activeRoute = .l1DirectUdp
-                sidecarContext = SidecarSessionContext(endpoint: punchedEndpoint, spkiSha256Hex: spkiPin, sessionId: lanSessionId)
-                statusText = "STUN 打洞成功，正在直连 \(punchedEndpoint)…"
-                await launchRemoteMediaClient(rustCore: rustCore) { client in
-                    client.connect(
-                        endpointAddr: punchedEndpoint,
-                        spkiPinHex: spkiPin,
-                        sessionId: lanSessionId,
-                        preferredWidth: 0,
-                        preferredHeight: 0,
-                        preferredFps: fps,
-                        bitrateKbps: bitrate,
-                        enableE2ee: true
-                    )
-                }
-            case .relay(let granted):
-                activeRoute = .l2QuicRelay
-                statusText = "正在通过加密中转（\(granted.relay_addr)）接入远端（强制内层 E2EE）…"
-                if let unified {
-                    let prepRc = unified.prepareRelayIdentity(
-                        sessionId: granted.session_id,
-                        hostEd25519PubHex: granted.host_public_key_ed25519
-                    )
-                    if prepRc != 0 {
-                        captureError = MediaStatusMapper.localizedMessage(for: "relay_identity_untrusted")
-                        return
-                    }
-                }
-                await launchRemoteMediaClient(rustCore: rustCore) { client in
-                    client.connectRelay(
-                        relayAddr: granted.relay_addr,
-                        ticketIdHex: granted.client_ticket.ticket_id,
-                        relaySpkiPinHex: granted.relay_spki_pin_hex,
-                        sessionId: granted.session_id,
-                        preferredWidth: 0,
-                        preferredHeight: 0,
-                        preferredFps: fps,
-                        bitrateKbps: bitrate
-                    )
+    private func startRustDesk(_ target: KfrRdTarget) async {
+        guard rdHandle == nil, !didNotifyDisconnect else { return }
+        let attempt = UUID()
+        mediaAttempt = attempt
+        statusText = "正在连接 RustDesk 设备…"
+        let deviceId = session.device.id
+        let renderer = renderController
+        do {
+            let bridge = try await rdService.connection()
+            let handle = try await Task.detached {
+                try bridge.connect(peerId: deviceId, password: target.password, mode: target.mode)
+            }.value
+            guard !Task.isCancelled, !didNotifyDisconnect, mediaAttempt == attempt else {
+                await Task.detached { bridge.disconnect(handle) }.value
+                return
+            }
+            let video = KfrRdMacVideo(renderer: renderer) { error in
+                Task { @MainActor in
+                    if mediaAttempt == attempt { captureError = error }
                 }
             }
+            rdConnection = bridge
+            rdHandle = handle
+            rdVideo = video
+            rdEventObserver = bridge.observeEvents { event in
+                guard event.sessionHandle == handle else { return }
+                Task { @MainActor in
+                    guard mediaAttempt == attempt else { return }
+                    applyRustDeskEvent(event)
+                }
+            }
+            video.attach(bridge: bridge, session: handle)
+            input.attach { event in
+                runRustDeskCommand {
+                    if event == .sas {
+                        try bridge.sendSas(handle)
+                    } else {
+                        try bridge.sendInput(handle, event.rustDeskJSON())
+                    }
+                }
+            }
+            localKeyMonitor = monitorStreamKeyboard(windowRef: streamWindowRef, input: input, target: session.device.platform) {
+                keyboardSettings
+            }
+            timingPollTask = Task {
+                do {
+                    while !Task.isCancelled && mediaAttempt == attempt {
+                        try await Task.sleep(for: .seconds(1))
+                        guard mediaAttempt == attempt else { return }
+                        let stats = try await Task.detached { try bridge.stats(handle) }.value
+                        guard mediaAttempt == attempt else { return }
+                        rdStats = stats
+                        liveRouteTag = stats.routeTag
+                        if stats.fps > 0 { measuredCaptureFps = stats.fps }
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if mediaAttempt == attempt { statusText = error.localizedDescription }
+                }
+            }
+        } catch {
+            if mediaAttempt == attempt { captureError = error.localizedDescription }
+        }
+    }
+
+    private func applyRustDeskEvent(_ event: KfrRdEvent) {
+        switch event.type {
+        case .sessionState:
+            switch event.state {
+            case "connecting": statusText = "正在连接 RustDesk 设备…"
+            case "connected":
+                statusText = "已连接，正在等待远端画面…"
+                input.grantInput(session.effectivePermission != .viewOnly)
+            case "closed", "disconnected", "error", "failed":
+                input.grantInput(false)
+                captureError = "远端会话已断开，请检查对方设备状态后重试。"
+            default: break
+            }
+        case .routeChanged:
+            liveRouteTag = event.routeTag
+        case .displays:
+            if let displays = event.displays, let index = event.activeIndex {
+                remoteDisplays = displays
+                activeDisplayIndex = index
+            }
+        case .cursor:
+            if let shape = event.shape { remoteCursorShape = shape }
+        case .clipboard:
+            if clipboardSyncEnabled, let text = event.text { clipboardSync.applyRemoteText(text) }
+        case .fileProgress:
+            if let percent = event.percent, (0...100).contains(percent) { rdFileProgress = percent }
+        default:
+            break
+        }
+    }
+
+    private var rdFileSender: (@Sendable ([String]) throws -> Void)? {
+        guard let bridge = rdConnection, let handle = rdHandle,
+              input.acceptsInput, presentedFrames > 0, captureError == nil else { return nil }
+        return { paths in try bridge.sendFiles(handle, paths) }
+    }
+
+    private func runRustDeskCommand(_ command: () throws -> Void) {
+        do {
+            try command()
+        } catch {
+            if captureError == nil { captureError = error.localizedDescription }
         }
     }
 
@@ -888,6 +956,22 @@ struct StreamSessionView: View {
         removeRemoteKeyboardMonitor()
         clipboardSync.stop()
         fileClipboardOffer.clear()
+        rdStats = nil
+        rdFileProgress = nil
+        presentedFrames = 0
+        if let bridge = rdConnection, let handle = rdHandle {
+            if let observer = rdEventObserver { bridge.removeEventObserver(observer) }
+            rdEventObserver = nil
+            let video = rdVideo
+            rdHandle = nil
+            rdConnection = nil
+            rdVideo = nil
+            await Task.detached {
+                bridge.setVideoCallback(handle, nil, context: nil)
+                bridge.disconnect(handle)
+                video?.invalidate()
+            }.value
+        }
         renderController.clearPendingFrame()
         if let rc = remoteClient {
             remoteClient = nil

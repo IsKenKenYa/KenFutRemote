@@ -165,6 +165,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private Thread? _windowThread;
     private LocalSurfacePreview? _loopback;
     private WindowsRemoteMediaClient? _remoteClient;
+    private RustDeskStreamFrames? _rustDeskFrames;
     private D3D11VideoSurface? _remoteSurface;
     private bool _detachingRemoteSurface;
     private volatile bool _closeRequested;
@@ -185,9 +186,16 @@ public sealed class DirectFlipStreamWindow : IDisposable
         RustCoreControllerClient? rustCore = null,
         WindowsDiagnosticsManager? diagnostics = null,
         WindowsRemoteMediaClient? remoteClient = null)
+        => Launch(deviceName, targetFps, allowTearing, excludeFromCapture, rustCore, diagnostics, remoteClient, null);
+
+    internal void Launch(
+        string deviceName, int targetFps, bool allowTearing, bool excludeFromCapture,
+        RustCoreControllerClient? rustCore, WindowsDiagnosticsManager? diagnostics,
+        WindowsRemoteMediaClient? remoteClient, RustDeskStreamFrames? rustDeskFrames)
     {
         if (_windowThread is not null) return;
         _remoteClient = remoteClient;
+        _rustDeskFrames = rustDeskFrames;
 
         _windowThread = new Thread(() => WindowThreadMain(deviceName, targetFps, allowTearing, excludeFromCapture, rustCore, diagnostics))
         {
@@ -289,13 +297,16 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
         uint width = (uint)Math.Max(64, clientRect.Right - clientRect.Left);
         uint height = (uint)Math.Max(64, clientRect.Bottom - clientRect.Top);
-        if (_remoteClient is { } client)
+        if (_remoteClient is not null || _rustDeskFrames is not null)
         {
             var surface = new D3D11VideoSurface();
             try
             {
                 surface.InitializeForHwnd(hwnd, width, height, allowTearing, bindPrimaryOutput: false, videoSupport: true);
-                if (!client.AttachDirectFlipSurface(surface))
+                bool linked = _rustDeskFrames is { } frames
+                    ? frames.AttachDirectFlipSurface(surface)
+                    : _remoteClient?.AttachDirectFlipSurface(surface) == true;
+                if (!linked)
                     throw new InvalidOperationException("远端会话已断开。");
                 _remoteSurface = surface;
                 SetWindowTextW(hwnd, $"{deviceName} · 观看窗口 [F11 全屏 · Esc 返回控制]");
@@ -321,6 +332,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
         if (_remoteSurface is { } attached)
         {
             _remoteClient?.DetachDirectFlipSurface(attached);
+            _rustDeskFrames?.DetachDirectFlipSurface(attached);
             attached.Dispose();
             _remoteSurface = null;
         }
@@ -404,14 +416,15 @@ public sealed class DirectFlipStreamWindow : IDisposable
                 break;
 
             case WM_CLOSE:
-                if (_remoteSurface is { } surface && _remoteClient is { } client)
+                if (_remoteSurface is { } surface)
                 {
                     if (_detachingRemoteSurface) return IntPtr.Zero;
                     _detachingRemoteSurface = true;
                     // Present 可能等待窗口线程处理消息，退出时也要继续处理消息。
                     _ = Task.Run(() =>
                     {
-                        client.DetachDirectFlipSurface(surface);
+                        _remoteClient?.DetachDirectFlipSurface(surface);
+                        _rustDeskFrames?.DetachDirectFlipSurface(surface);
                         if (!PostMessageW(hWnd, WM_REMOTE_SURFACE_DETACHED, IntPtr.Zero, IntPtr.Zero))
                             Trace.TraceError("独立显示窗口未收到退出通知。");
                     });
