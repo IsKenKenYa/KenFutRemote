@@ -34,6 +34,8 @@ Rust dependencies are pinned in `engine/rustdesk/Cargo.lock`. Native vcpkg depen
 | **Osmium** | `https://github.com/OsmiumRemote/Osmium` | `9a80da0` | MIT | Reference for lean client ergonomics and foreground keyboard focus/hook handling |
 | **libopus** | `https://gitlab.xiph.org/xiph/opus` | vcpkg manifest or Homebrew bottle | BSD-3-Clause | RustDesk audio codec |
 | **SDL3** | `https://github.com/libsdl-org/SDL` | crate `sdl3` | Zlib | Cross-platform windowing, raw relative mouse and gamepad input in native prototypes |
+| **Font Awesome Free 6 (Brands)** | `https://github.com/FortAwesome/Font-Awesome` | v6 (`fa6-brands` via Iconify) | CC BY 4.0 | Brand logos (`assets/icons/brands/{apple,windows,linux,android}.svg`) |
+| **Simple Icons** | `https://github.com/simple-icons/simple-icons` | `harmonyos` | CC0-1.0 | HarmonyOS brand logo (`assets/icons/brands/harmonyos.svg`) |
 
 ## Verification before release
 
