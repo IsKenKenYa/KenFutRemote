@@ -19,7 +19,7 @@ public sealed class StoreInfoDto
     [JsonPropertyName("local_device_id")] public string LocalDeviceId { get; set; } = "";
 }
 
-public sealed class KfrPreferencesDto
+public sealed record KfrPreferencesDto
 {
     [JsonPropertyName("language")] public string Language { get; set; } = "zh-CN";
     [JsonPropertyName("preferred_codec")] public string PreferredCodec { get; set; } = "auto";
@@ -27,6 +27,7 @@ public sealed class KfrPreferencesDto
     [JsonPropertyName("bitrate_mbps")] public ushort BitrateMbps { get; set; } = 24;
     // 静态画面帧率（1..15）：桌面连续不变时按此帧率采集与编码，画面一变立刻恢复实时帧率。
     [JsonPropertyName("static_fps")] public ushort StaticFps { get; set; } = 5;
+    [JsonPropertyName("host_permissions")] public ushort HostPermissions { get; set; } = 0x007F;
     [JsonPropertyName("allow_remote_assist")] public bool AllowRemoteAssist { get; set; }
     [JsonPropertyName("allow_unattended_paired")] public bool AllowUnattendedPaired { get; set; } = true;
     [JsonPropertyName("assist_code_policy")] public string AssistCodePolicy { get; set; } = "temp_only";
@@ -88,6 +89,7 @@ public sealed class DirectConnectResultDto
 public sealed class KfrUnifiedStoreClient : IDisposable
 {
     private IntPtr _handle;
+    private readonly object _handleUse = new();
     public IntPtr RawHandle => _handle;
     public bool IsOpen => _handle != IntPtr.Zero;
     public string? OpenError { get; }
@@ -115,72 +117,78 @@ public sealed class KfrUnifiedStoreClient : IDisposable
     }
 
     public KfrAppStateDto GetState() =>
-        _handle == IntPtr.Zero
+        WithHandle(handle => handle == IntPtr.Zero
             ? new KfrAppStateDto()
-            : ReadJson<KfrAppStateDto>(KfrStreamNative.StoreGetStateJson(_handle)) ?? new KfrAppStateDto();
+            : ReadJson<KfrAppStateDto>(KfrStreamNative.StoreGetStateJson(handle)) ?? new KfrAppStateDto());
 
     public bool UpdatePreferences(KfrPreferencesDto prefs) =>
-        _handle != IntPtr.Zero && KfrStreamNative.StoreUpdatePreferencesJson(_handle, JsonSerializer.Serialize(prefs)) == 0;
+        WithHandle(handle => handle != IntPtr.Zero && KfrStreamNative.StoreUpdatePreferencesJson(handle, JsonSerializer.Serialize(prefs)) == 0);
 
     public bool UpsertHost(SavedDirectHostDto host) =>
-        _handle != IntPtr.Zero && KfrStreamNative.StoreUpsertHostJson(_handle, JsonSerializer.Serialize(host)) == 0;
+        WithHandle(handle => handle != IntPtr.Zero && KfrStreamNative.StoreUpsertHostJson(handle, JsonSerializer.Serialize(host)) == 0);
 
     public bool RemoveHost(string endpointOrId) =>
-        _handle != IntPtr.Zero && KfrStreamNative.StoreRemoveHost(_handle, endpointOrId) == 0;
+        WithHandle(handle => handle != IntPtr.Zero && KfrStreamNative.StoreRemoveHost(handle, endpointOrId) == 0);
 
     public bool RevokePairedClient(string ed25519PubHex) =>
-        _handle != IntPtr.Zero && KfrStreamNative.StoreRevokePairedClient(_handle, ed25519PubHex) == 0;
+        WithHandle(handle => handle != IntPtr.Zero && KfrStreamNative.StoreRevokePairedClient(handle, ed25519PubHex) == 0);
 
-    public string? SignSignalChallengeHex(string deviceId, string nonceHex, long expiresAtUnix, string candidatesJson = "[]")
+    public string? SignSignalChallengeHex(string deviceId, string nonceHex, long expiresAtUnix, string candidatesJson = "[]") =>
+        WithHandle<string?>(handle =>
     {
-        if (_handle == IntPtr.Zero) return null;
-        IntPtr ptr = KfrStreamNative.StoreSignSignalChallengeHex(_handle, deviceId, nonceHex, expiresAtUnix, candidatesJson);
+        if (handle == IntPtr.Zero) return null;
+        IntPtr ptr = KfrStreamNative.StoreSignSignalChallengeHex(handle, deviceId, nonceHex, expiresAtUnix, candidatesJson);
         if (ptr == IntPtr.Zero) return null;
         try { return Marshal.PtrToStringUTF8(ptr); }
         finally { KfrStreamNative.StringFree(ptr); }
-    }
+    });
 
     public int PrepareRelayIdentity(string sessionId, string hostEd25519PubHex) =>
-        _handle == IntPtr.Zero ? -1 : KfrStreamNative.PrepareRelayIdentity(_handle, sessionId, hostEd25519PubHex);
+        WithHandle(handle => handle == IntPtr.Zero ? -1 : KfrStreamNative.PrepareRelayIdentity(handle, sessionId, hostEd25519PubHex));
 
     public Task<DirectConnectResultDto> DirectConnectAsync(
         string endpointAddr, string? passcodeOrNull, bool pairPermanently,
         string clientDisplayName, uint timeoutMs = 4500) =>
-        Task.Run(() =>
+        Task.Run(() => WithHandle(handle =>
         {
-            if (_handle == IntPtr.Zero)
+            if (handle == IntPtr.Zero)
                 return new DirectConnectResultDto { Ok = false, Error = OpenError ?? "统一状态库未打开" };
             IntPtr ptr = KfrStreamNative.CoreDirectConnectJson(
-                _handle, endpointAddr, passcodeOrNull, pairPermanently ? (byte)1 : (byte)0,
+                handle, endpointAddr, passcodeOrNull, pairPermanently ? (byte)1 : (byte)0,
                 clientDisplayName, (byte)DevicePlatform.Windows, timeoutMs);
             return ReadJson<DirectConnectResultDto>(ptr)
                 ?? new DirectConnectResultDto { Ok = false, Error = "核心返回空响应" };
-        });
+        }));
 
     public Task<DirectConnectResultDto> DirectConnectWithCandidatesAsync(
         string endpointAddr, IReadOnlyList<string> stunCandidates, string sessionTokenHex,
         string? passcodeOrNull, bool pairPermanently, string clientDisplayName, uint timeoutMs = 3000) =>
-        Task.Run(() =>
+        Task.Run(() => WithHandle(handle =>
         {
-            if (_handle == IntPtr.Zero)
+            if (handle == IntPtr.Zero)
                 return new DirectConnectResultDto { Ok = false, Error = OpenError ?? "统一状态库未打开" };
             string candJson = JsonSerializer.Serialize(stunCandidates);
             IntPtr ptr = KfrStreamNative.CoreDirectConnectWithCandidatesJson(
-                _handle, endpointAddr, candJson, sessionTokenHex, passcodeOrNull,
+                handle, endpointAddr, candJson, sessionTokenHex, passcodeOrNull,
                 pairPermanently ? (byte)1 : (byte)0, clientDisplayName, (byte)DevicePlatform.Windows, timeoutMs);
             return ReadJson<DirectConnectResultDto>(ptr)
                 ?? new DirectConnectResultDto { Ok = false, Error = "核心返回空响应" };
-        });
+        }));
 
     public Task<HostProbeResultDto> ProbeHostAsync(string endpointAddr, uint timeoutMs = 900) =>
-        Task.Run(() =>
+        Task.Run(() => WithHandle(handle =>
         {
-            if (_handle == IntPtr.Zero)
+            if (handle == IntPtr.Zero)
                 return new HostProbeResultDto { Endpoint = endpointAddr, Online = false, Error = OpenError ?? "统一状态库未打开" };
-            IntPtr ptr = KfrStreamNative.CoreProbeHostJson(_handle, endpointAddr, timeoutMs);
+            IntPtr ptr = KfrStreamNative.CoreProbeHostJson(handle, endpointAddr, timeoutMs);
             return ReadJson<HostProbeResultDto>(ptr)
                 ?? new HostProbeResultDto { Endpoint = endpointAddr, Online = false, Error = "探测返回空响应" };
-        });
+        }));
+
+    private T WithHandle<T>(Func<IntPtr, T> use)
+    {
+        lock (_handleUse) return use(_handle);
+    }
 
     private static T? ReadJson<T>(IntPtr ptr)
     {
@@ -195,8 +203,11 @@ public sealed class KfrUnifiedStoreClient : IDisposable
 
     public void Dispose()
     {
-        IntPtr h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
-        if (h != IntPtr.Zero) KfrStreamNative.StoreClose(h);
+        lock (_handleUse)
+        {
+            IntPtr h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+            if (h != IntPtr.Zero) KfrStreamNative.StoreClose(h);
+        }
     }
 }
 

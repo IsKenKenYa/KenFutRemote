@@ -18,9 +18,6 @@ enum CcPalette {
     static let sidebarHover = Color(nsColor: .adaptive(light: 0xE9E9E9, dark: 0x28292D))
 
     static let contentBg = Color(nsColor: .adaptive(light: 0xFFFFFF, dark: 0x141416))
-    static let cardBg = Color(nsColor: .adaptive(light: 0xFAFAFA, dark: 0x1B1C1F))
-    static let cardPureBg = Color(nsColor: .adaptive(light: 0xFFFFFF, dark: 0x1C1D21))
-    static let cardHover = Color(nsColor: .adaptive(light: 0xF5F5F5, dark: 0x232429))
     static let cardBorder = Color(nsColor: .adaptive(light: 0xEBEBEB, dark: 0x2C2D32))
     static let divider = Color(nsColor: .adaptive(light: 0xF0F0F0, dark: 0x27282D))
 
@@ -28,8 +25,6 @@ enum CcPalette {
     static let textSecondary = Color(nsColor: .adaptive(light: 0x606266, dark: 0xA1A4AC))
     static let textMuted = Color(nsColor: .adaptive(light: 0x8A8D91, dark: 0x7E818A))
 
-    static let pillDark = Color(nsColor: .adaptive(light: 0x262626, dark: 0x28292E))
-    static let pillGrey = Color(nsColor: .adaptive(light: 0xE9ECF1, dark: 0x26272C))
     static let greyButtonBg = Color(nsColor: .adaptive(light: 0xF0F1F4, dark: 0x2A2B30))
 }
 
@@ -47,22 +42,76 @@ extension NSColor {
     }
 }
 
-/// CC-Remote 卡片表面（Light: `#FAFAFA` + `1pt #EBEBEB` 边框，圆角 8pt）。
+enum CcRadius {
+    static let outer: CGFloat = 16
+    static let inner: CGFloat = 8
+}
+
+struct CcGlassSurface<S: InsettableShape>: ViewModifier {
+    let shape: S
+    var material: Material = .regularMaterial
+    var tint: Color? = nil
+    var interactive = false
+    var dark = false
+    var shadowOpacity: Double = 0.14
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        surface(content)
+            .overlay {
+                shape.strokeBorder(
+                    dark || colorScheme == .dark ? .white.opacity(0.12) : .black.opacity(0.06),
+                    lineWidth: 0.5
+                )
+                .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(shadowOpacity), radius: 12, y: 4)
+    }
+
+    @ViewBuilder
+    private func surface(_ content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let glass = Glass.regular.tint(tint)
+            content.glassEffect(interactive ? glass.interactive() : glass, in: shape)
+        } else {
+            frosted(content)
+        }
+        #else
+        frosted(content)
+        #endif
+    }
+
+    private func frosted(_ content: Content) -> some View {
+        content
+            .background(tint ?? .clear, in: shape)
+            .background(material, in: shape)
+    }
+}
+
 struct CcCardModifier: ViewModifier {
     var pureBackground: Bool = false
     var hovering: Bool = false
-    var radius: CGFloat = 8
-    var shadowOpacity: Double = 0
+    var radius: CGFloat = CcRadius.inner
+    var shadowOpacity: Double = 0.07
 
     func body(content: Content) -> some View {
-        let fill = hovering ? CcPalette.cardHover : (pureBackground ? CcPalette.cardPureBg : CcPalette.cardBg)
-        content
-            .background(fill, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(CcPalette.cardBorder, lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(shadowOpacity), radius: 10, y: 2)
+        content.modifier(CcGlassSurface(
+            shape: RoundedRectangle(cornerRadius: radius),
+            material: pureBackground ? .regularMaterial : .ultraThinMaterial,
+            tint: hovering ? CcPalette.accent.opacity(0.08) : nil,
+            shadowOpacity: shadowOpacity
+        ))
+    }
+}
+
+struct CcStatusDot: View {
+    let color: Color
+
+    var body: some View {
+        Circle().fill(color).frame(width: 6, height: 6)
+            .accessibilityHidden(true)
     }
 }
 
@@ -73,17 +122,20 @@ struct CcStatusPill: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            if online {
-                Circle()
-                    .fill(CcPalette.online)
-                    .frame(width: 6, height: 6)
-            }
+            CcStatusDot(color: online ? CcPalette.online : .secondary)
+            Image(systemName: online ? "checkmark" : "wifi.slash")
+                .font(.caption2)
+                .accessibilityHidden(true)
             Text(online ? (rttMs.map { "在线 · \($0)ms" } ?? "在线") : "离线")
                 .font(.system(size: 12, weight: .medium).monospacedDigit())
                 .foregroundStyle(online ? .white : CcPalette.textSecondary)
         }
         .padding(.horizontal, online ? 10 : 11)
         .frame(height: 24)
-        .background(online ? CcPalette.pillDark : CcPalette.pillGrey, in: Capsule())
+        .modifier(CcGlassSurface(
+            shape: RoundedRectangle(cornerRadius: CcRadius.inner),
+            material: .ultraThinMaterial, tint: online ? .black.opacity(0.72) : nil,
+            dark: online, shadowOpacity: 0.06
+        ))
     }
 }

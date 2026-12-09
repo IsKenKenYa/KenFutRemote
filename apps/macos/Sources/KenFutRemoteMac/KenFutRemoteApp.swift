@@ -66,13 +66,15 @@ struct KenFutRemoteApp: App {
 
         // Independent streaming window backed by a dedicated off-main-thread CAMetalLayer.
         WindowGroup("远控画面", id: "stream-session", for: String.self) { $sessionId in
-            if let id = sessionId, let session = store.activeSessionsById[id] {
-                StreamSessionWindowHost(session: session, store: store)
+            if let id = sessionId, let session = store.activeSessionsById[id],
+               let input = store.streamInputs[id] {
+                StreamSessionWindowHost(session: session, input: input, store: store)
                     .frame(minWidth: 960, minHeight: 540)
             } else {
                 EndedStreamWindowAutoDismissView()
             }
         }
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 760)
     }
 }
@@ -91,12 +93,16 @@ private struct EndedStreamWindowAutoDismissView: View {
 
 private struct StreamSessionWindowHost: View {
     let session: ActiveStreamSession
+    let input: StreamInputRouter
     let store: AppStore
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        @Bindable var store = store
         StreamSessionView(
             session: session,
+            input: input,
+            keyboardSettings: $store.streamKeyboardSettings,
             permissions: store.permissions,
             diagnostics: store.diagnostics,
             rustCore: store.rustCore,

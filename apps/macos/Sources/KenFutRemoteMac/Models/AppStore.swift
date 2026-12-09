@@ -34,6 +34,8 @@ final class AppStore {
     var selectedDestination: MainNavDestination?
     var activeSession: ActiveStreamSession?
     var activeSessionsById: [String: ActiveStreamSession] = [:]
+    private(set) var streamInputs: [String: StreamInputRouter] = [:]
+    var streamKeyboardSettings = StreamKeyboardSettings()
 
     var settingsInitialTab: SettingsTab = .general
     var settingsOpenRequestToken: Int = 0
@@ -815,6 +817,10 @@ final class AppStore {
                 settings: settings,
                 viewOnly: viewOnly
             )
+            streamInputs[session.id] = StreamInputRouter(
+                isViewOnly: session.effectivePermission == .viewOnly,
+                mayControl: session.device.sharePermission != .viewOnly && session.device.id != "local-this-mac"
+            )
             activeSession = session
             activeSessionsById[session.id] = session
             return session
@@ -876,6 +882,7 @@ final class AppStore {
     }
 
     func disconnect(sessionId: String) async {
+        streamInputs.removeValue(forKey: sessionId)?.detach()
         await client.disconnect(sessionId: sessionId)
         let disconnectedDevId = activeSessionsById[sessionId]?.device.id
         activeSessionsById.removeValue(forKey: sessionId)
@@ -972,6 +979,100 @@ final class AppStore {
             lanSpkiPin: saved.spki_sha256_hex.isEmpty ? nil : saved.spki_sha256_hex,
             mediaPort: port
         )
+    }
+}
+
+enum StreamInputEvent: Equatable {
+    case move(Double, Double)
+    case button(Int32, Bool)
+    case wheel(Int32, Int32)
+    case key(UInt16, Bool, UInt8)
+    case sas
+}
+
+@MainActor
+@Observable
+final class StreamInputRouter {
+    private(set) var isViewOnly: Bool
+    private let mayControl: Bool
+    private var hostAllowsInput = false
+    private var deliver: ((StreamInputEvent) -> Void)?
+    @ObservationIgnored private var heldButtons: Set<Int32> = []
+    @ObservationIgnored private var heldKeys: Set<UInt16> = []
+    @ObservationIgnored private var physicalKeys: [UInt16: UInt16] = [:]
+
+    init(isViewOnly: Bool, mayControl: Bool) {
+        self.isViewOnly = isViewOnly || !mayControl
+        self.mayControl = mayControl
+    }
+
+    var canControl: Bool { mayControl && hostAllowsInput && deliver != nil }
+    var acceptsInput: Bool { canControl && !isViewOnly }
+
+    func attach(_ deliver: @escaping (StreamInputEvent) -> Void) {
+        self.deliver = deliver
+    }
+
+    func detach() {
+        releaseHeldInput()
+        deliver = nil
+        hostAllowsInput = false
+    }
+
+    func grantInput(_ allowed: Bool) {
+        if !allowed { releaseHeldInput() }
+        hostAllowsInput = allowed
+    }
+
+    func setViewOnly(_ enabled: Bool) {
+        guard enabled || canControl else { return }
+        if enabled { releaseHeldInput() }
+        isViewOnly = enabled
+    }
+
+    func send(_ event: StreamInputEvent) {
+        guard acceptsInput else { return }
+        switch event {
+        case .button(let button, let pressed):
+            if pressed {
+                heldButtons.insert(button)
+            } else if heldButtons.remove(button) == nil {
+                return
+            }
+        case .key(let code, let pressed, _):
+            if pressed {
+                heldKeys.insert(code)
+            } else if heldKeys.remove(code) == nil {
+                return
+            }
+        default:
+            break
+        }
+        deliver?(event)
+    }
+
+    func isHoldingPhysicalKey(_ keyCode: UInt16) -> Bool {
+        physicalKeys[keyCode] != nil
+    }
+
+    func sendPhysicalKey(_ keyCode: UInt16, pressed: Bool, mapped: MappedStreamKey) {
+        guard acceptsInput else { return }
+        if pressed {
+            let scanCode = physicalKeys[keyCode] ?? mapped.scanCode
+            physicalKeys[keyCode] = scanCode
+            send(.key(scanCode, true, mapped.modifiers))
+        } else if let scanCode = physicalKeys.removeValue(forKey: keyCode),
+                  !physicalKeys.values.contains(scanCode) {
+            send(.key(scanCode, false, mapped.modifiers))
+        }
+    }
+
+    func releaseHeldInput() {
+        for button in heldButtons { deliver?(.button(button, false)) }
+        for code in heldKeys { deliver?(.key(code, false, 0)) }
+        heldButtons.removeAll()
+        heldKeys.removeAll()
+        physicalKeys.removeAll()
     }
 }
 

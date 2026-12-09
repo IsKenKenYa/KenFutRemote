@@ -3,6 +3,7 @@
 // Adapted from RustDesk Windows WH_KEYBOARD_LL foreground keyboard capture hook.
 
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 namespace KenFutRemote.WinUI.Views;
@@ -48,31 +49,25 @@ internal sealed class Win32KeyboardHook : IDisposable
     private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int vKey);
-
-    [DllImport("user32.dll")]
     private static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandleW(string? lpModuleName);
 
     private readonly IntPtr _targetHwnd;
-    private readonly Func<bool> _shouldCapture;
-    private readonly Action<ushort, bool, byte> _onKeyEvent;
-    private readonly bool _swapCtrlCmd;
+    private readonly Action<ushort, bool> _onKeyEvent;
     private readonly LowLevelKeyboardProc _proc;
     private IntPtr _hookHandle;
     private bool _disposed;
+    public bool IsViewOnly { get; set; }
+    public bool CaptureSystemShortcuts { get; set; }
+    public bool InputActive { get; set; }
 
     public Win32KeyboardHook(
         IntPtr targetHwnd,
-        bool swapCtrlCmd,
-        Func<bool> shouldCapture,
-        Action<ushort, bool, byte> onKeyEvent)
+        Action<ushort, bool> onKeyEvent)
     {
         _targetHwnd = targetHwnd;
-        _swapCtrlCmd = swapCtrlCmd;
-        _shouldCapture = shouldCapture;
         _onKeyEvent = onKeyEvent;
         _proc = HookCallback;
     }
@@ -82,11 +77,13 @@ internal sealed class Win32KeyboardHook : IDisposable
         if (_disposed || _hookHandle != IntPtr.Zero) return;
         IntPtr hMod = GetModuleHandleW(null);
         _hookHandle = SetWindowsHookExW(WH_KEYBOARD_LL, _proc, hMod, 0);
+        if (_hookHandle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && !_disposed && _shouldCapture() && GetForegroundWindow() == _targetHwnd)
+        if (nCode >= 0 && !_disposed && !IsViewOnly && InputActive &&
+            CaptureSystemShortcuts && GetForegroundWindow() == _targetHwnd)
         {
             int msg = wParam.ToInt32();
             bool isDown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -99,8 +96,7 @@ internal sealed class Win32KeyboardHook : IDisposable
                     ushort sc = ResolveSet1Scancode(info.vkCode, info.scanCode, (info.flags & LLKHF_EXTENDED) != 0);
                     if (sc != 0)
                     {
-                        byte mods = CurrentModifiers();
-                        _onKeyEvent(sc, isDown, mods);
+                        _onKeyEvent(sc, isDown);
                         return (IntPtr)1;
                     }
                 }
@@ -123,24 +119,14 @@ internal sealed class Win32KeyboardHook : IDisposable
         return (ushort)(sc | (ext ? 0xE000u : 0u));
     }
 
-    private byte CurrentModifiers()
-    {
-        byte mods = 0;
-        if ((GetAsyncKeyState(0x10) & 0x8000) != 0) mods |= 0x01; // VK_SHIFT
-        if ((GetAsyncKeyState(0x11) & 0x8000) != 0) mods |= 0x02; // VK_CONTROL
-        if ((GetAsyncKeyState(0x12) & 0x8000) != 0) mods |= 0x04; // VK_MENU (Alt)
-        if (((GetAsyncKeyState(0x5B) | GetAsyncKeyState(0x5C)) & 0x8000) != 0) mods |= 0x08; // VK_LWIN / VK_RWIN
-        if (_swapCtrlCmd) mods |= 0x10;
-        return mods;
-    }
-
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
         if (_hookHandle != IntPtr.Zero)
         {
-            UnhookWindowsHookEx(_hookHandle);
+            if (!UnhookWindowsHookEx(_hookHandle))
+                System.Diagnostics.Debug.WriteLine(new Win32Exception(Marshal.GetLastWin32Error()));
             _hookHandle = IntPtr.Zero;
         }
     }

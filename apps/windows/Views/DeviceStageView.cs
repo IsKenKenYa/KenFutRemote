@@ -4,7 +4,6 @@
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Localization;
 using KenFutRemote.WinUI.Models;
-using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -30,7 +29,9 @@ internal static class DeviceStageView
         Action<DeviceItem>? onEditAddressBook = null,
         Action<DeviceItem>? onRevokeAccountDevice = null,
         Action<DeviceItem>? onFileTransfer = null,
-        Action<DeviceItem>? onTerminal = null)
+        Action<DeviceItem>? onTerminal = null,
+        Action<DeviceItem>? onPortForward = null,
+        Action? onStreamSettings = null)
     {
         var root = new StackPanel { Spacing = 16 };
         if (topBanner is not null) root.Children.Add(topBanner);
@@ -50,40 +51,43 @@ internal static class DeviceStageView
             heroBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0x1E, 0x29, 0x3B), Offset = 1 });
         }
 
-        var heroGrid = new Grid { Height = 320 };
+        var heroGrid = new Grid { Height = 240 };
+        var heroRadius = new CornerRadius(16, 16, 0, 0);
         heroGrid.Children.Add(new Border
         {
-            CornerRadius = new CornerRadius(14, 14, 0, 0),
+            CornerRadius = heroRadius,
             Background = heroBrush,
         });
+        var platformIcon = UiFactory.Icon("\uE7F4", 52, UiFactory.Brush(255, 255, 255, 115));
+        platformIcon.HorizontalAlignment = HorizontalAlignment.Center;
+        platformIcon.VerticalAlignment = VerticalAlignment.Center;
+        heroGrid.Children.Add(platformIcon);
 
         var scrim = new LinearGradientBrush { StartPoint = new Point(0, 0.35), EndPoint = new Point(0, 1) };
         scrim.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0, 0, 0, 0), Offset = 0 });
         scrim.GradientStops.Add(new GradientStop { Color = Color.FromArgb(195, 14, 16, 22), Offset = 1 });
-        heroGrid.Children.Add(new Border { CornerRadius = new CornerRadius(14, 14, 0, 0), Background = scrim });
+        heroGrid.Children.Add(new Border { CornerRadius = heroRadius, Background = scrim });
 
-        var bottomOverlay = new Grid { VerticalAlignment = VerticalAlignment.Bottom, Padding = new Thickness(22, 0, 22, 18) };
-        bottomOverlay.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        bottomOverlay.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var meta = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Bottom };
-        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        titleRow.Children.Add(new TextBlock { Text = device.DisplayName, FontSize = 21, FontWeight = FontWeights.Bold, Foreground = UiFactory.WhiteText });
+        var meta = new StackPanel { Spacing = 4, Margin = new Thickness(16), VerticalAlignment = VerticalAlignment.Top };
         if (isPairedUnattended)
         {
-            titleRow.Children.Add(UiFactory.Pill(
+            meta.Children.Add(UiFactory.Pill(
                 AppStrings.IsEnglish ? "Unattended Ready" : "已配对 · 免码直连",
                 UiFactory.Brush(0x14, 0x53, 0x2D, 220),
                 UiFactory.Brush(0x86, 0xEF, 0xAC)));
         }
-        meta.Children.Add(titleRow);
         string subLine = isSelfHost
             ? $"{device.PlatformDisplayName} · {device.ResolutionHint}"
             : $"{device.PlatformDisplayName} · {device.ObservedAddress ?? device.Id}";
         meta.Children.Add(new TextBlock { Text = subLine, FontSize = 12.5, Foreground = UiFactory.Brush(0xE5, 0xE7, 0xEB) });
-        bottomOverlay.Children.Add(meta);
+        heroGrid.Children.Add(meta);
 
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Bottom };
+        var actions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Bottom, HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 22),
+        };
         if (activeSession is not null)
         {
             actions.Children.Add(UiFactory.PrimaryButton(AppStrings.T("action.show_window"), (_, _) => onFocusWindow()));
@@ -91,87 +95,96 @@ internal static class DeviceStageView
         }
         else
         {
-            actions.Children.Add(UiFactory.PrimaryButton(
-                "▶  " + AppStrings.T("action.enter_control"),
-                (_, _) => onConnect(device, SharePermission.Control)));
+            var enter = UiFactory.PrimaryButton(
+                isSelfHost ? "本机画面自测" : AppStrings.IsEnglish ? "Enter desktop →" : "进入桌面 →",
+                (_, _) => onConnect(device, SharePermission.Control));
+            enter.Background = UiFactory.ObsidianGlass();
+            enter.CornerRadius = new CornerRadius(16);
+            enter.Opacity = 0.86;
+            heroGrid.PointerEntered += (_, _) => enter.Opacity = 1;
+            heroGrid.PointerExited += (_, _) => enter.Opacity = 0.86;
+            actions.Children.Add(enter);
         }
-        Grid.SetColumn(actions, 1);
-        bottomOverlay.Children.Add(actions);
-        heroGrid.Children.Add(bottomOverlay);
+        heroGrid.Children.Add(actions);
 
-        // Quick action bar under hero
-        var bar = new Grid
+        var bar = new Grid { Height = 43 };
+        Button Tool(string glyph, string label, Action? action = null)
         {
-            Background = UiFactory.Brush(0x1A, 0x1A, 0x1D),
-            BorderBrush = UiFactory.CardBorder,
-            BorderThickness = new Thickness(1, 0, 1, 1),
-            CornerRadius = new CornerRadius(0, 0, 14, 14),
-            Padding = new Thickness(16, 10, 16, 10),
-        };
-        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var leftTools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        leftTools.Children.Add(UiFactory.SecondaryButton(AppStrings.T("action.watch_mode"), (_, _) => onConnect(device, SharePermission.ViewOnly)));
-        if (onFileTransfer is not null)
-        {
-            leftTools.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Files" : "文件传输", (_, _) => onFileTransfer(device)));
+            bool iconOnly = label.Length == 0;
+            int column = bar.ColumnDefinitions.Count;
+            bar.ColumnDefinitions.Add(new ColumnDefinition
+            {
+                Width = iconOnly ? new GridLength(52) : new GridLength(1, GridUnitType.Star),
+            });
+            var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            content.Children.Add(UiFactory.Icon(glyph));
+            if (!iconOnly) content.Children.Add(UiFactory.Caption(label, wrap: false));
+            var button = new Button
+            {
+                Content = content, Background = UiFactory.Brush(0, 0, 0, 0),
+                BorderBrush = UiFactory.CardBorder, BorderThickness = new Thickness(0, 0, iconOnly ? 0 : 1, 0),
+                HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Center, Padding = new Thickness(4, 0, 4, 0),
+                CornerRadius = UiFactory.InnerRadius,
+            };
+            if (action is not null) button.Click += (_, _) => action();
+            Grid.SetColumn(button, column);
+            bar.Children.Add(button);
+            return button;
         }
-        if (onTerminal is not null)
-        {
-            leftTools.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Terminal" : "远程终端", (_, _) => onTerminal(device)));
-        }
-        leftTools.Margin = new Thickness(0, 0, 12, 0);
-        bar.Children.Add(leftTools);
 
-        var modeHint = new TextBlock
+        Tool("\uE8B7", AppStrings.IsEnglish ? "Files" : "文件传输", () => onFileTransfer?.Invoke(device)).IsEnabled = onFileTransfer is not null;
+        Tool("\uE7B3", AppStrings.IsEnglish ? "Watch" : "观看模式", () => onConnect(device, SharePermission.ViewOnly));
+        Tool("\uE756", AppStrings.IsEnglish ? "Terminal" : "终端", () => onTerminal?.Invoke(device)).IsEnabled = onTerminal is not null && !isSelfHost;
+        Tool("\uE8AB", AppStrings.IsEnglish ? "Ports" : "端口映射", () => onPortForward?.Invoke(device)).IsEnabled = onPortForward is not null && !isSelfHost;
+
+        var menu = new MenuFlyout();
+        void AddMenu(string label, Action action)
         {
-            Text = isSelfHost
-                ? (AppStrings.IsEnglish ? "Local hardware preview" : "本机零拷贝画面自测")
-                : (isPairedUnattended
-                    ? (AppStrings.IsEnglish ? "Paired device · click Connect for zero-code access" : "已配对设备 · 点击「进入远控」免码秒连")
-                    : (AppStrings.IsEnglish ? "First connect pairs automatically" : "首次连接输入 6 位码后将自动记住")),
-            FontSize = 12,
-            Foreground = UiFactory.MutedText,
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        Grid.SetColumn(modeHint, 1);
-        bar.Children.Add(modeHint);
+            var item = new MenuFlyoutItem { Text = label };
+            item.Click += (_, _) => action();
+            menu.Items.Add(item);
+        }
+        if (onStreamSettings is not null)
+            AddMenu(AppStrings.IsEnglish ? "Stream settings" : "串流设置", onStreamSettings);
+        var summary = new MenuFlyoutItem { Text = $"{streamSettings.CodecDisplayName} · {streamSettings.TargetFps} FPS · {streamSettings.BitrateMbps} Mbps", IsEnabled = false };
+        UiFactory.Tabular(summary);
+        menu.Items.Add(summary);
 
         if (!isSelfHost && !device.IsShared)
         {
-            var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
             if (onToggleFavorite is not null)
             {
                 bool isFav = device.DisplayName.StartsWith("★ ", StringComparison.Ordinal);
-                rightBtns.Children.Add(UiFactory.SecondaryButton(
-                    isFav ? (AppStrings.IsEnglish ? "Unfavorite" : "取消收藏") : (AppStrings.IsEnglish ? "Favorite" : "收藏"),
-                    (_, _) => onToggleFavorite(device)));
+                AddMenu(isFav ? "取消收藏" : "收藏", () => onToggleFavorite(device));
             }
             if (onEditAddressBook is not null)
-            {
-                rightBtns.Children.Add(UiFactory.SecondaryButton(
-                    AppStrings.IsEnglish ? "Alias/Group" : "备注/分组",
-                    (_, _) => onEditAddressBook(device)));
-            }
+                AddMenu(AppStrings.IsEnglish ? "Alias / group" : "备注与分组", () => onEditAddressBook(device));
             if (onRevokeAccountDevice is not null)
-            {
-                rightBtns.Children.Add(UiFactory.SecondaryButton(
-                    AppStrings.IsEnglish ? "Revoke" : "吊销设备",
-                    (_, _) => onRevokeAccountDevice(device),
-                    UiFactory.DangerRed));
-            }
-            rightBtns.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Remove" : "移除设备", (_, _) => onRemoveHost(device)));
-            Grid.SetColumn(rightBtns, 2);
-            bar.Children.Add(rightBtns);
+                AddMenu(AppStrings.IsEnglish ? "Revoke" : "吊销设备", () => onRevokeAccountDevice(device));
+            AddMenu(AppStrings.IsEnglish ? "Remove" : "移除设备", () => onRemoveHost(device));
         }
 
-        var heroCard = new StackPanel { Spacing = 0, MaxWidth = 640 };
+        var more = Tool("\uF0E2", "");
+        more.Flyout = menu;
+        ToolTipService.SetToolTip(more, AppStrings.IsEnglish ? "Stream settings and device actions" : "串流设置与设备操作");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, "串流设置与设备操作");
+
+        var heroCard = new StackPanel { Spacing = 0 };
         heroCard.Children.Add(heroGrid);
+        heroCard.Children.Add(new Border { Height = 1, Background = UiFactory.CardBorder });
         heroCard.Children.Add(bar);
-        root.Children.Add(heroCard);
+        var frame = new Grid { MaxWidth = 600, Margin = new Thickness(0, 10, 0, 20) };
+        frame.SizeChanged += (_, e) => heroGrid.Height = e.NewSize.Width / 2.5;
+        var surface = new Border { Background = UiFactory.CardBg, CornerRadius = UiFactory.OuterRadius, Child = heroCard };
+        UiFactory.Elevate(surface);
+        frame.Children.Add(surface);
+        frame.Children.Add(new Border
+        {
+            CornerRadius = UiFactory.OuterRadius, BorderBrush = UiFactory.CardBorder,
+            BorderThickness = new Thickness(1), IsHitTestVisible = false,
+        });
+        root.Children.Add(frame);
 
         return root;
     }
@@ -185,7 +198,6 @@ internal static class DeviceStageView
         Action<DeviceItem>? onTerminal = null)
     {
         var root = new StackPanel { Spacing = 14 };
-        root.Children.Add(UiFactory.Title(AppStrings.T("nav.all_devices"), 18));
 
         foreach (var d in devices)
         {
@@ -194,12 +206,10 @@ internal static class DeviceStageView
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var left = new StackPanel { Spacing = 4 };
+            var left = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
             var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            head.Children.Add(UiFactory.Pill(
-                d.IsOnline ? (AppStrings.IsEnglish ? "Online" : "在线") : (AppStrings.IsEnglish ? "Offline" : "离线"),
-                d.IsOnline ? UiFactory.Brush(0x14, 0x53, 0x2D, 200) : UiFactory.Brush(0x3F, 0x3F, 0x46, 200),
-                d.IsOnline ? UiFactory.Brush(0x86, 0xEF, 0xAC) : UiFactory.MutedText));
+            head.Children.Add(UiFactory.Icon("\uE7F4"));
+            head.Children.Add(UiFactory.StatusDot(d.IsOnline));
             head.Children.Add(UiFactory.Title(d.DisplayName, 14.5));
             head.Children.Add(UiFactory.Pill(
                 d.PlatformDisplayName,
@@ -232,7 +242,10 @@ internal static class DeviceStageView
             Grid.SetColumn(btns, 1);
             row.Children.Add(btns);
 
-            root.Children.Add(UiFactory.Card(row, new Thickness(16, 14, 16, 14)));
+            var card = UiFactory.Card(row, new Thickness(12, 0, 12, 0));
+            card.Height = 56;
+            card.CornerRadius = UiFactory.InnerRadius;
+            root.Children.Add(card);
         }
 
         return root;

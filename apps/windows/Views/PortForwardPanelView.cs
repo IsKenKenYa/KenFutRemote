@@ -15,16 +15,16 @@ public sealed class PortForwardPanelView : Grid, IDisposable
 {
     private const ushort ForbiddenAdminPort = 47990;
     private readonly SidecarSessionContext? _remoteCtx;
-    private readonly ObservableCollection<string> _rules = new();
-    private readonly List<(string RuleId, string LocalBind, string RemoteHost, ushort RemotePort)> _ruleMeta = new();
-    private readonly Dictionary<string, IntPtr> _handles = new();
+    private readonly ObservableCollection<UIElement> _rules = new();
+    private readonly Dictionary<IntPtr, RuleRow> _activeRules = new();
     private readonly DispatcherTimer _statusTimer;
     private readonly TextBox _localBindBox;
     private readonly TextBox _remoteHostBox;
     private readonly TextBox _remotePortBox;
     private readonly TextBlock _hintText;
+    private bool _disposed;
 
-    public PortForwardPanelView(string deviceName, SidecarSessionContext? remoteCtx)
+    public PortForwardPanelView(string deviceName, SidecarSessionContext? remoteCtx, Action? restoreVideoFocus = null)
     {
         _remoteCtx = remoteCtx;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -33,7 +33,7 @@ public sealed class PortForwardPanelView : Grid, IDisposable
 
         var header = new TextBlock
         {
-            Text = $"TCP 端口映射 · {deviceName}（单端口 :52888 kfr-portfwd-v1，自动拦截 :47990）",
+            Text = $"TCP 端口映射 · {deviceName}",
             FontSize = 14,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Margin = new Thickness(12, 10, 12, 8),
@@ -46,6 +46,7 @@ public sealed class PortForwardPanelView : Grid, IDisposable
         _remoteHostBox = new TextBox { Text = "127.0.0.1", Width = 130 };
         _remotePortBox = new TextBox { Text = "80", Width = 80 };
         var startBtn = new Button { Content = "启动映射" };
+        UiFactory.KeepVideoFocus(startBtn, restoreVideoFocus);
         startBtn.Click += OnStartRuleClick;
         _hintText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, FontSize = 12 };
         bar.Children.Add(_localBindBox);
@@ -69,19 +70,10 @@ public sealed class PortForwardPanelView : Grid, IDisposable
 
     private void PollTrafficCounters()
     {
-        if (_handles.Count == 0) return;
-        for (int i = 0; i < _ruleMeta.Count && i < _rules.Count; i++)
+        foreach (var (handle, row) in _activeRules)
         {
-            var meta = _ruleMeta[i];
-            if (!_handles.TryGetValue(meta.RuleId, out IntPtr handle) || handle == IntPtr.Zero) continue;
             var st = KfrSidecarClient.GetPortForwardStatus(handle);
-            if (st is null) continue;
-            string stateLabel = st.Active ? "运行中" : "已停止";
-            string line = $"[{stateLabel}] {meta.RuleId}: {meta.LocalBind} -> {meta.RemoteHost}:{meta.RemotePort} · TX {st.BytesTx} B / RX {st.BytesRx} B";
-            if (!string.Equals(_rules[i], line, StringComparison.Ordinal))
-            {
-                _rules[i] = line;
-            }
+            row.Update(st);
         }
     }
 
@@ -113,18 +105,25 @@ public sealed class PortForwardPanelView : Grid, IDisposable
             _hintText.Text = "启动端口转发失败（请检查端口占用或远端权限）";
             return;
         }
-        _handles[ruleId] = handle;
-        _ruleMeta.Add((ruleId, localBind, remoteHost, port));
-        _rules.Add($"[运行中] {ruleId}: {localBind} -> {remoteHost}:{port} · TX 0 B / RX 0 B");
+        if (_disposed)
+        {
+            await Task.Run(() => KfrSidecarClient.StopPortForward(handle));
+            return;
+        }
+        var row = new RuleRow($"{localBind} → {remoteHost}:{port}");
+        _activeRules.Add(handle, row);
+        _rules.Add(row);
+        row.Update(KfrSidecarClient.GetPortForwardStatus(handle));
         _hintText.Text = $"已启动 {localBind} -> {remoteHost}:{port}";
     }
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         _statusTimer.Stop();
-        if (_handles.Count == 0) return;
-        var toStop = new List<IntPtr>(_handles.Values);
-        _handles.Clear();
+        var toStop = _activeRules.Keys.ToArray();
+        _activeRules.Clear();
         _ = Task.Run(() =>
         {
             foreach (var h in toStop)
@@ -132,5 +131,31 @@ public sealed class PortForwardPanelView : Grid, IDisposable
                 if (h != IntPtr.Zero) KfrSidecarClient.StopPortForward(h);
             }
         });
+    }
+
+    private sealed class RuleRow : StackPanel
+    {
+        private readonly TextBlock _traffic = UiFactory.Caption("");
+        private readonly TextBlock _state = UiFactory.Caption("");
+        private readonly Microsoft.UI.Xaml.Shapes.Ellipse _dot = UiFactory.StatusDot(false);
+
+        public RuleRow(string route)
+        {
+            Orientation = Microsoft.UI.Xaml.Controls.Orientation.Horizontal;
+            Spacing = 8;
+            Children.Add(_dot);
+            Children.Add(UiFactory.Icon("\uE8AB"));
+            Children.Add(_state);
+            Children.Add(UiFactory.Caption(route));
+            Children.Add(_traffic);
+        }
+
+        public void Update(SidecarPortForwardStatusDto? status)
+        {
+            bool active = status is { Active: true };
+            _dot.Fill = active ? UiFactory.SuccessGreen : UiFactory.MutedText;
+            _state.Text = status is null ? "状态不可用" : active ? "运行中" : status.Error ?? "已停止";
+            _traffic.Text = status is null ? "" : $"TX {status.BytesTx} B / RX {status.BytesRx} B";
+        }
     }
 }

@@ -72,7 +72,7 @@ struct TerminalSessionView: View {
         .onAppear {
             if isLocalDevice {
                 if outputLog.isEmpty {
-                    outputLog = "[本机 PTY] 会话已建立 · 工作目录: \(workingDirectory)\n"
+                    outputLog = "本机终端已连接 · 工作目录 \(workingDirectory)\n"
                 }
             } else {
                 connectRemotePty(passcode: nil)
@@ -87,6 +87,7 @@ struct TerminalSessionView: View {
         HStack(spacing: 12) {
             Image(systemName: "terminal.fill")
                 .foregroundStyle(.green)
+            CcStatusDot(color: isLocalDevice || remotePtyHandleBits != nil ? .green : .secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text("远程终端 · \(device.displayName)")
                     .font(.headline)
@@ -144,14 +145,14 @@ struct TerminalSessionView: View {
 
     private func connectRemotePty(passcode: String?) {
         guard let endpoint = device.observedAddress, !endpoint.isEmpty else {
-            outputLog += "[错误] 该设备未上报直连地址，无法拨号 :52888 Sidecar PTY。\n"
+            outputLog += "设备缺少直连地址，请完成直连配对后重试。\n"
             return
         }
         guard let unifiedCore else {
-            outputLog += "[错误] 统一核心未初始化。\n"
+            outputLog += "远程终端未就绪，请重新打开应用。\n"
             return
         }
-        outputLog += "[\(device.displayName)] 正在通过 :52888 建立远端 PTY 会话…\n"
+        outputLog += "正在连接 \(device.displayName) 的终端…\n"
         let clientName = Host.current().localizedName ?? "KenFutRemote-Mac"
         let bridge = sidecar
         Task {
@@ -165,9 +166,9 @@ struct TerminalSessionView: View {
                 await MainActor.run {
                     if res.needs_passcode {
                         needsPasscode = true
-                        outputLog += "[提示] 需要 6 位验证码以认证远端 PTY。\n"
+                        outputLog += "请输入 6 位验证码以连接远程终端。\n"
                     } else {
-                        outputLog += "[错误] 认证失败：\(res.error ?? res.reason ?? "未知错误")\n"
+                        outputLog += "认证失败 · \(res.error ?? res.reason ?? "未知错误")\n"
                     }
                 }
                 return
@@ -184,10 +185,10 @@ struct TerminalSessionView: View {
                 if let handleBits {
                     needsPasscode = false
                     remotePtyHandleBits = handleBits
-                    outputLog += "[远端 PTY] 已连接 \(ctx.endpoint)\n"
+                    outputLog += "远程终端已连接 \(ctx.endpoint)\n"
                     startRemotePollLoop(handleBits: handleBits)
                 } else {
-                    outputLog += "[错误] 远端拒绝或无法启动 PTY（请检查远端控制权限）。\n"
+                    outputLog += "无法启动远程终端，请检查远端控制权限。\n"
                 }
             }
         }
@@ -208,7 +209,7 @@ struct TerminalSessionView: View {
                 if poll.exited == true {
                     let code = poll.exit_code ?? 0
                     await MainActor.run {
-                        outputLog += "\n[远端 PTY 已退出，退出码: \(code)]\n"
+                        outputLog += "\n远程终端已退出 · 退出码 \(code)\n"
                     }
                     break
                 }
@@ -274,7 +275,7 @@ struct TerminalSessionView: View {
                     if !result.output.hasSuffix("\n") { outputLog += "\n" }
                 }
                 if result.exitCode != 0 {
-                    outputLog += "[退出码: \(result.exitCode)]\n"
+                    outputLog += "退出码 \(result.exitCode)\n"
                 }
                 isRunningCommand = false
             }

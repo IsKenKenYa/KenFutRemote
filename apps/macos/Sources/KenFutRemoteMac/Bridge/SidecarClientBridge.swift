@@ -41,6 +41,14 @@ public struct SidecarSessionContext: Sendable, Equatable {
     public let sessionId: String
 }
 
+enum StreamDropError: LocalizedError {
+    case message(String)
+
+    var errorDescription: String? {
+        switch self { case .message(let explanation): explanation }
+    }
+}
+
 public final class SidecarClientBridge: @unchecked Sendable {
     private typealias FnStringFree = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
     private typealias FnListRoots = @convention(c) (
@@ -223,6 +231,51 @@ public final class SidecarClientBridge: @unchecked Sendable {
             return .failure(NSError(domain: "Sidecar", code: -1, userInfo: [NSLocalizedDescriptionKey: "kfr_core_sidecar_upload_file 不可用"]))
         }
         return parseTransferResult(takeString(fn(ctx.endpoint, ctx.spkiSha256Hex, ctx.sessionId, localPath, remotePath)))
+    }
+
+    func remoteHome(ctx: SidecarSessionContext, platform: DevicePlatform) throws -> String {
+        if platform != .windows {
+            let roots = try listRoots(ctx: ctx).get()
+            guard let home = roots.first(where: { $0.label == "个人目录" }) else {
+                throw StreamDropError.message("远端未提供个人目录。请在文件传输面板中选择目标目录。")
+            }
+            return home.path
+        }
+
+        // Windows 的 Sidecar 目录列表只提供盘符。通过同一认证会话读取远端进程的用户目录。
+        guard let shell = openPty(ctx: ctx, cols: 512) else {
+            throw StreamDropError.message("无法读取 Windows 用户目录。请检查远端控制权限。")
+        }
+        defer { closePty(shell) }
+        let marker = "KFR_HOME_\(UUID().uuidString)="
+        let endMarker = ":END_KFR_HOME"
+        guard writePty(shell, text: "chcp 65001>nul & echo \(marker)%USERPROFILE%\(endMarker)\r\n") else {
+            throw StreamDropError.message("无法读取 Windows 用户目录。请检查连接后重试。")
+        }
+
+        let deadline = ContinuousClock.now + .seconds(4)
+        var output = ""
+        while ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            guard let poll = pollPty(shell, timeoutMs: 200), poll.ok else { break }
+            if let chunk = poll.output { output += chunk }
+            while let end = output.firstIndex(where: { $0.isNewline }) {
+                let line = output[..<end]
+                if let home = Self.windowsHome(in: line, marker: marker, endMarker: endMarker) { return home }
+                output.removeSubrange(...end)
+            }
+            if poll.exited == true { break }
+        }
+        throw StreamDropError.message("未收到 Windows 用户目录。请在文件传输面板中选择目标目录。")
+    }
+
+    static func windowsHome(in line: Substring, marker: String, endMarker: String) -> String? {
+        guard let start = line.range(of: marker) else { return nil }
+        let response = line[start.upperBound...]
+        guard let end = response.range(of: endMarker) else { return nil }
+        let home = response[..<end.lowerBound]
+        guard !home.isEmpty, !home.contains("%USERPROFILE%"), !home.contains("\u{FFFD}") else { return nil }
+        return String(home)
     }
 
     private func parseTransferResult(_ json: String?) -> Result<UInt64, Error> {

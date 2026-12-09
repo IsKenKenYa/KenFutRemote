@@ -18,6 +18,7 @@ internal static class MainWindowDialogs
         Action refreshAll,
         Action<DeviceItem, SharePermission> openStream)
     {
+        if (device.SharePermission == SharePermission.ViewOnly) permission = SharePermission.ViewOnly;
         if (device.Id == AppShellController.LocalSelfId) { openStream(device, permission); return; }
         string endpoint = device.ObservedAddress ?? "";
         bool forceRelay = ctrl.State.Preferences.ForceRelay;
@@ -80,8 +81,9 @@ internal static class MainWindowDialogs
             return;
         }
 
+        await ctrl.RefreshStateAsync();
         refreshAll();
-        openStream(AppShellController.ToStreamDevice(device.Id, device.DisplayName, res), permission);
+        openStream(AppShellController.ToStreamDevice(device.Id, device.DisplayName, res, device.SharePermission), permission);
     }
 
     public static async Task<string?> PromptCodeAsync(XamlRoot xamlRoot, string name, string subtitle)
@@ -103,7 +105,7 @@ internal static class MainWindowDialogs
         string? code = await PromptCodeAsync(xamlRoot, "自定义验证码", "设置 6 位数字自定义验证码（保存在 kfr-state.json）。");
         if (code is null) return;
         ctrl.State.Preferences.CustomAssistCode = code;
-        ctrl.SavePreferences(ctrl.State.Preferences);
-        refreshAll();
+        if (await ctrl.SavePreferencesAsync(ctrl.State.Preferences)) refreshAll();
+        else await UiFactory.ShowMessageAsync(xamlRoot, "保存验证码失败", "请检查状态目录权限后重试。");
     }
 }

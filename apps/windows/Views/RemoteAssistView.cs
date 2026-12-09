@@ -57,7 +57,8 @@ internal static class RemoteAssistView
             : state.Preferences.AllowRemoteAssist
                 ? AppStrings.F("assist.status_ready_on", lanAddress)
                 : AppStrings.F("assist.status_ready_off", lanAddress);
-        headLeft.Children.Add(UiFactory.Caption(statusLine, !hostRunning ? UiFactory.Brush(0xF8, 0x71, 0x71) : (state.Preferences.AllowRemoteAssist ? UiFactory.SuccessGreen : UiFactory.MutedText)));
+        headLeft.Children.Add(UiFactory.Status(statusLine, hostRunning ? "\uE839" : "\uE7BA",
+            hostRunning && state.Preferences.AllowRemoteAssist));
         headRow.Children.Add(headLeft);
 
         var assistToggle = new ToggleSwitch
@@ -83,14 +84,16 @@ internal static class RemoteAssistView
 
         var idCol = new StackPanel { Spacing = 6 };
         idCol.Children.Add(UiFactory.Caption(AppStrings.T("assist.device_id")));
-        idCol.Children.Add(new TextBlock
+        var idText = new TextBlock
         {
             Text = formattedId,
             FontSize = 26,
             FontWeight = FontWeights.Bold,
-            Foreground = UiFactory.WhiteText,
+            Foreground = UiFactory.SubtleText,
             IsTextSelectionEnabled = true,
-        });
+        };
+        UiFactory.Tabular(idText);
+        idCol.Children.Add(idText);
         idCol.Children.Add(UiFactory.Caption($"直连地址：{lanAddress}"));
         codeGrid.Children.Add(idCol);
 
@@ -123,15 +126,17 @@ internal static class RemoteAssistView
         string displayCode = isCustomOnly
             ? (hasValidCustom ? state.Preferences.CustomAssistCode : (AppStrings.IsEnglish ? "Not Set" : "未设置"))
             : tempCode;
-        digitsRow.Children.Add(new TextBlock
+        var codeText = new TextBlock
         {
             Text = !hasUsableCode ? displayCode : (showCode ? displayCode : "••••••"),
             FontSize = 26,
             FontWeight = FontWeights.Bold,
-            Foreground = hasUsableCode ? UiFactory.WhiteText : UiFactory.Brush(0xFB, 0xBF, 0x24),
+            Foreground = hasUsableCode ? UiFactory.SubtleText : UiFactory.MutedText,
             IsTextSelectionEnabled = hasUsableCode,
             VerticalAlignment = VerticalAlignment.Center,
-        });
+        };
+        UiFactory.Tabular(codeText);
+        digitsRow.Children.Add(codeText);
         digitsRow.Children.Add(UiFactory.SecondaryButton(showCode ? "隐藏" : "显示", (_, _) => onToggleShowCode()));
         digitsRow.Children.Add(UiFactory.SecondaryButton("刷新", (_, _) => onRefreshTempCode()));
         codeCol.Children.Add(digitsRow);
@@ -166,7 +171,9 @@ internal static class RemoteAssistView
         unattendedRow.Children.Add(unToggle);
         localBody.Children.Add(unattendedRow);
 
-        root.Children.Add(UiFactory.Card(localBody));
+        var localCard = UiFactory.Card(localBody);
+        UiFactory.Elevate(localCard);
+        root.Children.Add(localCard);
 
         // Card 2: Temporary One-Time Assist Connect (does NOT persist paired key)
         var partnerBody = new StackPanel { Spacing = 12 };

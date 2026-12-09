@@ -88,11 +88,11 @@ struct SettingsSheetView: View {
                         .foregroundStyle(selectedTab == tab ? Color.accentColor : Color.secondary)
                         .frame(width: 74, height: 52)
                         .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: CcRadius.inner)
                                 .fill(selectedTab == tab ? Color(nsColor: .controlBackgroundColor) : Color.clear)
                                 .shadow(color: selectedTab == tab ? .black.opacity(0.06) : .clear, radius: 4, y: 1)
                         )
-                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: CcRadius.inner))
                     }
                     .buttonStyle(.plain)
                 }
@@ -483,7 +483,7 @@ struct SettingsSheetView: View {
                     Spacer()
                     Picker("", selection: $store.settings.targetFps) {
                         ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
-                            Text("\(fps) FPS").tag(fps)
+                            Text("\(fps) FPS").monospacedDigit().tag(fps)
                         }
                     }
                     .labelsHidden()
@@ -495,7 +495,7 @@ struct SettingsSheetView: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("目标码率（最高 500 Mbps）")
+                        Text("目标码率（最高 500 Mbps）").monospacedDigit()
                         Spacer()
                         Slider(
                             value: Binding(
@@ -518,6 +518,7 @@ struct SettingsSheetView: View {
                                 store.settings.bitrateKbps = mbps * 1000
                             }
                             .controlSize(.mini)
+                            .monospacedDigit()
                             .buttonStyle(.bordered)
                         }
                     }
@@ -530,6 +531,9 @@ struct SettingsSheetView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
+
+                Divider().opacity(0.4)
+                StreamKeyboardControls(settings: $store.streamKeyboardSettings)
             }
         }
     }
@@ -881,10 +885,10 @@ struct SettingsSheetView: View {
                         Text("GPU、VideoToolbox 硬件编解码与 Rust 策略实测")
                             .font(.system(size: 13, weight: .semibold))
                         Text("GPU：\(hw.gpuName) · \(hw.gpuUnifiedMemory ? "统一内存" : "独立显存") · \(hw.cpuCores) 核 · 进程内存 \(String(format: "%.1f", hw.processFootprintMiB)) MiB")
-                            .font(.caption)
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                         Text("Rust Core：\(hw.rustCoreLoaded ? "已加载 libkfr_core.dylib (ABI v\(hw.rustCoreAbiVersion))" : "未加载") · 客户端策略：\(hw.rustClientPolicyRule ?? "Default")（上限 \(hw.rustClientMaxFps) FPS）")
-                            .font(.caption)
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(hw.rustCoreLoaded ? .green : .orange)
                         HStack(spacing: 12) {
                             codecBadge("H.264", dec: hw.videoToolbox.h264HwDecode, enc: hw.videoToolbox.h264HwEncode)
@@ -909,10 +913,13 @@ struct SettingsSheetView: View {
                             .foregroundStyle(.tertiary)
                     } else {
                         ForEach(store.diagnostics.recentLogs.suffix(8)) { item in
-                            Text("[\(item.level)][\(item.category)] \(item.message)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(item.level == "ERROR" ? .red : .secondary)
-                                .lineLimit(2)
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                CcStatusDot(color: item.level == "ERROR" ? .red : .secondary)
+                                Label("\(item.level) · \(item.category) · \(item.message)",
+                                      systemImage: item.level == "ERROR" ? "exclamationmark.circle" : "info.circle")
+                                    .font(.caption2.monospacedDigit())
+                                    .lineLimit(2)
+                            }
                         }
                     }
                 }
@@ -937,13 +944,28 @@ struct SettingsSheetView: View {
         content()
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
-            )
+            .modifier(CcCardModifier(pureBackground: true, radius: CcRadius.outer))
+    }
+}
+
+struct StreamKeyboardControls: View {
+    @Binding var settings: StreamKeyboardSettings
+
+    var body: some View {
+        Toggle("智能匹配目标系统", isOn: $settings.smartMatch)
+        if !settings.smartMatch {
+            mappingPicker("Ctrl 映射到", selection: $settings.control)
+            mappingPicker("Cmd / Win 映射到", selection: $settings.command)
+            mappingPicker("Alt / Opt 映射到", selection: $settings.alt)
+        }
+        Toggle("向远端透传系统快捷键", isOn: $settings.systemShortcutPassthrough)
+    }
+
+    private func mappingPicker(_ title: String, selection: Binding<StreamModifier>) -> some View {
+        Picker(title, selection: selection) {
+            ForEach(StreamModifier.allCases) { modifier in
+                Text(modifier.rawValue).tag(modifier)
+            }
+        }
     }
 }

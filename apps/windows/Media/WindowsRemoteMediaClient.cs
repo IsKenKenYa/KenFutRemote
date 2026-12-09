@@ -64,14 +64,13 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
     }
 
     public bool StartAndConnect(
-        Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
-        uint initialW, uint initialH, float scaleX, float scaleY,
+        D3D11VideoSurface surface,
         string endpointAddr, string spkiPinHex, string sessionId,
         uint prefW, uint prefH, ushort prefFps, uint bitrateKbps, ushort staticFps,
         bool enableE2ee = false)
     {
         return StartAndConnectCore(
-            panel, initialW, initialH, scaleX, scaleY,
+            surface,
             codecsMask => KfrStreamNative.MediaClientConnect(
                 endpointAddr, spkiPinHex, sessionId, prefW, prefH, prefFps, bitrateKbps, codecsMask,
                 allowChroma444: 0, allowHdr10: 0,
@@ -83,13 +82,12 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
     }
 
     public bool StartAndConnectRelay(
-        Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
-        uint initialW, uint initialH, float scaleX, float scaleY,
+        D3D11VideoSurface surface,
         string relayAddr, string ticketIdHex, string relaySpkiPinHex, string sessionId,
         uint prefW, uint prefH, ushort prefFps, uint bitrateKbps)
     {
         return StartAndConnectCore(
-            panel, initialW, initialH, scaleX, scaleY,
+            surface,
             codecsMask => KfrStreamNative.MediaClientConnectRelay(
                 relayAddr, ticketIdHex, relaySpkiPinHex, sessionId,
                 prefW, prefH, prefFps, bitrateKbps, codecsMask, enableE2ee: 1,
@@ -99,15 +97,12 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
     }
 
     private bool StartAndConnectCore(
-        Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
-        uint initialW, uint initialH, float scaleX, float scaleY,
+        D3D11VideoSurface surface,
         Func<byte, IntPtr> dialHandle,
         string failDetail)
     {
         Disconnect();
 
-        var surface = new D3D11VideoSurface();
-        surface.InitializeForSwapChainPanel(panel, initialW, initialH, scaleX, scaleY, bindPrimaryOutput: false, videoSupport: true);
         lock (_renderLock) _surface = surface;
 
         // 按本机 D3D11VA 硬件解码器实际具备的能力申报：H.264 恒定可用，HEVC / AV1 需探测到解码器。
@@ -188,9 +183,15 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
         finally { KfrStreamNative.StringFree(ptr); }
     }
 
+    internal ushort GrantedPermissions()
+    {
+        lock (_handleLock)
+            return _clientHandle == IntPtr.Zero ? (ushort)0 : KfrStreamNative.MediaClientGrantedPermissions(_clientHandle);
+    }
+
     public void RequestResize(uint pxW, uint pxH, float scaleX, float scaleY)
     {
-        lock (_renderLock) _surface?.RequestResize(pxW, pxH, scaleX, scaleY);
+        Volatile.Read(ref _surface)?.RequestResize(pxW, pxH, scaleX, scaleY);
     }
 
     public void SendMouseAbs(double normX, double normY) =>
@@ -352,11 +353,9 @@ public sealed unsafe class WindowsRemoteMediaClient : IDisposable
         SendControlJson($"{{\"type\":\"request_keyframe\",\"reason\":\"{reason}\"}}");
     }
 
-    public void SendControlJson(string json)
+    public int SendControlJson(string json)
     {
-        IntPtr h;
-        lock (_handleLock) h = _clientHandle;
-        if (h != IntPtr.Zero)
-            KfrStreamNative.MediaClientSendControlJson(h, json);
+        lock (_handleLock)
+            return _clientHandle == IntPtr.Zero ? -1 : KfrStreamNative.MediaClientSendControlJson(_clientHandle, json);
     }
 }

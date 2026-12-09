@@ -33,12 +33,26 @@ internal sealed class AppShellController : IDisposable
     public List<DeviceItem> SharedDevices { get; } = [];
     public string TempAssistCode { get; private set; }
     public bool ShowAssistCode { get; set; } = true;
+    public KeyboardMapping KeyboardMapping { get; private set; } = new();
+    public event Action<KeyboardMapping>? KeyboardMappingChanged;
+
+    public void SetKeyboardMapping(KeyboardMapping mapping)
+    {
+        if (KeyboardMapping == mapping) return;
+        KeyboardMapping = mapping;
+        KeyboardMappingChanged?.Invoke(mapping);
+    }
+
     private CancellationTokenSource? _signalPollerCts;
+    private readonly SemaphoreSlim _storeGate = new(1, 1);
+    private bool _disposed;
+    public string LanAddress { get; private set; }
 
     public AppShellController()
     {
         Store = new KfrUnifiedStoreClient();
         State = Store.GetState();
+        LanAddress = $"{DetectLocalLanIp()}:52888";
         AppStrings.CurrentLanguage = State.Preferences.Language;
 
         RustCore = new RustCoreControllerClient();
@@ -103,43 +117,64 @@ internal sealed class AppShellController : IDisposable
         });
         UnifiedHost.VirtualDisplayToggleRequested += (enabled, width, height, refreshHz) => EnqueueHostControl(() =>
         {
-            if (enabled)
+            string? notice = null;
+            bool changed = false;
+            try
             {
-                string req = $"{{\"op\":\"attach_virtual_display\",\"width\":{width},\"height\":{height},\"refresh_hz\":{refreshHz},\"hidpi\":false}}";
-                string resp = KfrSidecarClient.CallLocalIpc(req);
-                try
+                if (enabled && _activeVirtualDisplayId == 0)
                 {
-                    using var doc = System.Text.Json.JsonDocument.Parse(resp);
+                    using var doc = System.Text.Json.JsonDocument.Parse(KfrSidecarClient.CallLocalIpc(
+                        $"{{\"op\":\"attach_virtual_display\",\"width\":{width},\"height\":{height},\"refresh_hz\":{refreshHz},\"hidpi\":false}}"));
                     if (doc.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean()
                         && doc.RootElement.TryGetProperty("payload", out var payload)
                         && payload.TryGetProperty("id", out var idEl))
                     {
                         _activeVirtualDisplayId = idEl.GetUInt32();
+                        changed = true;
                     }
+                    else notice = "无法开启虚拟屏，请检查远端虚拟显示驱动和系统服务。";
                 }
-                catch { /* response logged below */ }
-                Diagnostics.Log("INFO", "host-ipc", $"AttachVirtualDisplay({width}x{height}@{refreshHz}) -> kfrd: {resp}", RustCore);
-            }
-            else
-            {
-                uint id = _activeVirtualDisplayId;
-                if (id == 0) return;
-                string resp = KfrSidecarClient.CallLocalIpc($"{{\"op\":\"detach_virtual_display\",\"id\":{id}}}");
-                try
+                else if (!enabled && _activeVirtualDisplayId != 0)
                 {
-                    using var doc = System.Text.Json.JsonDocument.Parse(resp);
+                    using var doc = System.Text.Json.JsonDocument.Parse(KfrSidecarClient.CallLocalIpc(
+                        $"{{\"op\":\"detach_virtual_display\",\"id\":{_activeVirtualDisplayId}}}"));
                     if (doc.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean())
                     {
                         _activeVirtualDisplayId = 0;
+                        changed = true;
                     }
+                    else notice = "无法关闭虚拟屏，请检查远端系统服务。";
                 }
-                catch { /* keep id on failure so retry can detach */ }
-                Diagnostics.Log("INFO", "host-ipc", $"DetachVirtualDisplay({id}) -> kfrd: {resp}", RustCore);
             }
+            catch (Exception ex)
+            {
+                notice = "虚拟屏操作失败，请检查远端系统服务。";
+                Diagnostics.Log("ERROR", "host-ipc", $"{notice} {ex.GetType().Name}", RustCore);
+            }
+            if (changed || notice is not null)
+                UnifiedHost.RefreshDisplayTopology(_activeVirtualDisplayId != 0, notice);
         });
     }
 
-    public void RefreshState() => State = Store.GetState();
+    public async Task RefreshStateAsync()
+    {
+        await WithStateStoreAsync(static () => true);
+    }
+
+    public async Task<bool> WithStateStoreAsync(Func<bool> update)
+    {
+        await _storeGate.WaitAsync();
+        try
+        {
+            if (_disposed) return false;
+            var (ok, state) = await Task.Run(() => (update(), Store.GetState()));
+            State = state;
+            return ok;
+        }
+        finally { _storeGate.Release(); }
+    }
+
+    public void RefreshLanAddress() => LanAddress = $"{DetectLocalLanIp()}:52888";
 
     public void StartHostIfStopped()
     {
@@ -170,12 +205,17 @@ internal sealed class AppShellController : IDisposable
         PushAssistConfigToHost();
     }
 
-    public void SavePreferences(KfrPreferencesDto prefs)
+    public async Task<bool> SavePreferencesAsync(KfrPreferencesDto prefs)
     {
-        Store.UpdatePreferences(prefs);
-        RefreshState();
+        var snapshot = prefs with { };
+        if (!await WithStateStoreAsync(() =>
+        {
+            snapshot.HostPermissions = State.Preferences.HostPermissions;
+            return Store.UpdatePreferences(snapshot);
+        })) return false;
         AppStrings.CurrentLanguage = State.Preferences.Language;
         PushAssistConfigToHost();
+        return true;
     }
 
     public void PushAssistConfigToHost()
@@ -244,7 +284,7 @@ internal sealed class AppShellController : IDisposable
 
         if (!string.IsNullOrWhiteSpace(customAlias))
         {
-            Store.UpsertHost(new SavedDirectHostDto
+            bool aliasSaved = await WithStateStoreAsync(() => Store.UpsertHost(new SavedDirectHostDto
             {
                 Id = res.Endpoint,
                 Endpoint = res.Endpoint,
@@ -252,9 +292,10 @@ internal sealed class AppShellController : IDisposable
                 Platform = res.HostPlatform,
                 SpkiSha256Hex = res.SpkiSha256Hex,
                 Paired = res.Paired,
-            });
+            }));
+            if (!aliasSaved) return (false, "已连接设备，但保存别名失败。", null);
         }
-        RefreshState();
+        else await RefreshStateAsync();
         var saved = State.SavedHosts.FirstOrDefault(h => h.Endpoint == res.Endpoint);
         string msg = res.Paired
             ? $"✓ 已永久配对「{saved?.DisplayName ?? res.HostDisplayName}」，以后点击进入远控免码秒连！"
@@ -277,7 +318,7 @@ internal sealed class AppShellController : IDisposable
         var res = includeLegacyCleanup
             ? await SystemSetup.RunCleanupAndFirewallAsync()
             : await SystemSetup.RunSetupFirewallAsync();
-        if (res.Ok) StartHostIfStopped();
+        if (res.Ok) await Task.Run(StartHostIfStopped);
         return res;
     }
 
@@ -390,7 +431,8 @@ internal sealed class AppShellController : IDisposable
         }, cts.Token);
     }
 
-    public static DeviceItem ToStreamDevice(string id, string fallbackName, DirectConnectResultDto res) => new()
+    public static DeviceItem ToStreamDevice(
+        string id, string fallbackName, DirectConnectResultDto res, SharePermission? sharePermission = null) => new()
     {
         Id = id,
         DisplayName = string.IsNullOrWhiteSpace(fallbackName) ? res.HostDisplayName : fallbackName,
@@ -400,6 +442,7 @@ internal sealed class AppShellController : IDisposable
         ObservedAddress = res.MediaEndpoint,
         LanDirectSpkiPin = res.SpkiSha256Hex,
         LanDirectSessionId = res.SessionId,
+        SharePermission = sharePermission,
     };
 
     public static string FormatConnectError(DirectConnectResultDto res) => res.Reason switch
@@ -447,13 +490,28 @@ internal sealed class AppShellController : IDisposable
                 }
             }
         }
-        catch { }
+        catch (NetworkInformationException ex)
+        {
+            System.Diagnostics.Trace.TraceError($"读取本机网络接口失败：{ex.Message}");
+        }
         return _cachedLanIp ?? "127.0.0.1";
     }
 
     private static string GenerateSixDigitCode() => RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6");
 
     public void Dispose()
+    {
+        _storeGate.Wait();
+        try
+        {
+            if (_disposed) return;
+            _disposed = true;
+            DisposeResources();
+        }
+        finally { _storeGate.Release(); }
+    }
+
+    private void DisposeResources()
     {
         _signalPollerCts?.Cancel();
         _signalPollerCts?.Dispose();

@@ -27,7 +27,7 @@ public sealed class TerminalSessionView : Grid, IDisposable
     private CancellationTokenSource? _pollCts;
     private Task? _pollTask;
 
-    public TerminalSessionView(string deviceName, SidecarSessionContext? remoteCtx)
+    public TerminalSessionView(string deviceName, SidecarSessionContext? remoteCtx, Action? restoreVideoFocus = null)
     {
         _remoteCtx = remoteCtx;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -51,7 +51,7 @@ public sealed class TerminalSessionView : Grid, IDisposable
             TextWrapping = TextWrapping.Wrap,
             FontFamily = new FontFamily("Cascadia Mono, Consolas"),
             FontSize = 12.5,
-            Text = $"[{deviceName}] 正在通过 :52888 建立远端 PTY 会话…\r\n",
+            Text = $"正在连接 {deviceName} 的终端…\r\n",
             Margin = new Thickness(12, 0, 12, 8),
         };
         SetRow(_outputBox, 1);
@@ -63,6 +63,7 @@ public sealed class TerminalSessionView : Grid, IDisposable
         _inputBox = new TextBox { PlaceholderText = "输入远端命令并回车或点击发送" };
         _inputBox.KeyDown += OnInputKeyDown;
         _runButton = new Button { Content = "发送", IsEnabled = false };
+        UiFactory.KeepVideoFocus(_runButton, restoreVideoFocus);
         _runButton.Click += OnSendClick;
         SetColumn(_inputBox, 0);
         SetColumn(_runButton, 1);
@@ -79,26 +80,28 @@ public sealed class TerminalSessionView : Grid, IDisposable
     {
         if (_remoteCtx is null)
         {
-            _outputBox.Text += "[错误] 缺少远端会话凭据，无法启动远端 PTY。\r\n";
+            _outputBox.Text += "连接失败。请先建立远端直连会话。\r\n";
             return;
         }
         IntPtr handle = await Task.Run(() => KfrSidecarClient.OpenPty(_remoteCtx, 120, 36));
         if (handle == IntPtr.Zero)
         {
-            _outputBox.Text += "[错误] 远端拒绝或无法启动 PTY（请检查控制权限与连接状态）。\r\n";
+            _outputBox.Text += "无法启动远端终端。请检查控制权限与连接状态。\r\n";
             return;
         }
+        bool closed;
         lock (_handleLock)
         {
-            if (_disposed)
-            {
-                KfrSidecarClient.ClosePty(handle);
-                return;
-            }
-            _ptyHandle = handle;
+            closed = _disposed;
+            if (!closed) _ptyHandle = handle;
+        }
+        if (closed)
+        {
+            await Task.Run(() => KfrSidecarClient.ClosePty(handle));
+            return;
         }
         _runButton.IsEnabled = true;
-        _outputBox.Text += $"[远端 PTY] 已连接 {_remoteCtx.Endpoint}\r\n";
+        _outputBox.Text += $"已连接 {_remoteCtx.Endpoint}\r\n";
         _pollCts = new CancellationTokenSource();
         var token = _pollCts.Token;
         _pollTask = Task.Run(() =>
