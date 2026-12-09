@@ -60,8 +60,11 @@ struct Store {
 
 impl Store {
     fn open(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "kfr-relay-fallback-{label}-{}-{}",
+            "kfr-relay-fallback-{label}-{}-{seq}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -70,7 +73,7 @@ impl Store {
         ));
         let path = CString::new(dir.to_str().unwrap()).unwrap();
         let handle = unsafe { kfr_core_store_open(path.as_ptr()) };
-        assert!(!handle.is_null());
+        assert!(!handle.is_null(), "kfr_core_store_open failed for {}", dir.display());
         let info_str = owned_string(unsafe { kfr_core_store_info_json(handle) });
         let info: StoreInfoDto = serde_json::from_str(&info_str).unwrap();
         Self { handle, info, dir }

@@ -206,7 +206,7 @@ public sealed partial class StreamSessionWindow : Window
             }
             else RestoreVideoFocus();
         };
-        AppWindow.Closing += (_, args) =>
+        AppWindow.Closing += (sender, args) =>
         {
             if (_allowClose) return;
             args.Cancel = true;
@@ -724,7 +724,7 @@ public sealed partial class StreamSessionWindow : Window
     internal SidecarSessionContext? CurrentSidecarContext() =>
         Volatile.Read(ref _mediaReady) ? Volatile.Read(ref _connectedSidecar) : null;
 
-    private void OpenToolDrawer(string title, Func<SidecarSessionContext?, UIElement> build)
+    private void OpenToolDrawer(string title, Func<SidecarSessionContext?, FrameworkElement> build)
     {
         ToolDrawerHost.Children.Clear();
         var context = CurrentSidecarContext();
@@ -742,7 +742,7 @@ public sealed partial class StreamSessionWindow : Window
         };
         close.Click += (_, _) => { ToolDrawerHost.Children.Clear(); RestoreVideoFocus(); };
         panel.Children.Add(close);
-        UIElement content = context is not null && _remoteClient is not null
+        FrameworkElement content = context is not null && _remoteClient is not null
             ? build(context)
             : new TextBlock
             {

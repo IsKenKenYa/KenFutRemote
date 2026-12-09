@@ -111,7 +111,7 @@ internal sealed class StreamFloatingCapsuleBar
             if (!_isPointerInside && !_menuOpen)
             {
                 SetExpanded(false);
-                _collapsedPill.Opacity = 0.68;
+                if (_collapsedPill is not null) _collapsedPill.Opacity = 0.68;
             }
         };
 
