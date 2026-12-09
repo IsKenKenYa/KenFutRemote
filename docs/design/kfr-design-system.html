@@ -5,51 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>KenFutRemote 设计规范 v1</title>
 <script src="https://code.iconify.design/iconify-icon/2.1.0/iconify-icon.min.js"></script>
+<link rel="stylesheet" href="kfr-tokens.css">
 <style>
-/* ===== 设计令牌（与 CcTheme.swift / App.xaml 一一对应） ===== */
-:root {
-  --font-ui: -apple-system, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
-  --font-mono: "SF Mono", "Cascadia Mono", ui-monospace, Menlo, Consolas, monospace;
-
-  --fs-caption: 11px; --fs-footnote: 12px; --fs-body: 13px; --fs-callout: 14px;
-  --fs-title3: 15px; --fs-title2: 17px; --fs-title1: 22px; --fs-display: 28px;
-
-  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 20px; --sp-6: 24px; --sp-8: 32px; --sp-10: 40px;
-
-  --r-control: 6px; --r-row: 8px; --r-card: 12px; --r-panel: 16px; --r-pill: 999px;
-
-  --dur-fast: 120ms; --dur-base: 180ms; --dur-slow: 260ms;
-  --ease: cubic-bezier(.2, 0, 0, 1);
-
-  --brand-blue-1: #668DFF; --brand-blue-2: #2346CD; --brand-gold: #FCA106;
-
-  /* 串流叠层：与系统主题无关，始终为深色玻璃 */
-  --overlay-bg: rgba(20, 20, 24, .72); --overlay-border: rgba(255, 255, 255, .12);
-  --overlay-text: #F4F4F5; --overlay-muted: rgba(244, 244, 245, .68); --overlay-btn: rgba(255, 255, 255, .10);
-}
-[data-theme="light"] {
-  --bg-window: #F5F6F8; --bg-sidebar: #EEF0F3; --bg-content: #FFFFFF; --bg-elevated: #FFFFFF;
-  --bg-subtle: #F0F1F4; --bg-hover: rgba(0, 0, 0, .05); --bg-selected: rgba(53, 99, 233, .10);
-  --border-hairline: rgba(0, 0, 0, .08); --border-strong: rgba(0, 0, 0, .14);
-  --text-primary: #1A1B1F; --text-secondary: #5B5F68; --text-tertiary: #8A8E97;
-  --accent: #3563E9; --accent-hover: #2B55D6; --accent-text: #3563E9; --on-accent: #FFFFFF;
-  --success: #16A34A; --success-text: #15803D; --warning: #D97706; --warning-bg: rgba(217, 119, 6, .10);
-  --danger: #DC2626; --danger-bg: rgba(220, 38, 38, .08);
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, .06); --shadow-2: 0 8px 24px rgba(0, 0, 0, .12);
-  --hero-a: #2D3E6E; --hero-b: #18213D; --hero-off-a: #9A9EA8; --hero-off-b: #6E727C;
-}
-[data-theme="dark"] {
-  --bg-window: #161618; --bg-sidebar: #1C1C1F; --bg-content: #1E1E21; --bg-elevated: #26262A;
-  --bg-subtle: #2C2C31; --bg-hover: rgba(255, 255, 255, .06); --bg-selected: rgba(112, 150, 255, .18);
-  --border-hairline: rgba(255, 255, 255, .08); --border-strong: rgba(255, 255, 255, .16);
-  --text-primary: #F2F3F5; --text-secondary: #A4A8B2; --text-tertiary: #767A84;
-  --accent: #3D6CF0; --accent-hover: #5580F5; --accent-text: #8AA8FF; --on-accent: #FFFFFF;
-  --success: #34C759; --success-text: #4ADE80; --warning: #FBBF24; --warning-bg: rgba(251, 191, 36, .12);
-  --danger: #F87171; --danger-bg: rgba(248, 113, 113, .12);
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, .4); --shadow-2: 0 8px 24px rgba(0, 0, 0, .45);
-  --hero-a: #2A3A66; --hero-b: #121829; --hero-off-a: #3A3C42; --hero-off-b: #26272B;
-}
-
 /* ===== 文档页面骨架 ===== */
 * { box-sizing: border-box; }
 body { margin: 0; font-family: var(--font-ui); font-size: var(--fs-body); line-height: 1.5;
@@ -267,7 +224,7 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
   <b>KenFutRemote 设计规范</b>
   <nav>
     <a href="#principles">设计理念</a><a href="#tokens">设计令牌</a><a href="#icons">图标</a>
-    <a href="#components">组件</a><a href="#screens">界面样机</a><a href="#mapping">代码映射</a>
+    <a href="#components">组件</a><a href="#screens">界面样机</a><a href="#mapping">代码映射</a><a href="kfr-design-mobile.html">移动端与平板 →</a>
   </nav>
   <span class="spacer"></span>
   <div class="seg" role="group" aria-label="平台">

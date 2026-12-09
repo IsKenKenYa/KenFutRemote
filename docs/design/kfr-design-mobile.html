@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-os="ios">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KenFutRemote 设计规范 · 移动端与平板</title>
+<script src="https://code.iconify.design/iconify-icon/2.1.0/iconify-icon.min.js"></script>
+<link rel="stylesheet" href="kfr-tokens.css">
+<style>
+/* ===== 文档骨架（与桌面规范页同一风格） ===== */
+* { box-sizing: border-box; }
+body { margin: 0; font-family: var(--font-ui); font-size: var(--fs-body); line-height: 1.5; color: var(--text-primary); background: var(--bg-window); }
+iconify-icon { display: inline-block; vertical-align: middle; }
+.doc { max-width: 1160px; margin: 0 auto; padding: 0 var(--sp-6) 96px; }
+.topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-6);
+  background: color-mix(in srgb, var(--bg-window) 82%, transparent); backdrop-filter: blur(20px); border-bottom: 1px solid var(--border-hairline); }
+.topbar nav { display: flex; gap: var(--sp-1); margin-left: var(--sp-4); flex-wrap: wrap; }
+.topbar nav a { color: var(--text-secondary); text-decoration: none; padding: 4px 10px; border-radius: var(--r-control); font-size: var(--fs-footnote); }
+.topbar nav a:hover { background: var(--bg-hover); color: var(--text-primary); }
+.topbar .spacer { flex: 1; }
+h1 { font-size: 34px; letter-spacing: -.02em; margin: 56px 0 8px; }
+h2 { font-size: var(--fs-title1); margin: 72px 0 4px; }
+h3 { font-size: var(--fs-title3); margin: 32px 0 12px; }
+.lead { color: var(--text-secondary); font-size: var(--fs-callout); max-width: 780px; }
+.small { font-size: var(--fs-footnote); color: var(--text-secondary); }
+.grid { display: grid; gap: var(--sp-4); }
+.g2 { grid-template-columns: repeat(2, 1fr); } .g3 { grid-template-columns: repeat(3, 1fr); }
+@media (max-width: 900px) { .g2, .g3 { grid-template-columns: 1fr; } }
+.panel { background: var(--bg-elevated); border: 1px solid var(--border-hairline); border-radius: var(--r-panel); padding: var(--sp-5); box-shadow: var(--shadow-1); }
+.panel h4 { margin: 0 0 6px; font-size: var(--fs-callout); display: flex; align-items: center; gap: 8px; }
+.panel p { margin: 0; color: var(--text-secondary); }
+table { width: 100%; border-collapse: collapse; font-size: var(--fs-footnote); }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border-hairline); vertical-align: top; }
+th { color: var(--text-secondary); font-weight: 600; }
+code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-subtle); padding: 1px 5px; border-radius: 4px; }
+.ok { color: var(--success-text); font-weight: 600; } .part { color: var(--warning); font-weight: 600; } .no { color: var(--text-tertiary); }
+.seg { display: inline-flex; padding: 2px; border-radius: 7px; background: var(--bg-subtle); border: 1px solid var(--border-hairline); }
+.seg button { border: 0; background: transparent; height: 24px; padding: 0 12px; border-radius: 5px; font: 500 var(--fs-footnote) var(--font-ui); color: var(--text-secondary); cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+.seg button.on { background: var(--bg-elevated); color: var(--text-primary); box-shadow: var(--shadow-1); }
+.stage-row { display: flex; gap: 32px; flex-wrap: wrap; align-items: flex-start; justify-content: center; padding: 32px 16px; border-radius: var(--r-panel); background: var(--bg-subtle); border: 1px solid var(--border-hairline); }
+.cap { text-align: center; font-size: var(--fs-footnote); color: var(--text-secondary); margin-top: 10px; }
+
+/* ===== 设备外框 ===== */
+.dev { position: relative; background: var(--bg-content); border: 8px solid #111214; box-shadow: 0 24px 60px rgba(0, 0, 0, .25); overflow: hidden; display: flex; flex-direction: column; font-size: var(--m-fs-body); }
+.phone { width: 360px; height: 760px; border-radius: 44px; }
+.phone-land { width: 760px; height: 360px; border-radius: 44px; }
+.tablet { width: 880px; height: 600px; border-radius: 28px; border-width: 12px; }
+.fold { width: 640px; height: 580px; border-radius: 28px; }
+.fold .crease { position: absolute; top: 0; bottom: 0; left: 50%; width: 1px; background: rgba(0, 0, 0, .10); box-shadow: 0 0 10px rgba(0, 0, 0, .12); z-index: 5; pointer-events: none; }
+[data-theme="dark"] .fold .crease { background: rgba(255, 255, 255, .10); }
+
+/* 状态栏：三端差异 */
+.sbar { height: 44px; flex-shrink: 0; display: flex; align-items: center; padding: 0 26px; font-size: 14px; font-weight: 600; position: relative; }
+.sbar .r { margin-left: auto; display: flex; gap: 5px; font-size: 15px; }
+.sbar .island { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); width: 100px; height: 28px; border-radius: 20px; background: #000; }
+.sbar .hole { position: absolute; left: 50%; top: 14px; transform: translateX(-50%); width: 14px; height: 14px; border-radius: 50%; background: #000; display: none; }
+[data-os="android"] .sbar .island, [data-os="harmony"] .sbar .island { display: none; }
+[data-os="android"] .sbar .hole, [data-os="harmony"] .sbar .hole { display: block; }
+[data-os="android"] .sbar { font-weight: 500; padding: 0 20px; }
+.homebar { height: 22px; flex-shrink: 0; display: grid; place-items: center; }
+.homebar i { width: 120px; height: 5px; border-radius: 3px; background: var(--text-primary); opacity: .85; }
+[data-os="android"] .homebar i { width: 96px; height: 4px; opacity: .5; }
+[data-os="harmony"] .homebar i { width: 108px; height: 4px; opacity: .6; }
+
+/* 顶部导航：iOS 大标题；Android / 鸿蒙 标题栏 */
+.nav { padding: 4px 20px 8px; display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.nav .t { font-size: var(--m-fs-title1); font-weight: 700; letter-spacing: -.01em; flex: 1; }
+.nav .ib { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; font-size: 22px; color: var(--text-primary); background: transparent; border: 0; }
+[data-os="ios"] .nav .ib { background: var(--bg-subtle); width: 36px; height: 36px; font-size: 18px; }
+[data-os="android"] .nav .t, [data-os="harmony"] .nav .t { font-size: var(--m-fs-title2); font-weight: 600; }
+.nav.sub .t { font-size: var(--m-fs-headline); font-weight: 600; text-align: center; }
+[data-os="android"] .nav.sub .t, [data-os="harmony"] .nav.sub .t { text-align: left; font-size: 20px; }
+.search { margin: 0 20px 10px; height: 40px; border-radius: var(--m-r-control); background: var(--bg-subtle); display: flex; align-items: center; gap: 8px; padding: 0 12px; color: var(--text-tertiary); font-size: var(--m-fs-body); flex-shrink: 0; }
+[data-os="android"] .search { border-radius: 999px; height: 48px; }
+.scroll { flex: 1; overflow: hidden; padding: 0 16px; }
+.group-t { font-size: var(--m-fs-footnote); color: var(--text-secondary); font-weight: 600; margin: 14px 4px 8px; }
+
+/* 设备行（移动端列表） */
+.mrow { display: flex; align-items: center; gap: 12px; padding: 10px 12px; min-height: 68px; border-radius: var(--m-r-card); background: var(--bg-elevated); border: 1px solid var(--border-hairline); margin-bottom: 8px; }
+.mthumb { width: 76px; height: 48px; border-radius: 8px; flex-shrink: 0; display: grid; place-items: center; background: linear-gradient(135deg, var(--hero-a), var(--hero-b)); color: rgba(255, 255, 255, .86); font-size: 22px; }
+.mthumb.off { background: linear-gradient(135deg, var(--hero-off-a), var(--hero-off-b)); color: rgba(255, 255, 255, .5); }
+.mrow .tx { flex: 1; min-width: 0; }
+.mrow .nm { font-size: var(--m-fs-body); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mrow .st { font-size: var(--m-fs-footnote); color: var(--text-secondary); display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.mrow .st .d { width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
+.mrow .st .d.off { background: transparent; border: 1.5px solid var(--text-tertiary); }
+.mrow .go { width: 40px; height: 40px; border-radius: 50%; border: 0; display: grid; place-items: center; background: var(--accent); color: var(--on-accent); font-size: 20px; }
+.mrow .go.dis { background: var(--bg-subtle); color: var(--text-tertiary); }
+
+/* 底部导航：三端差异 */
+.tabs { flex-shrink: 0; display: flex; justify-content: space-around; align-items: center; height: 64px; border-top: 1px solid var(--border-hairline); background: var(--bg-elevated); }
+.tab { display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 11px; color: var(--text-secondary); min-width: 64px; }
+.tab iconify-icon { font-size: 24px; }
+.tab.on { color: var(--accent-text); }
+[data-os="ios"] .tabs { margin: 0 20px 4px; height: 60px; border: 1px solid var(--border-hairline); border-radius: 999px; background: color-mix(in srgb, var(--bg-elevated) 70%, transparent); backdrop-filter: blur(20px); box-shadow: var(--shadow-2); }
+[data-os="android"] .tabs { height: 76px; border-top: 0; background: var(--bg-subtle); }
+[data-os="android"] .tab { font-size: 12px; font-weight: 500; gap: 4px; }
+[data-os="android"] .tab .ind { width: 60px; height: 32px; border-radius: 16px; display: grid; place-items: center; }
+[data-os="android"] .tab.on { color: var(--text-primary); }
+[data-os="android"] .tab.on .ind { background: var(--bg-selected); color: var(--accent-text); }
+.tab .ind { display: grid; place-items: center; }
+
+/* 按钮与卡片 */
+.mbtn { height: var(--m-touch); border-radius: var(--m-r-control); border: 0; font: 600 var(--m-fs-body) var(--font-ui); display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 0 20px; }
+[data-os="android"] .mbtn, [data-os="harmony"] .mbtn { border-radius: 999px; }
+.mbtn.p { background: var(--accent); color: var(--on-accent); }
+.mbtn.s { background: var(--bg-subtle); color: var(--text-primary); }
+.mbtn.w { width: 100%; }
+.mhero { border-radius: var(--m-r-card); overflow: hidden; border: 1px solid var(--border-hairline); background: var(--bg-elevated); }
+.mhero .pic { aspect-ratio: 16 / 10; display: grid; place-items: center; background: linear-gradient(135deg, var(--hero-a), var(--hero-b)); color: rgba(255, 255, 255, .86); font-size: 48px; position: relative; }
+.mhero .pic .pill { position: absolute; left: 12px; top: 12px; }
+.mhero .meta { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 12px 14px; font-size: var(--m-fs-footnote); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.mhero .meta span { display: inline-flex; align-items: center; gap: 4px; }
+.acts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 12px; }
+.act { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 4px; border-radius: var(--m-r-card); background: var(--bg-elevated); border: 1px solid var(--border-hairline); font-size: var(--m-fs-caption); }
+.act iconify-icon { font-size: 22px; color: var(--accent-text); }
+.pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; background: rgba(0, 0, 0, .55); color: #fff; }
+.pill .d { width: 6px; height: 6px; border-radius: 50%; background: #4ADE80; }
+
+/* 串流画面（移动端） */
+.screen { position: relative; flex: 1; background: radial-gradient(120% 90% at 30% 20%, #3E5FA8 0%, #1E2C55 45%, #0B1022 100%); overflow: hidden; color: var(--overlay-text); }
+.screen .rw { position: absolute; left: 14%; top: 18%; width: 52%; height: 56%; border-radius: 8px; background: rgba(255, 255, 255, .9); }
+.screen .rw::before { content: ""; display: block; height: 18px; background: rgba(235, 235, 240, .95); border-radius: 8px 8px 0 0; }
+.cursor { position: absolute; left: 58%; top: 52%; font-size: 20px; color: #fff; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .6)); }
+.glass { background: var(--overlay-bg); border: 1px solid var(--overlay-border); backdrop-filter: blur(24px) saturate(1.6); box-shadow: 0 10px 28px rgba(0, 0, 0, .35); }
+.mcap { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); height: 32px; padding: 0 12px; border-radius: 999px; display: flex; align-items: center; gap: 8px; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mcap .d { width: 6px; height: 6px; border-radius: 50%; background: #4ADE80; }
+.mcap .m { color: var(--overlay-muted); }
+.edge { position: absolute; right: 0; top: 50%; transform: translateY(-50%); width: 20px; height: 64px; border-radius: 10px 0 0 10px; border-right: 0; display: grid; place-items: center; font-size: 13px; }
+.keybar { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); display: flex; gap: 4px; padding: 5px; border-radius: 14px; white-space: nowrap; }
+.keybar .k { min-width: 40px; height: 34px; padding: 0 9px; border-radius: 9px; display: inline-grid; place-items: center; background: var(--overlay-btn); font: 500 12px var(--font-ui); color: var(--overlay-text); }
+.keybar .k.on { background: var(--accent); }
+.keybar .k iconify-icon { font-size: 17px; }
+.keybar .sep { width: 1px; background: rgba(255, 255, 255, .16); margin: 6px 2px; }
+.fab { position: absolute; left: 14px; bottom: 14px; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; font-size: 20px; }
+
+/* 平板 / 折叠屏双栏 */
+.split { flex: 1; display: grid; min-height: 0; }
+.sidecol { background: var(--bg-sidebar); border-right: 1px solid var(--border-hairline); padding: 6px 12px; overflow: hidden; }
+.sidecol .srow { display: flex; align-items: center; gap: 12px; height: 48px; padding: 0 12px; border-radius: 12px; font-size: 15px; }
+.sidecol .srow iconify-icon { font-size: 20px; color: var(--text-secondary); width: 20px; }
+.sidecol .srow.on { background: var(--bg-selected); }
+.sidecol .srow.on iconify-icon { color: var(--accent-text); }
+.sidecol .srow .dot { margin-left: auto; width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
+.sidecol .srow .dot.off { background: transparent; border: 1.5px solid var(--text-tertiary); }
+.sidecol .h { font-size: 12px; font-weight: 600; color: var(--text-tertiary); padding: 12px 12px 4px; }
+.detail { padding: 16px 24px; overflow: hidden; }
+
+/* 悬停态（半折叠） */
+.hover-wrap { display: flex; flex-direction: column; align-items: center; perspective: 1400px; }
+.hover-top { width: 640px; height: 300px; border-radius: 28px 28px 6px 6px; border-bottom-width: 4px; transform: rotateX(8deg); transform-origin: bottom; }
+.hover-bot { width: 640px; height: 280px; border-radius: 6px 6px 28px 28px; border-top-width: 4px; transform: rotateX(-48deg); transform-origin: top; margin-top: -2px; background: #16171B; }
+.pad { flex: 1; margin: 12px; border-radius: 16px; background: rgba(255, 255, 255, .06); border: 1px solid rgba(255, 255, 255, .08); display: grid; place-items: center; color: rgba(255, 255, 255, .4); font-size: 13px; }
+.hover-keys { display: flex; gap: 6px; padding: 0 12px 12px; justify-content: center; }
+.hover-keys .k { height: 36px; min-width: 52px; padding: 0 10px; border-radius: 10px; display: grid; place-items: center; background: rgba(255, 255, 255, .10); color: #f4f4f5; font-size: 12px; }
+
+.code6 { display: flex; gap: 8px; justify-content: center; }
+.code6 span { width: 42px; height: 54px; border-radius: 12px; background: var(--bg-subtle); border: 1px solid var(--border-hairline); display: grid; place-items: center; font: 600 28px var(--font-mono); }
+.code6 .gap { width: 8px; background: none; border: 0; }
+.perm { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: var(--m-r-card); background: var(--bg-elevated); border: 1px solid var(--border-hairline); margin-bottom: 8px; font-size: 15px; }
+.perm iconify-icon.lead-ic { font-size: 22px; color: var(--accent-text); }
+.perm .tx { flex: 1; } .perm .tx small { display: block; font-size: 12px; color: var(--text-secondary); }
+.perm .okc { color: var(--success); font-size: 20px; }
+.only-ios, .only-android, .only-harmony { display: none; }
+[data-os="ios"] .only-ios, [data-os="android"] .only-android, [data-os="harmony"] .only-harmony { display: revert; }
+.legend { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; font-size: var(--fs-footnote); }
+.legend dt { font-weight: 600; white-space: nowrap; } .legend dd { margin: 0; color: var(--text-secondary); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <img src="../../assets/branding/logo.svg" alt="" width="22">
+  <b>移动端与平板</b>
+  <nav>
+    <a href="kfr-design-system.html">← 桌面端规范</a>
+    <a href="#scope">覆盖范围</a><a href="#breakpoints">断点</a><a href="#idioms">平台习惯</a><a href="#icons">图标</a>
+    <a href="#phone">手机</a><a href="#stream">串流</a><a href="#tablet">平板</a><a href="#fold">折叠屏</a><a href="#assist">被控</a>
+  </nav>
+  <span class="spacer"></span>
+  <div class="seg" role="group" aria-label="平台">
+    <button class="on" data-os-btn="ios"><iconify-icon icon="fa6-brands:apple"></iconify-icon>iOS</button>
+    <button data-os-btn="android"><iconify-icon icon="fa6-brands:android"></iconify-icon>Android</button>
+    <button data-os-btn="harmony"><iconify-icon icon="simple-icons:harmonyos"></iconify-icon>鸿蒙</button>
+  </div>
+  <div class="seg" role="group" aria-label="外观">
+    <button class="on" data-theme-btn="light"><iconify-icon icon="lucide:sun"></iconify-icon></button>
+    <button data-theme-btn="dark"><iconify-icon icon="lucide:moon"></iconify-icon></button>
+  </div>
+</header>
+
+<main class="doc">
+<h1>一套令牌，三个系统，四种形态</h1>
+<p class="lead">移动端沿用桌面端的颜色、圆角、动效与图标语义，按触控操作放大字号和点击区。iOS / iPadOS、Android、HarmonyOS 各自使用系统导航、系统图标库和系统弹窗；布局只按窗口宽度断点切换，不按「手机 / 平板」机型判断。右上角可切换平台和外观。</p>
+
+<!-- ================= 覆盖范围 ================= -->
+<h2 id="scope">覆盖范围与角色</h2>
+<p class="lead">移动端的主要角色是主控端（控制电脑）。被控能力受系统开放程度限制，三端不同，界面按能力显示，不提供做不到的入口。</p>
+<table style="margin-top:16px">
+  <tr><th>系统</th><th>设备形态</th><th>主控</th><th>被控</th><th>被控说明</th></tr>
+  <tr><td><iconify-icon icon="fa6-brands:apple"></iconify-icon> iOS / iPadOS</td><td>iPhone、iPad、iPad 外接键鼠</td><td class="ok">支持</td><td class="part">只能观看</td><td>通过 ReplayKit 广播共享屏幕；系统不开放跨应用输入注入，对方只能看不能操作</td></tr>
+  <tr><td><iconify-icon icon="fa6-brands:android"></iconify-icon> Android</td><td>手机、平板、折叠屏（横向 / 竖向折叠）</td><td class="ok">支持</td><td class="ok">支持</td><td>MediaProjection 录屏 + 无障碍服务注入输入，两项都需要用户手动授权</td></tr>
+  <tr><td><iconify-icon icon="simple-icons:harmonyos"></iconify-icon> HarmonyOS</td><td>手机、平板、折叠屏、三折叠、2in1</td><td class="ok">支持</td><td class="part">待确认</td><td>屏幕录制可用；跨应用输入注入的开放接口未确认，确认前按「只能观看」设计</td></tr>
+</table>
+
+<!-- ================= 断点 ================= -->
+<h2 id="breakpoints">断点与布局</h2>
+<p class="lead">三端断点取值相同（单位 dp / vp / pt），布局只看当前窗口宽度。分屏、自由窗口、折叠屏开合都会触发断点变化，界面必须在不重启页面的情况下切换，并保留滚动位置和选中项。</p>
+<table style="margin-top:16px">
+  <tr><th>KFR 断点</th><th>窗口宽度</th><th>Android</th><th>HarmonyOS</th><th>iOS / iPadOS</th><th>典型设备</th><th>布局</th></tr>
+  <tr><td><code>compact</code></td><td>&lt; 600</td><td>Compact</td><td><code>sm</code></td><td>宽度 compact</td><td>手机竖屏、折叠屏外屏、iPad 窄分屏</td><td>底部页签 + 单栏；详情页压入新页面</td></tr>
+  <tr><td><code>medium</code></td><td>600 – 839</td><td>Medium</td><td><code>md</code></td><td>宽度 regular</td><td>折叠屏展开、小平板竖屏</td><td>侧边导航栏（只显示图标）+ 列表与详情双栏，分界放在折痕处</td></tr>
+  <tr><td><code>expanded</code></td><td>840 – 1199</td><td>Expanded</td><td><code>lg</code></td><td>宽度 regular</td><td>平板横屏、三折叠完全展开</td><td>完整侧栏 + 详情，与桌面端结构一致</td></tr>
+  <tr><td><code>large</code></td><td>≥ 1200</td><td>Large / Extra-large</td><td><code>xl</code></td><td>宽度 regular</td><td>大尺寸平板、2in1、外接显示器</td><td>侧栏 + 设备网格（4 列起）</td></tr>
+</table>
+<p class="small" style="margin-top:8px">手机横屏宽度通常超过 600，但高度很小；横屏只在串流页使用，设备列表页保持 compact 布局，主判定条件为「宽度断点 + 高度 &lt; 480 时不切换双栏」。</p>
+
+<!-- ================= 平台习惯 ================= -->
+<h2 id="idioms">平台习惯</h2>
+<table style="margin-top:16px">
+  <tr><th>项目</th><th>iOS / iPadOS</th><th>Android</th><th>HarmonyOS</th></tr>
+  <tr><td>导航</td><td>浮动玻璃页签栏（iOS 26 Liquid Glass）；iPad 用侧栏</td><td>Material 3 底部导航栏 / 侧边导航栏（Navigation Rail）</td><td>底部页签 <code>Tabs</code>；双栏用 <code>Navigation</code> 自动分栏</td></tr>
+  <tr><td>返回</td><td>左上角 <code>‹ 上级标题</code> + 左边缘右滑</td><td>系统返回手势，支持预测性返回动画</td><td>系统侧滑返回 + 标题栏左侧返回箭头</td></tr>
+  <tr><td>界面图标</td><td>SF Symbols</td><td>Material Symbols Rounded（Apache-2.0）</td><td>HarmonyOS Symbol（<code>SymbolGlyph</code>）</td></tr>
+  <tr><td>品牌标志</td><td colspan="3">Apple / Windows / Linux / Android 用 Font Awesome Brands（CC BY 4.0）；HarmonyOS 用 Simple Icons <code>harmonyos</code>（CC0）</td></tr>
+  <tr><td>字体</td><td>SF Pro / 苹方，支持动态字体</td><td>Roboto / Noto Sans CJK，跟随系统字号</td><td>HarmonyOS Sans，跟随系统字号</td></tr>
+  <tr><td>最小点击区</td><td>44 × 44 pt</td><td>48 × 48 dp</td><td>48 × 48 vp</td></tr>
+  <tr><td>弹出操作</td><td>Sheet（可拖动档位）/ 上下文菜单</td><td>Modal Bottom Sheet / 下拉菜单</td><td>半模态 <code>bindSheet</code> / <code>Menu</code></td></tr>
+  <tr><td>强调色</td><td colspan="3">固定使用品牌 <code>accent</code>，Android 不启用动态取色，保持三端一致</td></tr>
+  <tr><td>安全区</td><td>灵动岛、Home 指示条</td><td>挖孔、手势横条，edge-to-edge 绘制</td><td>挖孔、避让区（<code>avoidArea</code>）</td></tr>
+</table>
+
+<h3>移动端字号</h3>
+<table>
+  <tr><th>令牌</th><th>取值</th><th>用途</th></tr>
+  <tr><td><code>m-fs-display</code></td><td>34 / 700</td><td>页面大标题（iOS）</td></tr>
+  <tr><td><code>m-fs-title1</code></td><td>28 / 700</td><td>6 位连接码、页面标题</td></tr>
+  <tr><td><code>m-fs-title2</code></td><td>22 / 600</td><td>标题栏标题（Android / 鸿蒙）</td></tr>
+  <tr><td><code>m-fs-headline</code></td><td>17 / 600</td><td>二级页面标题</td></tr>
+  <tr><td><code>m-fs-body</code></td><td>16 / 400</td><td>设备名、列表正文、按钮</td></tr>
+  <tr><td><code>m-fs-footnote</code></td><td>13 / 400</td><td>延迟、连接方式</td></tr>
+  <tr><td><code>m-fs-caption</code></td><td>12 / 500</td><td>页签文字、分组标题</td></tr>
+</table>
+
+<!-- ================= 图标 ================= -->
+<h2 id="icons">图标</h2>
+<p class="lead">语义名与桌面端共用。移动端新增触控相关的语义名；HarmonyOS Symbol 名称在实施时从官方 Symbol 图库选取同义图标并登记到同一张表。下方样机中 Android 使用 Material Symbols，iOS 与鸿蒙使用 Lucide 预览。</p>
+<table style="margin-top:16px" id="m-icon-table">
+  <tr><th></th><th>语义名</th><th>用途</th><th>SF Symbol</th><th>Material Symbols</th></tr>
+</table>
+<h3>品牌标志</h3>
+<div style="display:flex;gap:24px;font-size:28px;align-items:center">
+  <iconify-icon icon="fa6-brands:apple" title="apple"></iconify-icon>
+  <iconify-icon icon="fa6-brands:windows" title="windows"></iconify-icon>
+  <iconify-icon icon="fa6-brands:linux" title="linux"></iconify-icon>
+  <iconify-icon icon="fa6-brands:android" title="android"></iconify-icon>
+  <iconify-icon icon="simple-icons:harmonyos" title="harmonyos"></iconify-icon>
+  <span class="small">设备类型 <code>harmonyos</code> 需要在 <code>DevicePlatform</code> 中新增</span>
+</div>
+
+<!-- ================= 手机 ================= -->
+<h2 id="phone">手机 · compact</h2>
+<p class="lead">三个页签：设备、协助、我的。设备列表使用横向缩略图行，点击行进入详情，点击右侧按钮直接连接。</p>
+<div class="stage-row">
+  <div>
+    <div class="dev phone">
+      <div class="sbar">9:41<span class="island"></span><span class="hole"></span><span class="r"><iconify-icon icon="lucide:signal"></iconify-icon><iconify-icon icon="lucide:wifi"></iconify-icon><iconify-icon icon="lucide:battery-full"></iconify-icon></span></div>
+      <div class="nav"><span class="t">设备</span><button class="ib" aria-label="添加设备"><iconify-icon data-ic="add"></iconify-icon></button></div>
+      <div class="search"><iconify-icon data-ic="search"></iconify-icon>搜索设备</div>
+      <div class="scroll">
+        <div class="group-t">我的设备 · 3 台在线</div>
+        <div class="mrow"><div class="mthumb"><iconify-icon icon="fa6-brands:apple"></iconify-icon></div><div class="tx"><div class="nm">Studio MacBook Pro</div><div class="st"><span class="d"></span>直连 · 12 ms</div></div><button class="go" aria-label="连接"><iconify-icon data-ic="enter"></iconify-icon></button></div>
+        <div class="mrow"><div class="mthumb"><iconify-icon icon="fa6-brands:windows"></iconify-icon></div><div class="tx"><div class="nm">Office-PC</div><div class="st"><span class="d"></span>中转 · 24 ms</div></div><button class="go" aria-label="连接"><iconify-icon data-ic="enter"></iconify-icon></button></div>
+        <div class="mrow"><div class="mthumb off"><iconify-icon icon="fa6-brands:linux"></iconify-icon></div><div class="tx"><div class="nm" style="color:var(--text-secondary)">homelab-ubuntu</div><div class="st"><span class="d off"></span>离线 · 3 天前</div></div><button class="go dis" aria-label="唤醒"><iconify-icon data-ic="power"></iconify-icon></button></div>
+        <div class="group-t">好友共享</div>
+        <div class="mrow"><div class="mthumb"><iconify-icon icon="simple-icons:harmonyos"></iconify-icon></div><div class="tx"><div class="nm">MatePad Pro</div><div class="st"><span class="d"></span>只能观看 · 31 ms</div></div><button class="go" aria-label="观看"><iconify-icon data-ic="view"></iconify-icon></button></div>
+      </div>
+      <div class="tabs">
+        <div class="tab on"><span class="ind"><iconify-icon data-ic="devices"></iconify-icon></span>设备</div>
+        <div class="tab"><span class="ind"><iconify-icon data-ic="assist"></iconify-icon></span>协助</div>
+        <div class="tab"><span class="ind"><iconify-icon data-ic="me"></iconify-icon></span>我的</div>
+      </div>
+      <div class="homebar"><i></i></div>
+    </div>
+    <div class="cap">设备列表</div>
+  </div>
+
+  <div>
+    <div class="dev phone">
+      <div class="sbar">9:41<span class="island"></span><span class="hole"></span><span class="r"><iconify-icon icon="lucide:signal"></iconify-icon><iconify-icon icon="lucide:wifi"></iconify-icon><iconify-icon icon="lucide:battery-full"></iconify-icon></span></div>
+      <div class="nav sub"><button class="ib" aria-label="返回"><iconify-icon data-ic="back"></iconify-icon></button><span class="t">Studio MacBook Pro</span><button class="ib" aria-label="更多"><iconify-icon data-ic="more"></iconify-icon></button></div>
+      <div class="scroll" style="padding-top:6px">
+        <div class="mhero">
+          <div class="pic"><span class="pill"><span class="d"></span>在线 · 12 ms</span><iconify-icon icon="fa6-brands:apple"></iconify-icon></div>
+          <div class="meta"><span><iconify-icon data-ic="secure"></iconify-icon>直连 · 加密</span><span>3024×1964</span><span>已永久配对</span></div>
+        </div>
+        <button class="mbtn p w" style="margin-top:14px">进入桌面<iconify-icon data-ic="enter"></iconify-icon></button>
+        <div class="acts">
+          <div class="act"><iconify-icon data-ic="view"></iconify-icon>仅观看</div>
+          <div class="act"><iconify-icon data-ic="folder"></iconify-icon>文件</div>
+          <div class="act"><iconify-icon data-ic="terminal"></iconify-icon>终端</div>
+          <div class="act"><iconify-icon data-ic="lan"></iconify-icon>端口映射</div>
+        </div>
+        <div class="group-t" style="margin-top:18px">连接设置</div>
+        <div class="perm"><iconify-icon class="lead-ic" data-ic="touch"></iconify-icon><span class="tx">操作方式<small>触控板模式</small></span><iconify-icon data-ic="chevron" style="color:var(--text-tertiary)"></iconify-icon></div>
+      </div>
+      <div class="homebar"><i></i></div>
+    </div>
+    <div class="cap">设备详情（压入新页面）</div>
+  </div>
+</div>
+
+<!-- ================= 串流 ================= -->
+<h2 id="stream">串流 · 手机横屏</h2>
+<p class="lead">串流页强制横屏全屏，隐藏系统状态栏与导航条。顶部胶囊只显示状态，点按展开完整控制项；右侧边缘把手展开连接质量面板（与桌面端相同）；底部按键条提供电脑专用按键。</p>
+<div class="stage-row">
+  <div>
+    <div class="dev phone-land">
+      <div class="screen">
+        <div class="rw"></div>
+        <iconify-icon class="cursor" icon="lucide:mouse-pointer-2"></iconify-icon>
+        <div class="mcap glass"><span class="d"></span>Studio MacBook Pro<span class="m">12 ms · 60 Hz</span><iconify-icon icon="lucide:chevron-down"></iconify-icon></div>
+        <div class="edge glass"><iconify-icon icon="lucide:activity"></iconify-icon></div>
+        <div class="keybar glass">
+          <span class="k">Esc</span><span class="k">Tab</span><span class="k on">Ctrl</span><span class="k">Alt</span><span class="k">⌘ / Win</span>
+          <span class="sep"></span>
+          <span class="k" title="键盘"><iconify-icon data-ic="keyboard"></iconify-icon></span>
+          <span class="k on" title="触控板模式"><iconify-icon data-ic="mouse"></iconify-icon></span>
+          <span class="k" title="更多"><iconify-icon data-ic="more"></iconify-icon></span>
+        </div>
+      </div>
+    </div>
+    <div class="cap">修饰键单击锁定一次，双击常亮（图中 Ctrl 已锁定）</div>
+  </div>
+  <div class="panel" style="max-width:340px">
+    <h4><iconify-icon data-ic="touch"></iconify-icon>手势</h4>
+    <dl class="legend" style="margin-top:10px">
+      <dt>触控板模式</dt><dd>默认。单指移动指针，单击左键，双指单击右键，双指拖动滚动，按住后拖动为拖选</dd>
+      <dt>直接触控</dt><dd>点哪里就点击哪里，适合触摸屏电脑或大按钮界面</dd>
+      <dt>双指捏合</dt><dd>两种模式都用于缩放远端画面，不发送到远端</dd>
+      <dt>三指上滑</dt><dd>打开系统键盘</dd>
+      <dt>外接键鼠</dt><dd>iPad、Android 平板、鸿蒙平板外接键盘鼠标时直接透传，隐藏底部按键条</dd>
+    </dl>
+  </div>
+</div>
+
+<!-- ================= 平板 ================= -->
+<h2 id="tablet">平板 · expanded</h2>
+<p class="lead">横屏平板与三折叠完全展开使用和桌面端一致的「侧栏 + 详情」结构，侧栏行高放大到 48。竖屏平板落入 medium，侧栏收起为只显示图标的导航栏。</p>
+<div class="stage-row">
+  <div>
+    <div class="dev tablet">
+      <div class="sbar" style="height:28px;font-size:12px">9:41<span class="r" style="font-size:13px"><iconify-icon icon="lucide:wifi"></iconify-icon><iconify-icon icon="lucide:battery-full"></iconify-icon></span></div>
+      <div class="split" style="grid-template-columns:280px 1fr">
+        <div class="sidecol">
+          <div class="nav" style="padding:4px 4px 10px"><span class="t" style="font-size:24px">设备</span><button class="ib" aria-label="添加"><iconify-icon data-ic="add"></iconify-icon></button></div>
+          <div class="h">我的设备</div>
+          <div class="srow on"><iconify-icon icon="fa6-brands:apple"></iconify-icon>Studio MacBook Pro<span class="dot"></span></div>
+          <div class="srow"><iconify-icon icon="fa6-brands:windows"></iconify-icon>Office-PC<span class="dot"></span></div>
+          <div class="srow"><iconify-icon icon="fa6-brands:linux"></iconify-icon><span style="color:var(--text-secondary)">homelab-ubuntu</span><span class="dot off"></span></div>
+          <div class="h">好友共享</div>
+          <div class="srow"><iconify-icon icon="simple-icons:harmonyos"></iconify-icon>MatePad Pro<span class="dot"></span></div>
+          <div class="h">其他</div>
+          <div class="srow"><iconify-icon data-ic="assist"></iconify-icon>远程协助</div>
+          <div class="srow"><iconify-icon data-ic="settings"></iconify-icon>设置</div>
+        </div>
+        <div class="detail">
+          <div class="nav" style="padding:0 0 12px"><span class="t" style="font-size:20px">Studio MacBook Pro</span><button class="ib" aria-label="更多"><iconify-icon data-ic="more"></iconify-icon></button></div>
+          <div class="mhero" style="max-width:520px;margin:0 auto">
+            <div class="pic"><span class="pill"><span class="d"></span>在线 · 12 ms</span><iconify-icon icon="fa6-brands:apple"></iconify-icon></div>
+            <div class="meta"><span><iconify-icon data-ic="secure"></iconify-icon>直连 · 加密</span><span>3024×1964 · 120 Hz</span><span>已永久配对</span></div>
+          </div>
+          <div style="max-width:520px;margin:14px auto 0;display:flex;gap:10px">
+            <button class="mbtn p" style="flex:1">进入桌面<iconify-icon data-ic="enter"></iconify-icon></button>
+            <button class="mbtn s"><iconify-icon data-ic="view"></iconify-icon>仅观看</button>
+            <button class="mbtn s" aria-label="文件"><iconify-icon data-ic="folder"></iconify-icon></button>
+            <button class="mbtn s" aria-label="终端"><iconify-icon data-ic="terminal"></iconify-icon></button>
+          </div>
+        </div>
+      </div>
+      <div class="homebar"><i></i></div>
+    </div>
+    <div class="cap">平板横屏 / 三折叠完全展开</div>
+  </div>
+</div>
+
+<!-- ================= 折叠屏 ================= -->
+<h2 id="fold">折叠屏</h2>
+<p class="lead">折叠时使用手机布局；展开后进入 medium 双栏，列表与详情的分界线放在折痕上，两侧内容与折痕保持 16 以上的间距。开合时保留当前选中的设备和串流会话，不重新连接。</p>
+<div class="stage-row">
+  <div>
+    <div class="dev fold">
+      <span class="crease"></span>
+      <div class="sbar">9:41<span class="hole" style="left:75%"></span><span class="r"><iconify-icon icon="lucide:wifi"></iconify-icon><iconify-icon icon="lucide:battery-full"></iconify-icon></span></div>
+      <div class="split" style="grid-template-columns:72px 1fr 1fr">
+        <div class="sidecol" style="padding:6px;display:flex;flex-direction:column;align-items:center;gap:6px">
+          <div class="tab on" style="min-width:0"><span class="ind" style="width:52px;height:32px;border-radius:16px;background:var(--bg-selected)"><iconify-icon data-ic="devices"></iconify-icon></span>设备</div>
+          <div class="tab" style="min-width:0"><span class="ind"><iconify-icon data-ic="assist"></iconify-icon></span>协助</div>
+          <div class="tab" style="min-width:0"><span class="ind"><iconify-icon data-ic="me"></iconify-icon></span>我的</div>
+        </div>
+        <div style="padding:6px 16px 0 10px;overflow:hidden;border-right:1px solid transparent">
+          <div class="group-t">我的设备</div>
+          <div class="mrow" style="border-color:var(--accent)"><div class="mthumb" style="width:56px;height:38px;font-size:18px"><iconify-icon icon="fa6-brands:apple"></iconify-icon></div><div class="tx"><div class="nm" style="font-size:15px">Studio MacBook…</div><div class="st"><span class="d"></span>12 ms</div></div></div>
+          <div class="mrow"><div class="mthumb" style="width:56px;height:38px;font-size:18px"><iconify-icon icon="fa6-brands:windows"></iconify-icon></div><div class="tx"><div class="nm" style="font-size:15px">Office-PC</div><div class="st"><span class="d"></span>24 ms</div></div></div>
+          <div class="mrow"><div class="mthumb off" style="width:56px;height:38px;font-size:18px"><iconify-icon icon="fa6-brands:linux"></iconify-icon></div><div class="tx"><div class="nm" style="font-size:15px;color:var(--text-secondary)">homelab</div><div class="st"><span class="d off"></span>离线</div></div></div>
+        </div>
+        <div style="padding:14px 16px 0 18px;overflow:hidden">
+          <div class="mhero"><div class="pic" style="font-size:36px"><span class="pill"><span class="d"></span>12 ms</span><iconify-icon icon="fa6-brands:apple"></iconify-icon></div></div>
+          <button class="mbtn p w" style="margin-top:12px">进入桌面</button>
+          <div class="acts" style="grid-template-columns:repeat(2,1fr)">
+            <div class="act"><iconify-icon data-ic="view"></iconify-icon>仅观看</div>
+            <div class="act"><iconify-icon data-ic="folder"></iconify-icon>文件</div>
+          </div>
+        </div>
+      </div>
+      <div class="homebar"><i></i></div>
+    </div>
+    <div class="cap">展开态 · medium 双栏，分界线在折痕处</div>
+  </div>
+
+  <div>
+    <div class="hover-wrap">
+      <div class="dev hover-top" style="border-color:#111214">
+        <div class="screen">
+          <div class="rw"></div>
+          <iconify-icon class="cursor" icon="lucide:mouse-pointer-2"></iconify-icon>
+          <div class="mcap glass"><span class="d"></span>Studio MacBook Pro<span class="m">12 ms</span></div>
+          <div class="edge glass"><iconify-icon icon="lucide:activity"></iconify-icon></div>
+        </div>
+      </div>
+      <div class="dev hover-bot" style="border-color:#111214">
+        <div class="pad">触控板区域</div>
+        <div class="hover-keys"><span class="k">Esc</span><span class="k">Tab</span><span class="k">Ctrl</span><span class="k">Alt</span><span class="k">⌘ / Win</span><span class="k"><iconify-icon data-ic="keyboard"></iconify-icon></span></div>
+      </div>
+    </div>
+    <div class="cap" style="margin-top:-40px">悬停态（半折叠） · 上半屏画面，下半屏触控板与按键</div>
+  </div>
+</div>
+<table style="margin-top:20px">
+  <tr><th>形态</th><th>检测方式</th><th>布局</th></tr>
+  <tr><td>折叠（外屏）</td><td>宽度断点 compact</td><td>手机布局</td></tr>
+  <tr><td>展开</td><td>宽度断点 medium</td><td>导航栏 + 列表 + 详情；串流页画面全屏</td></tr>
+  <tr><td>悬停态 / 半折叠</td><td>Android <code>WindowLayoutInfo</code> 的 <code>FoldingFeature</code>（HALF_OPENED）；HarmonyOS 折叠状态 <code>HALF_FOLDED</code></td><td>只在串流页生效：上半屏画面，下半屏触控板与按键，折痕区域不放任何控件</td></tr>
+  <tr><td>三折叠完全展开</td><td>宽度断点 expanded</td><td>平板布局</td></tr>
+</table>
+
+<!-- ================= 被控 ================= -->
+<h2 id="assist">协助页 · 作为被控端</h2>
+<p class="lead">「协助」页签展示本机连接码与授权状态。切换右上角平台查看三端差异：Android 列出两项授权；iOS 与鸿蒙只提供屏幕共享，并明确写出「对方只能观看」。</p>
+<div class="stage-row">
+  <div>
+    <div class="dev phone">
+      <div class="sbar">9:41<span class="island"></span><span class="hole"></span><span class="r"><iconify-icon icon="lucide:wifi"></iconify-icon><iconify-icon icon="lucide:battery-full"></iconify-icon></span></div>
+      <div class="nav"><span class="t">协助</span></div>
+      <div class="scroll">
+        <div class="mhero" style="padding:20px 16px;text-align:center">
+          <div class="small" style="margin-bottom:12px">本机连接码 · 10 分钟后刷新</div>
+          <div class="code6"><span>4</span><span>8</span><span>2</span><span class="gap"></span><span>9</span><span>1</span><span>3</span></div>
+          <div style="display:flex;gap:8px;justify-content:center;margin-top:14px"><button class="mbtn s" style="height:40px"><iconify-icon data-ic="copy"></iconify-icon>复制</button><button class="mbtn s" style="height:40px"><iconify-icon data-ic="refresh"></iconify-icon>换一个</button></div>
+        </div>
+        <div class="group-t">授权</div>
+        <div class="only-android">
+          <div class="perm"><iconify-icon class="lead-ic" data-ic="cast"></iconify-icon><span class="tx">屏幕录制<small>连接时由系统弹窗确认</small></span><iconify-icon class="okc" icon="lucide:circle-check"></iconify-icon></div>
+          <div class="perm"><iconify-icon class="lead-ic" data-ic="touch"></iconify-icon><span class="tx">无障碍服务<small>允许对方操作本机</small></span><button class="mbtn p" style="height:36px;padding:0 14px;font-size:14px">去开启</button></div>
+        </div>
+        <div class="only-ios">
+          <div class="perm"><iconify-icon class="lead-ic" data-ic="cast"></iconify-icon><span class="tx">屏幕共享<small>对方只能观看，不能操作本机</small></span></div>
+          <button class="mbtn p w">开始共享屏幕</button>
+        </div>
+        <div class="only-harmony">
+          <div class="perm"><iconify-icon class="lead-ic" data-ic="cast"></iconify-icon><span class="tx">屏幕共享<small>对方只能观看，不能操作本机</small></span></div>
+          <button class="mbtn p w">开始共享屏幕</button>
+        </div>
+        <div class="group-t" style="margin-top:16px">连接到对方</div>
+        <div class="search" style="margin:0"><iconify-icon data-ic="search"></iconify-icon>输入对方 6 位连接码</div>
+      </div>
+      <div class="tabs">
+        <div class="tab"><span class="ind"><iconify-icon data-ic="devices"></iconify-icon></span>设备</div>
+        <div class="tab on"><span class="ind"><iconify-icon data-ic="assist"></iconify-icon></span>协助</div>
+        <div class="tab"><span class="ind"><iconify-icon data-ic="me"></iconify-icon></span>我的</div>
+      </div>
+      <div class="homebar"><i></i></div>
+    </div>
+    <div class="cap">协助页 · 随平台切换</div>
+  </div>
+</div>
+
+<h2>实施说明</h2>
+<table style="margin-top:16px">
+  <tr><th>项目</th><th>说明</th></tr>
+  <tr><td>令牌来源</td><td><a href="kfr-tokens.css"><code>kfr-tokens.css</code></a> 为桌面端与移动端规范页共用的唯一取值表；各端主题文件按同名令牌映射</td></tr>
+  <tr><td>移动端工程</td><td>仓库当前只有 <code>apps/macos</code> 与 <code>apps/windows</code>，移动端工程目录、使用的技术与共享核心的接入方式尚未确定，本页只约束界面</td></tr>
+  <tr><td>设备类型</td><td><code>DevicePlatform</code> 需要新增 <code>harmonyos</code>，桌面端侧栏与卡片同步显示鸿蒙标志</td></tr>
+  <tr><td>未确认项</td><td>HarmonyOS 跨应用输入注入接口；确认前鸿蒙被控按「只能观看」设计</td></tr>
+</table>
+</main>
+
+<script>
+// 语义名 → [Lucide, Material Symbols]；第三项可覆盖鸿蒙与 iOS 预览
+const IC = {
+  devices: ["monitor-smartphone", "devices-rounded"], assist: ["hand-helping", "support-agent-rounded"], me: ["circle-user", "person-rounded"],
+  add: ["plus", "add-rounded"], search: ["search", "search-rounded"], enter: ["arrow-right", "arrow-forward-rounded"],
+  back: ["chevron-left", "arrow-back-rounded", "arrow-left"], more: ["ellipsis", "more-horiz-rounded"], chevron: ["chevron-right", "chevron-right-rounded"],
+  view: ["eye", "visibility-rounded"], folder: ["folder-up", "folder-rounded"], terminal: ["square-terminal", "terminal-rounded"], lan: ["network", "lan-rounded"],
+  secure: ["shield-check", "lock-rounded"], power: ["power", "power-settings-new-rounded"], keyboard: ["keyboard", "keyboard-rounded"], mouse: ["mouse", "mouse-rounded"],
+  touch: ["pointer", "touch-app-rounded"], settings: ["settings", "settings-rounded"], copy: ["copy", "content-copy-rounded"], refresh: ["refresh-cw", "refresh-rounded"],
+  cast: ["cast", "cast-rounded"],
+};
+const SF = {
+  devices: "macbook.and.iphone", assist: "hand.raised", me: "person.crop.circle", add: "plus", search: "magnifyingglass", enter: "arrow.right",
+  back: "chevron.left", more: "ellipsis", chevron: "chevron.right", view: "eye", folder: "folder", terminal: "terminal", lan: "point.3.connected.trianglepath.dotted",
+  secure: "lock.shield", power: "power", keyboard: "keyboard", mouse: "computermouse", touch: "hand.tap", settings: "gearshape", copy: "doc.on.doc",
+  refresh: "arrow.clockwise", cast: "rectangle.on.rectangle",
+};
+const USE = { devices: "设备页签", assist: "协助页签", me: "我的页签", touch: "操作方式 / 直接触控", mouse: "触控板模式", keyboard: "打开键盘", cast: "屏幕共享", back: "返回", view: "仅观看" };
+const tbl = document.getElementById("m-icon-table");
+for (const k of Object.keys(USE)) {
+  tbl.insertAdjacentHTML("beforeend", `<tr><td><iconify-icon icon="lucide:${IC[k][0]}" style="font-size:18px"></iconify-icon></td><td><code>${k}</code></td><td>${USE[k]}</td><td><code>${SF[k]}</code></td><td><code>${IC[k][1].replace(/-rounded$/, "").replaceAll("-", "_")}</code></td></tr>`);
+}
+const paint = os => document.querySelectorAll("[data-ic]").forEach(el => {
+  const m = IC[el.dataset.ic];
+  el.setAttribute("icon", os === "android" ? `material-symbols:${m[1]}` : `lucide:${(os === "harmony" && m[2]) || m[0]}`);
+});
+const setGroup = (attr, val) => {
+  document.documentElement.setAttribute(`data-${attr}`, val);
+  document.querySelectorAll(`[data-${attr}-btn]`).forEach(b => b.classList.toggle("on", b.dataset[attr + "Btn"] === val));
+  if (attr === "os") paint(val);
+};
+document.querySelectorAll("[data-theme-btn]").forEach(b => b.onclick = () => setGroup("theme", b.dataset.themeBtn));
+document.querySelectorAll("[data-os-btn]").forEach(b => b.onclick = () => setGroup("os", b.dataset.osBtn));
+if (matchMedia("(prefers-color-scheme: dark)").matches) setGroup("theme", "dark");
+paint("ios");
+</script>
+</body>
+</html>
