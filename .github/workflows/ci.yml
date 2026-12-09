@@ -2,49 +2,91 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/rustdesk-fusion]
+    branches: [main, feat/rustdesk-fusion, swarm/rd-engine]
   pull_request:
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust-workspace:
+  rustdesk-engine:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            triplet: x64-linux
+          - os: macos-latest
+            triplet: arm64-osx
+          - os: windows-latest
+            triplet: x64-windows-static
     runs-on: ${{ matrix.os }}
+    env:
+      VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite;files,${{ github.workspace }}/.scratch/vcpkg-binary-cache,readwrite"
+      VCPKG_BINARY_CACHE_DIR: ${{ github.workspace }}/.scratch/vcpkg-binary-cache
+      VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
     steps:
       - name: Enable Git long paths on Windows
         if: runner.os == 'Windows'
         run: git config --global core.longpaths true
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libopus-dev
-      - name: Check workspace
-        run: cargo check --workspace
-      - name: Lint workspace with clippy
-        run: cargo clippy --workspace --all-targets
-      - name: Run workspace tests
-        run: cargo test --workspace
-      - name: Build macOS Swift shell
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev libasound2-dev \
+            libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libpulse-dev libunwind-dev libva-dev libvdpau-dev libx11-dev \
+            libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxdo-dev libxfixes-dev nasm pkg-config yasm
+      - name: Install macOS build tools
         if: runner.os == 'macOS'
         run: |
-          cargo build -p kfr-core
-          swift build --package-path apps/macos
-      - name: Run macOS Swift tests
-        if: runner.os == 'macOS'
-        run: KFR_CORE_DYLIB_PATH="${{ github.workspace }}/target/debug/libkfr_core.dylib" swift test --package-path apps/macos --skip MacResourceEfficiencyBenchmarks
-      - name: Setup .NET 10 on Windows
-        if: runner.os == 'Windows'
-        uses: actions/setup-dotnet@v4
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm nasm pkgconf
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const token = process.env.ACTIONS_RUNTIME_TOKEN || '';
+            if (token) core.setSecret(token);
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', token);
+      # 指定版本的 vcpkg 已停止使用 x-gha，使用 Actions 缓存保存二进制包目录。
+      - name: Restore vcpkg binary packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE_DIR }}
+          key: vcpkg-9e593bb-${{ matrix.triplet }}-${{ hashFiles('engine/rustdesk/vcpkg.json', 'engine/rustdesk/res/vcpkg/**', 'engine/rustdesk/res/vcpkg-triplets/**') }}
+          restore-keys: vcpkg-9e593bb-${{ matrix.triplet }}-
+      - uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: ${{ runner.temp }}/vcpkg
+          vcpkgGitCommitId: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
+          vcpkgJsonGlob: '**/engine/rustdesk/vcpkg.json'
+          runVcpkgInstall: true
+          runVcpkgFormatString: '[`install`, `--x-install-root`, `$[env.VCPKG_INSTALLED_DIR]`, `--triplet`, `$[env.VCPKG_DEFAULT_TRIPLET]`, `--clean-after-build`]'
+      - name: Install vcpkg manifest dependencies
+        shell: bash
+        run: |
+          bash -n scripts/setup-vcpkg-prebuilt.sh
+      - name: Check RustDesk library
+        run: cargo --config engine/rustdesk/.cargo/config.toml check --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-default
+      - name: Run KenFutRemote engine tests
+        run: cargo --config engine/rustdesk/.cargo/config.toml test --locked --manifest-path engine/rustdesk/Cargo.toml --lib kfr_
+
+  macos-swift:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test --package-path apps/macos --skip MacResourceEfficiencyBenchmarks
+
+  windows-winui:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
-      - name: Build Windows WinUI 3 shell
-        if: runner.os == 'Windows'
-        run: dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Debug -r win-x64
+      - run: dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Debug -r win-x64

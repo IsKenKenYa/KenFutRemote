@@ -1,17 +1,6 @@
-services:
-  kfrs:
-    build: .
-    restart: unless-stopped
-    ports:
-      - "4432:4432/tcp"
-      - "4433:4433/udp"
-      - "8443:8443/tcp"
-    environment:
-      - KFR_PUBLIC_IP=${KFR_PUBLIC_IP:?Set KFR_PUBLIC_IP to the server public IP}
-      - KFR_ADMIN_TOKEN
-      - KFR_INVITE_CODE
-    volumes:
-      - kfrs-data:/var/lib/kfrs
-
-volumes:
-  kfrs-data:
+# 防火墙需放行 21114-21119/tcp 和 21116/udp。
+# 启动后在 deploy 目录运行 cat ./data/id_ed25519.pub，取出客户端的公钥 Key。
+# 客户端同时填写 ID 服务器（主机:21116）、中继服务器（主机:21117）和 API 服务器（http://主机:21114）。
+name: kenfutremote
+include:
+  - deploy/docker-compose.yml
