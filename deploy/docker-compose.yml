@@ -1,0 +1,43 @@
+# 防火墙需放行 21114-21119/tcp 和 21116/udp。
+# 启动后在本目录运行 cat ./data/id_ed25519.pub，将输出填入客户端的公钥 Key。
+# 客户端同时填写 ID 服务器（主机:21116）、中继服务器（主机:21117）和 API 服务器（http://主机:21114）。
+name: kenfutremote
+services:
+  hbbs:
+    image: rustdesk/rustdesk-server:latest
+    command: hbbs
+    restart: unless-stopped
+    ports:
+      - "21115:21115/tcp"
+      - "21116:21116/tcp"
+      - "21116:21116/udp"
+      - "21118:21118/tcp"
+    volumes:
+      - ./data:/root
+    environment:
+      ALWAYS_USE_RELAY: "N"
+      ENCRYPTED_ONLY: "1"
+
+  hbbr:
+    image: rustdesk/rustdesk-server:latest
+    command: hbbr
+    restart: unless-stopped
+    ports:
+      - "21117:21117/tcp"
+      - "21119:21119/tcp"
+    volumes:
+      - ./data:/root
+    environment:
+      SINGLE_BANDWIDTH: "1024"
+
+  rustdesk-api:
+    image: lejianwen/rustdesk-api:latest
+    restart: unless-stopped
+    ports:
+      - "21114:21114/tcp"
+    volumes:
+      - ./api-data:/app/data
+    environment:
+      TZ: Asia/Shanghai
+      RUSTDESK_API_LANG: zh-CN
+      RUSTDESK_API_APP_WEB_CLIENT: "1"
