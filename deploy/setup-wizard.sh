@@ -310,9 +310,9 @@ main() {
   ADMIN_URL="http://${PUBLIC_HOST}:21114"
   if [[ "$SERVICES_STARTED" -eq 1 ]]; then
     say "当前容器状态："
-    docker compose --project-directory "$DEPLOY_DIR" -f "$COMPOSE_FILE" ps
+    docker compose --project-directory "$DEPLOY_DIR" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps
     say "正在从 rustdesk-api 日志提取初始管理员账号与密码（仅在终端展示，不写入磁盘）："
-    ADMIN_HINT=$(docker compose --project-directory "$DEPLOY_DIR" -f "$COMPOSE_FILE" logs --tail=80 rustdesk-api 2>/dev/null \
+    ADMIN_HINT=$(docker compose --project-directory "$DEPLOY_DIR" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" logs --tail=80 rustdesk-api 2>/dev/null \
       | grep -iE "admin|password|密码" | tail -n 8 || true)
     if [[ -n "$ADMIN_HINT" ]]; then
       printf '%s\n' "$ADMIN_HINT" | while IFS= read -r line; do note "$line"; done
