@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/rustdesk-fusion, swarm/rd-engine, swarm/rd-bridge]
+    branches: [main]
+    tags: ['v*']
   pull_request:
 
 env:
@@ -112,6 +113,7 @@ jobs:
         with:
           name: KenFutRemote-Windows-x64
           path: dist/KenFutRemote-Windows-x64/
+          retention-days: 7
           if-no-files-found: error
       - name: Package macOS release
         if: runner.os == 'macOS'
@@ -126,6 +128,7 @@ jobs:
         with:
           name: KenFutRemote-macOS-arm64
           path: dist/KenFutRemote-macOS-arm64.zip
+          retention-days: 7
           if-no-files-found: error
 
   macos-swift:
@@ -145,6 +148,41 @@ jobs:
           dotnet-version: "10.0.x"
       - run: dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Debug -r win-x64
 
+  release:
+    needs: [rustdesk-engine]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: KenFutRemote-Windows-x64
+          path: release-stage/KenFutRemote-Windows-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: KenFutRemote-macOS-arm64
+          path: release-stage/macos
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          (cd release-stage && zip -rq "../release-assets/KenFutRemote-${TAG}-Windows-x64.zip" KenFutRemote-Windows-x64)
+          cp release-stage/macos/KenFutRemote-macOS-arm64.zip "release-assets/KenFutRemote-${TAG}-macOS-arm64.zip"
+          (cd release-assets && sha256sum KenFutRemote-*.zip > SHA256SUMS.txt)
+          flags=(--generate-notes)
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "KenFutRemote $TAG" "${flags[@]}"
+          fi
+
   prune-artifacts:
     needs: [rustdesk-engine]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -163,7 +201,7 @@ jobs:
           # 按 run_id 倒序保留最近 10 次未打 tag 的 CI 构建产物，清理更早的产物以节省空间。
           gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
             --jq '.artifacts[] | select(.expired == false) | "\(.workflow_run.id)\t\(.workflow_run.head_sha)\t\(.id)\t\(.name)"' \
-            | sort -rn -k1,1 > /tmp/artifacts.tsv
+            | sort -rn -k1,1 > "$RUNNER_TEMP/artifacts.tsv"
           kept_runs=0
           last_run=""
           while IFS=$'\t' read -r run_id head_sha art_id art_name; do
@@ -179,4 +217,4 @@ jobs:
               echo "Deleting old untagged artifact $art_id ($art_name, run $run_id)"
               gh api -X DELETE "repos/$REPO/actions/artifacts/$art_id" >/dev/null || true
             fi
-          done < /tmp/artifacts.tsv
+          done < "$RUNNER_TEMP/artifacts.tsv"
