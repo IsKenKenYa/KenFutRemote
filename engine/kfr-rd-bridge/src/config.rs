@@ -10,7 +10,10 @@ use hbb_common::{
     config::{self, APP_DIR, APP_NAME, Config},
     tokio::{self, runtime::Runtime, sync::mpsc},
 };
-use librustdesk::RendezvousMediator;
+use librustdesk::{
+    RendezvousMediator,
+    embedded_cm::{self, IncomingEvent, IncomingEventKind},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -39,6 +42,17 @@ pub(crate) struct Events {
 }
 
 impl Events {
+    pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<Value>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (
+            Self {
+                sender: Some(sender),
+                ..Self::default()
+            },
+            receiver,
+        )
+    }
+
     pub(crate) fn emit(&self, event: Value) {
         if let Some(sender) = &self.sender {
             // 接收方关闭时表示桥接正在退出。
@@ -130,11 +144,7 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
         .thread_name("kfr-rd")
         .build()
         .map_err(|_| UNAVAILABLE)?;
-    let (sender, mut receiver) = mpsc::unbounded_channel::<Value>();
-    let events = Events {
-        sender: Some(sender),
-        ..Events::default()
-    };
+    let (events, mut receiver) = Events::channel();
     let callback = events.callback.clone();
     runtime.spawn(async move {
         while let Some(event) = receiver.recv().await {
@@ -158,6 +168,8 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
             }
         }
     });
+    let incoming_events = events.clone();
+    embedded_cm::set_hook(move |event| incoming_events.emit(incoming_json(event)));
     runtime.spawn(RendezvousMediator::start_embedded());
     *state = Some(Bridge {
         runtime,
@@ -174,11 +186,35 @@ pub(crate) fn shutdown() {
     let bridge = STATE.lock().unwrap().take();
     if let Some(bridge) = bridge {
         *bridge.events.callback.write().unwrap() = None;
+        embedded_cm::clear_hook();
         for session in bridge.sessions.into_values() {
             session.stop();
         }
         drop(bridge.runtime);
         Config::reset_online();
+    }
+}
+
+fn incoming_json(event: IncomingEvent) -> Value {
+    let IncomingEvent {
+        kind,
+        conn_id,
+        peer_id,
+        name,
+        ip,
+    } = event;
+    match kind {
+        IncomingEventKind::Request => json!({
+            "type": "incoming_request", "conn_id": conn_id, "peer_id": peer_id,
+            "name": name, "ip": ip.to_string(), "authorized": false
+        }),
+        IncomingEventKind::Connected => json!({
+            "type": "incoming_connected", "conn_id": conn_id, "peer_id": peer_id,
+            "name": name, "ip": ip.to_string()
+        }),
+        IncomingEventKind::Closed => json!({
+            "type": "incoming_closed", "conn_id": conn_id, "peer_id": peer_id
+        }),
     }
 }
 

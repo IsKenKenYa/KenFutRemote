@@ -373,6 +373,8 @@ pub struct Connection {
     port_forward_mux: Option<super::port_forward_mux::PortForwardMux>,
     port_forward_address: String,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
+    #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
+    embedded_cm: crate::embedded_cm::Route,
     authorized: bool,
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
@@ -575,6 +577,12 @@ impl Connection {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
         let mut conn = Self {
+            #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
+            embedded_cm: crate::embedded_cm::Route::new(
+                id,
+                hbb_common::try_into_v4(addr).ip(),
+                tx_from_cm.clone(),
+            ),
             #[cfg(feature = "kfr-high-fps")]
             fast_video_start: !relayed || !crate::using_public_server(),
             inner: ConnInner {
@@ -767,6 +775,12 @@ impl Connection {
                 Some(data) = rx_from_cm.recv() => {
                     match data {
                         ipc::Data::Authorize => {
+                            #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
+                            if !conn.embedded_cm.claim_accept()
+                                || password::approve_mode() == ApproveMode::Password
+                            {
+                                continue;
+                            }
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.trusted_device = None;
                             conn.require_2fa.take();
@@ -2089,6 +2103,8 @@ impl Connection {
             }
             msg_out.set_login_response(res);
             self.send(msg_out).await;
+            #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
+            self.report_embedded_connected();
             return true;
         }
         #[cfg(target_os = "linux")]
@@ -2264,6 +2280,8 @@ impl Connection {
         if !self.enroll_trusted_device(&mut res).await {
             return false;
         }
+        #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
+        let has_peer_info = res.has_peer_info();
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
@@ -2306,6 +2324,10 @@ impl Connection {
             if !wait_session_id_confirm {
                 self.try_sub_monitor_services();
             }
+        }
+        #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
+        if has_peer_info {
+            self.report_embedded_connected();
         }
         true
     }
@@ -2447,6 +2469,11 @@ impl Connection {
     }
 
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
+        #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
+        if !authorized && !self.awaiting_2fa && password::approve_mode() != ApproveMode::Password {
+            self.embedded_cm.report(crate::embedded_cm::IncomingEventKind::Request, peer_id, name);
+        }
+        #[cfg(any(not(feature = "kfr-embedded"), target_os = "android"))]
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
@@ -2468,6 +2495,15 @@ impl Connection {
             privacy_mode: self.privacy_mode,
             from_switch: self.from_switch,
         });
+    }
+
+    #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
+    fn report_embedded_connected(&self) {
+        self.embedded_cm.report(
+            crate::embedded_cm::IncomingEventKind::Connected,
+            self.lr.my_id.clone(),
+            self.lr.my_name.clone(),
+        );
     }
 
     #[inline]
@@ -2935,6 +2971,13 @@ impl Connection {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn try_start_cm_ipc(&mut self) {
         if let Some(p) = self.start_cm_ipc_para.take() {
+            #[cfg(feature = "kfr-embedded")]
+            tokio::spawn(crate::embedded_cm::serve_files(
+                p.rx_to_cm,
+                p.tx_from_cm,
+                self.inner.id(),
+            ));
+            #[cfg(not(feature = "kfr-embedded"))]
             tokio::spawn(async move {
                 #[cfg(windows)]
                 let tx_from_cm_clone = p.tx_from_cm.clone();
@@ -2950,7 +2993,7 @@ impl Connection {
                     }
                 }
             });
-            #[cfg(all(windows, feature = "flutter"))]
+            #[cfg(all(windows, feature = "flutter", not(feature = "kfr-embedded")))]
             std::thread::spawn(move || {
                 if crate::is_server() && !crate::check_process("--tray", false) {
                     crate::platform::run_as_user(vec!["--tray"]).ok();
@@ -2979,6 +3022,8 @@ impl Connection {
         }
         // After handling CloseReason messages, proceed to process other message types
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
+            #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
+            self.embedded_cm.reset_request();
             if !self.check_login_scope(&lr).await {
                 return false;
             }
@@ -6558,7 +6603,7 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
     false
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", feature = "kfr-embedded")))]
 // IPC bootstrap summary:
 // - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
 async fn start_ipc(

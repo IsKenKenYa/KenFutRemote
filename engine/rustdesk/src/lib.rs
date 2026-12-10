@@ -27,6 +27,8 @@ pub use ui_interface::get_login_device_info_json;
 pub use ui_session_interface::{InvokeUiSession, Session};
 #[cfg(feature = "kfr-embedded")]
 pub use ui_session_interface::run_embedded_session;
+#[cfg(all(feature = "kfr-embedded", not(any(target_os = "android", target_os = "ios"))))]
+pub mod embedded_cm;
 #[cfg(feature = "kfr-tailscale-ipv6")]
 mod kfr_direct_race;
 mod lan;

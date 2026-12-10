@@ -814,7 +814,7 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     // Terminal methods
-    pub fn open_terminal(&self, terminal_id: i32, rows: u32, cols: u32) {
+    pub fn open_terminal(&self, terminal_id: i32, rows: u32, cols: u32) -> bool {
         let mut action = TerminalAction::new();
         action.set_open(OpenTerminal {
             terminal_id,
@@ -824,10 +824,10 @@ impl<T: InvokeUiSession> Session<T> {
         });
         let mut msg_out = Message::new();
         msg_out.set_terminal_action(action);
-        self.send(Data::Message(msg_out));
+        self.enqueue_session_message(msg_out)
     }
 
-    pub fn send_terminal_input(&self, terminal_id: i32, data: String) {
+    pub fn send_terminal_input(&self, terminal_id: i32, data: String) -> bool {
         let mut action = TerminalAction::new();
         action.set_data(TerminalData {
             terminal_id,
@@ -836,10 +836,10 @@ impl<T: InvokeUiSession> Session<T> {
         });
         let mut msg_out = Message::new();
         msg_out.set_terminal_action(action);
-        self.send(Data::Message(msg_out));
+        self.enqueue_session_message(msg_out)
     }
 
-    pub fn resize_terminal(&self, terminal_id: i32, rows: u32, cols: u32) {
+    pub fn resize_terminal(&self, terminal_id: i32, rows: u32, cols: u32) -> bool {
         let mut action = TerminalAction::new();
         action.set_resize(ResizeTerminal {
             terminal_id,
@@ -849,10 +849,10 @@ impl<T: InvokeUiSession> Session<T> {
         });
         let mut msg_out = Message::new();
         msg_out.set_terminal_action(action);
-        self.send(Data::Message(msg_out));
+        self.enqueue_session_message(msg_out)
     }
 
-    pub fn close_terminal(&self, terminal_id: i32) {
+    pub fn close_terminal(&self, terminal_id: i32) -> bool {
         let mut action = TerminalAction::new();
         action.set_close(CloseTerminal {
             terminal_id,
@@ -860,7 +860,15 @@ impl<T: InvokeUiSession> Session<T> {
         });
         let mut msg_out = Message::new();
         msg_out.set_terminal_action(action);
-        self.send(Data::Message(msg_out));
+        self.enqueue_session_message(msg_out)
+    }
+
+    fn enqueue_session_message(&self, message: Message) -> bool {
+        self.sender
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|sender| sender.send(Data::Message(message)).is_ok())
     }
 
     pub fn capture_displays(&self, add: Vec<i32>, sub: Vec<i32>, set: Vec<i32>) {
@@ -1428,14 +1436,14 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Login((os_username, os_password, password, remember)));
     }
 
-    pub fn send2fa(&self, code: String, trust_this_device: bool) {
+    pub fn send2fa(&self, code: String, trust_this_device: bool) -> bool {
         let mut msg_out = Message::new();
         msg_out.set_auth_2fa(Auth2FA {
             code,
             trust_this_device,
             ..Default::default()
         });
-        self.send(Data::Message(msg_out));
+        self.enqueue_session_message(msg_out)
     }
 
     pub fn get_enable_trusted_devices(&self) -> bool {
