@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use hbb_common::{
-    config::{Config, LocalConfig, OVERWRITE_SETTINGS, PeerConfig},
+    config::{Config, LanPeers, LocalConfig, OVERWRITE_SETTINGS, PeerConfig},
     password_security,
 };
 use librustdesk::peer_online;
@@ -194,23 +194,57 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
 }
 
 fn list_peers() -> Response {
+    let self_id = Config::get_id();
     let mut peers = BTreeMap::new();
     for peer in api::address_book()? {
+        if peer.id == self_id {
+            continue;
+        }
         if validate_peer(&peer.id).is_ok()
             && LocalConfig::get_option(&format!("kfr-peer-hidden-{}", peer.id)).is_empty()
         {
+            let alias = if peer.alias.trim().is_empty() {
+                peer.hostname
+            } else {
+                peer.alias
+            };
             peers.insert(
                 peer.id.clone(),
                 Peer {
                     id: peer.id,
-                    alias: peer.alias,
+                    alias,
                     platform: peer.platform,
                     ..Peer::default()
                 },
             );
         }
     }
+    for lan_peer in LanPeers::load().peers {
+        if lan_peer.id == self_id || validate_peer(&lan_peer.id).is_err() {
+            continue;
+        }
+        if !LocalConfig::get_option(&format!("kfr-peer-hidden-{}", lan_peer.id)).is_empty() {
+            continue;
+        }
+        let entry = peers.entry(lan_peer.id.clone()).or_insert_with(|| Peer {
+            id: lan_peer.id,
+            alias: lan_peer.hostname.clone(),
+            platform: lan_peer.platform.clone(),
+            online: true,
+            favorite: false,
+        });
+        if entry.alias.trim().is_empty() && !lan_peer.hostname.trim().is_empty() {
+            entry.alias = lan_peer.hostname;
+        }
+        if entry.platform.trim().is_empty() && !lan_peer.platform.trim().is_empty() {
+            entry.platform = lan_peer.platform;
+        }
+        entry.online = true;
+    }
     for (id, _, config) in PeerConfig::peers(None) {
+        if id == self_id {
+            continue;
+        }
         let peer = peers.entry(id.clone()).or_insert_with(|| Peer {
             id,
             ..Peer::default()
@@ -218,10 +252,15 @@ fn list_peers() -> Response {
         if let Some(alias) = config.options.get("alias") {
             peer.alias.clone_from(alias);
         }
-        peer.platform = config.info.platform;
+        if !config.info.platform.is_empty() {
+            peer.platform = config.info.platform;
+        }
     }
     let favorites: HashSet<_> = LocalConfig::get_fav().into_iter().collect();
     for id in &favorites {
+        if id == &self_id {
+            continue;
+        }
         peers.entry(id.clone()).or_insert_with(|| Peer {
             id: id.clone(),
             ..Peer::default()
@@ -232,12 +271,19 @@ fn list_peers() -> Response {
     let online = bridge.online_peers.read().unwrap();
     for peer in peers.values_mut() {
         peer.favorite = favorites.contains(&peer.id);
-        peer.online = online.contains(&peer.id);
+        peer.online = peer.online || online.contains(&peer.id);
         let alias = LocalConfig::get_option(&format!("kfr-peer-alias-{}", peer.id));
         if let Ok(alias) = serde_json::from_str(&alias) {
             peer.alias = alias;
         }
     }
+    let _ = std::thread::Builder::new()
+        .name("kfr-lan-discover".to_owned())
+        .spawn(|| {
+            if let Err(err) = librustdesk::lan::discover() {
+                hbb_common::log::debug!("LAN discovery refresh failed: {err}");
+            }
+        });
     if !peers.is_empty() {
         let ids = peers.keys().cloned().collect();
         let online = bridge.online_peers.clone();

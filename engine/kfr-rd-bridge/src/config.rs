@@ -171,6 +171,24 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
     let incoming_events = events.clone();
     embedded_cm::set_hook(move |event| incoming_events.emit(incoming_json(event)));
     runtime.spawn(RendezvousMediator::start_embedded());
+    static LAN_LISTENER: std::sync::Once = std::sync::Once::new();
+    LAN_LISTENER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("kfr-lan-listen".to_owned())
+            .spawn(|| {
+                if let Err(err) = librustdesk::lan::start_listening() {
+                    hbb_common::log::warn!("LAN discovery listener failed to start: {err}");
+                }
+            });
+    });
+    let _ = std::thread::Builder::new()
+        .name("kfr-lan-discover".to_owned())
+        .spawn(|| {
+            if let Err(err) = librustdesk::lan::discover() {
+                hbb_common::log::debug!("Initial LAN discovery failed: {err}");
+            }
+        });
+    runtime.spawn_blocking(crate::api::sync_self_device_if_logged_in);
     *state = Some(Bridge {
         runtime,
         events,

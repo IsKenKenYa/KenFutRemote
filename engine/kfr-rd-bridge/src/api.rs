@@ -66,7 +66,100 @@ pub(crate) fn login(credentials: Credentials) -> Result<Value, &'static str> {
         options.insert(USER_INFO.to_owned(), response["user"].to_string());
     })
     .map_err(|_| "Could not save RustDesk account")?;
+    register_self_device(&client, &server, token);
     Ok(json!({"access_token": token}))
+}
+
+pub(crate) fn sync_self_device_if_logged_in() {
+    let token = LocalConfig::get_option(TOKEN);
+    if token.is_empty() {
+        return;
+    }
+    let Ok(server) = server_url() else {
+        return;
+    };
+    if LocalConfig::get_option(ACCOUNT_SERVER) != server.as_str() {
+        return;
+    }
+    if let Ok(client) = http_client() {
+        register_self_device(&client, &server, &token);
+    }
+}
+
+fn register_self_device(client: &Client, server: &Url, token: &str) {
+    let id = Config::get_id();
+    if id.is_empty() {
+        return;
+    }
+    let uuid = librustdesk::common::encode64(hbb_common::get_uuid());
+    let device_info =
+        serde_json::from_str::<Value>(&librustdesk::get_login_device_info_json()).unwrap_or_default();
+    let hostname = device_info["name"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or("KenFutRemote")
+        .to_owned();
+    let os = device_info["os"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(std::env::consts::OS)
+        .to_owned();
+    let platform = if cfg!(target_os = "macos") {
+        "Mac OS"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else {
+        "Linux"
+    };
+    let username = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default();
+    let sysinfo = json!({
+        "id": id,
+        "uuid": uuid,
+        "hostname": hostname,
+        "os": os,
+        "username": username,
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    if let Err(err) = client
+        .post(endpoint(server, "/api/sysinfo"))
+        .bearer_auth(token)
+        .json(&sysinfo)
+        .send()
+    {
+        hbb_common::log::debug!("RustDesk API /api/sysinfo failed: {err}");
+    }
+    let Ok(profile_resp) = client
+        .post(endpoint(server, "/api/ab/personal"))
+        .bearer_auth(token)
+        .json(&json!({}))
+        .send()
+    else {
+        return;
+    };
+    let Ok(profile) = decode(profile_resp) else {
+        return;
+    };
+    let Some(guid) = profile["guid"].as_str().filter(|value| !value.is_empty()) else {
+        return;
+    };
+    let peer_payload = json!({
+        "id": id,
+        "hostname": hostname,
+        "username": username,
+        "platform": platform,
+        "alias": hostname,
+    });
+    let add_path = format!("/api/ab/peer/add/{guid}");
+    if let Err(err) = client
+        .post(endpoint(server, &add_path))
+        .bearer_auth(token)
+        .json(&peer_payload)
+        .send()
+    {
+        hbb_common::log::debug!("RustDesk API {add_path} failed: {err}");
+    }
 }
 
 pub(crate) fn logout() -> Result<Value, &'static str> {
@@ -200,10 +293,78 @@ fn fetch_address_book(
             .map_err(|_| RESPONSE_ERROR)?;
         entry.peers.extend(peers);
         if (page * PAGE_SIZE) as u64 >= total {
-            return Ok(vec![entry]);
+            let mut result_entries = vec![entry];
+            if let Ok(group_peers) = fetch_accessible_device_groups(client, server, token) {
+                if !group_peers.is_empty() {
+                    result_entries.push(AbEntry {
+                        guid: "device-group".to_owned(),
+                        name: "Accessible devices".to_owned(),
+                        peers: group_peers,
+                        ..Default::default()
+                    });
+                }
+            }
+            return Ok(result_entries);
         }
     }
     Err("RustDesk address book exceeds the page limit")
+}
+
+fn fetch_accessible_device_groups(
+    client: &Client,
+    server: &Url,
+    token: &str,
+) -> Result<Vec<AbPeer>, &'static str> {
+    let response = client
+        .post(endpoint(server, "/api/device-group/accessible"))
+        .bearer_auth(token)
+        .query(&[("current", "1"), ("pageSize", "100")])
+        .json(&json!({}))
+        .send()
+        .map_err(|_| REQUEST_ERROR)?;
+    if !response.status().is_success() {
+        return Ok(Vec::new());
+    }
+    let body = decode(response)?;
+    let Some(items) = body["data"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut peers = Vec::new();
+    for item in items {
+        let Some(id) = item["id"].as_str().filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let info = &item["info"];
+        let hostname = info["device_name"]
+            .as_str()
+            .or_else(|| item["hostname"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let platform = info["os"]
+            .as_str()
+            .or_else(|| item["platform"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let username = info["username"]
+            .as_str()
+            .or_else(|| item["username"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let alias = item["alias"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| hostname.clone());
+        peers.push(AbPeer {
+            id: id.to_owned(),
+            hostname,
+            platform,
+            username,
+            alias,
+            ..Default::default()
+        });
+    }
+    Ok(peers)
 }
 
 fn http_client() -> Result<Client, &'static str> {

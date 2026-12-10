@@ -31,7 +31,7 @@ pub use ui_session_interface::run_embedded_session;
 pub mod embedded_cm;
 #[cfg(feature = "kfr-tailscale-ipv6")]
 mod kfr_direct_race;
-mod lan;
+pub mod lan;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
 #[cfg(not(any(target_os = "ios")))]

@@ -24,7 +24,7 @@ use std::{
 type Message = RendezvousMessage;
 
 #[cfg(not(target_os = "ios"))]
-pub(super) fn start_listening() -> ResultType<()> {
+pub fn start_listening() -> ResultType<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], get_broadcast_port()));
     let socket = std::net::UdpSocket::bind(addr)?;
     socket.set_read_timeout(Some(std::time::Duration::from_millis(1000)))?;
