@@ -132,6 +132,7 @@ struct SettingsSheetView: View {
                     .contentShape(.rect(cornerRadius: CcRadius.row))
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
             }
         }
         .padding(.bottom, CcSpace.s3)

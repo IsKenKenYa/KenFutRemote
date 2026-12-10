@@ -97,6 +97,7 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
             "device_id": Config::get_id(),
             "one_time_password": password_security::temporary_password(),
             "online_state": config::online_state(),
+            "account_username": api::current_account(),
         })),
         "refresh_one_time_password" => {
             let previous = password_security::temporary_password();

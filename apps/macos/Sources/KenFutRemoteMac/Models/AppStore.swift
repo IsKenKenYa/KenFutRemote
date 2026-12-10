@@ -91,7 +91,11 @@ final class AppStore {
 
     func refreshRustDeskIdentity(rotatePassword: Bool = false) async {
         do {
-            rdIdentity = try await rdService.localIdentity(rotatePassword: rotatePassword)
+            let identity = try await rdService.localIdentity(rotatePassword: rotatePassword)
+            rdIdentity = identity
+            if let account = identity.accountUsername, !account.isEmpty {
+                rustDeskAccount = account
+            }
             rdIdentityError = nil
         } catch {
             rdIdentityError = error.localizedDescription
@@ -146,8 +150,12 @@ final class AppStore {
             }
         case .onlineState:
             if let identity = rdIdentity, let state = event.onlineState {
-                rdIdentity = KfrRdLocalIdentity(deviceId: identity.deviceId,
-                    oneTimePassword: identity.oneTimePassword, onlineState: state)
+                rdIdentity = KfrRdLocalIdentity(
+                    deviceId: identity.deviceId,
+                    oneTimePassword: identity.oneTimePassword,
+                    onlineState: state,
+                    accountUsername: identity.accountUsername
+                )
             }
         default:
             break

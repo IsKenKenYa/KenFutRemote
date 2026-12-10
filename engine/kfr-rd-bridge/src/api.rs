@@ -15,6 +15,7 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 const TOKEN: &str = "access_token";
 const ACCOUNT_SERVER: &str = "kfr-account-server";
 const ACCOUNT_ID_SERVER: &str = "kfr-account-id-server";
+const ACCOUNT_USERNAME: &str = "kfr-account-username";
 const USER_INFO: &str = "user_info";
 const REQUEST_ERROR: &str = "RustDesk API request failed";
 const RESPONSE_ERROR: &str = "Invalid RustDesk API response";
@@ -63,11 +64,32 @@ pub(crate) fn login(credentials: Credentials) -> Result<Value, &'static str> {
         options.insert(TOKEN.to_owned(), token.to_owned());
         options.insert(ACCOUNT_SERVER.to_owned(), server.to_string());
         options.insert(ACCOUNT_ID_SERVER.to_owned(), id_server);
+        options.insert(
+            ACCOUNT_USERNAME.to_owned(),
+            credentials.username.trim().to_owned(),
+        );
         options.insert(USER_INFO.to_owned(), response["user"].to_string());
     })
     .map_err(|_| "Could not save RustDesk account")?;
     register_self_device(&client, &server, token);
     Ok(json!({"access_token": token}))
+}
+
+pub(crate) fn current_account() -> Option<String> {
+    if LocalConfig::get_option(TOKEN).is_empty() {
+        return None;
+    }
+    let saved = LocalConfig::get_option(ACCOUNT_USERNAME);
+    if !saved.trim().is_empty() {
+        return Some(saved);
+    }
+    let user_info = LocalConfig::get_option(USER_INFO);
+    let parsed: Value = serde_json::from_str(&user_info).ok()?;
+    parsed["name"]
+        .as_str()
+        .or_else(|| parsed["username"].as_str())
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
 }
 
 pub(crate) fn sync_self_device_if_logged_in() {
@@ -178,7 +200,13 @@ pub(crate) fn logout() -> Result<Value, &'static str> {
             .map_err(|_| REQUEST_ERROR)
     });
     LocalConfig::update_options(|options, _| {
-        for key in [TOKEN, ACCOUNT_SERVER, ACCOUNT_ID_SERVER, USER_INFO] {
+        for key in [
+            TOKEN,
+            ACCOUNT_SERVER,
+            ACCOUNT_ID_SERVER,
+            ACCOUNT_USERNAME,
+            USER_INFO,
+        ] {
             options.remove(key);
         }
     })

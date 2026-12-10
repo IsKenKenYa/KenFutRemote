@@ -94,7 +94,8 @@ public sealed class KfrRdBridgeException(string message, Exception? inner = null
 public sealed record KfrRdLocalIdentity(
     [property: JsonPropertyName("device_id")] string DeviceId,
     [property: JsonPropertyName("one_time_password")] string OneTimePassword,
-    [property: JsonPropertyName("online_state")] JsonElement OnlineState);
+    [property: JsonPropertyName("online_state")] JsonElement OnlineState,
+    [property: JsonPropertyName("account_username")] string? AccountUsername = null);
 
 public sealed record KfrRdSessionStats(
     [property: JsonPropertyName("fps")] double Fps,
@@ -196,7 +197,15 @@ public sealed class KfrRdBridgeClient : IDisposable
     public RustDeskServerConfig SetServerConfig(RustDeskServerConfig config) =>
         Call<RustDeskServerConfig>("set_server_config", "保存服务器配置", config);
 
-    public KfrRdLocalIdentity GetLocalIdentity() => Call<KfrRdLocalIdentity>("get_local_identity", "读取本机 ID");
+    public KfrRdLocalIdentity GetLocalIdentity()
+    {
+        var identity = Call<KfrRdLocalIdentity>("get_local_identity", "读取本机 ID");
+        if (!string.IsNullOrWhiteSpace(identity.AccountUsername))
+        {
+            AccountName = identity.AccountUsername;
+        }
+        return identity;
+    }
 
     public string RefreshOneTimePassword() =>
         Call<PasswordResponse>("refresh_one_time_password", "刷新一次性密码").Password;

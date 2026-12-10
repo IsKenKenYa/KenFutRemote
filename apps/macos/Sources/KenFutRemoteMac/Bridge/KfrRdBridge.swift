@@ -32,6 +32,7 @@ struct KfrRdLocalIdentity: Decodable, Sendable {
     let deviceId: String
     let oneTimePassword: String
     let onlineState: KfrRdOnlineState
+    let accountUsername: String?
 }
 
 enum KfrRdOnlineState: Decodable, Sendable {
@@ -482,8 +483,12 @@ actor KfrRdService {
         guard rotatePassword else { return try bridge.localIdentity() }
         let refreshed: KfrRdPassword = try bridge.call("refresh_one_time_password")
         let identity = try bridge.localIdentity()
-        return KfrRdLocalIdentity(deviceId: identity.deviceId,
-            oneTimePassword: refreshed.oneTimePassword, onlineState: identity.onlineState)
+        return KfrRdLocalIdentity(
+            deviceId: identity.deviceId,
+            oneTimePassword: refreshed.oneTimePassword,
+            onlineState: identity.onlineState,
+            accountUsername: identity.accountUsername
+        )
     }
 
     func listPeers() throws -> [KfrRdPeer] {
