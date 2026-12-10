@@ -34,8 +34,8 @@ impl PixelBuffer {
                 ptr::null(),
                 ptr::null(),
                 0,
-                ptr::null(),
-                ptr::null(),
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
             );
             if surface.is_null() {
                 return None;
@@ -92,5 +92,23 @@ impl PixelBuffer {
 impl Drop for PixelBuffer {
     fn drop(&mut self) {
         unsafe { CVPixelBufferRelease(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_iosurface_pixel_buffer_from_argb() {
+        let rgb = ImageRgb {
+            raw: vec![0x7f; 64 * 64 * 4],
+            w: 64,
+            h: 64,
+            fmt: ImageFormat::ARGB,
+            align: 0,
+        };
+        let buffer = PixelBuffer::from_rgb(&rgb).expect("CVPixelBufferCreate should succeed");
+        assert!(!buffer.0.is_null());
     }
 }
