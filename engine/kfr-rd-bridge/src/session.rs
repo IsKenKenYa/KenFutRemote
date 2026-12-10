@@ -19,7 +19,6 @@ use librustdesk::{
 use serde_json::Value;
 
 use crate::{
-    api,
     config::{LIFECYCLE, STATE},
     ffi::{INVALID, UNAVAILABLE, VideoCallback, boundary},
     input::Input,
@@ -127,15 +126,16 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
     let tx = sender.clone();
     let pending_connect = CancellationToken::new();
     let stop_connect = pending_connect.clone();
-    let token = api::session_token(id);
+    // 开源 hbbs (rustdesk-server) 不实现 Pro 专属的 TCP KeyExchange，传入 HTTP API token 会触发
+    // client.rs 的 legacy_secure 等待 18 秒超时；此处置空，端到端仍由 signed_id_pk + key 加密。
+    let token = String::new();
     crate::diagnostics::record_event(
         hbb_common::log::Level::Info,
         "kfr_rd_bridge::session",
         format!(
-            "session_connect handle={handle} peer={id} mode={mode:?} has_explicit_password={} has_same_account_secret={} has_token={}",
+            "session_connect handle={handle} peer={id} mode={mode:?} explicit_pwd={} same_account_auth={}",
             !password.is_empty(),
             password.is_empty() && !session.password.is_empty(),
-            !token.is_empty()
         ),
     );
     ui.state("connecting");

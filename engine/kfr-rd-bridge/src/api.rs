@@ -275,21 +275,6 @@ pub(crate) fn logout() -> Result<Value, &'static str> {
     Ok(json!({"ok": true}))
 }
 
-pub(crate) fn session_token(id: &str) -> String {
-    if hbb_common::is_ip_str(id) || hbb_common::is_domain_port_str(id) {
-        return String::new();
-    }
-    let config = ServerConfig::get();
-    if config.id_server == LocalConfig::get_option(ACCOUNT_ID_SERVER) {
-        if let Ok(server) = parse_server(&config.api_server) {
-            if server.as_str() == LocalConfig::get_option(ACCOUNT_SERVER) {
-                return LocalConfig::get_option(TOKEN);
-            }
-        }
-    }
-    String::new()
-}
-
 pub(crate) fn address_book() -> Result<Vec<AbPeer>, &'static str> {
     let token = LocalConfig::get_option(TOKEN);
     if token.is_empty() {
