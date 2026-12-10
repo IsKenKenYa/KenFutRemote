@@ -34,6 +34,26 @@ internal static class KfrRdBridgeNative
     [DllImport(Library, EntryPoint = "kfr_rd_set_event_callback", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern void SetEventCallback(EventCallback? callback, IntPtr userData);
 
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "kfr_rd_incoming_accept", ExactSpelling = true)]
+    internal static extern int AcceptIncoming(uint connectionId);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "kfr_rd_incoming_reject", ExactSpelling = true)]
+    internal static extern int RejectIncoming(uint connectionId);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "kfr_rd_incoming_disconnect", ExactSpelling = true)]
+    internal static extern int DisconnectIncoming(uint connectionId);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "kfr_rd_session_submit_2fa", ExactSpelling = true)]
+    internal static extern int SubmitTwoFactor(ulong session, [MarshalAs(UnmanagedType.LPUTF8Str)] string code, int trustDevice);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "kfr_rd_session_fs_call", ExactSpelling = true)]
+    internal static extern IntPtr FileCall(ulong session, [MarshalAs(UnmanagedType.LPUTF8Str)] string operation,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string parameters);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "kfr_rd_session_terminal_call", ExactSpelling = true)]
+    internal static extern int TerminalCall(ulong session, [MarshalAs(UnmanagedType.LPUTF8Str)] string operation,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string parameters);
+
     [DllImport(Library, EntryPoint = "kfr_rd_session_connect", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern ulong Connect([MarshalAs(UnmanagedType.LPUTF8Str)] string peerId,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string password, int mode);
@@ -111,7 +131,40 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("active_index")] uint? ActiveIndex = null,
     [property: JsonPropertyName("shape")] string? Cursor = null,
     [property: JsonPropertyName("text")] string? Text = null,
-    [property: JsonPropertyName("percent")] int? Percent = null);
+    [property: JsonPropertyName("percent")] int? Percent = null,
+    [property: JsonPropertyName("handle")] ulong? FeatureHandle = null,
+    [property: JsonPropertyName("conn_id")] uint? ConnectionId = null,
+    [property: JsonPropertyName("peer_id")] string? PeerId = null,
+    [property: JsonPropertyName("name")] string? Name = null,
+    [property: JsonPropertyName("ip")] string? Ip = null,
+    [property: JsonPropertyName("authorized")] bool? Authorized = null,
+    [property: JsonPropertyName("title")] string? Title = null,
+    [property: JsonPropertyName("is_retry")] bool? IsRetry = null,
+    [property: JsonPropertyName("path")] string? Path = null,
+    [property: JsonPropertyName("entries")] KfrRdFileEntry[]? Entries = null,
+    [property: JsonPropertyName("job_id")] int? JobId = null,
+    [property: JsonPropertyName("file_num")] int? FileNumber = null,
+    [property: JsonPropertyName("speed")] double? Speed = null,
+    [property: JsonPropertyName("finished_size")] ulong? FinishedSize = null,
+    [property: JsonPropertyName("total_size")] ulong? TotalSize = null,
+    [property: JsonPropertyName("done")] bool? Done = null,
+    [property: JsonPropertyName("error")] string? Error = null,
+    [property: JsonPropertyName("terminal_id")] int? TerminalId = null,
+    [property: JsonPropertyName("data_base64")] string? DataBase64 = null,
+    [property: JsonPropertyName("closed")] bool? Closed = null)
+{
+    internal ulong? Handle => FeatureHandle ?? SessionHandle;
+    [JsonIgnore] internal byte[]? TerminalBytes { get; init; }
+}
+
+internal sealed record KfrRdFileEntry(
+    string Name, string Path, bool IsDir, ulong Size, long Modified)
+{
+    public override string ToString() => IsDir ? $"[文件夹] {Name}" : $"{Name}　{Size:N0} 字节";
+}
+
+internal sealed record KfrRdPasswordStatus(bool HasPassword, string VerificationMethod);
+internal sealed record KfrRdFileReply(bool Ok, int? JobId = null);
 
 internal sealed record KfrRdDisplay(
     [property: JsonPropertyName("index")] uint Index,
@@ -123,13 +176,14 @@ public sealed class KfrRdBridgeClient : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
         RespectRequiredConstructorParameters = true,
         RespectNullableAnnotations = true,
     };
     private readonly string _configDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KenFutRemote");
     private readonly object _lifecycle = new();
-    private readonly Dictionary<ulong, KfrRdBridgeNative.VideoCallback> _videoCallbacks = [];
+    private readonly Dictionary<ulong, KfrRdBridgeNative.VideoCallback?> _sessions = [];
     private KfrRdBridgeNative.EventCallback? _eventCallback;
     private bool _initialized;
     private bool _disposed;
@@ -149,6 +203,44 @@ public sealed class KfrRdBridgeClient : IDisposable
 
     private sealed record PasswordResponse([property: JsonPropertyName("one_time_password")] string Password);
     private sealed record LoginResponse([property: JsonPropertyName("access_token")] string AccessToken);
+    private sealed record CommandResponse(bool Ok);
+
+    internal KfrRdPasswordStatus GetPermanentPasswordStatus() =>
+        Call<KfrRdPasswordStatus>("get_permanent_password_status", "读取固定密码状态");
+
+    internal void SetPermanentPassword(string password, string verificationMethod)
+    {
+        var result = Call<CommandResponse>("set_permanent_password", "保存固定密码",
+            new { password, verification_method = verificationMethod });
+        if (!result.Ok) throw new KfrRdBridgeException("固定密码未保存，请检查验证方式后重试。");
+    }
+
+    internal void AcceptIncoming(uint id) => IncomingCommand(() => KfrRdBridgeNative.AcceptIncoming(id), "接受连接");
+    internal void RejectIncoming(uint id) => IncomingCommand(() => KfrRdBridgeNative.RejectIncoming(id), "拒绝连接");
+    internal void DisconnectIncoming(uint id) => IncomingCommand(() => KfrRdBridgeNative.DisconnectIncoming(id), "断开主控连接");
+
+    internal void SubmitTwoFactor(ulong session, string code, bool trustDevice)
+    {
+        if (code.Length != 6 || !code.All(char.IsAsciiDigit))
+            throw new KfrRdBridgeException("请输入 6 位数字验证码。");
+        Command(session, () => KfrRdBridgeNative.SubmitTwoFactor(session, code, trustDevice ? 1 : 0), "提交验证码");
+    }
+
+    internal KfrRdFileReply FileCall(ulong session, string operation, object parameters) =>
+        WithSession(session, () => WithAvailableExport(() => Decode<KfrRdFileReply>(
+            KfrRdBridgeNative.FileCall(session, operation, JsonSerializer.Serialize(parameters)), "操作远端文件")));
+
+    internal void TerminalCall(ulong session, string operation, object parameters) => Command(session,
+        () => KfrRdBridgeNative.TerminalCall(session, operation, JsonSerializer.Serialize(parameters)), "操作远程终端");
+
+    private void IncomingCommand(Func<int> send, string operation)
+    {
+        lock (_lifecycle)
+        {
+            EnsureInitialized();
+            Check(WithAvailableExport(send), operation);
+        }
+    }
 
     internal void Login(string username, string password, string? totpCode)
     {
@@ -174,7 +266,7 @@ public sealed class KfrRdBridgeClient : IDisposable
         }
     }
 
-    internal ulong Connect(KfrRdTarget target, Action<IntPtr, uint, uint, ulong> present, Action<Exception> onError)
+    internal ulong Connect(KfrRdTarget target, Action<IntPtr, uint, uint, ulong>? present = null, Action<Exception>? onError = null)
     {
         if (target.PeerId.Contains('\0') || target.Password.Contains('\0'))
             throw new KfrRdBridgeException("连接信息含有无效字符。");
@@ -183,6 +275,11 @@ public sealed class KfrRdBridgeClient : IDisposable
             EnsureInitialized();
             ulong handle = KfrRdBridgeNative.Connect(target.PeerId, target.Password, (int)target.Mode);
             if (handle == 0) throw new KfrRdBridgeException("无法创建远程会话，请检查设备 ID、密码和服务器设置。");
+            if (present is null)
+            {
+                _sessions.Add(handle, null);
+                return handle;
+            }
             KfrRdBridgeNative.VideoCallback callback = (_, kind, data, _, width, height, _, luid, _) =>
             {
                 try
@@ -191,9 +288,9 @@ public sealed class KfrRdBridgeClient : IDisposable
                         throw new KfrRdBridgeException("远端发送了当前 Windows 无法显示的画面格式。");
                     present(data, width, height, luid);
                 }
-                catch (Exception exception) { onError(exception); }
+                catch (Exception exception) { onError?.Invoke(exception); }
             };
-            _videoCallbacks.Add(handle, callback);
+            _sessions.Add(handle, callback);
             KfrRdBridgeNative.SetVideoCallback(handle, callback, IntPtr.Zero);
             return handle;
         }
@@ -203,10 +300,10 @@ public sealed class KfrRdBridgeClient : IDisposable
     {
         lock (_lifecycle)
         {
-            if (!_videoCallbacks.TryGetValue(handle, out var callback)) return;
-            KfrRdBridgeNative.SetVideoCallback(handle, null, IntPtr.Zero);
+            if (!_sessions.TryGetValue(handle, out var callback)) return;
+            if (callback is not null) KfrRdBridgeNative.SetVideoCallback(handle, null, IntPtr.Zero);
             KfrRdBridgeNative.Disconnect(handle);
-            _videoCallbacks.Remove(handle);
+            _sessions.Remove(handle);
             GC.KeepAlive(callback);
         }
     }
@@ -231,7 +328,7 @@ public sealed class KfrRdBridgeClient : IDisposable
             if (_disposed) return;
             _disposed = true;
             if (!_initialized) return;
-            foreach (ulong handle in _videoCallbacks.Keys.ToArray()) Disconnect(handle);
+            foreach (ulong handle in _sessions.Keys.ToArray()) Disconnect(handle);
             KfrRdBridgeNative.SetEventCallback(null, IntPtr.Zero);
             KfrRdBridgeNative.Shutdown();
             _eventCallback = null;
@@ -240,7 +337,7 @@ public sealed class KfrRdBridgeClient : IDisposable
 
     private void EnsureInitialized()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_disposed) throw new KfrRdBridgeException("连接组件已关闭，请重新打开应用。");
         if (_initialized) return;
         try
         {
@@ -263,22 +360,40 @@ public sealed class KfrRdBridgeClient : IDisposable
         try
         {
             if (Marshal.PtrToStringUTF8(pointer) is { } json &&
-                JsonSerializer.Deserialize<KfrRdEvent>(json, JsonOptions) is { } message)
+                DecodeEvent(json) is { } message)
                 EventReceived?.Invoke(message);
         }
         catch (Exception error) { System.Diagnostics.Debug.WriteLine($"RustDesk 事件处理失败（{error.GetType().Name}）。"); }
+    }
+
+    internal static KfrRdEvent? DecodeEvent(string json)
+    {
+        var message = JsonSerializer.Deserialize<KfrRdEvent>(json, JsonOptions);
+        if (message is not { Type: "terminal_output", DataBase64: { Length: > 0 } encoded }) return message;
+        try { return message with { TerminalBytes = Convert.FromBase64String(encoded) }; }
+        catch (FormatException) { return message with { Error = "收到无效的终端输出。" }; }
     }
 
     private T WithSession<T>(ulong session, Func<T> action)
     {
         lock (_lifecycle)
         {
-            if (!_videoCallbacks.ContainsKey(session)) throw new KfrRdBridgeException("远程会话已断开。");
+            if (!_sessions.ContainsKey(session)) throw new KfrRdBridgeException("远程会话已断开。");
             return action();
         }
     }
 
-    private void Command(ulong session, Func<int> send, string operation) => Check(WithSession(session, send), operation);
+    private void Command(ulong session, Func<int> send, string operation) =>
+        Check(WithSession(session, () => WithAvailableExport(send)), operation);
+
+    private static T WithAvailableExport<T>(Func<T> action)
+    {
+        try { return action(); }
+        catch (EntryPointNotFoundException error)
+        {
+            throw new KfrRdBridgeException("当前连接组件不支持此功能，请更新应用后重试。", error);
+        }
+    }
 
     private static void Check(int status, string operation)
     {
@@ -294,6 +409,9 @@ public sealed class KfrRdBridgeClient : IDisposable
             using var document = JsonDocument.Parse(json);
             JsonElement value = document.RootElement;
             if (value.ValueKind != JsonValueKind.Object) throw new JsonException();
+            if (value.TryGetProperty("error", out var rpcError) && rpcError.ValueKind == JsonValueKind.String &&
+                rpcError.GetString() is "unsupported_method" or "Unknown RPC method")
+                throw new KfrRdBridgeException("当前连接组件不支持此功能，请更新应用后重试。");
             if ((value.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.False) ||
                 (value.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null))
                 throw new KfrRdBridgeException($"{operation}未完成，请检查服务器配置或权限后重试。");

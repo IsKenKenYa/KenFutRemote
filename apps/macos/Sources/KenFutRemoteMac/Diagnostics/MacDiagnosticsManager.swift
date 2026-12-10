@@ -38,14 +38,7 @@ public struct HardwareProfileSnapshot: Codable, Sendable, Equatable {
     public let gpuUnifiedMemory: Bool
     public let gpuRecommendedMaxWorkingSetMiB: Double
     public let videoToolbox: VideoToolboxCodecSupport
-    public let rustCoreLoaded: Bool
-    public let rustCoreAbiVersion: UInt32
-    public let rustClientPolicyRule: String?
-    public let rustClientMaxFps: UInt16
-    public let rustClientDisabledCodecs: [String]
-    public let rustHostPolicyRule: String?
-    public let rustHostMaxFps: UInt16
-    public let rustHostDisabledCodecs: [String]
+    public let engineAbiVersion: UInt32?
     public let displays: [DisplayDiagnosticInfo]
 }
 
@@ -138,15 +131,12 @@ public final class MacDiagnosticsManager {
         self.logDirectoryURL = libraryLogs.appendingPathComponent("Logs/KenFutRemote", isDirectory: true)
     }
 
-    public func refreshHardwareProfile(rustCore: RustCoreDynamicClient?) {
+    public func refreshHardwareProfile(engineAbiVersion: UInt32?) {
         let device = MTLCreateSystemDefaultDevice()
         let gpuName = device?.name ?? "Unknown GPU"
         let unified = device?.hasUnifiedMemory ?? false
         let workingSetMiB = Double(device?.recommendedMaxWorkingSetSize ?? 0) / (1024.0 * 1024.0)
         let vt = Self.probeVideoToolboxCapabilities()
-
-        let clientVerdict = rustCore?.evaluateGpuPolicy(role: "client", platform: "macos", gpuName: gpuName)
-        let hostVerdict = rustCore?.evaluateGpuPolicy(role: "host", platform: "macos", gpuName: gpuName)
 
         let displays = NSScreen.screens.map { screen in
             DisplayDiagnosticInfo(
@@ -168,14 +158,7 @@ public final class MacDiagnosticsManager {
             gpuUnifiedMemory: unified,
             gpuRecommendedMaxWorkingSetMiB: workingSetMiB,
             videoToolbox: vt,
-            rustCoreLoaded: rustCore?.isLoaded ?? false,
-            rustCoreAbiVersion: rustCore?.coreAbiVersion ?? 0,
-            rustClientPolicyRule: clientVerdict?.matched_rule_id,
-            rustClientMaxFps: clientVerdict?.max_fps ?? 240,
-            rustClientDisabledCodecs: clientVerdict?.disable_codecs ?? [],
-            rustHostPolicyRule: hostVerdict?.matched_rule_id,
-            rustHostMaxFps: hostVerdict?.max_fps ?? 240,
-            rustHostDisabledCodecs: hostVerdict?.disable_codecs ?? [],
+            engineAbiVersion: engineAbiVersion,
             displays: displays
         )
     }
@@ -253,9 +236,9 @@ public final class MacDiagnosticsManager {
     /// Exports a single redacted JSON diagnostic bundle for issue reporting on diverse GPUs.
     public func exportDiagnosticBundle(
         permissions: MacPermissionsManager,
-        rustCore: RustCoreDynamicClient?
+        engineAbiVersion: UInt32?
     ) throws -> URL {
-        refreshHardwareProfile(rustCore: rustCore)
+        refreshHardwareProfile(engineAbiVersion: engineAbiVersion)
         guard let hw = hardwareProfile else {
             throw NSError(domain: "KenFutRemote.Diagnostics", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "无法采集硬件配置快照",

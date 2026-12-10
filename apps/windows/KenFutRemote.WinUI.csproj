@@ -22,7 +22,6 @@
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.1742" />
   </ItemGroup>
 
-  <!-- Bundle branding logo.svg, app.ico, shared Rust kfr_core.dll, and kfrd.exe alongside WinUI 3 executable -->
   <ItemGroup>
     <None Include="$(KfrRdBridgePath)" Condition="'$(KfrRdBridgePath)' != ''">
       <Link>kfr_rd_bridge.dll</Link>
@@ -42,19 +41,10 @@
       <Link>Assets\logo.svg</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <None Include="..\..\scripts\windows-system-setup.ps1">
-      <Link>Scripts\windows-system-setup.ps1</Link>
+    <Content Include="..\..\assets\icons\brands\apple.svg;..\..\assets\icons\brands\windows.svg;..\..\assets\icons\brands\linux.svg;..\..\assets\icons\brands\android.svg;..\..\assets\icons\brands\harmonyos.svg">
+      <Link>Assets\Brands\%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-
-    <!-- Prefer release kfr_core.dll when built, fall back to debug -->
-    <None Include="..\..\target\release\kfr_core.dll" Condition="Exists('..\..\target\release\kfr_core.dll')">
-      <Link>kfr_core.dll</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="..\..\target\debug\kfr_core.dll" Condition="!Exists('..\..\target\release\kfr_core.dll') and Exists('..\..\target\debug\kfr_core.dll')">
-      <Link>kfr_core.dll</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
   </ItemGroup>
 </Project>

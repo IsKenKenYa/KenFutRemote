@@ -1,15 +1,10 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// UU-style two-state floating glass capsule HUD for `StreamSessionWindow`.
-// Every button enforces `IsTabStop = false` and immediately returns focus to the video surface.
-
 using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Shapes;
-using Windows.UI;
 
 namespace KenFutRemote.WinUI.Views;
 
@@ -23,16 +18,11 @@ internal enum StreamKeyChord
 
 internal sealed class StreamFloatingCapsuleBar
 {
-    private static readonly SolidColorBrush CapsuleBorder = new(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush BtnBg = new(Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush ActiveBlueBg = new(Color.FromArgb(0xFF, 0x25, 0x63, 0xEB));
-    private static readonly SolidColorBrush ActiveAmberBg = new(Color.FromArgb(0xFF, 0xD9, 0x77, 0x06));
-    private static readonly SolidColorBrush DangerRedBg = new(Color.FromArgb(0xFF, 0xDC, 0x26, 0x26));
-    private static readonly SolidColorBrush WhiteBrush = new(Color.FromArgb(0xFF, 0xF4, 0xF4, 0xF5));
-    private static readonly SolidColorBrush MutedBrush = new(Color.FromArgb(0xCC, 0xD4, 0xD4, 0xD8));
-    private static readonly SolidColorBrush GreenDot = new(Color.FromArgb(0xFF, 0x4A, 0xDE, 0x80));
-    private static readonly SolidColorBrush OrangeDot = new(Color.FromArgb(0xFF, 0xFB, 0x92, 0x3C));
-    private static readonly SolidColorBrush DividerBrush = new(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush BtnBg = UiFactory.OverlayButton;
+    private static readonly SolidColorBrush ActiveBlueBg = UiFactory.OverlayAccent;
+    private static readonly SolidColorBrush WhiteBrush = UiFactory.OverlayText;
+    private static readonly SolidColorBrush GreenDot = UiFactory.OverlayLive;
+    private static readonly SolidColorBrush OrangeDot = UiFactory.OverlayWarning;
 
     private readonly Grid _root = new();
     private readonly Border _collapsedPill;
@@ -44,10 +34,10 @@ internal sealed class StreamFloatingCapsuleBar
     private string? _collapsedMetrics;
     private readonly TextBlock _expandedTelemetry;
     private readonly TextBlock _notice;
-    private readonly StackPanel _displaysPanel = new() { Orientation = Orientation.Horizontal, Spacing = 4 };
+    private readonly Button? _displayButton;
+    private readonly MenuFlyout? _displayMenu;
     private readonly Button? _fpsPresetBtn;
     private readonly Button? _privacyBtn;
-    private readonly Button? _virtualDisplayBtn;
     private readonly Button? _muteBtn;
     private readonly Button? _excludeSelfBtn;
     private readonly Button? _osdLocalBtn;
@@ -55,7 +45,6 @@ internal sealed class StreamFloatingCapsuleBar
     private readonly Button? _chordButton;
     private readonly Button? _mappingButton;
     private readonly DispatcherTimer _autoCollapseTimer;
-    private readonly Storyboard _pulse = new();
     private readonly Action _onReturnFocus;
     private readonly Action<bool> _onMenuOpenChanged;
     private readonly Action<uint> _onSelectDisplay;
@@ -64,29 +53,23 @@ internal sealed class StreamFloatingCapsuleBar
     private bool _isPointerInside;
     private bool _menuOpen;
     private readonly bool _localPreview;
-    private readonly bool _usesRustDesk;
-    private int _targetFps;
-    private uint _activeDisplayIndex;
-    private IReadOnlyList<(uint Index, string Label)> _displays = [];
 
     public UIElement RootElement => _root;
+    public string RouteLabel => _routeBadge.Text;
 
     public StreamFloatingCapsuleBar(
         string deviceName,
         string initialRouteLabel,
-        string codecName,
         int initialTargetFps,
         bool isLocalPreview,
         Action<uint> onSelectDisplay,
-        Action<int, uint> onSelectPreset,
+        Action<int> onSelectPreset,
         Action onTogglePrivacy,
-        Action onToggleVirtualDisplay,
         Action onToggleMute,
         Action<StreamKeyChord> onSendKeyChord,
-        Action onRefreshKeyframe,
         Action onOpenFileTransfer,
         Action onOpenTerminal,
-        Action onOpenPortForward,
+        Action onToggleQuality,
         Action onToggleOsd,
         Action onToggleExcludeSelf,
         Action onOpenDirectFlip,
@@ -98,72 +81,48 @@ internal sealed class StreamFloatingCapsuleBar
         Action onToggleViewOnly,
         Func<KeyboardMapping> readMapping,
         Action<KeyboardMapping> onMappingChanged,
-        Action<bool> onMenuOpenChanged,
-        bool usesRustDesk = false)
+        Action<bool> onMenuOpenChanged)
     {
-        _targetFps = initialTargetFps;
         _onReturnFocus = onReturnFocus;
         _onMenuOpenChanged = onMenuOpenChanged;
         _onSelectDisplay = onSelectDisplay;
         _localPreview = isLocalPreview;
-        _usesRustDesk = usesRustDesk;
 
         _autoCollapseTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.2) };
-        _autoCollapseTimer.Tick += (_, _) =>
-        {
-            _autoCollapseTimer.Stop();
-            if (!_isPointerInside && !_menuOpen)
-            {
-                SetExpanded(false);
-                if (_collapsedPill is not null) _collapsedPill.Opacity = 0.68;
-            }
-        };
-
-        // Collapsed Pill (default state)
-        _collapsedDot = new Ellipse { Width = 7, Height = 7, Fill = OrangeDot, VerticalAlignment = VerticalAlignment.Center };
-        var breathe = new DoubleAnimation
-        {
-            From = 1, To = 0.45, Duration = new Duration(TimeSpan.FromSeconds(1.1)),
-            AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever,
-        };
-        Storyboard.SetTarget(breathe, _collapsedDot);
-        Storyboard.SetTargetProperty(breathe, nameof(UIElement.Opacity));
-        _pulse.Children.Add(breathe);
-        _root.Loaded += (_, _) => _pulse.Begin();
+        _collapsedDot = new Ellipse { Width = 6, Height = 6, Fill = OrangeDot, VerticalAlignment = VerticalAlignment.Center };
         _collapsedText = new TextBlock
         {
-            Text = $"{codecName} · 连接中…",
-            FontSize = 11.5,
-            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            Text = "正在连接…",
+            FontSize = 12,
             Foreground = WhiteBrush,
             VerticalAlignment = VerticalAlignment.Center,
             MaxWidth = 360,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
         UiFactory.Tabular(_collapsedText);
-        var chevron = new FontIcon
-        {
-            Glyph = "\uE70D",
-            FontSize = 11,
-            Foreground = MutedBrush,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        var pillStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7 };
+        var pillStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         pillStack.Children.Add(_collapsedDot);
+        pillStack.Children.Add(new TextBlock
+        {
+            Text = deviceName, FontSize = 12, FontWeight = FontWeights.Medium, Foreground = WhiteBrush,
+            MaxWidth = 140, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center,
+        });
         pillStack.Children.Add(_collapsedText);
-        pillStack.Children.Add(chevron);
+        pillStack.Children.Add(UiFactory.Icon("\uE70D", 10, UiFactory.OverlayMuted));
 
         var pillBtn = new Button
         {
             Content = pillStack,
             IsTabStop = false,
             AllowFocusOnInteraction = false,
-            Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
+            Background = UiFactory.Transparent,
             BorderThickness = new Thickness(0),
             Padding = new Thickness(12, 0, 12, 0),
             CornerRadius = new CornerRadius(15),
             Height = 28,
         };
+        UiFactory.SetButtonHover(pillBtn, BtnBg, WhiteBrush);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(pillBtn, $"展开远控控制栏，{deviceName}");
         pillBtn.Click += (_, _) =>
         {
             SetExpanded(true);
@@ -172,8 +131,8 @@ internal sealed class StreamFloatingCapsuleBar
 
         _collapsedPill = new Border
         {
-            Background = UiFactory.VideoGlass(),
-            BorderBrush = CapsuleBorder,
+            Background = UiFactory.OverlayBg,
+            BorderBrush = UiFactory.OverlayBorder,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(15),
             Height = 30,
@@ -181,13 +140,12 @@ internal sealed class StreamFloatingCapsuleBar
             Child = pillBtn,
         };
 
-        // Expanded Dock
-        var dockStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7, VerticalAlignment = VerticalAlignment.Center };
-        _expandedDot = new Ellipse { Width = 7, Height = 7, Fill = OrangeDot, VerticalAlignment = VerticalAlignment.Center };
+        var dockStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        _expandedDot = new Ellipse { Width = 6, Height = 6, Fill = OrangeDot, VerticalAlignment = VerticalAlignment.Center };
         _routeBadge = new TextBlock
         {
             Text = initialRouteLabel,
-            FontSize = 10.5,
+            FontSize = 11,
             FontWeight = FontWeights.Medium,
             Foreground = WhiteBrush,
         };
@@ -195,8 +153,8 @@ internal sealed class StreamFloatingCapsuleBar
         {
             Text = $"{initialTargetFps} FPS",
             FontSize = 11,
-            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
-            Foreground = GreenDot,
+            FontFamily = UiFactory.MonoFont,
+            Foreground = WhiteBrush,
             VerticalAlignment = VerticalAlignment.Center,
             MaxWidth = 200,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -230,10 +188,14 @@ internal sealed class StreamFloatingCapsuleBar
             Content = headerInner,
             IsTabStop = false,
             AllowFocusOnInteraction = false,
-            Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
+            Background = UiFactory.Transparent,
             BorderThickness = new Thickness(0),
-            Padding = new Thickness(4, 2, 4, 2),
+            Padding = new Thickness(8, 2, 8, 2),
+            Height = 28,
+            CornerRadius = new CornerRadius(14),
         };
+        UiFactory.SetButtonHover(collapseBtn, BtnBg, WhiteBrush);
+        ToolTipService.SetToolTip(collapseBtn, "收起远控控制栏");
         collapseBtn.Click += (_, _) =>
         {
             SetExpanded(false);
@@ -241,18 +203,14 @@ internal sealed class StreamFloatingCapsuleBar
         };
         dockStack.Children.Add(collapseBtn);
         dockStack.Children.Add(MakeDivider());
+        dockStack.Children.Add(MakePillButton("连接质量", onToggleQuality));
 
         if (!isLocalPreview)
         {
-            RebuildDisplayButtons();
-            dockStack.Children.Add(_displaysPanel);
-
-            if (!usesRustDesk)
-            {
-                _virtualDisplayBtn = MakePillButton("+ 虚拟屏", onToggleVirtualDisplay);
-                dockStack.Children.Add(_virtualDisplayBtn);
-            }
-            dockStack.Children.Add(MakeDivider());
+            _displayMenu = new MenuFlyout();
+            _displayButton = MakeFlyoutButton("显示器", _displayMenu);
+            _displayButton.Visibility = Visibility.Collapsed;
+            dockStack.Children.Add(_displayButton);
 
             string targetLabel = TargetLabel(initialTargetFps);
             _fpsPresetBtn = MakeFlyoutButton(targetLabel, BuildQualityFlyout(onSelectPreset));
@@ -283,39 +241,35 @@ internal sealed class StreamFloatingCapsuleBar
             SetViewOnly(isViewOnly);
 
             dockStack.Children.Add(MakeDivider());
-            if (!usesRustDesk)
-            {
-                dockStack.Children.Add(MakePillButton("文件", () => { onOpenFileTransfer(); _onReturnFocus(); }));
-                dockStack.Children.Add(MakePillButton("终端", () => { onOpenTerminal(); _onReturnFocus(); }));
-                dockStack.Children.Add(MakePillButton("端口", () => { onOpenPortForward(); _onReturnFocus(); }));
-            }
+            dockStack.Children.Add(MakePillButton("文件", onOpenFileTransfer));
+            dockStack.Children.Add(MakePillButton("终端", onOpenTerminal));
 
             var moreFlyout = new MenuFlyout();
             AddFlyoutItem(moreFlyout, "性能归因 OSD", onToggleOsd);
-            if (!usesRustDesk) AddFlyoutItem(moreFlyout, "刷新画面 (PLI 关键帧)", onRefreshKeyframe);
             dockStack.Children.Add(MakeFlyoutButton("···", moreFlyout));
         }
         else
         {
             _osdLocalBtn = MakePillButton("性能 OSD", () => { onToggleOsd(); _onReturnFocus(); });
             dockStack.Children.Add(_osdLocalBtn);
-            _excludeSelfBtn = MakePillButton("防套娃: 开", () => { onToggleExcludeSelf(); _onReturnFocus(); });
+            _excludeSelfBtn = MakePillButton("排除本窗口：开", () => { onToggleExcludeSelf(); _onReturnFocus(); });
             dockStack.Children.Add(_excludeSelfBtn);
         }
 
         dockStack.Children.Add(MakePillButton(isLocalPreview ? "独立显示窗口" : "独立观看窗口",
             () => { onOpenDirectFlip(); _onReturnFocus(); }, ActiveBlueBg));
-        dockStack.Children.Add(MakeDivider());
         dockStack.Children.Add(MakePillButton("全屏", () => { onToggleFullscreen(); _onReturnFocus(); }));
-        dockStack.Children.Add(MakePillButton("断开", onDisconnect, DangerRedBg, FontWeights.SemiBold));
+        var disconnect = MakePillButton("断开", onDisconnect, UiFactory.OverlayDanger, FontWeights.SemiBold);
 
         _notice = new TextBlock
         {
             Foreground = WhiteBrush, FontSize = 12, TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(6, 2, 6, 1), Visibility = Visibility.Collapsed,
         };
-        var dock = new StackPanel { Spacing = 4 };
-        dock.Children.Add(new ScrollViewer
+        var controls = new Grid { ColumnSpacing = 4 };
+        controls.ColumnDefinitions.Add(new ColumnDefinition());
+        controls.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        controls.Children.Add(new ScrollViewer
         {
             Content = dockStack,
             HorizontalScrollMode = ScrollMode.Enabled,
@@ -324,26 +278,32 @@ internal sealed class StreamFloatingCapsuleBar
             VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
             IsTabStop = false,
         });
-        dock.Children.Add(_notice);
+        Grid.SetColumn(disconnect, 1);
+        controls.Children.Add(disconnect);
         _expandedDock = new Border
         {
-            Background = UiFactory.VideoGlass(),
-            BorderBrush = CapsuleBorder,
+            Background = UiFactory.OverlayBg,
+            BorderBrush = UiFactory.OverlayBorder,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(16),
-            Padding = new Thickness(10, 6, 10, 6),
+            CornerRadius = new CornerRadius(20),
+            Padding = new Thickness(5),
             HorizontalAlignment = HorizontalAlignment.Center,
             Visibility = Visibility.Collapsed,
-            Child = dock,
+            Child = new StackPanel { Spacing = 4, Children = { controls, _notice } },
         };
 
         _root.Children.Add(_collapsedPill);
         _root.Children.Add(_expandedDock);
+        _autoCollapseTimer.Tick += (_, _) =>
+        {
+            _autoCollapseTimer.Stop();
+            if (!_isPointerInside && !_menuOpen)
+                SetExpanded(false);
+        };
 
         _root.PointerEntered += (_, _) =>
         {
             _isPointerInside = true;
-            _collapsedPill.Opacity = 1;
             _autoCollapseTimer.Stop();
             if (!_isExpanded) SetExpanded(true);
         };
@@ -361,7 +321,6 @@ internal sealed class StreamFloatingCapsuleBar
     public void Stop()
     {
         _autoCollapseTimer.Stop();
-        _pulse.Stop();
     }
 
     public void SetViewOnly(bool value)
@@ -369,7 +328,7 @@ internal sealed class StreamFloatingCapsuleBar
         if (_modeButton is null || _chordButton is null) return;
         _modeButton.Content = value ? "观看中 · 切换控制" : "控制中 · 切换观看";
         if (!_modeButton.IsEnabled) _modeButton.Content = "仅可观看";
-        _modeButton.Background = value ? ActiveAmberBg : BtnBg;
+        _modeButton.Background = value ? ActiveBlueBg : BtnBg;
         _chordButton.IsEnabled = !value;
     }
 
@@ -390,7 +349,7 @@ internal sealed class StreamFloatingCapsuleBar
         _notice.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    public void SetRouteLabel(string routeLabel)
+    private void SetRouteLabel(string routeLabel)
     {
         if (_routeBadge.Text == routeLabel) return;
         _routeBadge.Text = routeLabel;
@@ -399,6 +358,7 @@ internal sealed class StreamFloatingCapsuleBar
 
     public void SetLiveRouteTag(string tag) => SetRouteLabel(tag switch
     {
+        "" => "等待连接",
         "DERP-Relay-PQ" or "DERP-Relay" or "QUIC-Relay-PQ" or "QUIC-Relay" or "Relay" => "Relay 中继",
         "WG-P2P-IPv6-PQ" or "WG-P2P-IPv6" or "IPv6" => "P2P 直连 (IPv6)",
         "WG-P2P-Cone-PQ" or "WG-P2P-Cone" or "WG-P2P-NAT4-PQ" or "WG-P2P-NAT4" or "WG" => "P2P 直连 (WG)",
@@ -438,35 +398,36 @@ internal sealed class StreamFloatingCapsuleBar
 
     public void SetRemoteDisplays(IReadOnlyList<(uint Index, string Label)> displays, uint activeIndex)
     {
-        _displays = displays;
-        _activeDisplayIndex = activeIndex;
-        RebuildDisplayButtons();
+        if (_displayMenu is null || _displayButton is null) return;
+        _displayMenu.Items.Clear();
+        _displayButton.Visibility = displays.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        _displayButton.Content = "显示器";
+        for (int i = 0; i < displays.Count; i++)
+        {
+            var display = displays[i];
+            string title = $"屏幕 {i + 1}";
+            AddFlyoutItem(_displayMenu, $"{title} · {display.Label}", () => _onSelectDisplay(display.Index));
+            if (display.Index == activeIndex) _displayButton.Content = title;
+        }
     }
 
     public void SetPrivacyActive(bool enabled)
     {
         if (_privacyBtn is null) return;
         _privacyBtn.Content = enabled ? "隐私屏✓" : "隐私屏";
-        _privacyBtn.Background = enabled ? ActiveAmberBg : BtnBg;
-    }
-
-    public void SetVirtualDisplayActive(bool enabled)
-    {
-        if (_virtualDisplayBtn is null) return;
-        _virtualDisplayBtn.Content = enabled ? "关闭虚拟屏" : "+ 虚拟屏";
-        _virtualDisplayBtn.Background = enabled ? ActiveBlueBg : BtnBg;
+        _privacyBtn.Background = enabled ? ActiveBlueBg : BtnBg;
     }
 
     public void SetMuted(bool muted)
     {
         if (_muteBtn is null) return;
         _muteBtn.Content = muted ? "取消静音" : "静音";
-        _muteBtn.Background = muted ? ActiveAmberBg : BtnBg;
+        _muteBtn.Background = muted ? ActiveBlueBg : BtnBg;
     }
+
 
     public void SetTargetPreset(int fps)
     {
-        _targetFps = fps;
         if (_fpsPresetBtn is not null && _fpsPresetBtn.Content is TextBlock label) label.Text = TargetLabel(fps);
     }
 
@@ -477,7 +438,7 @@ internal sealed class StreamFloatingCapsuleBar
 
     public void SetExcludeSelf(bool enabled)
     {
-        if (_excludeSelfBtn is not null) _excludeSelfBtn.Content = enabled ? "防套娃: 开" : "防套娃: 关";
+        if (_excludeSelfBtn is not null) _excludeSelfBtn.Content = enabled ? "排除本窗口：开" : "排除本窗口：关";
     }
 
     private void SetExpanded(bool expanded)
@@ -487,51 +448,15 @@ internal sealed class StreamFloatingCapsuleBar
         _expandedDock.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void RebuildDisplayButtons()
+    private MenuFlyout BuildQualityFlyout(Action<int> onSelectPreset)
     {
-        _displaysPanel.Children.Clear();
-        if (_displays.Count == 0)
-        {
-            return;
-        }
-        int limit = _displays.Count;
-        for (int i = 0; i < limit; i++)
-        {
-            var disp = _displays[i];
-            bool active = disp.Index == _activeDisplayIndex;
-            _displaysPanel.Children.Add(MakePillButton(
-                $"屏 {i + 1}",
-                () =>
-                {
-                    _onSelectDisplay(disp.Index);
-                    _onReturnFocus();
-                },
-                active ? ActiveBlueBg : BtnBg));
-        }
+        var menu = new MenuFlyout();
+        foreach (int fps in new[] { 60, 120, 144, 165, 240 })
+            AddFlyoutItem(menu, $"{fps} FPS", () => onSelectPreset(fps));
+        return menu;
     }
 
-    private MenuFlyout BuildQualityFlyout(Action<int, uint> onSelectPreset)
-    {
-        var flyout = new MenuFlyout();
-        if (_usesRustDesk)
-        {
-            foreach (int fps in new[] { 60, 120, 144, 165 })
-                AddFlyoutItem(flyout, TargetLabel(fps), () => onSelectPreset(fps, 0));
-            return flyout;
-        }
-        AddFlyoutItem(flyout, "60 Hz · 14 Mbps", () => onSelectPreset(60, 14_000));
-        AddFlyoutItem(flyout, "120 Hz · 30 Mbps", () => onSelectPreset(120, 30_000));
-        AddFlyoutItem(flyout, "144 Hz · 45 Mbps", () => onSelectPreset(144, 45_000));
-        AddFlyoutItem(flyout, "165 Hz · 60 Mbps", () => onSelectPreset(165, 60_000));
-        flyout.Items.Add(new MenuFlyoutSeparator());
-        AddFlyoutItem(flyout, "60 Mbps", () => onSelectPreset(_targetFps, 60_000));
-        AddFlyoutItem(flyout, "30 Mbps", () => onSelectPreset(_targetFps, 30_000));
-        AddFlyoutItem(flyout, "14 Mbps", () => onSelectPreset(_targetFps, 14_000));
-        AddFlyoutItem(flyout, "8 Mbps", () => onSelectPreset(_targetFps, 8_000));
-        return flyout;
-    }
-
-    private string TargetLabel(int fps) => _usesRustDesk ? $"{fps} FPS" : $"{fps} Hz";
+    private static string TargetLabel(int fps) => $"{fps} FPS";
 
     private void AddFlyoutItem(MenuFlyout flyout, string text, Action action)
     {
@@ -556,15 +481,17 @@ internal sealed class StreamFloatingCapsuleBar
             Content = text,
             IsTabStop = false,
             AllowFocusOnInteraction = false,
-            FontSize = 11.5,
+            FontSize = 12,
             FontWeight = weight ?? FontWeights.Medium,
             Background = background ?? BtnBg,
             Foreground = WhiteBrush,
             BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(7),
-            Padding = new Thickness(9, 4, 9, 4),
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(10, 0, 10, 0),
+            Height = 28,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        UiFactory.SetButtonHover(btn, background == UiFactory.OverlayDanger ? background : UiFactory.OverlayButtonHover, WhiteBrush);
         btn.Click += (_, _) => { _onReturnFocus(); onClick(); };
         return btn;
     }
@@ -583,28 +510,31 @@ internal sealed class StreamFloatingCapsuleBar
             _onMenuOpenChanged(false);
             if (!_isPointerInside) _autoCollapseTimer.Start();
         };
-        return new Button
+        var button = new Button
         {
             Content = text,
             Flyout = flyout,
             IsTabStop = false,
             AllowFocusOnInteraction = false,
-            FontSize = 11.5,
+            FontSize = 12,
             FontWeight = FontWeights.Medium,
             Background = BtnBg,
             Foreground = WhiteBrush,
             BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(7),
-            Padding = new Thickness(9, 4, 9, 4),
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(10, 0, 10, 0),
+            Height = 28,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        UiFactory.SetButtonHover(button, UiFactory.OverlayButtonHover, WhiteBrush);
+        return button;
     }
 
     private static Border MakeDivider() => new()
     {
         Width = 1,
         Height = 14,
-        Background = DividerBrush,
+        Background = UiFactory.OverlayBorder,
         VerticalAlignment = VerticalAlignment.Center,
     };
 }

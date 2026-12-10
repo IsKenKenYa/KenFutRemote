@@ -1,229 +1,361 @@
-// KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// Independent WinUI 3 dual-pane file transfer panel backed by `:52888` `kfr-sidecar-v1`.
-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Threading.Tasks;
 using KenFutRemote.WinUI.Bridge;
+using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
 namespace KenFutRemote.WinUI.Views;
 
-public sealed class FileTransferSplitView : Grid
+internal sealed class FileTransferSplitView : Grid
 {
-    private readonly SidecarSessionContext? _remoteCtx;
-    private readonly bool _isLocal;
-    private readonly TextBox _localPathBox;
-    private readonly TextBox _remotePathBox;
-    private readonly ListView _localList;
-    private readonly ListView _remoteList;
-    private readonly TextBlock _statusText;
-    public FileTransferSplitView(string deviceName, SidecarSessionContext? remoteCtx, bool isLocal = false, Action? restoreVideoFocus = null)
+    private sealed record Entry(string Name, string Path, bool Directory)
     {
-        _remoteCtx = remoteCtx;
-        _isLocal = isLocal;
-        RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        public override string ToString() => Directory ? $"[文件夹] {Name}" : Name;
+    }
+
+    private readonly KfrRdBridgeClient _bridge;
+    private readonly ulong _session;
+    private readonly DevicePlatform _platform;
+    private readonly TextBox _localPath = new() { Header = "本机目录" };
+    private readonly TextBox _remotePath = new() { Header = "远端目录", PlaceholderText = "远端主目录" };
+    private readonly ListView _localList = new();
+    private readonly ListView _remoteList = new();
+    private readonly TextBlock _localStatus = UiFactory.Caption("");
+    private readonly TextBlock _remoteStatus = UiFactory.Caption("");
+    private readonly TextBlock _transferStatus = UiFactory.Caption("");
+    private readonly Border _overwritePrompt = new() { Visibility = Visibility.Collapsed };
+    private readonly Button _upload;
+    private readonly Button _download;
+    private readonly Button _cancel;
+    private readonly Button _create;
+    private readonly Button _remove;
+    private string? _localDirectory;
+    private string? _remoteDirectory;
+    private bool _readingLocal;
+    private bool _readingRemote;
+    private bool _sending;
+    private int? _job;
+    private bool _jobIsUpload;
+    private bool _cancelRequested;
+    private readonly List<KfrRdEvent> _earlyJobEvents = [];
+
+    internal FileTransferSplitView(KfrRdBridgeClient bridge, ulong session, string deviceName, DevicePlatform platform)
+    {
+        _bridge = bridge;
+        _session = session;
+        _platform = platform;
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        AddPane(0, "本机", _localPath, _localList, _localStatus, NavigateLocalAsync);
+        AddPane(1, deviceName, _remotePath, _remoteList, _remoteStatus, NavigateRemoteAsync, () =>
+            _remoteDirectory is { } path && RemoteParent(path) is { } parent
+                ? NavigateRemoteAsync(parent) : Task.CompletedTask);
+        _localPath.Text = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        _localList.SelectionChanged += (_, _) => UpdateButtons();
+        _remoteList.SelectionChanged += (_, _) => UpdateButtons();
 
-        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(12, 10, 12, 8) };
-        header.Children.Add(new TextBlock
+        _upload = UiFactory.SecondaryButton("上传至远端", async (_, _) => await TransferAsync(true));
+        _download = UiFactory.SecondaryButton("下载至本机", async (_, _) => await TransferAsync(false));
+        _cancel = UiFactory.SecondaryButton("取消传输", async (_, _) =>
         {
-            Text = $"双栏文件管理 · {deviceName}",
-            FontSize = 15,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center,
+            if (_job is not { } id) return;
+            _cancelRequested = true;
+            if (await SendAsync("cancel", new { job_id = id }, "正在取消传输…") is null && _job == id)
+            {
+                _cancelRequested = false;
+                UpdateButtons();
+            }
         });
-        var sendBtn = new Button { Content = "发送到右侧" };
-        UiFactory.KeepVideoFocus(sendBtn, restoreVideoFocus);
-        sendBtn.Click += async (_, _) => await TransferSelectedAsync(upload: true);
-        var pullBtn = new Button { Content = "拉取到左侧" };
-        UiFactory.KeepVideoFocus(pullBtn, restoreVideoFocus);
-        pullBtn.Click += async (_, _) => await TransferSelectedAsync(upload: false);
-        var refreshBtn = new Button { Content = "刷新" };
-        UiFactory.KeepVideoFocus(refreshBtn, restoreVideoFocus);
-        refreshBtn.Click += async (_, _) => { await ReloadLocalAsync(); await ReloadRemoteAsync(); };
-        header.Children.Add(sendBtn);
-        header.Children.Add(pullBtn);
-        header.Children.Add(refreshBtn);
-        SetRow(header, 0);
-        Children.Add(header);
-
-        var split = new Grid { ColumnSpacing = 12, Margin = new Thickness(12, 0, 12, 8) };
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        _localPathBox = new TextBox { Text = home };
-        _remotePathBox = new TextBox { Text = _isLocal ? home : "" };
-        _localList = new ListView();
-        _remoteList = new ListView();
-
-        var leftPane = BuildPane("本机目录", _localPathBox, _localList, () => _ = ReloadLocalAsync(), restoreVideoFocus);
-        var rightPane = BuildPane($"远端目录 · {deviceName}", _remotePathBox, _remoteList, () => _ = ReloadRemoteAsync(), restoreVideoFocus);
-        SetColumn(leftPane, 0);
-        SetColumn(rightPane, 1);
-        split.Children.Add(leftPane);
-        split.Children.Add(rightPane);
-        SetRow(split, 1);
-        Children.Add(split);
-
-        _statusText = new TextBlock
+        _create = UiFactory.SecondaryButton("新建远端文件夹", async (_, _) => await CreateDirectoryAsync());
+        _remove = UiFactory.SecondaryButton("删除远端项目", async (_, _) => await RemoveEntryAsync());
+        var actions = new StackPanel
         {
-            Text = _isLocal ? "本机目录模式" : (_remoteCtx is not null ? $"已连接 :52888 Sidecar ({_remoteCtx.Endpoint})" : "未提供远端 Sidecar 会话凭据"),
-            FontSize = 12,
-            Margin = new Thickness(12, 4, 12, 10),
+            Padding = new Thickness(8), Spacing = 6,
+            Children =
+            {
+                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _upload, _download, _cancel, _create, _remove } },
+                _transferStatus,
+            },
         };
-        UiFactory.Tabular(_statusText);
-        SetRow(_statusText, 2);
-        Children.Add(_statusText);
-
-        _ = ReloadLocalAsync();
-        _ = InitRemoteAsync();
+        SetRow(actions, 1);
+        SetColumnSpan(actions, 2);
+        Children.Add(actions);
+        SetRow(_overwritePrompt, 2);
+        SetColumnSpan(_overwritePrompt, 2);
+        Children.Add(_overwritePrompt);
+        UpdateButtons();
+        Loaded += async (_, _) => await Task.WhenAll(NavigateLocalAsync(_localPath.Text), NavigateRemoteAsync(""));
     }
 
-    private static Grid BuildPane(string title, TextBox pathBox, ListView list, Action onGo, Action? restoreVideoFocus)
+    private void AddPane(int column, string title, TextBox path, ListView list, TextBlock status,
+        Func<string, Task> navigate, Func<Task>? navigateUp = null)
     {
-        var g = new Grid { RowSpacing = 6 };
-        g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        var hdr = new TextBlock { Text = title, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
-        var nav = new Grid { ColumnSpacing = 6 };
-        nav.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        nav.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var goBtn = new Button { Content = "打开" };
-        UiFactory.KeepVideoFocus(goBtn, restoreVideoFocus);
-        goBtn.Click += (_, _) => onGo();
-        SetColumn(pathBox, 0);
-        SetColumn(goBtn, 1);
-        nav.Children.Add(pathBox);
-        nav.Children.Add(goBtn);
-        SetRow(hdr, 0);
-        SetRow(nav, 1);
+        var pane = new Grid { Margin = new Thickness(8), RowSpacing = 8 };
+        pane.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        pane.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        pane.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        pane.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        pane.Children.Add(UiFactory.Title(title, 16));
+        var address = new Grid { ColumnSpacing = 8 };
+        address.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        address.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        address.Children.Add(path);
+        var navigation = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom, Spacing = 4 };
+        if (navigateUp is not null)
+            navigation.Children.Add(UiFactory.SecondaryButton("上一级", async (_, _) => await navigateUp()));
+        navigation.Children.Add(UiFactory.SecondaryButton("打开", async (_, _) => await navigate(path.Text)));
+        SetColumn(navigation, 1);
+        address.Children.Add(navigation);
+        SetRow(address, 1);
+        pane.Children.Add(address);
+        list.IsItemClickEnabled = true;
+        list.DoubleTapped += async (_, _) =>
+        {
+            if (list.SelectedItem is Entry { Directory: true } entry) await navigate(entry.Path);
+            if (list.SelectedItem is KfrRdFileEntry { IsDir: true } remote) await navigate(remote.Path);
+        };
+        path.KeyDown += async (_, args) =>
+        {
+            if (args.Key == Windows.System.VirtualKey.Enter) await navigate(path.Text);
+        };
         SetRow(list, 2);
-        g.Children.Add(hdr);
-        g.Children.Add(nav);
-        g.Children.Add(list);
-        return g;
+        pane.Children.Add(list);
+        SetRow(status, 3);
+        pane.Children.Add(status);
+        SetColumn(pane, column);
+        Children.Add(pane);
     }
 
-    private async Task ReloadLocalAsync()
+    private async Task NavigateLocalAsync(string path)
     {
-        await ReloadLocalDirectoryAsync(_localList, _localPathBox.Text);
-    }
-
-    private async Task ReloadLocalDirectoryAsync(ListView list, string directory)
-    {
+        if (_readingLocal) return;
+        _readingLocal = true;
+        _localStatus.Text = "正在读取本机目录…";
+        UpdateButtons();
         try
         {
-            var entries = await Task.Run(() => EnumerateLocalEntries(directory));
-            list.Items.Clear();
-            foreach (var entry in entries) list.Items.Add(BuildEntry(entry));
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            _statusText.Text = $"无法读取该目录。请检查路径和权限。{error.Message}";
-        }
-    }
-
-    private static List<SidecarFsEntryDto> EnumerateLocalEntries(string dir)
-    {
-        return new DirectoryInfo(dir).EnumerateFileSystemInfos()
-            .OrderByDescending(item => item is DirectoryInfo)
-            .ThenBy(item => item.Name)
-            .Select(item => new SidecarFsEntryDto
+            var (directory, entries) = await Task.Run(() =>
             {
-                Name = item.Name, Path = item.FullName, IsDir = item is DirectoryInfo,
-                SizeBytes = item is FileInfo file ? (ulong)file.Length : 0,
-            }).ToList();
+                var folder = new DirectoryInfo(path);
+                IEnumerable<Entry> children = folder.EnumerateFileSystemInfos().Select(item =>
+                    new Entry(item.Name, item.FullName, (item.Attributes & FileAttributes.Directory) != 0));
+                if (folder.Parent is { } parent) children = children.Prepend(new Entry("..", parent.FullName, true));
+                return (folder.FullName, children.ToArray());
+            });
+            _localDirectory = _localPath.Text = directory;
+            _localList.ItemsSource = entries;
+            _localStatus.Text = "";
+        }
+        catch (Exception error) when (error is IOException or ArgumentException or UnauthorizedAccessException)
+        {
+            _localPath.Text = _localDirectory ?? "";
+            _localStatus.Text = "无法打开本机目录，请检查路径和访问权限。";
+        }
+        finally
+        {
+            _readingLocal = false;
+            UpdateButtons();
+        }
     }
 
-    private static ListViewItem BuildEntry(SidecarFsEntryDto item)
+    private async Task NavigateRemoteAsync(string path)
     {
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        row.Children.Add(UiFactory.Icon(item.IsDir ? "\uE8B7" : "\uE8A5"));
-        row.Children.Add(UiFactory.Caption(item.IsDir ? item.Name : $"{item.Name} · {item.SizeBytes} B"));
-        return new ListViewItem { Tag = item, Content = row };
+        if (_readingRemote) return;
+        _readingRemote = true;
+        _remoteStatus.Text = "正在读取远端目录…";
+        UpdateButtons();
+        try { await Task.Run(() => _bridge.FileCall(_session, "read_dir", new { path, is_remote = true })); }
+        catch (KfrRdBridgeException error)
+        {
+            _readingRemote = false;
+            _remotePath.Text = _remoteDirectory ?? "";
+            _remoteStatus.Text = error.Message;
+            UpdateButtons();
+        }
     }
 
-    private async Task InitRemoteAsync()
+    internal void ApplyEvent(KfrRdEvent message)
     {
-        if (_isLocal || _remoteCtx is null)
+        if (message.Handle != _session) return;
+        switch (message.Type)
         {
-            await ReloadRemoteAsync();
-            return;
+            case "fs_dir_list" when _readingRemote && string.IsNullOrEmpty(message.Error) &&
+                message.Path is { } path && message.Entries is { } entries:
+                _readingRemote = false;
+                _remoteDirectory = _remotePath.Text = path;
+                _remoteList.ItemsSource = entries;
+                _remoteStatus.Text = "";
+                UpdateButtons();
+                break;
+            case "fs_dir_list" when _readingRemote:
+                _readingRemote = false;
+                _remotePath.Text = _remoteDirectory ?? "";
+                _remoteStatus.Text = "无法读取远端目录，请检查路径和访问权限后重试。";
+                UpdateButtons();
+                break;
+            case "fs_job_progress" when _job is { } id && message.JobId == id:
+                UpdateProgress(message);
+                break;
+            case "fs_override_confirm" when _job is { } job && message.JobId == job &&
+                message.FileNumber is { } number && message.Path is { } filePath:
+                PromptOverwrite(job, number, filePath);
+                break;
+            case "fs_job_progress" or "fs_override_confirm" when _sending && _job is null:
+                _earlyJobEvents.Add(message);
+                break;
         }
-        var (roots, err) = await Task.Run(() => KfrSidecarClient.ListRoots(_remoteCtx));
-        if (err is not null)
-        {
-            _statusText.Text = $"获取远端卷失败：{err}";
-            return;
-        }
-        if (roots.Count > 0 && string.IsNullOrWhiteSpace(_remotePathBox.Text))
-        {
-            _remotePathBox.Text = roots[0].Path;
-        }
-        await ReloadRemoteAsync();
     }
 
-    private async Task ReloadRemoteAsync()
+    private void UpdateProgress(KfrRdEvent message)
     {
-        if (_isLocal)
+        if (message.Done == true || !string.IsNullOrEmpty(message.Error))
         {
-            await ReloadLocalDirectoryAsync(_remoteList, _remotePathBox.Text);
+            _job = null;
+            _cancelRequested = false;
+            _overwritePrompt.Visibility = Visibility.Collapsed;
+            _transferStatus.Text = string.IsNullOrEmpty(message.Error)
+                ? "传输已结束。" : "传输未完成，请检查文件和目标目录权限。";
+            UpdateButtons();
+            if (_jobIsUpload && _remoteDirectory is { } remote) _ = NavigateRemoteAsync(remote);
+            else if (!_jobIsUpload && _localDirectory is { } local) _ = NavigateLocalAsync(local);
             return;
         }
-        if (_remoteCtx is null || string.IsNullOrWhiteSpace(_remotePathBox.Text)) return;
-        string target = _remotePathBox.Text;
-        var (entries, err) = await Task.Run(() => KfrSidecarClient.ListDirectory(_remoteCtx, target));
-        if (err is not null)
-        {
-            _statusText.Text = $"读取远端目录失败：{err}";
-            return;
-        }
-        _remoteList.Items.Clear();
-        foreach (var e in entries)
-            _remoteList.Items.Add(BuildEntry(e));
+        _transferStatus.Text = $"{message.FinishedSize:N0} / {message.TotalSize:N0} 字节 · {message.Speed:N0} 字节/秒";
     }
 
-    private async Task TransferSelectedAsync(bool upload)
+    private void PromptOverwrite(int job, int fileNumber, string path)
     {
-        var source = upload ? _localList : _remoteList;
-        if (source.SelectedItem is not ListViewItem { Tag: SidecarFsEntryDto { IsDir: false } entry }) return;
-        string name = entry.Name;
-        if (_isLocal)
+        var text = UiFactory.Caption($"目标已有同名项目。是否覆盖？\n{path}");
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var body = new StackPanel { Padding = new Thickness(8), Spacing = 6, Children = { text, buttons } };
+        async Task AnswerAsync(bool overwrite)
         {
-            string dst = Path.Combine(upload ? _remotePathBox.Text : _localPathBox.Text, name);
-            _statusText.Text = $"正在复制 {name}…";
-            await Task.Run(() => File.Copy(entry.Path, dst, overwrite: false));
-            _statusText.Text = $"已复制 {name}";
-            await ReloadLocalAsync();
-            await ReloadRemoteAsync();
+            if (_job != job) return;
+            var reply = await SendAsync("confirm_override",
+                new { job_id = job, file_num = fileNumber, need_override = overwrite, is_upload = _jobIsUpload }, "正在提交处理方式…");
+            if (reply is not null && ReferenceEquals(_overwritePrompt.Child, body)) _overwritePrompt.Visibility = Visibility.Collapsed;
+        }
+        buttons.Children.Add(UiFactory.SecondaryButton("跳过", async (_, _) => await AnswerAsync(false)));
+        buttons.Children.Add(UiFactory.SecondaryButton("覆盖", async (_, _) => await AnswerAsync(true), UiFactory.DangerRed));
+        _overwritePrompt.Child = body;
+        _overwritePrompt.Visibility = Visibility.Visible;
+    }
+
+    private async Task TransferAsync(bool upload)
+    {
+        if (_job is not null || _sending || _localDirectory is not { } local || _remoteDirectory is not { } remote) return;
+        Entry? entry = upload ? _localList.SelectedItem as Entry :
+            _remoteList.SelectedItem is KfrRdFileEntry remoteEntry ? new Entry(remoteEntry.Name, remoteEntry.Path, remoteEntry.IsDir) : null;
+        if (entry is null || entry.Name == "..") return;
+        if (!ValidFileName(entry.Name))
+        {
+            _transferStatus.Text = "目标文件名含有无效字符。";
             return;
         }
-        if (_remoteCtx is null) return;
-        if (upload)
+
+        _earlyJobEvents.Clear();
+        _jobIsUpload = upload;
+        var reply = await SendAsync(upload ? "upload" : "download", new
         {
-            string localFile = entry.Path;
-            string remoteDir = _remotePathBox.Text;
-            string sep = remoteDir.Contains('\\') ? "\\" : "/";
-            string remoteFile = remoteDir.EndsWith(sep, StringComparison.Ordinal) ? remoteDir + name : remoteDir + sep + name;
-            _statusText.Text = $"正在上传 {name}…";
-            var (bytes, err) = await Task.Run(() => KfrSidecarClient.UploadFile(_remoteCtx, localFile, remoteFile));
-            _statusText.Text = err is null ? $"已上传 {name}（{bytes} B）" : $"上传失败：{err}";
-            await ReloadRemoteAsync();
-        }
-        else
+            path = entry.Path,
+            to = upload ? AppendRemote(remote, entry.Name) : Path.Combine(local, entry.Name),
+        }, "正在提交传输请求…");
+        if (reply is not null)
         {
-            string localFile = Path.Combine(_localPathBox.Text, entry.Name);
-            _statusText.Text = $"正在下载 {entry.Name}…";
-            var (bytes, err) = await Task.Run(() => KfrSidecarClient.DownloadFile(_remoteCtx, entry.Path, localFile));
-            _statusText.Text = err is null ? $"已下载 {entry.Name}（{bytes} B）" : $"下载失败：{err}";
-            await ReloadLocalAsync();
+            _job = reply.JobId;
+            _transferStatus.Text = _job is not null ? "已提交传输请求，等待进度。" : "连接组件未返回任务编号。";
         }
+        foreach (var message in _earlyJobEvents) ApplyEvent(message);
+        _earlyJobEvents.Clear();
+        UpdateButtons();
+    }
+
+    private async Task<KfrRdFileReply?> SendAsync(string op, object parameters, string pending)
+    {
+        if (_sending) return null;
+        _sending = true;
+        _transferStatus.Text = pending;
+        UpdateButtons();
+        try
+        {
+            return await Task.Run(() => _bridge.FileCall(_session, op, parameters));
+        }
+        catch (KfrRdBridgeException error)
+        {
+            _transferStatus.Text = error.Message;
+            return null;
+        }
+        finally
+        {
+            _sending = false;
+            UpdateButtons();
+        }
+    }
+
+    private async Task CreateDirectoryAsync()
+    {
+        if (_remoteDirectory is not { } directory) return;
+        var name = new TextBox { Header = "文件夹名称" };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "新建远端文件夹", Content = name,
+            PrimaryButtonText = "创建", CloseButtonText = "取消", IsPrimaryButtonEnabled = false,
+        };
+        name.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = ValidFileName(name.Text);
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || XamlRoot is null) return;
+        if (await SendAsync("create_dir", new { path = AppendRemote(directory, name.Text), is_remote = true }, "正在创建远端文件夹…") is not null)
+        {
+            _transferStatus.Text = "";
+            await NavigateRemoteAsync(directory);
+        }
+    }
+
+    private async Task RemoveEntryAsync()
+    {
+        if (_remoteList.SelectedItem is not KfrRdFileEntry entry || entry.Name == ".." || _remoteDirectory is not { } directory) return;
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "删除远端项目",
+            Content = UiFactory.Caption($"删除「{entry.Name}」？"),
+            PrimaryButtonText = "删除", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || XamlRoot is null) return;
+        if (await SendAsync("remove", new { path = entry.Path, is_dir = entry.IsDir }, "正在删除远端项目…") is not null)
+        {
+            _transferStatus.Text = "";
+            await NavigateRemoteAsync(directory);
+        }
+    }
+
+    private void UpdateButtons()
+    {
+        bool ready = !_sending && !_readingLocal && !_readingRemote && _job is null;
+        _upload.IsEnabled = ready && _remoteDirectory is not null && _localList.SelectedItem is Entry { Name: not ".." };
+        _download.IsEnabled = ready && _localDirectory is not null && _remoteList.SelectedItem is KfrRdFileEntry { Name: not ".." };
+        _cancel.IsEnabled = !_sending && !_cancelRequested && _job is not null;
+        _create.IsEnabled = ready && _remoteDirectory is not null;
+        _remove.IsEnabled = ready && _remoteList.SelectedItem is KfrRdFileEntry { Name: not ".." };
+    }
+
+    private static bool ValidFileName(string name) =>
+        !string.IsNullOrWhiteSpace(name) && name is not "." and not ".." &&
+        name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 && !name.EndsWith(' ') && !name.EndsWith('.');
+
+    private string AppendRemote(string directory, string name)
+    {
+        char separator = _platform == DevicePlatform.Windows ? '\\' : '/';
+        return directory.Length == 0 ? name : $"{directory.TrimEnd(separator)}{separator}{name}";
+    }
+
+    private string? RemoteParent(string path)
+    {
+        bool windows = _platform == DevicePlatform.Windows;
+        string root = windows ? Path.GetPathRoot(path) ?? "" : path.StartsWith('/') ? "/" : "";
+        string trimmed = windows ? path.TrimEnd('\\', '/') : path.TrimEnd('/');
+        if (trimmed.Length <= root.Length) return null;
+        int separator = windows ? trimmed.LastIndexOfAny(['\\', '/']) : trimmed.LastIndexOf('/');
+        return separator < root.Length ? root : trimmed[..separator];
     }
 }

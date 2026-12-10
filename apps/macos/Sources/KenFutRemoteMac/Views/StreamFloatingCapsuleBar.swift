@@ -10,43 +10,26 @@ enum StreamKeyChord: String, CaseIterable {
     case lockScreen
 }
 
-struct StreamFpsPreset: Identifiable, Hashable {
-    let id: Int
-    let fps: Int
-    let bitrateKbps: UInt32
-    static let remotePresets: [StreamFpsPreset] = [
-        StreamFpsPreset(id: 60, fps: 60, bitrateKbps: 14_000),
-        StreamFpsPreset(id: 120, fps: 120, bitrateKbps: 30_000),
-        StreamFpsPreset(id: 144, fps: 144, bitrateKbps: 45_000),
-        StreamFpsPreset(id: 165, fps: 165, bitrateKbps: 60_000),
-    ]
-}
 
 struct StreamFloatingCapsuleBar: View {
     let deviceName: String
-    let usesRustDesk: Bool
     let isLocalMacLoopback: Bool
-    let activeRoute: ConnectionRoute
-    let liveRouteTag: String?
+    let routeLabel: String
     let measuredRenderFps: Double
     let presentedFrames: Int
-    let liveTiming: MediaTimingSnapshotDTO?
     let rustDeskRttMs: Double?
     let rustDeskBitrateKbps: Double?
     let rustDeskReady: Bool
-    let remoteGrantedPermissions: UInt16
-    let hasSidecar: Bool
     let canSendRustDeskFiles: Bool
+    let canOpenTerminal: Bool
     let remoteDisplays: [RemoteDisplayDescriptor]
     let activeDisplayIndex: UInt32
 
     @Binding var activeResolution: CaptureResolutionPreset
     @Binding var activeTargetFps: Int
-    @Binding var activeBitrateKbps: UInt32
     @Binding var filterMode: CaptureFilterMode
     @Binding var showQualityPanel: Bool
     @Binding var remotePrivacyEnabled: Bool
-    @Binding var remoteVirtualDisplayEnabled: Bool
     @Binding var remoteAudioEnabled: Bool
     @Binding var localAudioMuted: Bool
     @Binding var clipboardSyncEnabled: Bool
@@ -55,17 +38,14 @@ struct StreamFloatingCapsuleBar: View {
     @Binding var syncRemoteCursorShape: Bool
 
     let onSelectDisplay: (UInt32) -> Void
-    let onSelectPreset: (Int, UInt32) -> Void
+    let onSelectPreset: (Int) -> Void
     let onTogglePrivacy: () -> Void
-    let onToggleVirtualDisplay: () -> Void
     let onToggleRemoteAudio: () -> Void
     let onToggleLocalMute: () -> Void
     let onToggleClipboardSync: () -> Void
     let onSendKeyChord: (StreamKeyChord) -> Void
-    let onRefreshKeyframe: () -> Void
     let onOpenFileTransfer: () -> Void
     let onOpenTerminal: () -> Void
-    let onOpenPortForward: () -> Void
     let onToggleFullscreen: () -> Void
     let onDisconnect: () -> Void
 
@@ -84,40 +64,18 @@ struct StreamFloatingCapsuleBar: View {
 
     private var compactLatencyText: String {
         if let rustDeskRttMs, rustDeskRttMs > 0 { return String(format: "%.0f ms", rustDeskRttMs) }
-        if let timing = liveTiming, timing.samples > 0 {
-            let totalUs = timing.recv_to_assembly.p50 + timing.decode.p50 + timing.render.p50
-            return "\(MediaTimingSnapshotDTO.formatUsAsMs(totalUs)) ms"
-        }
         return isLocalMacLoopback ? "0 ms" : "— ms"
     }
 
     private var compactBitrateText: String {
-        let kbps = (rustDeskBitrateKbps ?? 0) > 0 ? rustDeskBitrateKbps! : Double(activeBitrateKbps)
-        return String(format: "%.0f Mbps", max(1, kbps / 1000.0))
+        guard let rustDeskBitrateKbps, rustDeskBitrateKbps > 0 else { return "— Mbps" }
+        return String(format: "%.0f Mbps", rustDeskBitrateKbps / 1000.0)
     }
 
     private var collapsedSummaryText: String {
         "\(compactLatencyText) · \(Int(measuredRenderFps.rounded())) Hz · \(compactBitrateText)"
     }
 
-    private var routeLabel: String {
-        if isLocalMacLoopback { return "本机" }
-        switch liveRouteTag {
-        case "DERP-Relay-PQ", "DERP-Relay", "QUIC-Relay-PQ", "QUIC-Relay", "Relay":
-            return "中转 · 加密"
-        case "WG-P2P-IPv6-PQ", "WG-P2P-IPv6", "IPv6":
-            return "P2P 直连 (IPv6)"
-        case "WG-P2P-Cone-PQ", "WG-P2P-Cone", "WG-P2P-NAT4-PQ", "WG-P2P-NAT4", "WG":
-            return "P2P 直连"
-        case "P2P", "Direct", "LAN":
-            return "直连 · 加密"
-        case let tag?:
-            return tag
-        case nil:
-            if usesRustDesk { return "等待连接" }
-            return activeRoute == .l1DirectUdp ? "直连 · 加密" : "中转 · 加密"
-        }
-    }
 
     var body: some View {
         capsuleContainer
@@ -314,33 +272,14 @@ struct StreamFloatingCapsuleBar: View {
 
         // 目标帧率与画质
         Menu {
-            ForEach(StreamFpsPreset.remotePresets) { preset in
+            ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
                 Button {
-                    onSelectPreset(preset.fps, preset.bitrateKbps)
+                    onSelectPreset(fps)
                 } label: {
-                    if activeTargetFps == preset.fps {
-                        Label("\(preset.fps) FPS", systemImage: KfrIcon.check.rawValue)
+                    if activeTargetFps == fps {
+                        Label("\(fps) FPS", systemImage: KfrIcon.check.rawValue)
                     } else {
-                        Text("\(preset.fps) FPS")
-                    }
-                }
-            }
-            if !usesRustDesk {
-                Divider()
-                ForEach([
-                    ("极致 60M", UInt32(60_000)),
-                    ("原画 30M", UInt32(30_000)),
-                    ("超清 14M", UInt32(14_000)),
-                    ("高清 8M", UInt32(8_000)),
-                ], id: \.0) { label, kbps in
-                    Button {
-                        onSelectPreset(activeTargetFps, kbps)
-                    } label: {
-                        if activeBitrateKbps == kbps {
-                            Label(label, systemImage: KfrIcon.check.rawValue)
-                        } else {
-                            Text(label)
-                        }
+                        Text("\(fps) FPS")
                     }
                 }
             }
@@ -349,8 +288,8 @@ struct StreamFloatingCapsuleBar: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .disabled(usesRustDesk && !rustDeskReady)
-        .help("调整帧率与码率")
+        .disabled(!rustDeskReady)
+        .help("调整帧率")
 
         // 控制 / 仅观看模式
         let viewing = input.isViewOnly || !input.canControl
@@ -389,7 +328,8 @@ struct StreamFloatingCapsuleBar: View {
             active: false,
             action: onOpenFileTransfer
         )
-        .disabled(usesRustDesk ? !canSendRustDeskFiles : (!hasSidecar || remoteGrantedPermissions & HostPermission.fileTransfer.rawValue == 0))
+        .disabled(!canSendRustDeskFiles)
+        .help("连接后可使用双栏文件传输")
 
         // 全屏
         capsuleIconButton(
@@ -412,16 +352,17 @@ struct StreamFloatingCapsuleBar: View {
             Button(action: onTogglePrivacy) {
                 Label(remotePrivacyEnabled ? "关闭远端隐私屏" : "开启远端隐私屏", systemImage: KfrIcon.viewHidden.rawValue)
             }
-            .disabled(usesRustDesk ? !(rustDeskReady && input.acceptsInput) : remoteGrantedPermissions & HostPermission.privacyMode.rawValue == 0)
+            .disabled(!(rustDeskReady && input.acceptsInput))
 
             Button(action: onToggleRemoteAudio) {
                 Label(remoteAudioEnabled ? "静音远端声音" : "开启远端声音", systemImage: remoteAudioEnabled ? KfrIcon.speaker.rawValue : KfrIcon.speakerSlash.rawValue)
             }
-            .disabled(usesRustDesk ? !rustDeskReady : remoteGrantedPermissions & HostPermission.audio.rawValue == 0)
+            .disabled(!rustDeskReady)
 
             Button(action: onToggleLocalMute) {
                 Label("本机播放静音", systemImage: localAudioMuted ? KfrIcon.check.rawValue : KfrIcon.speakerSlash.rawValue)
             }
+            .disabled(!rustDeskReady)
 
             Divider()
 
@@ -433,16 +374,8 @@ struct StreamFloatingCapsuleBar: View {
             }
             .disabled(!input.acceptsInput)
 
-            if !usesRustDesk {
-                Button(action: onToggleVirtualDisplay) {
-                    Label(remoteVirtualDisplayEnabled ? "关闭虚拟显示器" : "开启虚拟显示器", systemImage: KfrIcon.monitor.rawValue)
-                }
-                Button("刷新关键帧", systemImage: KfrIcon.refresh.rawValue, action: onRefreshKeyframe)
-                Button("远程终端", systemImage: KfrIcon.terminal.rawValue, action: onOpenTerminal)
-                    .disabled(!hasSidecar || !input.acceptsInput)
-                Button("端口映射", systemImage: KfrIcon.portForward.rawValue, action: onOpenPortForward)
-                    .disabled(!hasSidecar || remoteGrantedPermissions & HostPermission.portForward.rawValue == 0)
-            }
+            Button("远程终端", systemImage: KfrIcon.terminal.rawValue, action: onOpenTerminal)
+                .disabled(!canOpenTerminal)
 
             Divider()
 

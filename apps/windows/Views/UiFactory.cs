@@ -13,47 +13,69 @@ namespace KenFutRemote.WinUI.Views;
 
 internal static class UiFactory
 {
+    private static readonly Windows.UI.ViewManagement.AccessibilitySettings Accessibility = new();
+
     public static SolidColorBrush Brush(byte r, byte g, byte b, byte a = 255) => new(Color.FromArgb(a, r, g, b));
 
-    public static CornerRadius OuterRadius => new(16);
-    public static CornerRadius InnerRadius => new(8);
+    public static CornerRadius PanelRadius => new(16);
+    public static CornerRadius CardRadius => new(12);
+    public static CornerRadius RowRadius => new(8);
+    public static CornerRadius ControlRadius => new(6);
+    public static FontFamily MonoFont { get; } = new("Cascadia Mono, Consolas");
     public static SolidColorBrush CardBg => ThemeBrush("KfrCardBrush");
-    public static SolidColorBrush CardBorder => ThemeBrush("KfrHighlightBrush");
+    public static SolidColorBrush CardBorder => ThemeBrush("KfrBorderBrush");
+    public static SolidColorBrush StrongBorder => ThemeBrush("KfrStrongBorderBrush");
     public static SolidColorBrush HoverBg => ThemeBrush("KfrHoverBrush");
-    public static SolidColorBrush PrimaryBlue => Brush(0x0A, 0x84, 0xFF);
-    public static SolidColorBrush SuccessGreen => Brush(0x22, 0xC5, 0x5E);
-    public static SolidColorBrush DangerRed => Brush(0xDC, 0x26, 0x26);
+    public static SolidColorBrush SubtleBg => ThemeBrush("KfrSubtleBrush");
+    public static SolidColorBrush SelectedBg => ThemeBrush("KfrSelectedBrush");
+    public static SolidColorBrush PrimaryBlue => ThemeBrush("KfrAccentBrush");
+    public static SolidColorBrush AccentText => ThemeBrush("KfrAccentTextBrush");
+    public static SolidColorBrush SuccessGreen => ThemeBrush("KfrSuccessBrush");
+    public static SolidColorBrush SuccessText => ThemeBrush("KfrSuccessTextBrush");
+    public static SolidColorBrush SuccessBg => ThemeBrush("KfrSuccessBgBrush");
+    public static SolidColorBrush DangerRed => ThemeBrush("KfrDangerBrush");
     public static SolidColorBrush MutedText => ThemeBrush("KfrMutedBrush");
     public static SolidColorBrush SubtleText => ThemeBrush("KfrTextBrush");
-    public static SolidColorBrush WhiteText => Brush(0xFF, 0xFF, 0xFF);
+    public static SolidColorBrush TertiaryText => ThemeBrush("KfrTertiaryBrush");
+    public static SolidColorBrush BrandBadgeBg => Accessibility.HighContrast
+        ? ResourceBrush("KfrOnAccentBrush") : ThemeBrush("KfrBrandBadgeBrush");
+    public static SolidColorBrush Transparent { get; } = Brush(0, 0, 0, 0);
 
-    private static SolidColorBrush ThemeBrush(string key)
-    {
-        var resources = Application.Current.Resources.ThemeDictionaries;
-        string theme = new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast ? "HighContrast" :
-            Application.Current.RequestedTheme == ApplicationTheme.Light ? "Light" : "Dark";
-        return (SolidColorBrush)((ResourceDictionary)resources[theme])[key];
-    }
+    private static ResourceDictionary CurrentPalette => (ResourceDictionary)Application.Current.Resources.ThemeDictionaries[
+        Accessibility.HighContrast ? "HighContrast" :
+        Application.Current.RequestedTheme == ApplicationTheme.Light ? "Light" : "Dark"];
 
-    public static AcrylicBrush ObsidianGlass() => new()
-    {
-        TintColor = Color.FromArgb(255, 17, 18, 21),
-        TintOpacity = 0.78,
-        TintLuminosityOpacity = 0.16,
-        FallbackColor = Color.FromArgb(255, 27, 28, 31),
-    };
+    private static SolidColorBrush ThemeBrush(string key) => (SolidColorBrush)CurrentPalette[key];
+    private static SolidColorBrush ResourceBrush(string key) => (SolidColorBrush)Application.Current.Resources[key];
+    private static SolidColorBrush OnAccent => Accessibility.HighContrast
+        ? ThemeBrush("KfrOnAccentBrush") : ResourceBrush("KfrOnAccentBrush");
 
-    public static LinearGradientBrush VideoGlass() => new()
+    public static SolidColorBrush OverlayBg => ResourceBrush("KfrOverlayBgBrush");
+    public static SolidColorBrush OverlayBorder => ResourceBrush("KfrOverlayBorderBrush");
+    public static SolidColorBrush OverlayText => ResourceBrush("KfrOverlayTextBrush");
+    public static SolidColorBrush OverlayMuted => ResourceBrush("KfrOverlayMutedBrush");
+    public static SolidColorBrush OverlayButton => ResourceBrush("KfrOverlayButtonBrush");
+    public static SolidColorBrush OverlayButtonHover => ResourceBrush("KfrOverlayButtonHoverBrush");
+    public static SolidColorBrush OverlayLive => ResourceBrush("KfrOverlayLiveBrush");
+    public static SolidColorBrush OverlayWarning => ResourceBrush("KfrOverlayWarningBrush");
+    public static SolidColorBrush OverlayDanger => ResourceBrush("KfrOverlayDangerBrush");
+    public static SolidColorBrush OverlayAccent => (SolidColorBrush)((ResourceDictionary)Application.Current.Resources.ThemeDictionaries["Dark"])["KfrAccentBrush"];
+
+    public static Brush DeviceHero(bool online)
     {
-        // SwapChainPanel 的视频不进入 Acrylic 取样范围，串流浮层使用独立的黑曜石表面。
-        StartPoint = new Windows.Foundation.Point(0, 0),
-        EndPoint = new Windows.Foundation.Point(0, 1),
-        GradientStops =
+        if (Accessibility.HighContrast) return CardBg;
+        var palette = CurrentPalette;
+        return new LinearGradientBrush
         {
-            new GradientStop { Color = Color.FromArgb(236, 39, 40, 44), Offset = 0 },
-            new GradientStop { Color = Color.FromArgb(248, 17, 18, 21), Offset = 1 },
-        },
-    };
+            StartPoint = new Windows.Foundation.Point(0, 0),
+            EndPoint = new Windows.Foundation.Point(1, 1),
+            GradientStops =
+            {
+                new GradientStop { Color = (Color)palette[online ? "KfrHeroA" : "KfrHeroOfflineA"], Offset = 0 },
+                new GradientStop { Color = (Color)palette[online ? "KfrHeroB" : "KfrHeroOfflineB"], Offset = 1 },
+            },
+        };
+    }
 
     public static void Tabular(DependencyObject element) =>
         Typography.SetNumeralAlignment(element, FontNumeralAlignment.Tabular);
@@ -74,43 +96,28 @@ internal static class UiFactory
 
     public static Ellipse StatusDot(bool active) => new()
     {
-        Width = 7, Height = 7, Fill = active ? SuccessGreen : MutedText,
+        Width = 6, Height = 6, Fill = active ? SuccessGreen : TertiaryText,
         VerticalAlignment = VerticalAlignment.Center,
     };
 
-    public static StackPanel Status(string label, string glyph, bool active)
+    public static StackPanel Status(bool active)
     {
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
         row.Children.Add(StatusDot(active));
-        row.Children.Add(Icon(glyph, 12));
-        row.Children.Add(Caption(label, wrap: false));
+        row.Children.Add(Caption(active ? "在线" : "离线", active ? SuccessText : MutedText, wrap: false));
         return row;
     }
 
     public static Border Card(UIElement child, Thickness? padding = null, Brush? bg = null, SolidColorBrush? border = null) =>
         new()
         {
-            CornerRadius = OuterRadius,
+            CornerRadius = CardRadius,
             Background = bg ?? CardBg,
             BorderBrush = border ?? CardBorder,
             BorderThickness = new Thickness(1),
-            Padding = padding ?? new Thickness(20, 18, 20, 18),
+            Padding = padding ?? new Thickness(16),
             Child = child,
         };
-
-    public static void Elevate(UIElement element)
-    {
-        element.Shadow = new ThemeShadow();
-        element.Translation = new System.Numerics.Vector3(0, 0, 12);
-    }
-
-    public static void KeepVideoFocus(Button button, Action? restoreFocus)
-    {
-        if (restoreFocus is null) return;
-        button.IsTabStop = false;
-        button.AllowFocusOnInteraction = false;
-        button.Click += (_, _) => restoreFocus();
-    }
 
     public static TextBlock Title(string text, double size = 15) => new()
     {
@@ -138,12 +145,13 @@ internal static class UiFactory
         {
             Content = label,
             Background = PrimaryBlue,
-            Foreground = WhiteText,
-            CornerRadius = InnerRadius,
-            Padding = new Thickness(16, 8, 16, 8),
+            Foreground = OnAccent,
+            CornerRadius = ControlRadius,
+            Padding = new Thickness(12, 7, 12, 7),
             BorderThickness = new Thickness(0),
             MinWidth = minWidth,
         };
+        SetButtonHover(btn, ThemeBrush("KfrAccentHoverBrush"), OnAccent);
         Tabular(btn);
         btn.Click += onClick;
         return btn;
@@ -154,11 +162,11 @@ internal static class UiFactory
         var btn = new Button
         {
             Content = label,
-            Background = bg ?? HoverBg,
-            Foreground = bg is null ? SubtleText : WhiteText,
-            CornerRadius = InnerRadius,
+            Background = bg ?? SubtleBg,
+            Foreground = bg is null ? SubtleText : OnAccent,
+            CornerRadius = ControlRadius,
             Padding = new Thickness(12, 7, 12, 7),
-            BorderBrush = CardBorder,
+            BorderBrush = StrongBorder,
             BorderThickness = new Thickness(1),
         };
         Tabular(btn);
@@ -166,13 +174,11 @@ internal static class UiFactory
         return btn;
     }
 
-    public static Border Pill(string text, SolidColorBrush bg, SolidColorBrush fg) => new()
+    public static void SetButtonHover(Button button, SolidColorBrush background, SolidColorBrush foreground)
     {
-        CornerRadius = new CornerRadius(10),
-        Background = bg,
-        Padding = new Thickness(8, 3, 8, 3),
-        Child = new TextBlock { Text = text, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = fg },
-    };
+        button.Resources["ButtonBackgroundPointerOver"] = background;
+        button.Resources["ButtonForegroundPointerOver"] = foreground;
+    }
 
     public static Grid KeyValueRow(string label, string value, SolidColorBrush? valueBrush = null)
     {
@@ -200,31 +206,4 @@ internal static class UiFactory
         await dlg.ShowAsync();
     }
 
-    public static async Task<string?> PromptPasscodeAsync(XamlRoot xamlRoot, string title, string subtitle, string primaryText, string cancelText)
-    {
-        var box = new TextBox
-        {
-            PlaceholderText = "6 位验证码",
-            MaxLength = 6,
-            FontSize = 18,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-        };
-        var panel = new StackPanel { Spacing = 10 };
-        panel.Children.Add(Caption(subtitle));
-        panel.Children.Add(box);
-
-        var dlg = new ContentDialog
-        {
-            XamlRoot = xamlRoot,
-            Title = title,
-            Content = panel,
-            PrimaryButtonText = primaryText,
-            CloseButtonText = cancelText,
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        var res = await dlg.ShowAsync();
-        if (res != ContentDialogResult.Primary) return null;
-        string code = box.Text.Trim();
-        return code.Length == 6 && code.All(char.IsAsciiDigit) ? code : "";
-    }
 }

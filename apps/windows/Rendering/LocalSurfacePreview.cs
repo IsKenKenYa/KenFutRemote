@@ -1,7 +1,5 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// Shared DXGI Desktop Duplication capturer feeding BOTH:
-//   1) Local hardware preview on shared `D3D11VideoSurface`
-//   2) Remote Host hardware encoding (`WindowsUnifiedHost`)
+// 本机预览通过 DXGI Desktop Duplication 采集画面，交给 D3D11VideoSurface 显示。
 
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -70,7 +68,6 @@ public sealed unsafe class LocalSurfacePreview : IDisposable
 
     public void RequestResize(uint w, uint h, float sx = 1.0f, float sy = 1.0f) =>
         Volatile.Read(ref _surface)?.RequestResize(w, h, sx, sy);
-    public void UpdateTargetFps(int fps) => _targetFps = Math.Clamp(fps, 30, 240);
 
     public void Stop()
     {

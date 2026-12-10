@@ -1,7 +1,6 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
 // Aspect-fit mouse coordinate mapping, pointer capture, and keyboard scancode router for StreamSessionWindow.
 
-using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;

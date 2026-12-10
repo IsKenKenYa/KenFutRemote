@@ -9,7 +9,6 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
-using KenFutRemote.WinUI.Bridge;
 
 namespace KenFutRemote.WinUI.Diagnostics;
 
@@ -37,15 +36,7 @@ public sealed record WindowsHardwareProfileSnapshot(
     bool DirectFlipAllowTearing,
     int D3D11VideoDecoderProfileCount,
     string PrimaryDisplay,
-    IReadOnlyList<WindowsCodecDiagnostic> Codecs,
-    bool RustCoreLoaded,
-    uint RustCoreAbiVersion,
-    string? RustClientPolicyRule,
-    ushort RustClientMaxFps,
-    IReadOnlyList<string> RustClientDisabledCodecs,
-    string? RustHostPolicyRule,
-    ushort RustHostMaxFps,
-    IReadOnlyList<string> RustHostDisabledCodecs);
+    IReadOnlyList<WindowsCodecDiagnostic> Codecs);
 
 public sealed record WindowsPerfSampleRecord(
     string TimestampISO8601,
@@ -119,7 +110,7 @@ public sealed partial class WindowsDiagnosticsManager
         {
             if (_verboseLoggingEnabled == value) return;
             _verboseLoggingEnabled = value;
-            if (value) Log("INFO", "diagnostics", "用户已开启详细诊断日志（4 MiB × 3 滚动 JSONL）", rustCore: null);
+            if (value) Log("INFO", "diagnostics", "用户已开启详细诊断日志（4 MiB × 3 滚动 JSONL）");
         }
     }
 
@@ -130,7 +121,7 @@ public sealed partial class WindowsDiagnosticsManager
         {
             if (_perfRecordingEnabled == value) return;
             _perfRecordingEnabled = value;
-            if (value) Log("INFO", "perf", "用户已开启串流性能采样（2Hz）", rustCore: null);
+            if (value) Log("INFO", "perf", "用户已开启串流性能采样（2Hz）");
         }
     }
 
@@ -161,13 +152,9 @@ public sealed partial class WindowsDiagnosticsManager
         }
     }
 
-    public WindowsHardwareProfileSnapshot RefreshHardwareProfile(
-        GpuDiagnosticReport gpuReport,
-        RustCoreControllerClient? rustCore)
+    private WindowsHardwareProfileSnapshot RefreshHardwareProfile(GpuDiagnosticReport gpuReport)
     {
-        string gpuName = gpuReport.PrimaryGpu?.Description ?? "Unknown GPU";
-        var clientVerdict = rustCore?.EvaluateGpuPolicy("client", "windows", gpuName);
-        var hostVerdict = rustCore?.EvaluateGpuPolicy("host", "windows", gpuName);
+        string gpuName = gpuReport.PrimaryGpu?.Description ?? "未检测到";
 
         var codecs = gpuReport.Codecs
             .Select(c => new WindowsCodecDiagnostic(
@@ -193,30 +180,18 @@ public sealed partial class WindowsDiagnosticsManager
             DirectFlipAllowTearing: gpuReport.AllowTearingDirectFlipReady,
             D3D11VideoDecoderProfileCount: gpuReport.D3D11VideoDecoderProfileCount,
             PrimaryDisplay: gpuReport.PrimaryDisplay.DisplayLabel,
-            Codecs: codecs,
-            RustCoreLoaded: rustCore?.IsLoaded ?? false,
-            RustCoreAbiVersion: rustCore?.CoreAbiVersion ?? 0,
-            RustClientPolicyRule: clientVerdict?.MatchedRuleId,
-            RustClientMaxFps: clientVerdict?.MaxFps ?? 240,
-            RustClientDisabledCodecs: clientVerdict?.DisableCodecs ?? [],
-            RustHostPolicyRule: hostVerdict?.MatchedRuleId,
-            RustHostMaxFps: hostVerdict?.MaxFps ?? 240,
-            RustHostDisabledCodecs: hostVerdict?.DisableCodecs ?? []);
+            Codecs: codecs);
 
         HardwareProfile = snapshot;
         return snapshot;
     }
 
-    /// <summary>
-    /// Always records ERROR/WARN in memory ring; writes rotating disk JSONL only when opted in.
-    /// Secrets are ALWAYS redacted via Rust `kfr_core_diagnostics_redact_json` + local regex fallback.
-    /// </summary>
-    public void Log(string level, string category, string rawMessage, RustCoreControllerClient? rustCore)
+    private void Log(string level, string category, string rawMessage)
     {
         bool isHighPriority = level is "ERROR" or "WARN";
         if (!_verboseLoggingEnabled && !isHighPriority) return;
 
-        string sanitized = RedactSecrets(rawMessage, rustCore);
+        string sanitized = RedactSecrets(rawMessage);
         var entry = new WindowsDiagnosticLogEntry(
             Guid.NewGuid().ToString("D"),
             DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
@@ -300,11 +275,9 @@ public sealed partial class WindowsDiagnosticsManager
     /// <summary>
     /// Exports a single redacted JSON diagnostic bundle (`schemaVersion: 1`) atomically.
     /// </summary>
-    public string ExportDiagnosticBundle(
-        GpuDiagnosticReport gpuReport,
-        RustCoreControllerClient? rustCore)
+    public string ExportDiagnosticBundle(GpuDiagnosticReport gpuReport)
     {
-        var hw = RefreshHardwareProfile(gpuReport, rustCore);
+        var hw = RefreshHardwareProfile(gpuReport);
         Directory.CreateDirectory(LogDirectory);
 
         string filename = $"kfr-diagnostic-{DateTime.Now:yyyyMMdd-HHmmss}.json";
@@ -313,7 +286,7 @@ public sealed partial class WindowsDiagnosticsManager
 
         // Sanitize all log entries BEFORE serialization so JSON structure/escaping can never be corrupted
         var sanitizedLogs = GetRecentLogs()
-            .Select(l => l with { Message = RedactSecrets(l.Message, rustCore) })
+            .Select(l => l with { Message = RedactSecrets(l.Message) })
             .ToArray();
 
         var bundle = new ExportedWindowsDiagnosticBundle(
@@ -326,17 +299,9 @@ public sealed partial class WindowsDiagnosticsManager
 
         string json = JsonSerializer.Serialize(bundle, JsonPretty);
 
-        // Pass serialized JSON through Rust's JSON-aware redactor (never apply raw text regexes over JSON!)
-        string finalJson = json;
-        if (rustCore?.RedactDiagnostics(json) is string rustRedacted)
-        {
-            using var parsed = JsonDocument.Parse(rustRedacted);
-            finalJson = JsonSerializer.Serialize(parsed.RootElement, JsonPretty);
-        }
-
         lock (_fileIoLock)
         {
-            File.WriteAllText(tmpPath, finalJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.WriteAllText(tmpPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             File.Move(tmpPath, outPath, overwrite: true);
         }
 
@@ -344,12 +309,9 @@ public sealed partial class WindowsDiagnosticsManager
         return outPath;
     }
 
-    public static string RedactSecrets(string input, RustCoreControllerClient? rustCore = null)
+    private static string RedactSecrets(string input)
     {
-        if (string.IsNullOrEmpty(input)) return input;
-
-        string text = rustCore?.RedactDiagnostics(input) ?? input;
-        // Defense-in-depth fallback regex matching macOS MacDiagnosticsManager.redactSecrets
+        string text = input;
         text = BearerRegex().Replace(text, "$1<REDACTED>");
         text = Argon2Regex().Replace(text, "<REDACTED_ARGON2ID>");
         text = QuotedSecretDoubleRegex().Replace(text, "$1\"<REDACTED>\"");

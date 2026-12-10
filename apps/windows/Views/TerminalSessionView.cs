@@ -1,207 +1,223 @@
-// KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// Independent WinUI 3 remote PTY terminal panel backed by `:52888` `kfr-sidecar-v1`.
-
-using System;
-using System.Threading;
-using System.Threading.Tasks;
+using System.Text;
 using KenFutRemote.WinUI.Bridge;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.System;
 
 namespace KenFutRemote.WinUI.Views;
 
-public sealed class TerminalSessionView : Grid, IDisposable
+internal sealed class TerminalSessionView : Grid
 {
-    private readonly SidecarSessionContext? _remoteCtx;
-    private readonly TextBox _outputBox;
-    private readonly TextBox _inputBox;
-    private readonly Button _runButton;
-    private readonly object _handleLock = new();
-    private readonly ManualResetEventSlim _opsIdle = new(true);
-    private int _activeOps;
-    private bool _disposed;
-    private IntPtr _ptyHandle = IntPtr.Zero;
-    private CancellationTokenSource? _pollCts;
-    private Task? _pollTask;
+    private const int ScrollbackSize = 16_384;
+    private const int CellWidth = 8;
+    private const int CellHeight = 17;
 
-    public TerminalSessionView(string deviceName, SidecarSessionContext? remoteCtx, Action? restoreVideoFocus = null)
+    private readonly KfrRdBridgeClient _bridge;
+    private readonly ulong _session;
+    private readonly Decoder _decoder = Encoding.UTF8.GetDecoder();
+    private readonly StringBuilder _scrollback = new();
+    private readonly TextBlock _status = UiFactory.Caption("正在打开远端终端…");
+    private readonly TextBox _output = new()
     {
-        _remoteCtx = remoteCtx;
+        IsReadOnly = true,
+        AcceptsReturn = true,
+        TextWrapping = TextWrapping.Wrap,
+        FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+        FontSize = 13,
+    };
+    private readonly TextBox _input = new() { PlaceholderText = "输入远端命令" };
+    private readonly Button _send;
+    private readonly Button _close;
+    private readonly DispatcherTimer _refresh = new() { Interval = TimeSpan.FromMilliseconds(80) };
+    private int _terminalId;
+    private bool _opening = true;
+    private bool _openSubmitted;
+    private bool _ready;
+    private bool _busy;
+    private bool _requestClose;
+    private bool _dirty;
+    private (int Cols, int Rows) _sentSize;
+
+    internal TerminalSessionView(KfrRdBridgeClient bridge, ulong session, string deviceName)
+    {
+        _bridge = bridge;
+        _session = session;
+
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        var header = new TextBlock
+        Children.Add(new StackPanel
         {
-            Text = $"远程终端 · {deviceName}（kfr-sidecar-v1 PTY）",
-            FontSize = 15,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Margin = new Thickness(12, 10, 12, 8),
-        };
-        SetRow(header, 0);
-        Children.Add(header);
+            Spacing = 4, Margin = new Thickness(0, 0, 0, 8),
+            Children = { UiFactory.Title(deviceName, 16), _status },
+        });
+        SetRow(_output, 1);
+        Children.Add(_output);
 
-        _outputBox = new TextBox
-        {
-            IsReadOnly = true,
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap,
-            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
-            FontSize = 12.5,
-            Text = $"正在连接 {deviceName} 的终端…\r\n",
-            Margin = new Thickness(12, 0, 12, 8),
-        };
-        SetRow(_outputBox, 1);
-        Children.Add(_outputBox);
-
-        var bar = new Grid { ColumnSpacing = 8, Margin = new Thickness(12, 0, 12, 12) };
+        var bar = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 8, 0, 0) };
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        _inputBox = new TextBox { PlaceholderText = "输入远端命令并回车或点击发送" };
-        _inputBox.KeyDown += OnInputKeyDown;
-        _runButton = new Button { Content = "发送", IsEnabled = false };
-        UiFactory.KeepVideoFocus(_runButton, restoreVideoFocus);
-        _runButton.Click += OnSendClick;
-        SetColumn(_inputBox, 0);
-        SetColumn(_runButton, 1);
-        bar.Children.Add(_inputBox);
-        bar.Children.Add(_runButton);
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _send = UiFactory.PrimaryButton("发送", async (_, _) => await SendInputAsync());
+        _close = UiFactory.SecondaryButton("关闭终端", async (_, _) => await CloseAsync());
+        _input.KeyDown += async (_, args) =>
+        {
+            if (args.Key != VirtualKey.Enter || !_send.IsEnabled) return;
+            args.Handled = true;
+            await SendInputAsync();
+        };
+        _input.TextChanged += (_, _) => UpdateButtons();
+        SetColumn(_send, 1);
+        SetColumn(_close, 2);
+        bar.Children.Add(_input);
+        bar.Children.Add(_send);
+        bar.Children.Add(_close);
         SetRow(bar, 2);
         Children.Add(bar);
+        UpdateButtons();
 
-        Unloaded += (_, _) => Dispose();
-        _ = ConnectPtyAsync();
+        _refresh.Tick += OnRefresh;
+        Loaded += async (_, _) => await OpenAsync();
+        Unloaded += (_, _) => _refresh.Stop();
     }
 
-    private async Task ConnectPtyAsync()
+    private async Task OpenAsync()
     {
-        if (_remoteCtx is null)
+        if (_terminalId != 0) return;
+        _terminalId = 1;
+        var (cols, rows) = GridSize();
+        _sentSize = (cols, rows);
+        _refresh.Start();
+        bool submitted = await SendAsync("open", new { terminal_id = _terminalId, cols, rows });
+        if (!submitted)
         {
-            _outputBox.Text += "连接失败。请先建立远端直连会话。\r\n";
-            return;
+            _opening = false;
+            _refresh.Stop();
         }
-        IntPtr handle = await Task.Run(() => KfrSidecarClient.OpenPty(_remoteCtx, 120, 36));
-        if (handle == IntPtr.Zero)
+        else if (_opening || _ready)
         {
-            _outputBox.Text += "无法启动远端终端。请检查控制权限与连接状态。\r\n";
-            return;
+            _openSubmitted = true;
+            if (_opening) _status.Text = "已请求打开终端，等待远端响应。";
         }
-        bool closed;
-        lock (_handleLock)
+        UpdateButtons();
+    }
+
+    internal void ApplyEvent(KfrRdEvent message)
+    {
+        if (message.Handle != _session || message.TerminalId != _terminalId || _terminalId == 0) return;
+        if (!string.IsNullOrEmpty(message.Error))
         {
-            closed = _disposed;
-            if (!closed) _ptyHandle = handle;
+            _status.Text = message.Error;
+            if (_opening) _opening = _openSubmitted = false;
         }
-        if (closed)
+        if (message.TerminalBytes is { } bytes)
         {
-            await Task.Run(() => KfrSidecarClient.ClosePty(handle));
-            return;
-        }
-        _runButton.IsEnabled = true;
-        _outputBox.Text += $"已连接 {_remoteCtx.Endpoint}\r\n";
-        _pollCts = new CancellationTokenSource();
-        var token = _pollCts.Token;
-        _pollTask = Task.Run(() =>
-        {
-            while (!token.IsCancellationRequested)
+            for (int offset = 0; offset < bytes.Length;)
             {
-                IntPtr h = AcquireHandle();
-                if (h == IntPtr.Zero) break;
-                SidecarPtyPollDto? poll;
-                try { poll = KfrSidecarClient.PollPty(h, 120); }
-                finally { ReleaseHandle(); }
-                if (poll is null || !poll.Ok) break;
-                if (!string.IsNullOrEmpty(poll.Output))
-                {
-                    string chunk = poll.Output;
-                    DispatcherQueue.TryEnqueue(() => _outputBox.Text += chunk);
-                }
-                if (poll.Exited)
-                {
-                    int code = poll.ExitCode ?? 0;
-                    DispatcherQueue.TryEnqueue(() =>
-                    {
-                        _outputBox.Text += $"\r\n[远端 PTY 已退出，退出码: {code}]\r\n";
-                        _runButton.IsEnabled = false;
-                    });
-                    break;
-                }
+                int length = Math.Min(ScrollbackSize, bytes.Length - offset);
+                AppendOutput(bytes.AsSpan(offset, length), flush: false);
+                offset += length;
             }
-        }, token);
+        }
+
+        if (message.Closed == true)
+        {
+            AppendOutput([], flush: true);
+            _opening = _ready = _requestClose = _openSubmitted = false;
+            _refresh.Stop();
+            RefreshOutput();
+            if (string.IsNullOrEmpty(message.Error)) _status.Text = "远端终端已关闭。";
+        }
+        else if (_opening && message.Closed == false && string.IsNullOrEmpty(message.Error))
+        {
+            _opening = false;
+            _ready = true;
+            _status.Text = "远端终端已连接。";
+        }
+        UpdateButtons();
     }
 
-    private IntPtr AcquireHandle()
+    private void AppendOutput(ReadOnlySpan<byte> bytes, bool flush)
     {
-        lock (_handleLock)
+        Span<char> chars = new char[bytes.Length + 4];
+        int count = _decoder.GetChars(bytes, chars, flush);
+        if (count == 0) return;
+        _scrollback.Append(chars[..count]);
+        if (_scrollback.Length > ScrollbackSize)
         {
-            if (_disposed || _ptyHandle == IntPtr.Zero) return IntPtr.Zero;
-            if (++_activeOps == 1) _opsIdle.Reset();
-            return _ptyHandle;
+            int remove = _scrollback.Length - ScrollbackSize;
+            if (char.IsLowSurrogate(_scrollback[remove])) remove++;
+            _scrollback.Remove(0, remove);
+        }
+        _dirty = true;
+    }
+
+    private async void OnRefresh(object? sender, object args)
+    {
+        RefreshOutput();
+        if (!_openSubmitted || _busy || _requestClose) return;
+        var (cols, rows) = GridSize();
+        if ((cols, rows) == _sentSize) return;
+        _sentSize = (cols, rows);
+        await SendAsync("resize", new { terminal_id = _terminalId, cols, rows });
+    }
+
+    private void RefreshOutput()
+    {
+        if (!_dirty) return;
+        bool atEnd = _output.SelectionStart + _output.SelectionLength == _output.Text.Length;
+        _output.Text = _scrollback.ToString();
+        if (atEnd) _output.Select(_output.Text.Length, 0);
+        _dirty = false;
+    }
+
+    private (int Cols, int Rows) GridSize() =>
+        (Math.Clamp((int)_output.ActualWidth / CellWidth, 20, 500),
+         Math.Clamp((int)_output.ActualHeight / CellHeight, 5, 200));
+
+    private async Task SendInputAsync()
+    {
+        if (!_send.IsEnabled) return;
+        string line = _input.Text;
+        if (await SendAsync("input", new { terminal_id = _terminalId, data = line + "\r" }))
+            _input.Text = "";
+    }
+
+    private async Task CloseAsync()
+    {
+        if (!_close.IsEnabled) return;
+        _requestClose = true;
+        _status.Text = "正在关闭远端终端…";
+        if (!await SendAsync("close", new { terminal_id = _terminalId })) _requestClose = false;
+        UpdateButtons();
+    }
+
+    private async Task<bool> SendAsync(string operation, object parameters)
+    {
+        _busy = true;
+        UpdateButtons();
+        try
+        {
+            await Task.Run(() => _bridge.TerminalCall(_session, operation, parameters));
+            return true;
+        }
+        catch (KfrRdBridgeException error)
+        {
+            _status.Text = error.Message;
+            return false;
+        }
+        finally
+        {
+            _busy = false;
+            UpdateButtons();
         }
     }
 
-    private void ReleaseHandle()
+    private void UpdateButtons()
     {
-        lock (_handleLock)
-        {
-            if (_activeOps > 0 && --_activeOps == 0) _opsIdle.Set();
-        }
-    }
-
-    private void OnInputKeyDown(object sender, KeyRoutedEventArgs e)
-    {
-        if (e.Key == VirtualKey.Enter && _runButton.IsEnabled)
-        {
-            e.Handled = true;
-            OnSendClick(sender, e);
-        }
-    }
-
-    private void OnSendClick(object sender, RoutedEventArgs e)
-    {
-        string cmd = _inputBox.Text;
-        if (string.IsNullOrWhiteSpace(cmd)) return;
-        _inputBox.Text = "";
-        _ = Task.Run(() =>
-        {
-            IntPtr h = AcquireHandle();
-            if (h == IntPtr.Zero) return;
-            // 发送 CR（\r）同时兼容 Unix PTY（ICRNL）与 Windows ConPTY。
-            try { KfrSidecarClient.WritePty(h, cmd + "\r"); }
-            finally { ReleaseHandle(); }
-        });
-    }
-
-    public void Dispose()
-    {
-        IntPtr toClose;
-        lock (_handleLock)
-        {
-            if (_disposed) return;
-            _disposed = true;
-            toClose = _ptyHandle;
-            _ptyHandle = IntPtr.Zero;
-        }
-        _pollCts?.Cancel();
-        var pollTask = _pollTask;
-        _pollTask = null;
-        if (toClose != IntPtr.Zero)
-        {
-            _ = Task.Run(async () =>
-            {
-                if (pollTask is not null)
-                {
-                    try { await pollTask; } catch { /* ignore cancellation */ }
-                }
-                _opsIdle.Wait();
-                KfrSidecarClient.ClosePty(toClose);
-                _opsIdle.Dispose();
-                _pollCts?.Dispose();
-                _pollCts = null;
-            });
-        }
+        _input.IsEnabled = _openSubmitted && !_requestClose && !_busy;
+        _send.IsEnabled = _input.IsEnabled && _input.Text.Length > 0;
+        _close.IsEnabled = _input.IsEnabled;
     }
 }
