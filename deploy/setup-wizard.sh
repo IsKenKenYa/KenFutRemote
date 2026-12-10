@@ -203,112 +203,162 @@ main() {
   COMPOSE_FILE="$DEPLOY_DIR/docker-compose.yml"
   KEY_FILE="$DEPLOY_DIR/data/id_ed25519.pub"
   CLIENT_CONFIG_FILE="$DEPLOY_DIR/client-config.json"
+  STATE_FILE="$DEPLOY_DIR/.wizard-state"
 
   TOTAL_STAGES=5
 
-  banner "KenFutRemote 服务端部署向导（hbbs + hbbr + rustdesk-api）"
+  local start_stage=1
+  local force_restart=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --restart) force_restart=1; shift ;;
+      --from) start_stage="${2:-1}"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+
+  if [[ "$force_restart" -eq 0 && "$start_stage" -eq 1 && -f "$STATE_FILE" ]]; then
+    local last_done
+    last_done=$(grep -E '^LAST_COMPLETED_STAGE=' "$STATE_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
+    if [[ "$last_done" =~ ^[1-4]$ ]]; then
+      printf '\n  %s检测到上次已完成 Stage %s/%s（目录：%s）。%s\n' "$BLUE" "$last_done" "$TOTAL_STAGES" "$DEPLOY_DIR" "$RESET"
+      if confirm "直接从上次中断的 Stage $((last_done + 1)) 继续？（选 N 则从头重跑）"; then
+        start_stage=$((last_done + 1))
+      fi
+    fi
+  fi
+
+  save_stage_done() {
+    printf 'LAST_COMPLETED_STAGE=%s\n' "$1" > "$STATE_FILE"
+  }
+
+  # 续跑时从 .env 恢复已保存的变量，确保后续阶段可直接引用。
+  PUBLIC_HOST=$(_existing PUBLIC_HOST || true)
+  RUSTDESK_API_APP_REGISTER=$(_existing RUSTDESK_API_APP_REGISTER || true)
+
+  if [[ "$start_stage" -eq 1 ]]; then
+    banner "KenFutRemote 服务端部署向导（hbbs + hbbr + rustdesk-api）"
+  fi
 
   # ── Stage 1: 运行环境与云防火墙检查 ────────────────────────────────────────
-  stage "运行环境与云防火墙检查"
-  say "本向导将在 $DEPLOY_DIR 部署 hbbs（ID 信令）、hbbr（1024 Mbps 高码率中继）与 rustdesk-api（用户系统与地址簿）。"
-  if ! command -v docker >/dev/null 2>&1; then
-    warn "未检测到 docker，请先安装 Docker 后重新运行本向导。"
-    exit 1
-  fi
-  if ! docker compose version >/dev/null 2>&1; then
-    warn "未检测到 docker compose 插件，请先安装 docker-compose-plugin 后重新运行。"
-    exit 1
-  fi
-  if [[ ! -f "$COMPOSE_FILE" ]]; then
-    if ! command -v curl >/dev/null 2>&1; then
-      warn "未检测到 curl，无法自动下载 docker-compose.yml。"
+  if [[ "$start_stage" -le 1 ]]; then
+    stage "运行环境与云防火墙检查"
+    say "本向导将在 $DEPLOY_DIR 部署 hbbs（ID 信令）、hbbr（1024 Mbps 高码率中继）与 rustdesk-api（用户系统与地址簿）。"
+    if ! command -v docker >/dev/null 2>&1; then
+      warn "未检测到 docker，请先安装 Docker 后重新运行本向导。"
       exit 1
     fi
-    note "正在下载 docker-compose.yml 与 .env.example 到 $DEPLOY_DIR ..."
-    curl -fsSL "$RAW_BASE_URL/docker-compose.yml" -o "$COMPOSE_FILE"
-    curl -fsSL "$RAW_BASE_URL/.env.example" -o "$DEPLOY_DIR/.env.example"
+    if ! docker compose version >/dev/null 2>&1; then
+      warn "未检测到 docker compose 插件，请先安装 docker-compose-plugin 后重新运行。"
+      exit 1
+    fi
+    if [[ ! -f "$COMPOSE_FILE" ]]; then
+      if ! command -v curl >/dev/null 2>&1; then
+        warn "未检测到 curl，无法自动下载 docker-compose.yml。"
+        exit 1
+      fi
+      note "正在下载 docker-compose.yml 与 .env.example 到 $DEPLOY_DIR ..."
+      curl -fsSL "$RAW_BASE_URL/docker-compose.yml" -o "$COMPOSE_FILE"
+      curl -fsSL "$RAW_BASE_URL/.env.example" -o "$DEPLOY_DIR/.env.example"
+    fi
+    note "已检测到 $(docker --version) 与 $(docker compose version)"
+    step "请在云服务器安全组与系统防火墙放行以下端口："
+    step "  TCP: 21114（用户系统与管理后台）、21115（NAT 测试）、21116（ID 注册）、21117（中继）、21118-21119（Web 端可选）"
+    step "  UDP: 21116（ID 注册与打洞心跳）"
+    pause "确认云安全组端口已放行后，按 Enter 继续"
+    save_stage_done 1
+  else
+    _STAGE_INDEX=1
   fi
-  note "已检测到 $(docker --version) 与 $(docker compose version)"
-  step "请在云服务器安全组与系统防火墙放行以下端口："
-  step "  TCP: 21114（用户系统与管理后台）、21115-21119（ID/中继/WebSocket）"
-  step "  UDP: 21116（ID 注册与打洞心跳）"
-  pause "确认云安全组端口已放行后，按 Enter 继续"
 
   # ── Stage 2: 公网地址与用户系统策略 ────────────────────────────────────────
-  stage "配置服务器公网地址与用户注册策略"
-  DETECTED_IP=""
-  if command -v curl >/dev/null 2>&1; then
-    DETECTED_IP=$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || true)
-  fi
-  if [[ -n "$DETECTED_IP" ]]; then
-    note "自动探测到当前出口公网 IP 供参考：$DETECTED_IP"
-  fi
-  step "输入客户端访问本服务器使用的公网 IP 或域名（只填主机地址，不要带 http:// 或端口）。"
-  PUBLIC_HOST=""
-  while [[ -z "$PUBLIC_HOST" ]]; do
-    ask PUBLIC_HOST "服务器公网 IP 或域名:"
-    PUBLIC_HOST="${PUBLIC_HOST#http://}"
-    PUBLIC_HOST="${PUBLIC_HOST#https://}"
-    PUBLIC_HOST="${PUBLIC_HOST%%/*}"
-    if [[ -z "$PUBLIC_HOST" ]]; then
-      warn "公网地址不能为空，请重新输入。"
+  if [[ "$start_stage" -le 2 ]]; then
+    stage "配置服务器公网地址与用户注册策略"
+    DETECTED_IP=""
+    if command -v curl >/dev/null 2>&1; then
+      DETECTED_IP=$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || true)
     fi
-  done
-  write_env PUBLIC_HOST "$PUBLIC_HOST"
+    if [[ -n "$DETECTED_IP" ]]; then
+      note "自动探测到当前出口公网 IP 供参考：$DETECTED_IP"
+    fi
+    step "输入客户端访问本服务器使用的公网 IP 或域名（只填主机地址，不要带 http:// 或端口）。"
+    PUBLIC_HOST=""
+    while [[ -z "$PUBLIC_HOST" ]]; do
+      ask PUBLIC_HOST "服务器公网 IP 或域名:"
+      PUBLIC_HOST="${PUBLIC_HOST#http://}"
+      PUBLIC_HOST="${PUBLIC_HOST#https://}"
+      PUBLIC_HOST="${PUBLIC_HOST%%/*}"
+      if [[ -z "$PUBLIC_HOST" ]]; then
+        warn "公网地址不能为空，请重新输入。"
+      fi
+    done
+    write_env PUBLIC_HOST "$PUBLIC_HOST"
 
-  step "rustdesk-api 提供完整账号登录、2FA 与设备地址簿；建议自用关闭自助注册，由管理员在后台添加账号。"
-  if confirm "是否允许新用户自助注册账号？（默认建议 N 关闭）"; then
-    RUSTDESK_API_APP_REGISTER="true"
+    step "rustdesk-api 提供完整账号登录、2FA 与设备地址簿；建议自用关闭自助注册，由管理员在后台添加账号。"
+    if confirm "是否允许新用户自助注册账号？（默认建议 N 关闭）"; then
+      RUSTDESK_API_APP_REGISTER="true"
+    else
+      RUSTDESK_API_APP_REGISTER="false"
+    fi
+    write_env RUSTDESK_API_APP_REGISTER "$RUSTDESK_API_APP_REGISTER"
+    save_stage_done 2
   else
-    RUSTDESK_API_APP_REGISTER="false"
+    _STAGE_INDEX=2
   fi
-  write_env RUSTDESK_API_APP_REGISTER "$RUSTDESK_API_APP_REGISTER"
 
   # ── Stage 3: 拉取镜像并启动三件套服务 ──────────────────────────────────────
-  stage "拉取镜像并启动 hbbs / hbbr / rustdesk-api"
-  say "将在 $DEPLOY_DIR 执行 docker compose up -d（数据持久化至 ./data 与 ./api-data）。"
-  SERVICES_STARTED=0
-  if confirm "立即拉取镜像并启动三件套容器？"; then
-    docker compose --project-directory "$DEPLOY_DIR" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" pull
-    docker compose --project-directory "$DEPLOY_DIR" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d
-    SERVICES_STARTED=1
-    note "等待 hbbs 生成公钥文件 $KEY_FILE ..."
-    for _ in $(seq 1 30); do
-      [[ -s "$KEY_FILE" ]] && break
-      sleep 1
-    done
+  if [[ "$start_stage" -le 3 ]]; then
+    stage "拉取镜像并启动 hbbs / hbbr / rustdesk-api"
+    say "将在 $DEPLOY_DIR 执行 docker compose up -d（数据持久化至 ./data 与 ./api-data）。"
+    if confirm "立即拉取镜像并启动三件套容器？"; then
+      docker compose --project-directory "$DEPLOY_DIR" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" pull
+      docker compose --project-directory "$DEPLOY_DIR" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d
+      note "等待 hbbs 生成公钥文件 $KEY_FILE ..."
+      for _ in $(seq 1 30); do
+        [[ -s "$KEY_FILE" ]] && break
+        sleep 1
+      done
+    else
+      SKIPPED+=("手动启动服务：cd $DEPLOY_DIR && docker compose up -d")
+      warn "已跳过容器启动，后续可手动在 $DEPLOY_DIR 执行 docker compose up -d。"
+    fi
+    pause "按 Enter 进入客户端配置生成"
+    save_stage_done 3
   else
-    SKIPPED+=("手动启动服务：cd $DEPLOY_DIR && docker compose up -d")
-    warn "已跳过容器启动，后续可手动在 $DEPLOY_DIR 执行 docker compose up -d。"
+    _STAGE_INDEX=3
   fi
-  pause "按 Enter 进入客户端配置生成"
 
   # ── Stage 4: 读取公钥并生成客户端一键分发配置 ──────────────────────────────
-  stage "生成客户端一键分发配置"
-  SERVER_KEY=""
-  if [[ -s "$KEY_FILE" ]]; then
-    SERVER_KEY=$(tr -d '\r\n' < "$KEY_FILE")
-    CLIENT_JSON=$(printf '{"host":"%s:21116","relay":"%s:21117","api":"http://%s:21114","key":"%s"}' \
-      "$PUBLIC_HOST" "$PUBLIC_HOST" "$PUBLIC_HOST" "$SERVER_KEY")
-    printf '%s\n' "$CLIENT_JSON" > "$CLIENT_CONFIG_FILE"
-    say "已生成客户端分发配置并写入 $CLIENT_CONFIG_FILE（不入 Git）。"
-    step "在 KenFutRemote 客户端打开「设置 → 网络 → 一键粘贴配置」，直接粘贴下面整行 JSON："
-    printf '\n  %s%s%s\n\n' "$GREEN" "$CLIENT_JSON" "$RESET"
-    note "或手动填写四项："
-    note "  ID 服务器:   ${PUBLIC_HOST}:21116"
-    note "  中继服务器: ${PUBLIC_HOST}:21117"
-    note "  API 服务器: http://${PUBLIC_HOST}:21114"
-    note "  公钥 Key:   ${SERVER_KEY}"
+  if [[ "$start_stage" -le 4 ]]; then
+    stage "生成客户端一键分发配置"
+    SERVER_KEY=""
+    if [[ -s "$KEY_FILE" ]]; then
+      SERVER_KEY=$(tr -d '\r\n' < "$KEY_FILE")
+      CLIENT_JSON=$(printf '{"host":"%s:21116","relay":"%s:21117","api":"http://%s:21114","key":"%s"}' \
+        "$PUBLIC_HOST" "$PUBLIC_HOST" "$PUBLIC_HOST" "$SERVER_KEY")
+      printf '%s\n' "$CLIENT_JSON" > "$CLIENT_CONFIG_FILE"
+      say "已生成客户端分发配置并写入 $CLIENT_CONFIG_FILE（不入 Git）。"
+      step "在 KenFutRemote 客户端打开「设置 → 网络 → 一键粘贴配置」，直接粘贴下面整行 JSON："
+      printf '\n  %s%s%s\n\n' "$GREEN" "$CLIENT_JSON" "$RESET"
+      note "或手动填写四项："
+      note "  ID 服务器:   ${PUBLIC_HOST}:21116"
+      note "  中继服务器: ${PUBLIC_HOST}:21117"
+      note "  API 服务器: http://${PUBLIC_HOST}:21114"
+      note "  公钥 Key:   ${SERVER_KEY}"
+    else
+      SKIPPED+=("服务启动后读取公钥：cat $KEY_FILE")
+      warn "未检测到 $KEY_FILE，请先启动容器后再运行本向导或执行 cat $KEY_FILE。"
+    fi
+    pause "复制上方客户端配置后，按 Enter 进入用户系统管理后台核验"
+    save_stage_done 4
   else
-    SKIPPED+=("服务启动后读取公钥：cat $KEY_FILE")
-    warn "未检测到 $KEY_FILE，请先启动容器后再运行本向导或执行 cat $KEY_FILE。"
+    _STAGE_INDEX=4
   fi
-  pause "复制上方客户端配置后，按 Enter 进入用户系统管理后台核验"
 
   # ── Stage 5: 用户系统管理后台与健康核验 ────────────────────────────────────
   stage "用户系统管理后台与健康核验"
   ADMIN_URL="http://${PUBLIC_HOST}:21114"
-  if [[ "$SERVICES_STARTED" -eq 1 ]]; then
+  if [[ -f "$COMPOSE_FILE" && -f "$ENV_FILE" ]]; then
     say "当前容器状态："
     docker compose --project-directory "$DEPLOY_DIR" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps
     say "正在从 rustdesk-api 日志提取初始管理员账号与密码（仅在终端展示，不写入磁盘）："
@@ -317,13 +367,14 @@ main() {
     if [[ -n "$ADMIN_HINT" ]]; then
       printf '%s\n' "$ADMIN_HINT" | while IFS= read -r line; do note "$line"; done
     else
-      note "未在最近日志匹配到初始密码，可手动执行：docker compose -f $COMPOSE_FILE logs rustdesk-api | grep -iE 'admin|password'"
+      note "未在最近日志匹配到初始密码，可手动执行：cd $DEPLOY_DIR && docker compose logs rustdesk-api | grep -iE 'admin|password'"
     fi
   fi
   step "打开 Web 管理后台登录管理员账号、立即修改默认密码，并创建日常使用的个人账号："
   open_url "$ADMIN_URL"
   step "随后在公司与家里的 KenFutRemote 客户端登录同一账号，即可自动同步设备地址簿并支持 2FA。"
   pause "确认管理后台可访问后，按 Enter 完成部署"
+  rm -f "$STATE_FILE"
 
   finish
 }

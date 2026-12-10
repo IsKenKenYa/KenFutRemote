@@ -2,3 +2,4 @@
 /api-data/
 /.env
 /client-config.json
+/.wizard-state
