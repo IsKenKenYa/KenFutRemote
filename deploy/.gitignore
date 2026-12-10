@@ -1,2 +1,4 @@
 /data/
 /api-data/
+/.env
+/client-config.json
