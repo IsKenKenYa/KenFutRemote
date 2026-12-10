@@ -107,7 +107,8 @@ fn bridge_lifecycle_through_public_abi() {
     let mut local_peer = PeerConfig::default();
     local_peer.info.platform = "Linux".into();
     local_peer.store("123456789");
-    assert!(Config::file().starts_with(temporary.path().canonicalize().unwrap()));
+    let config_dir = Config::file().parent().unwrap().canonicalize().unwrap();
+    assert!(config_dir.starts_with(temporary.path().canonicalize().unwrap()));
     let peer_id = json!({"id":"123456789"});
     assert_eq!(
         rpc("list_peers", json!({}))["peers"][0]["platform"],
