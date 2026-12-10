@@ -27,10 +27,7 @@ struct KenFutRemoteApp: App {
     @State private var store: AppStore
 
     init() {
-        let localMac = detectLocalMacDevice()
-        let bridge = LocalKfrCoreBridge(localDevice: localMac)
-        let initializedStore = AppStore(client: bridge)
-        _store = State(initialValue: initializedStore)
+        _store = State(initialValue: AppStore())
     }
 
     var body: some Scene {
@@ -105,17 +102,10 @@ private struct StreamSessionWindowHost: View {
             keyboardSettings: $store.streamKeyboardSettings,
             permissions: store.permissions,
             diagnostics: store.diagnostics,
-            rustCore: store.rustCore,
-            unifiedCore: store.unifiedCore,
-            rdService: store.rdService,
-            onRefreshSessionId: {
-                await store.refreshRemoteSessionId(for: session.device)
-            }
+            rdService: store.rdService
         ) {
-            Task {
-                await store.disconnect(sessionId: session.id)
-                dismiss()
-            }
+            store.disconnect(sessionId: session.id)
+            dismiss()
         }
     }
 }

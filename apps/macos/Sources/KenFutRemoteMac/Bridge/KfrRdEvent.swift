@@ -1,0 +1,136 @@
+import Foundation
+
+struct KfrRdEvent: Decodable, Sendable {
+    enum Kind: String, Decodable, Sendable {
+        case onlineState = "online_state"
+        case peersChanged = "peers_changed"
+        case sessionState = "session_state"
+        case routeChanged = "route_changed"
+        case displays, cursor, clipboard
+        case fileProgress = "file_progress"
+        case incomingRequest = "incoming_request"
+        case incomingConnected = "incoming_connected"
+        case incomingClosed = "incoming_closed"
+        case sessionTwoFactorRequired = "session_2fa_required"
+        case sessionPasswordRequired = "session_password_required"
+        case fsDirList = "fs_dir_list"
+        case fsJobProgress = "fs_job_progress"
+        case fsOverrideConfirm = "fs_override_confirm"
+        case terminalOutput = "terminal_output"
+    }
+
+    enum Payload: Sendable {
+        case incomingRequest(KfrRdIncomingPeer)
+        case incomingConnected(KfrRdIncomingPeer)
+        case incomingClosed(KfrRdIncomingClosure)
+        case authentication(KfrRdAuthenticationChallenge)
+        case directory(KfrRdDirectory)
+        case fileJob(KfrRdFileJob)
+        case fileOverride(KfrRdFileOverride)
+        case terminal(KfrRdTerminalOutput)
+    }
+
+    let type: Kind
+    let sessionHandle: UInt64?
+    let onlineState: KfrRdOnlineState?
+    let state: String?
+    let routeTag: String?
+    let displays: [RemoteDisplayDescriptor]?
+    let activeIndex: UInt32?
+    let shape: String?
+    let text: String?
+    let percent: Int?
+    let payload: Payload?
+
+    private enum CodingKeys: String, CodingKey {
+        case type, state, displays, shape, text, percent, handle, title
+        case isRetry = "is_retry"
+        case sessionHandle = "session_handle"
+        case onlineState = "online_state"
+        case routeTag = "route_tag"
+        case activeIndex = "active_index"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        type = try values.decode(Kind.self, forKey: .type)
+        switch type {
+        case .sessionTwoFactorRequired, .sessionPasswordRequired, .fsDirList, .fsJobProgress,
+             .fsOverrideConfirm, .terminalOutput:
+            sessionHandle = try values.decode(UInt64.self, forKey: .handle)
+        default:
+            sessionHandle = try values.decodeIfPresent(UInt64.self, forKey: .sessionHandle)
+        }
+        onlineState = try values.decodeIfPresent(KfrRdOnlineState.self, forKey: .onlineState)
+        state = try values.decodeIfPresent(String.self, forKey: .state)
+        routeTag = try values.decodeIfPresent(String.self, forKey: .routeTag)
+        displays = try values.decodeIfPresent([RemoteDisplayDescriptor].self, forKey: .displays)
+        activeIndex = try values.decodeIfPresent(UInt32.self, forKey: .activeIndex)
+        shape = try values.decodeIfPresent(String.self, forKey: .shape)
+        text = try values.decodeIfPresent(String.self, forKey: .text)
+        percent = try values.decodeIfPresent(Int.self, forKey: .percent)
+        payload = switch type {
+        case .incomingRequest: .incomingRequest(try KfrRdIncomingPeer(from: decoder))
+        case .incomingConnected: .incomingConnected(try KfrRdIncomingPeer(from: decoder))
+        case .incomingClosed: .incomingClosed(try KfrRdIncomingClosure(from: decoder))
+        case .sessionTwoFactorRequired, .sessionPasswordRequired:
+            .authentication(KfrRdAuthenticationChallenge(
+                title: try values.decode(String.self, forKey: .title),
+                text: try values.decode(String.self, forKey: .text),
+                isTwoFactor: type == .sessionTwoFactorRequired,
+                isRetry: type == .sessionPasswordRequired ? try values.decode(Bool.self, forKey: .isRetry) : false
+            ))
+        case .fsDirList: .directory(try KfrRdDirectory(from: decoder))
+        case .fsJobProgress: .fileJob(try KfrRdFileJob(from: decoder))
+        case .fsOverrideConfirm: .fileOverride(try KfrRdFileOverride(from: decoder))
+        case .terminalOutput: .terminal(try KfrRdTerminalOutput(from: decoder))
+        default: nil
+        }
+    }
+}
+
+struct KfrRdIncomingPeer: Decodable, Identifiable, Sendable {
+    let connectionId: UInt32
+    let peerId: String
+    let name: String
+    let ip: String
+    let authorized: Bool?
+
+    var id: UInt32 { connectionId }
+
+    private enum CodingKeys: String, CodingKey {
+        case connectionId = "conn_id"
+        case peerId = "peer_id"
+        case name, ip, authorized
+    }
+}
+
+struct KfrRdIncomingClosure: Decodable, Sendable {
+    let connectionId: UInt32
+    let peerId: String
+
+    private enum CodingKeys: String, CodingKey {
+        case connectionId = "conn_id"
+        case peerId = "peer_id"
+    }
+}
+
+enum KfrRdIncomingAction: String, Sendable {
+    case accept, reject, disconnect
+
+    var label: String {
+        switch self {
+        case .accept: "接受"
+        case .reject: "拒绝"
+        case .disconnect: "立即断开"
+        }
+    }
+}
+
+struct KfrRdAuthenticationChallenge: Identifiable, Sendable {
+    let id = UUID()
+    let title: String
+    let text: String
+    let isTwoFactor: Bool
+    let isRetry: Bool
+}

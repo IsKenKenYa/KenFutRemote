@@ -76,10 +76,7 @@ struct SettingsSheetView: View {
             selectedTab = store.settingsInitialTab
             launchAtLogin = SMAppService.mainApp.status == .enabled
             store.permissions.refreshAllNoPrompt()
-            if store.unifiedCore?.isOpen == true {
-                store.refreshHostPermissions()
-            }
-            store.diagnostics.refreshHardwareProfile(rustCore: store.rustCore)
+            store.diagnostics.refreshHardwareProfile(engineAbiVersion: store.engineAbiVersion)
         }
         .onChange(of: store.settingsInitialTab) { _, nextTab in
             selectedTab = nextTab
@@ -147,46 +144,8 @@ struct SettingsSheetView: View {
 
     private var generalTab: some View {
         VStack(spacing: CcSpace.s4) {
-            if store.unifiedCore?.isOpen == true {
-                settingsCard {
-                    VStack(alignment: .leading, spacing: CcSpace.s3) {
-                        Toggle(
-                            isOn: Binding(
-                                get: { store.allowUnattendedPaired },
-                                set: { store.setUnattendedPairedEnabled($0) }
-                            )
-                        ) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("允许已配对设备免验证码直连（无人值守）")
-                                    .font(CcType.bodyMedium)
-                                Text("已配对的自有设备（当前 \(store.pairedClients.count) 台）可在单端口 :52888 秒连。")
-                                    .font(CcType.footnote)
-                                    .foregroundStyle(CcPalette.textSecondary)
-                            }
-                        }
-                        .toggleStyle(.switch)
-                        .disabled(!store.permissions.isScreenCaptureGranted)
-
-                        hairlineDivider
-
-                        Toggle(
-                            isOn: Binding(
-                                get: { store.allowRemoteAssist },
-                                set: { store.setRemoteAssistEnabled($0) }
-                            )
-                        ) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("允许新设备通过 6 位验证码接入")
-                                    .font(CcType.bodyMedium)
-                                Text("状态保存至 \(store.storeInfo?.state_path ?? "~/Library/Application Support/KenFutRemote/kfr-state.json")。")
-                                    .font(CcType.footnote)
-                                    .foregroundStyle(CcPalette.textSecondary)
-                            }
-                        }
-                        .toggleStyle(.switch)
-                        .disabled(!store.permissions.isScreenCaptureGranted)
-                    }
-                }
+            settingsCard {
+                PermanentPasswordSettingsView(service: store.rdService)
             }
 
             settingsCard {
@@ -231,24 +190,6 @@ struct SettingsSheetView: View {
 
                     Toggle(
                         isOn: Binding(
-                            get: { store.keepMacAwake },
-                            set: { store.keepMacAwake = $0 }
-                        )
-                    ) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("让这台 Mac 保持唤醒状态")
-                                .font(CcType.bodyMedium)
-                            Text("防止电脑休眠导致无法远程访问。")
-                                .font(CcType.footnote)
-                                .foregroundStyle(CcPalette.textSecondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
-
-                    hairlineDivider
-
-                    Toggle(
-                        isOn: Binding(
                             get: { store.privacyScreen.isActive },
                             set: { enabled in
                                 if enabled {
@@ -268,26 +209,6 @@ struct SettingsSheetView: View {
                         }
                     }
                     .toggleStyle(.switch)
-
-                    hairlineDivider
-
-                    HStack {
-                        Text("关闭窗口时")
-                            .font(CcType.bodyMedium)
-                        Spacer()
-                        Picker(
-                            "",
-                            selection: Binding(
-                                get: { store.closeWindowBehavior },
-                                set: { store.closeWindowBehavior = $0 }
-                            )
-                        ) {
-                            Text("隐藏到菜单栏").tag("隐藏到菜单栏")
-                            Text("直接退出应用").tag("直接退出应用")
-                        }
-                        .labelsHidden()
-                        .frame(width: 150)
-                    }
                 }
             }
         }
@@ -335,43 +256,6 @@ struct SettingsSheetView: View {
                 }
             }
 
-            if store.unifiedCore?.isOpen == true {
-                settingsCard {
-                    VStack(alignment: .leading, spacing: CcSpace.s3) {
-                        HStack {
-                            Text("被控端权限")
-                                .font(CcType.bodySemibold)
-                            Spacer()
-                            Button {
-                                store.refreshHostPermissions()
-                            } label: {
-                                Label("刷新", systemImage: KfrIcon.refresh.rawValue)
-                            }
-                            .buttonStyle(KfrActionButtonStyle(variant: .secondary))
-                        }
-
-                        ForEach(HostPermission.toggleable) { permission in
-                            Toggle(
-                                isOn: Binding(
-                                    get: { (store.hostPermissions & permission.rawValue) != 0 },
-                                    set: { store.setHostPermission(permission, enabled: $0) }
-                                )
-                            ) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(permission.title).font(CcType.bodyMedium)
-                                    Text(permission.consequence).font(CcType.footnote).foregroundStyle(CcPalette.textSecondary)
-                                }
-                            }
-                            .toggleStyle(.switch)
-                        }
-
-                        hairlineDivider
-                        Text(store.hostPermissionStatusText)
-                            .font(CcType.footnote)
-                            .foregroundStyle(CcPalette.textSecondary)
-                    }
-                }
-            }
 
             settingsCard {
                 let diag = store.permissions.diagnostics
@@ -452,22 +336,6 @@ struct SettingsSheetView: View {
         settingsCard {
             VStack(spacing: CcSpace.s4) {
                 HStack {
-                    Text("视频编码格式")
-                        .font(CcType.bodyMedium)
-                    Spacer()
-                    Picker("", selection: $store.settings.codec) {
-                        ForEach(VideoCodec.allCases) { codec in
-                            Text(codec.displayName).tag(codec)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 220)
-                }
-
-                hairlineDivider
-
-                HStack {
                     Text("采集分辨率档位")
                         .font(CcType.bodyMedium)
                     Spacer()
@@ -497,43 +365,10 @@ struct SettingsSheetView: View {
                     .frame(width: 280)
                 }
 
-                hairlineDivider
-
-                VStack(alignment: .leading, spacing: CcSpace.s2) {
-                    HStack {
-                        Text("目标码率（最高 500 Mbps）")
-                            .font(CcType.bodyMedium)
-                        Spacer()
-                        Slider(
-                            value: Binding(
-                                get: { Double(store.settings.bitrateKbps) / 1000.0 },
-                                set: { store.settings.bitrateKbps = Int($0.rounded()) * 1000 }
-                            ),
-                            in: Double(StreamSettings.minBitrateMbps)...Double(StreamSettings.maxBitrateMbps),
-                            step: 4
-                        )
-                        .frame(width: 200)
-                        Text("\(Int(store.settings.bitrateMbps)) Mbps")
-                            .font(CcType.footnoteMedium.monospacedDigit())
-                            .frame(width: 72, alignment: .trailing)
-                    }
-
-                    HStack(spacing: 6) {
-                        Spacer()
-                        ForEach(StreamSettings.bitratePresetsMbps, id: \.self) { mbps in
-                            Button("\(mbps)M") {
-                                store.settings.bitrateKbps = mbps * 1000
-                            }
-                            .buttonStyle(KfrActionButtonStyle(variant: .secondary))
-                            .monospacedDigit()
-                        }
-                    }
-                }
-
                 HStack {
                     Spacer()
-                    Button("保存串流参数") {
-                        Task { await store.saveSettings(store.settings) }
+                    Button("完成") {
+                        dismissWindow(id: "settings")
                     }
                     .buttonStyle(KfrActionButtonStyle(variant: .primary))
                 }
@@ -688,7 +523,7 @@ struct SettingsSheetView: View {
                             do {
                                 let url = try store.diagnostics.exportDiagnosticBundle(
                                     permissions: store.permissions,
-                                    rustCore: store.rustCore
+                                    engineAbiVersion: store.engineAbiVersion
                                 )
                                 NSWorkspace.shared.activateFileViewerSelecting([url])
                             } catch {
@@ -700,7 +535,7 @@ struct SettingsSheetView: View {
                         .buttonStyle(KfrActionButtonStyle(variant: .primary))
 
                         Button("刷新硬件探测") {
-                            store.diagnostics.refreshHardwareProfile(rustCore: store.rustCore)
+                            store.diagnostics.refreshHardwareProfile(engineAbiVersion: store.engineAbiVersion)
                         }
                         .buttonStyle(KfrActionButtonStyle(variant: .secondary))
 

@@ -125,11 +125,6 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let ownerUsername: String?
     public let sharePermission: SharePermission?
     public let maxRelayBitrateKbps: UInt32?
-    /// 单端口 UDP `:52888` 上 `kfr-lan-direct-v1` 认证配对的结果：同一端口用 ALPN 多路复用
-    /// `kfr-media-v1` 音视频流，`lanSessionId` 与 `lanSpkiPin` 是该会话的凭证与证书指纹。
-    public let lanSessionId: String?
-    public let lanSpkiPin: String?
-    public let mediaPort: UInt16?
 
     public init(
         id: String,
@@ -141,10 +136,7 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
         resolutionHint: String = "2560x1440",
         ownerUsername: String? = nil,
         sharePermission: SharePermission? = nil,
-        maxRelayBitrateKbps: UInt32? = nil,
-        lanSessionId: String? = nil,
-        lanSpkiPin: String? = nil,
-        mediaPort: UInt16? = nil
+        maxRelayBitrateKbps: UInt32? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -156,9 +148,6 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.ownerUsername = ownerUsername
         self.sharePermission = sharePermission
         self.maxRelayBitrateKbps = maxRelayBitrateKbps
-        self.lanSessionId = lanSessionId
-        self.lanSpkiPin = lanSpkiPin
-        self.mediaPort = mediaPort
     }
 
     public var isShared: Bool {
@@ -194,98 +183,32 @@ public enum CaptureResolutionPreset: String, Codable, Sendable, CaseIterable, Ha
     }
 }
 
-/// Runtime stream preferences mapped onto `ConnectOptions` & `CaptureSettingRequest`.
+/// 本机采集与画面显示设置。
 public struct StreamSettings: Codable, Sendable, Equatable {
-    public var codec: VideoCodec
     public var targetFps: Int
-    public var bitrateKbps: Int
-    public var serverUrl: String
     public var captureResolution: CaptureResolutionPreset
 
     public static let supportedFrameRates: [Int] = [60, 120, 144, 165, 240]
-    public static let minBitrateMbps: Int = 4
-    public static let maxBitrateMbps: Int = 500
-    public static let bitratePresetsMbps: [Int] = [20, 80, 150, 300, 500]
-
-    public static let `default` = StreamSettings(
-        codec: .hevc,
-        targetFps: 144,
-        bitrateKbps: 50_000,
-        serverUrl: "https://signal.kenfutremote.local:8443",
-        captureResolution: .balancedLogical
-    )
-
-    public init(
-        codec: VideoCodec,
-        targetFps: Int,
-        bitrateKbps: Int,
-        serverUrl: String,
-        captureResolution: CaptureResolutionPreset = .balancedLogical
-    ) {
-        self.codec = codec
-        self.targetFps = targetFps
-        self.bitrateKbps = bitrateKbps
-        self.serverUrl = serverUrl
-        self.captureResolution = captureResolution
-    }
-
-    public var bitrateMbps: Double {
-        Double(bitrateKbps) / 1000.0
-    }
+    public static let `default` = StreamSettings(targetFps: 144, captureResolution: .balancedLogical)
 }
 
-/// Live telemetry snapshot displayed in the stream HUD.
-public struct StreamTelemetrySnapshot: Sendable, Equatable {
-    public let fps: Double
-    public let bitrateMbps: Double
-    public let rttMs: Double
-    public let decodeMs: Double
-    public let renderMs: Double
-    public let route: ConnectionRoute
-    public let codec: VideoCodec
-
-    public init(
-        fps: Double,
-        bitrateMbps: Double,
-        rttMs: Double,
-        decodeMs: Double,
-        renderMs: Double,
-        route: ConnectionRoute,
-        codec: VideoCodec
-    ) {
-        self.fps = fps
-        self.bitrateMbps = bitrateMbps
-        self.rttMs = rttMs
-        self.decodeMs = decodeMs
-        self.renderMs = renderMs
-        self.route = route
-        self.codec = codec
-    }
-}
-
-/// Active streaming session descriptor returned by `KfrCoreClientProtocol`.
+/// 本机预览或 RustDesk 会话的窗口状态。
 public struct ActiveStreamSession: Identifiable, Sendable, Equatable {
     var rdTarget: KfrRdTarget?
     public let id: String
     public let device: DeviceItem
     public let settings: StreamSettings
     public let effectivePermission: SharePermission
-    public let negotiatedRoute: ConnectionRoute
-    public let effectiveBitrateKbps: Int
 
     public init(
         id: String,
         device: DeviceItem,
         settings: StreamSettings,
-        effectivePermission: SharePermission,
-        negotiatedRoute: ConnectionRoute,
-        effectiveBitrateKbps: Int
+        effectivePermission: SharePermission
     ) {
         self.id = id
         self.device = device
         self.settings = settings
         self.effectivePermission = effectivePermission
-        self.negotiatedRoute = negotiatedRoute
-        self.effectiveBitrateKbps = effectiveBitrateKbps
     }
 }

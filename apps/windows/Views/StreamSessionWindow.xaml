@@ -6,11 +6,10 @@
     xmlns:local="using:KenFutRemote.WinUI.Views"
     Title="远控画面">
 
-    <!-- Full-bleed D3D11 SwapChainPanel with UU-style two-state floating glass capsule HUD at top center -->
-    <Grid RequestedTheme="Dark" Background="#0A0D12" PreviewKeyDown="OnRootPreviewKeyDown" PreviewKeyUp="OnRootPreviewKeyUp">
+    <Grid Background="{ThemeResource KfrCanvasBrush}" PreviewKeyDown="OnRootPreviewKeyDown" PreviewKeyUp="OnRootPreviewKeyUp">
         <local:StreamVideoInputGrid
             x:Name="VideoInputSurface"
-            Background="Transparent"
+            Background="#0A0D12"
             IsTabStop="True"
             AllowDrop="True"
             LostFocus="OnVideoLostFocus"
@@ -35,8 +34,8 @@
                 VerticalAlignment="Top"
                 Margin="14,56,14,14"
                 CornerRadius="10"
-                Background="#C4000000"
-                BorderBrush="#33FFFFFF"
+                Background="{StaticResource KfrOverlayBgBrush}"
+                BorderBrush="{StaticResource KfrOverlayBorderBrush}"
                 BorderThickness="1"
                 Padding="12,10">
                 <StackPanel Spacing="4">
@@ -44,35 +43,32 @@
                         Text="KenFutRemote 性能归因 OSD"
                         FontSize="12"
                         FontWeight="Bold"
-                        Foreground="White" />
+                        Foreground="{StaticResource KfrOverlayTextBrush}" />
                     <TextBlock
                         x:Name="OsdFpsLine"
                         FontSize="11.5"
                         FontFamily="Cascadia Mono, Consolas"
                         Typography.NumeralAlignment="Tabular"
-                        Foreground="#4ADE80" />
+                        Foreground="{StaticResource KfrOverlayLiveBrush}" />
                     <TextBlock
                         x:Name="OsdTimingLine"
                         FontSize="11.5"
                         FontFamily="Cascadia Mono, Consolas"
                         Typography.NumeralAlignment="Tabular"
-                        Foreground="#E4E4E7" />
+                        Foreground="{StaticResource KfrOverlayTextBrush}" />
                     <TextBlock
                         x:Name="OsdBottleneckLine"
                         FontSize="11.5"
                         FontFamily="Cascadia Mono, Consolas"
                         Typography.NumeralAlignment="Tabular"
-                        Foreground="#22D3EE" />
-                    <TextBlock
-                        x:Name="OsdPolicyLine"
-                        FontSize="11"
-                        FontFamily="Cascadia Mono, Consolas"
-                        Typography.NumeralAlignment="Tabular"
-                        Foreground="#A1A1AA" />
+                        Foreground="{StaticResource KfrOverlayMutedBrush}" />
                 </StackPanel>
             </Border>
 
         </local:StreamVideoInputGrid>
+
+        <Grid x:Name="ToolSessionHost" Margin="16" />
+        <Grid x:Name="ConnectionQualityHost" RequestedTheme="Dark" HorizontalAlignment="Right" VerticalAlignment="Center" />
 
             <!-- Actionable Error Overlay (hidden unless capture fails) -->
             <Border
@@ -82,26 +78,26 @@
                 VerticalAlignment="Center"
                 MaxWidth="480"
                 CornerRadius="16"
-                Background="#E61C1C1E"
-                BorderBrush="#40FFFFFF"
+                Background="{ThemeResource KfrCardBrush}"
+                BorderBrush="{ThemeResource KfrBorderBrush}"
                 BorderThickness="1"
                 Padding="28">
                 <StackPanel Spacing="14" HorizontalAlignment="Center">
                     <FontIcon
                         Glyph="&#xE7BA;"
                         FontSize="36"
-                        Foreground="#FB923C"
+                        Foreground="{ThemeResource KfrWarningBrush}"
                         HorizontalAlignment="Center" />
                     <TextBlock
                         Text="无法启动画面采集或远端连接"
                         FontSize="17"
                         FontWeight="SemiBold"
-                        Foreground="#F4F4F5"
+                        Foreground="{ThemeResource KfrTextBrush}"
                         HorizontalAlignment="Center" />
                     <TextBlock
                         x:Name="ErrorDetailText"
                         FontSize="13"
-                        Foreground="#A1A1AA"
+                        Foreground="{ThemeResource KfrMutedBrush}"
                         TextWrapping="Wrap"
                         TextAlignment="Center" />
                     <Button
@@ -110,20 +106,15 @@
                         AllowFocusOnInteraction="False"
                         Click="OnRetryCaptureClick"
                         HorizontalAlignment="Center"
-                        Background="#0A84FF"
-                        Foreground="White"
+                        Background="{ThemeResource KfrAccentBrush}"
+                        Foreground="{ThemeResource KfrOnAccentBrush}"
                         CornerRadius="8"
                         Padding="18,8" />
                 </StackPanel>
             </Border>
         <Grid
-            x:Name="ToolDrawerHost"
-            HorizontalAlignment="Right"
-            VerticalAlignment="Stretch"
-            Margin="16,60,16,56" />
-
-        <Grid
             x:Name="FloatingCapsuleHost"
+            RequestedTheme="Dark"
             VerticalAlignment="Top"
             Margin="12,10,12,0" />
         <Grid

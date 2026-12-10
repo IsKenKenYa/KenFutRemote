@@ -8,9 +8,6 @@ struct DeviceDetailView: View {
     let device: DeviceItem
     let onLaunchSession: (DeviceItem, Bool) -> Void
     let onOpenStreamWindow: (String) -> Void
-    let onOpenFileTransfer: (DeviceItem) -> Void
-    let onOpenTerminal: (DeviceItem) -> Void
-    let onOpenPortForward: (DeviceItem) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var heroHovering = false
@@ -22,10 +19,6 @@ struct DeviceDetailView: View {
     private var isLocalSelf: Bool { device.id == "local-this-mac" }
     private var isRustDesk: Bool { store.rustDeskPeers.contains { $0.id == device.id } }
     private var canLaunch: Bool { (device.isOnline || isRustDesk) && activeForThisDevice == nil }
-    private var isPaired: Bool {
-        guard let addr = device.observedAddress else { return false }
-        return store.savedHosts.contains { $0.endpoint == addr && $0.paired }
-    }
 
     var body: some View {
         ScrollView {
@@ -94,18 +87,7 @@ struct DeviceDetailView: View {
             }
             .buttonStyle(KfrActionButtonStyle(variant: .primary, large: true))
         } else {
-            Button {
-                if let addr = device.observedAddress {
-                    Task { await store.probeSingleHost(endpoint: addr) }
-                }
-            } label: {
-                Label(
-                    store.isProbingPresence ? "正在检测…" : "重新检测",
-                    systemImage: KfrIcon.power.rawValue
-                )
-            }
-            .buttonStyle(KfrActionButtonStyle(variant: .secondary, large: true))
-            .disabled(store.isProbingPresence || device.observedAddress == nil)
+            Label("设备离线", systemImage: KfrIcon.power.rawValue)
         }
     }
 
@@ -153,38 +135,6 @@ struct DeviceDetailView: View {
                 onLaunchSession(device, true)
             }
 
-            verticalDivider
-
-            toolStripButton(
-                icon: .fileTransfer,
-                label: "文件传输",
-                enabled: !isRustDesk && device.isOnline,
-                helpText: isRustDesk ? "RustDesk 设备请在进入桌面后拖入文件" : "打开双栏文件管理"
-            ) {
-                onOpenFileTransfer(device)
-            }
-
-            verticalDivider
-
-            toolStripButton(
-                icon: .terminal,
-                label: "终端",
-                enabled: !isRustDesk && device.isOnline,
-                helpText: isRustDesk ? "RustDesk 节点暂不支持独立终端面板" : "打开远程终端"
-            ) {
-                onOpenTerminal(device)
-            }
-
-            verticalDivider
-
-            toolStripButton(
-                icon: .portForward,
-                label: "端口映射",
-                enabled: !isRustDesk && !isLocalSelf && device.isOnline,
-                helpText: isRustDesk ? "RustDesk 节点暂不支持独立端口映射" : "打开 TCP 端口映射"
-            ) {
-                onOpenPortForward(device)
-            }
         }
         .frame(height: 44)
     }
@@ -220,12 +170,6 @@ struct DeviceDetailView: View {
             .frame(height: 1)
     }
 
-    private var verticalDivider: some View {
-        Rectangle()
-            .fill(CcPalette.borderHairline)
-            .frame(width: 1)
-            .frame(maxHeight: .infinity)
-    }
 
     private var securityLabel: String {
         if isLocalSelf { return "本机预览" }
@@ -239,7 +183,7 @@ struct DeviceDetailView: View {
     private var pairingLabel: String {
         if isLocalSelf { return "本机环境" }
         if isRustDesk { return "ID 已登记" }
-        return isPaired ? "已永久配对" : "需验证码"
+        return "远端设备"
     }
 
     private var endpointLabel: String? {

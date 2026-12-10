@@ -1,113 +1,50 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// Thin Device Stage & All-Devices Grid views. Zero business logic: delegates connect/disconnect to MainWindow.
-
 using KenFutRemote.WinUI.Bridge;
-using KenFutRemote.WinUI.Localization;
 using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Media;
-using Windows.Foundation;
-using Windows.UI;
 
 namespace KenFutRemote.WinUI.Views;
 
 internal static class DeviceStageView
 {
     public static UIElement BuildDetail(
-        DeviceItem device,
-        ActiveStreamSession? activeSession,
-        StreamSettings streamSettings,
-        bool isPairedUnattended,
-        bool isSelfHost,
-        UIElement? topBanner,
-        Action<DeviceItem, SharePermission> onConnect,
-        Action onFocusWindow,
-        Action onDisconnect,
-        Action<DeviceItem> onRemoveHost,
-        Action<DeviceItem>? onToggleFavorite = null,
-        Action<DeviceItem>? onEditAddressBook = null,
-        Action<DeviceItem>? onFileTransfer = null,
-        Action<DeviceItem>? onTerminal = null,
-        Action<DeviceItem>? onPortForward = null,
-        Action? onStreamSettings = null,
-        bool isRustDesk = false)
+        DeviceItem device, ActiveStreamSession? activeSession, bool isSelfHost,
+        Action<DeviceItem, KfrRdSessionMode> onConnect, Action onFocusWindow, Action onDisconnect,
+        Action<DeviceItem> onRemoveHost, Action<DeviceItem> onToggleFavorite, Action<DeviceItem> onEditAddressBook)
     {
-        var root = new StackPanel { Spacing = 16 };
-        if (topBanner is not null) root.Children.Add(topBanner);
-
-        // Hero Gradient Card (matches macOS DeviceStageView aesthetic)
-        var heroBrush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
-        if (device.Platform == DevicePlatform.Macos)
-        {
-            heroBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0x9C, 0xC6, 0xFA), Offset = 0 });
-            heroBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0x4E, 0x9F, 0xF5), Offset = 0.5 });
-            heroBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0x7A, 0xB8, 0xF5), Offset = 1 });
-        }
-        else
-        {
-            heroBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0x1D, 0x4E, 0xD8), Offset = 0 });
-            heroBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0x0F, 0x76, 0x6E), Offset = 0.6 });
-            heroBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(255, 0x1E, 0x29, 0x3B), Offset = 1 });
-        }
-
         var heroGrid = new Grid { Height = 240 };
-        var heroRadius = new CornerRadius(16, 16, 0, 0);
         heroGrid.Children.Add(new Border
         {
-            CornerRadius = heroRadius,
-            Background = heroBrush,
+            CornerRadius = new CornerRadius(12, 12, 0, 0),
+            Background = UiFactory.DeviceHero(device.IsOnline),
         });
-        var platformIcon = UiFactory.Icon("\uE7F4", 52, UiFactory.Brush(255, 255, 255, 115));
-        platformIcon.HorizontalAlignment = HorizontalAlignment.Center;
-        platformIcon.VerticalAlignment = VerticalAlignment.Center;
-        heroGrid.Children.Add(platformIcon);
-
-        var scrim = new LinearGradientBrush { StartPoint = new Point(0, 0.35), EndPoint = new Point(0, 1) };
-        scrim.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0, 0, 0, 0), Offset = 0 });
-        scrim.GradientStops.Add(new GradientStop { Color = Color.FromArgb(195, 14, 16, 22), Offset = 1 });
-        heroGrid.Children.Add(new Border { CornerRadius = heroRadius, Background = scrim });
-
-        var meta = new StackPanel { Spacing = 4, Margin = new Thickness(16), VerticalAlignment = VerticalAlignment.Top };
-        if (isPairedUnattended)
-        {
-            meta.Children.Add(UiFactory.Pill(
-                AppStrings.IsEnglish ? "Unattended Ready" : "已配对 · 免码直连",
-                UiFactory.Brush(0x14, 0x53, 0x2D, 220),
-                UiFactory.Brush(0x86, 0xEF, 0xAC)));
-        }
-        string subLine = isSelfHost
-            ? $"{device.PlatformDisplayName} · {device.ResolutionHint}"
-            : $"{device.PlatformDisplayName} · {device.ObservedAddress ?? device.Id}";
-        meta.Children.Add(new TextBlock { Text = subLine, FontSize = 12.5, Foreground = UiFactory.Brush(0xE5, 0xE7, 0xEB) });
-        heroGrid.Children.Add(meta);
+        var platform = KfrIcons.PlatformBadge(device.Platform, 68);
+        platform.HorizontalAlignment = HorizontalAlignment.Center;
+        platform.VerticalAlignment = VerticalAlignment.Center;
+        platform.Margin = new Thickness(0, 0, 0, 42);
+        heroGrid.Children.Add(platform);
 
         var actions = new StackPanel
         {
             Orientation = Orientation.Horizontal, Spacing = 8,
             VerticalAlignment = VerticalAlignment.Bottom, HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 0, 0, 22),
+            Margin = new Thickness(0, 0, 0, 20),
         };
         if (activeSession is not null)
         {
-            actions.Children.Add(UiFactory.PrimaryButton(AppStrings.T("action.show_window"), (_, _) => onFocusWindow()));
-            actions.Children.Add(UiFactory.SecondaryButton(AppStrings.T("action.disconnect"), (_, _) => onDisconnect(), UiFactory.DangerRed));
+            actions.Children.Add(UiFactory.PrimaryButton("显示会话窗口", (_, _) => onFocusWindow()));
+            actions.Children.Add(UiFactory.SecondaryButton("断开连接", (_, _) => onDisconnect(), UiFactory.DangerRed));
         }
         else
         {
-            var enter = UiFactory.PrimaryButton(
-                isSelfHost ? "本机画面自测" : AppStrings.IsEnglish ? "Enter desktop →" : "进入桌面 →",
-                (_, _) => onConnect(device, SharePermission.Control));
-            enter.Background = UiFactory.ObsidianGlass();
-            enter.CornerRadius = new CornerRadius(16);
-            enter.Opacity = 0.86;
-            heroGrid.PointerEntered += (_, _) => enter.Opacity = 1;
-            heroGrid.PointerExited += (_, _) => enter.Opacity = 0.86;
-            actions.Children.Add(enter);
+            actions.Children.Add(UiFactory.PrimaryButton(
+                isSelfHost ? "本机画面自测" : "进入桌面",
+                (_, _) => onConnect(device, KfrRdSessionMode.Control)));
         }
         heroGrid.Children.Add(actions);
 
-        var bar = new Grid { Height = 43 };
+        var bar = new Grid { Height = 44 };
         Button Tool(string glyph, string label, Action? action = null)
         {
             bool iconOnly = label.Length == 0;
@@ -118,139 +55,155 @@ internal static class DeviceStageView
             });
             var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
             content.Children.Add(UiFactory.Icon(glyph));
-            if (!iconOnly) content.Children.Add(UiFactory.Caption(label, wrap: false));
+            if (!iconOnly) content.Children.Add(UiFactory.Caption(label, UiFactory.SubtleText, wrap: false));
             var button = new Button
             {
-                Content = content, Background = UiFactory.Brush(0, 0, 0, 0),
+                Content = content, Background = UiFactory.Transparent,
                 BorderBrush = UiFactory.CardBorder, BorderThickness = new Thickness(0, 0, iconOnly ? 0 : 1, 0),
                 HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Center, Padding = new Thickness(4, 0, 4, 0),
-                CornerRadius = UiFactory.InnerRadius,
+                CornerRadius = UiFactory.ControlRadius,
             };
+            UiFactory.SetButtonHover(button, UiFactory.HoverBg, UiFactory.SubtleText);
             if (action is not null) button.Click += (_, _) => action();
             Grid.SetColumn(button, column);
             bar.Children.Add(button);
             return button;
         }
 
-        if (!isRustDesk)
-            Tool("\uE8B7", AppStrings.IsEnglish ? "Files" : "文件传输", () => onFileTransfer?.Invoke(device)).IsEnabled = onFileTransfer is not null;
-        Tool("\uE7B3", AppStrings.IsEnglish ? "Watch" : "观看模式", () => onConnect(device, SharePermission.ViewOnly));
-        if (!isRustDesk)
+        if (!isSelfHost)
         {
-            Tool("\uE756", AppStrings.IsEnglish ? "Terminal" : "终端", () => onTerminal?.Invoke(device)).IsEnabled = onTerminal is not null && !isSelfHost;
-            Tool("\uE8AB", AppStrings.IsEnglish ? "Ports" : "端口映射", () => onPortForward?.Invoke(device)).IsEnabled = onPortForward is not null && !isSelfHost;
+            Tool("\uE8B7", "文件传输", () => onConnect(device, KfrRdSessionMode.FileTransfer));
+            Tool("\uE7B3", "观看模式", () => onConnect(device, KfrRdSessionMode.ViewOnly));
+            Tool("\uE756", "终端", () => onConnect(device, KfrRdSessionMode.Terminal));
+            var menu = new MenuFlyout();
+            AddDeviceAction(menu, device.DisplayName.StartsWith("★ ", StringComparison.Ordinal) ? "取消收藏" : "收藏", () => onToggleFavorite(device));
+            AddDeviceAction(menu, "修改设备别名", () => onEditAddressBook(device));
+            AddDeviceAction(menu, "移除设备", () => onRemoveHost(device));
+            var more = Tool("\uF0E2", "");
+            more.Flyout = menu;
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, "设备操作");
         }
 
-        var menu = new MenuFlyout();
-        void AddMenu(string label, Action action)
-        {
-            var item = new MenuFlyoutItem { Text = label };
-            item.Click += (_, _) => action();
-            menu.Items.Add(item);
-        }
-        if (onStreamSettings is not null)
-            AddMenu(AppStrings.IsEnglish ? "Stream settings" : "串流设置", onStreamSettings);
-        var summary = new MenuFlyoutItem { Text = $"{streamSettings.CodecDisplayName} · {streamSettings.TargetFps} FPS · {streamSettings.BitrateMbps} Mbps", IsEnabled = false };
-        UiFactory.Tabular(summary);
-        menu.Items.Add(summary);
 
-        if (!isSelfHost && !device.IsShared)
+        string detail = isSelfHost ? device.ResolutionHint ?? "" : device.Id;
+        var heroCard = new StackPanel
         {
-            if (onToggleFavorite is not null)
+            Children =
             {
-                bool isFav = device.DisplayName.StartsWith("★ ", StringComparison.Ordinal);
-                AddMenu(isFav ? "取消收藏" : "收藏", () => onToggleFavorite(device));
-            }
-            if (onEditAddressBook is not null)
-                AddMenu(AppStrings.IsEnglish ? "Edit alias" : "修改设备别名", () => onEditAddressBook(device));
-            AddMenu(AppStrings.IsEnglish ? "Remove" : "移除设备", () => onRemoveHost(device));
-        }
-
-        var more = Tool("\uF0E2", "");
-        more.Flyout = menu;
-        ToolTipService.SetToolTip(more, AppStrings.IsEnglish ? "Stream settings and device actions" : "串流设置与设备操作");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, "串流设置与设备操作");
-
-        var heroCard = new StackPanel { Spacing = 0 };
-        heroCard.Children.Add(heroGrid);
-        heroCard.Children.Add(new Border { Height = 1, Background = UiFactory.CardBorder });
-        heroCard.Children.Add(bar);
-        var frame = new Grid { MaxWidth = 600, Margin = new Thickness(0, 10, 0, 20) };
-        frame.SizeChanged += (_, e) => heroGrid.Height = e.NewSize.Width / 2.5;
-        var surface = new Border { Background = UiFactory.CardBg, CornerRadius = UiFactory.OuterRadius, Child = heroCard };
-        UiFactory.Elevate(surface);
-        frame.Children.Add(surface);
-        frame.Children.Add(new Border
+                heroGrid,
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal, Spacing = 12, Margin = new Thickness(16, 12, 16, 12),
+                    Children = { UiFactory.Caption(device.PlatformDisplayName), UiFactory.Caption(detail) },
+                },
+            },
+        };
+        if (!isSelfHost)
         {
-            CornerRadius = UiFactory.OuterRadius, BorderBrush = UiFactory.CardBorder,
-            BorderThickness = new Thickness(1), IsHitTestVisible = false,
-        });
-        root.Children.Add(frame);
-
-        return root;
+            heroCard.Children.Add(new Border { Height = 1, Background = UiFactory.CardBorder });
+            heroCard.Children.Add(bar);
+        }
+        var surface = UiFactory.Card(heroCard, new Thickness(0));
+        surface.MaxWidth = 600;
+        surface.SizeChanged += (_, e) => heroGrid.Height = Math.Max(168, e.NewSize.Width / 2.5);
+        return surface;
     }
 
     public static UIElement BuildAllDevices(
-        IReadOnlyList<DeviceItem> devices,
-        HashSet<string> pairedEndpoints,
-        Action<DeviceItem> onSelect,
-        Action<DeviceItem, SharePermission> onConnect,
-        Action<DeviceItem>? onFileTransfer = null,
-        Action<DeviceItem>? onTerminal = null,
-        IReadOnlySet<string>? rustDeskPeers = null)
+        IEnumerable<DeviceItem> devices, Action<string> onSelect, Action<DeviceItem, KfrRdSessionMode> onConnect)
     {
-        var root = new StackPanel { Spacing = 14 };
-
-        foreach (var d in devices)
+        const double cardWidth = 220;
+        const double gap = 16;
+        var search = new TextBox
         {
-            bool paired = d.ObservedAddress is not null && pairedEndpoints.Contains(d.ObservedAddress);
-            var row = new Grid();
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var left = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
-            var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            head.Children.Add(UiFactory.Icon("\uE7F4"));
-            head.Children.Add(UiFactory.StatusDot(d.IsOnline));
-            head.Children.Add(UiFactory.Title(d.DisplayName, 14.5));
-            head.Children.Add(UiFactory.Pill(
-                d.PlatformDisplayName,
-                UiFactory.Brush(0x27, 0x27, 0x2A, 220),
-                UiFactory.MutedText));
-            if (paired)
+            PlaceholderText = "搜索设备名称或 ID", MaxWidth = 280,
+            HorizontalAlignment = HorizontalAlignment.Left,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(search, search.PlaceholderText);
+        var empty = UiFactory.Caption("没有符合条件的设备");
+        var grid = new Grid { ColumnSpacing = gap, RowSpacing = gap };
+        var root = new StackPanel { Spacing = gap, MaxWidth = 1120, Children = { search, grid, empty } };
+        var cards = new List<(DeviceItem Device, Border Card)>();
+        foreach (var device in devices)
+        {
+            bool local = device.Id == AppShellController.LocalSelfId;
+            var hero = new Border
             {
-                head.Children.Add(UiFactory.Pill(
-                    AppStrings.IsEnglish ? "Paired" : "免码已配对",
-                    UiFactory.Brush(0x1E, 0x3A, 0x8A, 200),
-                    UiFactory.Brush(0x93, 0xC5, 0xFD)));
-            }
-            left.Children.Add(head);
-            left.Children.Add(UiFactory.Caption($"{d.ObservedAddress ?? d.ResolutionHint}"));
-            row.Children.Add(left);
-
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-            btns.Children.Add(UiFactory.PrimaryButton(
-                paired ? (AppStrings.IsEnglish ? "Quick Connect" : "免码秒连") : AppStrings.T("action.enter_control"),
-                (_, _) => onConnect(d, SharePermission.Control)));
-            if (onFileTransfer is not null && rustDeskPeers?.Contains(d.Id) != true)
+                Height = 92, Background = UiFactory.DeviceHero(device.IsOnline),
+                CornerRadius = new CornerRadius(12, 12, 0, 0),
+                Child = KfrIcons.PlatformBadge(device.Platform, 44),
+            };
+            var metadata = new StackPanel
             {
-                btns.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Files" : "文件传输", (_, _) => onFileTransfer(d)));
-            }
-            if (onTerminal is not null && rustDeskPeers?.Contains(d.Id) != true)
-            {
-                btns.Children.Add(UiFactory.SecondaryButton(AppStrings.IsEnglish ? "Terminal" : "远程终端", (_, _) => onTerminal(d)));
-            }
-            btns.Children.Add(UiFactory.SecondaryButton(AppStrings.T("action.details"), (_, _) => onSelect(d)));
-            Grid.SetColumn(btns, 1);
-            row.Children.Add(btns);
+                Spacing = 8, Padding = new Thickness(12),
+                Children =
+                {
+                    UiFactory.Title(device.DisplayName, 13),
+                    UiFactory.Caption(local ? device.ResolutionHint ?? "" : $"{device.PlatformDisplayName} · {device.Id}"),
+                },
+            };
+            metadata.Children.Add(UiFactory.Status(device.IsOnline));
 
-            var card = UiFactory.Card(row, new Thickness(12, 0, 12, 0));
-            card.Height = 56;
-            card.CornerRadius = UiFactory.InnerRadius;
-            root.Children.Add(card);
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            buttons.Children.Add(UiFactory.PrimaryButton(local ? "本机画面自测" : "进入桌面",
+                (_, _) => onConnect(device, KfrRdSessionMode.Control)));
+            if (local) buttons.Children.Add(UiFactory.SecondaryButton("详情", (_, _) => onSelect(device.Id)));
+            else
+            {
+                var more = UiFactory.SecondaryButton("更多");
+                var menu = new MenuFlyout();
+                AddDeviceAction(menu, "详情", () => onSelect(device.Id));
+                AddDeviceAction(menu, "观看模式", () => onConnect(device, KfrRdSessionMode.ViewOnly));
+                AddDeviceAction(menu, "文件传输", () => onConnect(device, KfrRdSessionMode.FileTransfer));
+                AddDeviceAction(menu, "终端", () => onConnect(device, KfrRdSessionMode.Terminal));
+                more.Flyout = menu;
+                buttons.Children.Add(more);
+            }
+            metadata.Children.Add(buttons);
+            cards.Add((device, UiFactory.Card(new StackPanel { Children = { hero, metadata } }, new Thickness(0))));
         }
 
+        int ColumnsFor(double width) => Math.Max(1, (int)((width + gap) / (cardWidth + gap)));
+        int columns = 0;
+        void LayoutCards()
+        {
+            columns = ColumnsFor(root.ActualWidth);
+            grid.Children.Clear();
+            grid.RowDefinitions.Clear();
+            grid.ColumnDefinitions.Clear();
+            for (int column = 0; column < columns; column++)
+                grid.ColumnDefinitions.Add(new ColumnDefinition { MaxWidth = 280 });
+
+            string query = search.Text.Trim();
+            int index = 0;
+            foreach (var (device, card) in cards)
+            {
+                if (!device.DisplayName.Contains(query, StringComparison.CurrentCultureIgnoreCase) &&
+                    !device.Id.Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
+                int column = index % columns;
+                if (column == 0) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                Grid.SetRow(card, index / columns);
+                Grid.SetColumn(card, column);
+                grid.Children.Add(card);
+                index++;
+            }
+            empty.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
+            grid.Visibility = index == 0 ? Visibility.Collapsed : Visibility.Visible;
+        }
+        root.SizeChanged += (_, e) =>
+        {
+            if (columns != ColumnsFor(e.NewSize.Width)) LayoutCards();
+        };
+        search.TextChanged += (_, _) => LayoutCards();
+        LayoutCards();
         return root;
+    }
+
+    private static void AddDeviceAction(MenuFlyout menu, string label, Action action)
+    {
+        var item = new MenuFlyoutItem { Text = label };
+        item.Click += (_, _) => action();
+        menu.Items.Add(item);
     }
 }

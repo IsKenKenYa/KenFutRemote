@@ -87,38 +87,6 @@ struct KfrRdPeer: Decodable, Sendable {
     }
 }
 
-struct KfrRdEvent: Decodable, Sendable {
-    let type: Kind
-    let sessionHandle: UInt64?
-    let onlineState: KfrRdOnlineState?
-    let state: String?
-    let routeTag: String?
-    let displays: [RemoteDisplayDescriptor]?
-    let activeIndex: UInt32?
-    let shape: String?
-    let text: String?
-    let percent: Int?
-
-    enum CodingKeys: String, CodingKey {
-        case type, state, displays, shape, text, percent
-        case sessionHandle = "session_handle"
-        case onlineState = "online_state"
-        case routeTag = "route_tag"
-        case activeIndex = "active_index"
-    }
-
-    enum Kind: String, Decodable, Sendable {
-        case onlineState = "online_state"
-        case peersChanged = "peers_changed"
-        case sessionState = "session_state"
-        case routeChanged = "route_changed"
-        case displays
-        case cursor
-        case clipboard
-        case fileProgress = "file_progress"
-    }
-}
-
 enum KfrRdVideoFrameKind: Int32, CaseIterable, Sendable {
     case h264 = 0, h265, pixelBuffer, d3d11SharedHandle
 }
@@ -162,6 +130,12 @@ final class KfrRdBridge: @unchecked Sendable {
     private typealias SignedControl = @convention(c) (UInt64, Int32) -> Int32
     private typealias SessionCommand = @convention(c) (UInt64) -> Int32
     private typealias SendJSON = @convention(c) (UInt64, UnsafePointer<CChar>) -> Int32
+    private typealias Incoming = @convention(c) (UInt32) -> Int32
+    private typealias SubmitTwoFactor = @convention(c) (UInt64, UnsafePointer<CChar>, Int32) -> Int32
+    private typealias FileCall = @convention(c) (
+        UInt64, UnsafePointer<CChar>, UnsafePointer<CChar>
+    ) -> UnsafeMutablePointer<CChar>?
+    private typealias TerminalCall = @convention(c) (UInt64, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Int32
 
     private let library: UnsafeMutableRawPointer
     private let shutdown: Shutdown
@@ -179,11 +153,18 @@ final class KfrRdBridge: @unchecked Sendable {
     private let sendSessionSas: SessionCommand
     private let sendSessionInput: SendJSON
     private let sendSessionFiles: SendJSON
+    private let acceptIncoming: Incoming?
+    private let rejectIncoming: Incoming?
+    private let disconnectIncoming: Incoming?
+    private let submitSessionTwoFactor: SubmitTwoFactor?
+    private let callSessionFile: FileCall?
+    private let callSessionTerminal: TerminalCall?
     private let events = EventObservers()
+    let abiVersion: UInt32
 
     static let libraryName = "libkfr_rd_bridge.dylib"
 
-    static func load() throws -> KfrRdBridge {
+    static func load(hostObserver: @escaping @Sendable (KfrRdEvent) -> Void) throws -> KfrRdBridge {
         let bundle = Bundle.main
         let directory = bundle.bundleURL.pathExtension == "app"
             ? bundle.privateFrameworksURL
@@ -192,22 +173,26 @@ final class KfrRdBridge: @unchecked Sendable {
             ProcessInfo.processInfo.environment["KFR_RD_BRIDGE_PATH"] ??
             directory?.appendingPathComponent(libraryName).path else { throw KfrRdBridgeError.libraryUnavailable }
         let config = URL.applicationSupportDirectory.appendingPathComponent("KenFutRemote", isDirectory: true)
-        return try KfrRdBridge(libraryPath: libraryPath, configDirectory: config.path)
+        return try KfrRdBridge(libraryPath: libraryPath, configDirectory: config.path, hostObserver: hostObserver)
     }
 
-    init(libraryPath: String, configDirectory: String) throws {
+    init(libraryPath: String, configDirectory: String, hostObserver: (@Sendable (KfrRdEvent) -> Void)? = nil) throws {
         guard let handle = dlopen(libraryPath, RTLD_NOW | RTLD_LOCAL) else {
             throw KfrRdBridgeError.libraryUnavailable
         }
-        func symbol<T>(_ name: String, _: T.Type) throws -> T {
-            guard let address = dlsym(handle, "kfr_rd_" + name) else {
+        func optionalSymbol<T>(_ name: String, _: T.Type) -> T? {
+            dlsym(handle, "kfr_rd_" + name).map { unsafeBitCast($0, to: T.self) }
+        }
+        func symbol<T>(_ name: String, _ type: T.Type) throws -> T {
+            guard let function = optionalSymbol(name, type) else {
                 throw KfrRdBridgeError.missingSymbol("kfr_rd_" + name)
             }
-            return unsafeBitCast(address, to: T.self)
+            return function
         }
         do {
             let version = try symbol("abi_version", Version.self)()
             guard version == 1 else { throw KfrRdBridgeError.unsupportedVersion(version) }
+            abiVersion = version
             let initialize = try symbol("init", Initialize.self)
             let nativeShutdown = try symbol("shutdown", Shutdown.self)
             freeString = try symbol("free_string", FreeString.self)
@@ -224,6 +209,12 @@ final class KfrRdBridge: @unchecked Sendable {
             sendSessionSas = try symbol("session_send_sas", SessionCommand.self)
             sendSessionInput = try symbol("session_send_input_json", SendJSON.self)
             sendSessionFiles = try symbol("session_send_files_json", SendJSON.self)
+            acceptIncoming = optionalSymbol("incoming_accept", Incoming.self)
+            rejectIncoming = optionalSymbol("incoming_reject", Incoming.self)
+            disconnectIncoming = optionalSymbol("incoming_disconnect", Incoming.self)
+            submitSessionTwoFactor = optionalSymbol("session_submit_2fa", SubmitTwoFactor.self)
+            callSessionFile = optionalSymbol("session_fs_call", FileCall.self)
+            callSessionTerminal = optionalSymbol("session_terminal_call", TerminalCall.self)
             guard !configDirectory.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
             try Self.check(initialize(configDirectory), "初始化 RustDesk")
             library = handle
@@ -232,6 +223,7 @@ final class KfrRdBridge: @unchecked Sendable {
             dlclose(handle)
             throw error
         }
+        if let hostObserver { _ = events.add(hostObserver) }
         setEvent({ pointer, context in
             guard let pointer, let context, let json = String(validatingCString: pointer) else { return }
             let observers = Unmanaged<EventObservers>.fromOpaque(context).takeUnretainedValue()
@@ -245,9 +237,14 @@ final class KfrRdBridge: @unchecked Sendable {
         dlclose(library)
     }
 
-    func observeEvents(_ observer: @escaping @Sendable (KfrRdEvent) -> Void) -> UUID { events.add(observer) }
-
-    func removeEventObserver(_ id: UUID) { events.remove(id) }
+    func eventStream(matching filter: @escaping @Sendable (KfrRdEvent) -> Bool) -> AsyncStream<KfrRdEvent> {
+        AsyncStream { continuation in
+            let observer = events.add { event in
+                if filter(event) { continuation.yield(event) }
+            }
+            continuation.onTermination = { [weak self] _ in self?.events.remove(observer) }
+        }
+    }
 
     func serverConfig() throws -> RustDeskServerConfig {
         try call("get_server_config")
@@ -259,6 +256,21 @@ final class KfrRdBridge: @unchecked Sendable {
 
     func localIdentity() throws -> KfrRdLocalIdentity { try call("get_local_identity") }
 
+    func permanentPasswordStatus() throws -> KfrRdPermanentPasswordStatus {
+        try call("get_permanent_password_status")
+    }
+
+    func setPermanentPassword(_ password: String, verificationMethod: KfrRdVerificationMethod) throws {
+        guard !password.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
+        struct Parameters: Encodable {
+            let password: String
+            let verification_method: KfrRdVerificationMethod
+        }
+        let json = try Self.json(Parameters(password: password, verification_method: verificationMethod))
+        let result: KfrRdAcknowledgment = try call("set_permanent_password", json: json)
+        guard result.ok else { throw KfrRdBridgeError.rejected("保存固定密码") }
+    }
+
     func call<T: Decodable>(_ method: String, json: String = "{}") throws -> T {
         guard !method.utf8.contains(0), !json.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
         let operation = switch method {
@@ -266,6 +278,8 @@ final class KfrRdBridge: @unchecked Sendable {
         case "set_server_config": "保存服务器配置"
         case "get_local_identity": "读取本机 ID"
         case "refresh_one_time_password": "刷新一次性密码"
+        case "get_permanent_password_status": "读取固定密码设置"
+        case "set_permanent_password": "保存固定密码"
         case "list_peers": "读取设备列表"
         case "set_peer_alias": "修改设备别名"
         case "set_peer_favorite": "更新收藏"
@@ -315,6 +329,38 @@ final class KfrRdBridge: @unchecked Sendable {
     }
     func sendFiles(_ session: UInt64, _ paths: [String]) throws {
         try Self.check(sendSessionFiles(session, Self.json(paths)), "发送文件")
+    }
+
+    func incoming(_ action: KfrRdIncomingAction, connectionId: UInt32) throws {
+        let function = switch action {
+        case .accept: acceptIncoming
+        case .reject: rejectIncoming
+        case .disconnect: disconnectIncoming
+        }
+        guard let function else { throw KfrRdBridgeError.missingSymbol("kfr_rd_incoming_\(action.rawValue)") }
+        try Self.check(function(connectionId), action.label)
+    }
+
+    func submitTwoFactor(_ session: UInt64, code: String, trustDevice: Bool) throws {
+        guard code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            throw KfrRdBridgeError.invalidText
+        }
+        guard let submitSessionTwoFactor else { throw KfrRdBridgeError.missingSymbol("kfr_rd_session_submit_2fa") }
+        try Self.check(submitSessionTwoFactor(session, code, trustDevice ? 1 : 0), "提交两步验证码")
+    }
+
+    var supportsFileTransfer: Bool { callSessionFile != nil }
+    var supportsTerminal: Bool { callSessionTerminal != nil }
+
+    func fileCall<T: Encodable>(_ session: UInt64, operation: KfrRdFileOperation, parameters: T) throws -> KfrRdFileReply {
+        guard let callSessionFile else { throw KfrRdBridgeError.missingSymbol("kfr_rd_session_fs_call") }
+        let json = try Self.json(parameters)
+        return try decode(callSessionFile(session, operation.rawValue, json), operation: operation.label)
+    }
+
+    func terminalCall<T: Encodable>(_ session: UInt64, operation: KfrRdTerminalOperation, parameters: T) throws {
+        guard let callSessionTerminal else { throw KfrRdBridgeError.missingSymbol("kfr_rd_session_terminal_call") }
+        try Self.check(callSessionTerminal(session, operation.rawValue, Self.json(parameters)), operation.label)
     }
 
     static func json<T: Encodable>(_ value: T) throws -> String {
@@ -375,10 +421,24 @@ final class KfrRdBridge: @unchecked Sendable {
 
 actor KfrRdService {
     private var bridge: KfrRdBridge?
+    nonisolated let hostEvents: AsyncStream<KfrRdEvent>
+    private let hostEventsContinuation: AsyncStream<KfrRdEvent>.Continuation
+
+    init() {
+        (hostEvents, hostEventsContinuation) = AsyncStream.makeStream()
+    }
 
     func connection() throws -> KfrRdBridge {
         if let bridge { return bridge }
-        let loaded = try KfrRdBridge.load()
+        let continuation = hostEventsContinuation
+        let loaded = try KfrRdBridge.load { event in
+            switch event.type {
+            case .incomingRequest, .incomingConnected, .incomingClosed, .onlineState, .peersChanged:
+                continuation.yield(event)
+            default:
+                break
+            }
+        }
         bridge = loaded
         return loaded
     }
@@ -387,6 +447,34 @@ actor KfrRdService {
 
     func saveServerConfig(_ config: RustDeskServerConfig) throws -> RustDeskServerConfig {
         try connection().saveServerConfig(config)
+    }
+
+    func permanentPasswordStatus() throws -> KfrRdPermanentPasswordStatus {
+        try connection().permanentPasswordStatus()
+    }
+
+    func setPermanentPassword(_ password: String, verificationMethod: KfrRdVerificationMethod) throws {
+        try connection().setPermanentPassword(password, verificationMethod: verificationMethod)
+    }
+
+    func perform<T: Sendable>(_ command: @Sendable (KfrRdBridge) throws -> T) throws -> T {
+        try command(connection())
+    }
+
+    func openSession(peerId: String, password: String, mode: KfrRdSessionMode, video: KfrRdMacVideo? = nil) throws -> KfrRdSessionLink {
+        let bridge = try connection()
+        let events = bridge.eventStream { $0.sessionHandle != nil }
+        let handle = try bridge.connect(peerId: peerId, password: password, mode: mode)
+        video?.attach(bridge: bridge, session: handle)
+        return KfrRdSessionLink(handle: handle, events: events,
+            supportsFileTransfer: bridge.supportsFileTransfer, supportsTerminal: bridge.supportsTerminal)
+    }
+
+    func closeSession(_ handle: UInt64, video: KfrRdMacVideo? = nil) {
+        guard let bridge else { return }
+        if video != nil { bridge.setVideoCallback(handle, nil, context: nil) }
+        bridge.disconnect(handle)
+        video?.invalidate()
     }
 
     func localIdentity(rotatePassword: Bool) throws -> KfrRdLocalIdentity {
@@ -433,3 +521,10 @@ actor KfrRdService {
 }
 
 private struct KfrRdEmptyResponse: Decodable {}
+
+struct KfrRdSessionLink: Sendable {
+    let handle: UInt64
+    let events: AsyncStream<KfrRdEvent>
+    let supportsFileTransfer: Bool
+    let supportsTerminal: Bool
+}

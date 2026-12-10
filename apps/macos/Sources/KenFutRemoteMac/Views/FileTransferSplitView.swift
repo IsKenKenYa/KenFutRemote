@@ -1,483 +1,335 @@
-// KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// Independent native dual-pane file transfer panel backed by `:52888` `kfr-sidecar-v1`.
-
-import Foundation
 import SwiftUI
 
-struct LocalFsItem: Identifiable, Hashable {
-    var id: String { path }
-    let name: String
-    let path: String
-    let isDirectory: Bool
-    let sizeBytes: UInt64
-    let modifiedAt: Date?
-
-    var formattedSize: String {
-        if isDirectory { return "文件夹" }
-        return ByteCountFormatter.string(fromByteCount: Int64(sizeBytes), countStyle: .file)
-    }
-}
-
-struct FileTransferTaskItem: Identifiable {
-    let id = UUID()
-    let fileName: String
-    let direction: String
-    let sizeBytes: UInt64
-    var progress: Double
-    var statusText: String
-}
-
 struct FileTransferSplitView: View {
-    let device: DeviceItem
-    let isLocalDevice: Bool
-    let unifiedCore: KfrUnifiedCoreBridge?
-    let sidecar: SidecarClientBridge
-    let onClose: () -> Void
+    let service: KfrRdService
+    let handle: UInt64
+    let peerName: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var local = Pane()
+    @State private var remote = Pane()
+    @State private var ready = false
+    @State private var errorMessage: String?
+    @State private var uploads: [Int32: Bool] = [:]
+    @State private var jobs: [Int32: KfrRdFileJob] = [:]
+    @State private var queuedJobs: Set<Int32> = []
+    @State private var cancelledJobs: Set<Int32> = []
+    @State private var overrides: [KfrRdFileOverride] = []
+    @State private var submittingOverride = false
+    @State private var showNewFolder = false
+    @State private var folderName = ""
+    @State private var removal: KfrRdDirectoryEntry?
 
-    @State private var localPath: String = FileManager.default.homeDirectoryForCurrentUser.path
-    @State private var remotePath: String = ""
-    @State private var remoteRoots: [SidecarRootVolumeDTO] = []
-    @State private var localItems: [LocalFsItem] = []
-    @State private var remoteItems: [LocalFsItem] = []
-    @State private var selectedLocalPath: String?
-    @State private var selectedRemotePath: String?
-    @State private var transfers: [FileTransferTaskItem] = []
-    @State private var statusMessage: String = "支持 CRC32 校验与分块断点续传"
-    @State private var sidecarSession: SidecarSessionContext?
-    @State private var passcodeInput: String = ""
-    @State private var needsPasscode: Bool = false
-    @State private var isConnecting: Bool = false
+    private struct Pane {
+        var directory: KfrRdDirectory?
+        var path = ""
+        var selection: String?
+        var loading = false
+        var selectedEntry: KfrRdDirectoryEntry? { directory?.entries.first { $0.id == selection } }
+    }
 
-    private var canTransfer: Bool {
-        isLocalDevice || sidecarSession != nil
+    private struct DirectoryParameters: Encodable, Sendable {
+        let path: String
+        let is_remote: Bool
+    }
+
+    private struct TransferParameters: Encodable, Sendable {
+        let path: String
+        let to: String
+    }
+
+    private struct RemoveParameters: Encodable, Sendable {
+        let path: String
+        let is_dir: Bool
+    }
+
+    private struct JobParameters: Encodable, Sendable {
+        let job_id: Int32
+    }
+
+    private struct OverrideParameters: Encodable, Sendable {
+        let job_id: Int32
+        let file_num: Int32
+        let need_override: Bool
+        let is_upload: Bool
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            if !isLocalDevice && needsPasscode {
-                passcodeBar
-            }
-            Divider()
-            HStack(spacing: 0) {
-                filePane(
-                    title: "本机文件",
-                    path: $localPath,
-                    items: localItems,
-                    selection: $selectedLocalPath,
-                    onRefresh: reloadLocal,
-                    onOpenDir: { path in
-                        localPath = path
-                        reloadLocal()
-                    }
-                )
-                Divider()
-                filePane(
-                    title: "远端目录 · \(device.displayName)",
-                    path: $remotePath,
-                    items: remoteItems,
-                    selection: $selectedRemotePath,
-                    onRefresh: reloadRemote,
-                    onOpenDir: { path in
-                        remotePath = path
-                        reloadRemote()
-                    }
-                )
-            }
-            Divider()
-            transferQueueBar
-        }
-        .frame(minWidth: 920, minHeight: 580)
-        .onAppear {
-            reloadLocal()
-            if isLocalDevice {
-                remotePath = FileManager.default.homeDirectoryForCurrentUser
-                    .appendingPathComponent("Downloads").path
-                reloadRemote()
-            } else {
-                connectRemoteSidecar(passcode: nil)
-            }
-        }
-    }
-
-    private var headerBar: some View {
-        HStack(spacing: 12) {
-            Image(systemName: KfrIcon.fileTransfer.rawValue)
-                .foregroundStyle(CcPalette.accentText)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("双栏文件管理 · \(device.displayName)")
-                    .font(.headline)
-                Text(statusMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if !isLocalDevice && !remoteRoots.isEmpty {
-                Picker("卷", selection: $remotePath) {
-                    ForEach(remoteRoots) { root in
-                        Text(root.label).tag(root.path)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 140)
-                .onChange(of: remotePath) { _, _ in
-                    reloadRemote()
-                }
-            }
-            Button {
-                transferSelected(upload: true)
-            } label: {
-                Label("发送到右侧", systemImage: "arrow.right.circle")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(!canTransfer || selectedLocalPath == nil)
-
-            Button {
-                transferSelected(upload: false)
-            } label: {
-                Label("拉取到左侧", systemImage: "arrow.left.circle")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(!canTransfer || selectedRemotePath == nil)
-
-            Button("关闭") {
-                onClose()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-    }
-
-    private var passcodeBar: some View {
-        HStack(spacing: 8) {
-            Text("该设备尚未永久配对，请输入 6 位验证码以建立 Sidecar 文件通道：")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            SecureField("6 位验证码", text: $passcodeInput)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 120)
-            Button("连接") {
-                connectRemoteSidecar(passcode: passcodeInput)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(isConnecting || passcodeInput.count < 6)
-            Spacer()
-        }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 8)
-    }
-
-    private func filePane(
-        title: String,
-        path: Binding<String>,
-        items: [LocalFsItem],
-        selection: Binding<String?>,
-        onRefresh: @escaping () -> Void,
-        onOpenDir: @escaping (String) -> Void
-    ) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("文件传输 · \(peerName)").font(.headline)
                 Spacer()
-                Button {
-                    let parent = URL(fileURLWithPath: path.wrappedValue).deletingLastPathComponent().path
-                    if !parent.isEmpty {
-                        onOpenDir(parent)
-                    }
-                } label: {
-                    Image(systemName: "arrow.up")
-                }
-                .buttonStyle(.borderless)
-                .help("返回上一级")
-
-                Button(action: onRefresh) {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.borderless)
-                .help("刷新目录")
+                Button("关闭") { dismiss() }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color(nsColor: .controlBackgroundColor))
+            HSplitView {
+                pane("本机", state: $local, isRemote: false)
+                pane("远端", state: $remote, isRemote: true)
+            }
+            .disabled(!ready)
+            HStack {
+                Button("上传 →") { transfer(upload: true) }
+                    .disabled(local.selectedEntry == nil || remote.directory == nil)
+                Button("← 下载") { transfer(upload: false) }
+                    .disabled(remote.selectedEntry == nil || local.directory == nil)
+                Spacer()
+                Button("新建远端文件夹") { folderName = ""; showNewFolder = true }
+                    .disabled(remote.directory == nil)
+                Button("删除远端项目", role: .destructive) { removal = remote.selectedEntry }
+                    .disabled(remote.selectedEntry == nil)
+            }
+            .disabled(!ready || local.loading || remote.loading)
+            if let request = overrides.first {
+                HStack {
+                    Text("目标已存在：\(request.path)").lineLimit(2)
+                    Spacer()
+                    Button("跳过") { confirm(request, overwrite: false) }
+                    Button("覆盖", role: .destructive) { confirm(request, overwrite: true) }
+                }
+                .disabled(!ready || submittingOverride)
+            }
+            if !jobs.isEmpty || !queuedJobs.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(queuedJobs.sorted(by: >), id: \.self) { id in
+                            HStack {
+                                ProgressView().controlSize(.small)
+                                Text("任务 \(id) · 等待远端响应")
+                                Button("取消") { cancel(id) }.disabled(!ready)
+                            }
+                        }
+                        ForEach(jobs.values.sorted { $0.id > $1.id }) { job in jobRow(job) }
+                    }
+                }
+                .frame(maxHeight: 120)
+            }
+            if let errorMessage {
+                Text(errorMessage).font(.footnote).foregroundStyle(CcPalette.danger)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 760, minHeight: 440)
+        .task { await listen() }
+        .alert("新建远端文件夹", isPresented: $showNewFolder) {
+            TextField("文件夹名称", text: $folderName)
+            Button("取消", role: .cancel) {}
+            Button("新建") { createFolder() }
+                .disabled(!Self.isFileName(folderName))
+        }
+        .alert("删除远端项目", isPresented: Binding(
+            get: { removal != nil },
+            set: { if !$0 { removal = nil } }
+        ), presenting: removal) { entry in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                Task { await mutate(.remove, RemoveParameters(path: entry.path, is_dir: entry.isDirectory)) }
+            }
+        } message: { entry in
+            Text("确定删除「\(entry.name)」？")
+        }
+    }
 
-            TextField("路径", text: path)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 11.5, design: .monospaced))
-                .onSubmit(onRefresh)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-
-            List(items, selection: selection) { item in
-                HStack(spacing: 8) {
-                    Image(systemName: item.isDirectory ? "folder.fill" : "doc.text")
-                        .foregroundStyle(item.isDirectory ? CcPalette.accentText : CcPalette.textSecondary)
-                    Text(item.name)
+    private func pane(_ title: String, state: Binding<Pane>, isRemote: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.subheadline.weight(.semibold))
+            HStack {
+                TextField("目录路径", text: state.path)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { open(state.wrappedValue.path, isRemote: isRemote) }
+                Button("打开") { open(state.wrappedValue.path, isRemote: isRemote) }
+                    .disabled(state.wrappedValue.loading)
+                Button("主目录") { open("", isRemote: isRemote) }
+                    .disabled(state.wrappedValue.loading)
+                if state.wrappedValue.loading { ProgressView().controlSize(.small) }
+            }
+            List(state.wrappedValue.directory?.entries ?? [], selection: state.selection) { entry in
+                HStack {
+                    Label(entry.name, systemImage: entry.isDirectory ? "folder" : "doc")
                         .lineLimit(1)
                     Spacer()
-                    Text(item.formattedSize)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    if item.isDirectory {
-                        onOpenDir(item.path)
-                    }
-                }
-            }
-            .listStyle(.inset)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private var transferQueueBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("传输队列（\(transfers.count)）")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            if transfers.isEmpty {
-                Text("选中任意文件并点击上方发送或拉取，即可经 :52888 Sidecar 通道分块传输。")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            } else {
-                ForEach(transfers.prefix(4)) { task in
-                    HStack(spacing: 10) {
-                        Text(task.direction)
-                            .font(CcType.caption)
-                            .foregroundStyle(CcPalette.accentText)
-                        Text(task.fileName)
-                            .font(.caption)
-                            .lineLimit(1)
-                        ProgressView(value: task.progress)
-                            .frame(width: 140)
-                        Text(task.statusText)
-                            .font(.caption2.monospacedDigit())
+                    if entry.isDirectory {
+                        Button("打开") { open(entry.path, isRemote: isRemote) }
+                            .buttonStyle(.borderless)
+                            .disabled(state.wrappedValue.loading)
+                    } else {
+                        Text(entry.size.formatted(.byteCount(style: .file)))
                             .foregroundStyle(.secondary)
-                        Spacer()
                     }
                 }
+                .tag(entry.id)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .padding(8)
+        .frame(minWidth: 330)
     }
 
-    private func connectRemoteSidecar(passcode: String?) {
-        guard let endpoint = device.observedAddress, !endpoint.isEmpty else {
-            statusMessage = "该设备未上报直连地址，无法拨号 :52888 Sidecar。"
-            return
-        }
-        guard let unifiedCore else {
-            statusMessage = "统一核心未初始化，无法建立远端文件通道。"
-            return
-        }
-        isConnecting = true
-        statusMessage = "正在通过 :52888 认证并连接远端 Sidecar 文件通道…"
-        let clientName = Host.current().localizedName ?? "KenFutRemote-Mac"
-        Task {
-            let res = await unifiedCore.directConnect(
-                endpointAddr: endpoint,
-                passcode: passcode,
-                pairPermanently: false,
-                clientDisplayName: clientName
-            )
-            await MainActor.run {
-                isConnecting = false
-                if res.accepted, let sid = res.session_id, !res.spki_sha256_hex.isEmpty {
-                    let ctx = SidecarSessionContext(
-                        endpoint: res.endpoint.isEmpty ? endpoint : res.endpoint,
-                        spkiSha256Hex: res.spki_sha256_hex,
-                        sessionId: sid
-                    )
-                    sidecarSession = ctx
-                    needsPasscode = false
-                    statusMessage = "已连接远端 Sidecar（\(ctx.endpoint)）"
-                    loadRemoteRoots(ctx: ctx)
-                } else if res.needs_passcode {
-                    needsPasscode = true
-                    statusMessage = "需要 6 位验证码以认证远端文件通道。"
-                } else {
-                    statusMessage = "远端认证失败：\(res.error ?? res.reason ?? "未知错误")"
-                }
-            }
-        }
-    }
-
-    private func loadRemoteRoots(ctx: SidecarSessionContext) {
-        let bridge = sidecar
-        Task.detached {
-            let result = bridge.listRoots(ctx: ctx)
-            await MainActor.run {
-                switch result {
-                case .success(let roots):
-                    remoteRoots = roots
-                    if remotePath.isEmpty, let first = roots.first {
-                        remotePath = first.path
-                    }
-                    reloadRemote()
-                case .failure(let err):
-                    statusMessage = "获取远端根目录失败：\(err.localizedDescription)"
-                }
-            }
-        }
-    }
-
-    private func reloadLocal() {
-        localItems = Self.enumerateDirectory(at: localPath)
-    }
-
-    private func reloadRemote() {
-        if isLocalDevice {
-            remoteItems = Self.enumerateDirectory(at: remotePath)
-            return
-        }
-        guard let ctx = sidecarSession, !remotePath.isEmpty else {
-            remoteItems = []
-            return
-        }
-        let targetPath = remotePath
-        let bridge = sidecar
-        Task.detached {
-            let result = bridge.listDirectory(ctx: ctx, path: targetPath, includeHidden: false)
-            await MainActor.run {
-                switch result {
-                case .success(let entries):
-                    remoteItems = entries.map {
-                        LocalFsItem(
-                            name: $0.name,
-                            path: $0.path,
-                            isDirectory: $0.is_dir,
-                            sizeBytes: $0.size_bytes,
-                            modifiedAt: $0.modified_unix_secs > 0
-                                ? Date(timeIntervalSince1970: TimeInterval($0.modified_unix_secs))
-                                : nil
-                        )
-                    }
-                case .failure(let err):
-                    statusMessage = "读取远端目录失败：\(err.localizedDescription)"
-                }
-            }
-        }
-    }
-
-    private func transferSelected(upload: Bool) {
-        let sourcePath = upload ? selectedLocalPath : selectedRemotePath
-        guard let sourcePath else { return }
-        let fileName = URL(fileURLWithPath: sourcePath).lastPathComponent
-        let task = FileTransferTaskItem(
-            fileName: fileName,
-            direction: upload ? "上传" : "下载",
-            sizeBytes: 0,
-            progress: 0.15,
-            statusText: "传输中…"
-        )
-        transfers.insert(task, at: 0)
-        let taskId = task.id
-
-        if isLocalDevice {
-            let destDir = upload ? remotePath : localPath
-            Task.detached {
-                let srcURL = URL(fileURLWithPath: sourcePath)
-                let destURL = Self.uniqueDestinationURL(in: URL(fileURLWithPath: destDir), fileName: fileName)
-                do {
-                    try FileManager.default.copyItem(at: srcURL, to: destURL)
-                    await MainActor.run {
-                        if let idx = transfers.firstIndex(where: { $0.id == taskId }) {
-                            transfers[idx].progress = 1.0
-                            transfers[idx].statusText = "已完成 (\(destURL.lastPathComponent))"
-                        }
-                        reloadLocal()
-                        reloadRemote()
-                    }
-                } catch {
-                    await MainActor.run {
-                        if let idx = transfers.firstIndex(where: { $0.id == taskId }) {
-                            transfers[idx].statusText = "失败: \(error.localizedDescription)"
-                        }
-                    }
-                }
-            }
-            return
-        }
-
-        guard let ctx = sidecarSession else { return }
-        let bridge = sidecar
-        let targetRemoteDir = remotePath
-        let targetLocalDir = localPath
-        Task.detached {
-            let result: Result<UInt64, Error>
-            if upload {
-                let sep = targetRemoteDir.contains("\\") ? "\\" : "/"
-                let destRemote = targetRemoteDir.hasSuffix(sep) ? "\(targetRemoteDir)\(fileName)" : "\(targetRemoteDir)\(sep)\(fileName)"
-                result = bridge.uploadFile(ctx: ctx, localPath: sourcePath, remotePath: destRemote)
+    private func jobRow(_ job: KfrRdFileJob) -> some View {
+        HStack {
+            if let error = job.error, !error.isEmpty {
+                Text("任务 \(job.id) 失败，请检查文件权限和连接。")
+                    .foregroundStyle(CcPalette.danger)
+            } else if job.done {
+                Text("任务 \(job.id) 已完成")
             } else {
-                let destLocal = Self.uniqueDestinationURL(in: URL(fileURLWithPath: targetLocalDir), fileName: fileName).path
-                result = bridge.downloadFile(ctx: ctx, remotePath: sourcePath, localPath: destLocal)
+                if job.totalSize > 0 {
+                    ProgressView(value: Double(min(job.finishedSize, job.totalSize)), total: Double(job.totalSize))
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Text("任务 \(job.id) · 已传输 \(job.finishedSize.formatted(.byteCount(style: .file)))")
+                if job.speed > 0 {
+                    Text("\(job.speed.formatted(.number.precision(.fractionLength(0)))) 字节/秒")
+                }
+                Button("取消") { cancel(job.id) }.disabled(!ready)
             }
-            await MainActor.run {
-                switch result {
-                case .success(let bytes):
-                    if let idx = transfers.firstIndex(where: { $0.id == taskId }) {
-                        transfers[idx].progress = 1.0
-                        transfers[idx].statusText = "已完成 (\(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)))"
+        }
+    }
+
+    private func listen() async {
+        do {
+            let handle = handle
+            let events = try await service.perform { $0.eventStream { $0.sessionHandle == handle } }
+            ready = true
+            open("", isRemote: false)
+            open("", isRemote: true)
+            for await event in events where event.sessionHandle == handle {
+                if event.type == .sessionState, ["closed", "disconnected", "error", "failed"].contains(event.state ?? "") {
+                    ready = false
+                    local.loading = false
+                    remote.loading = false
+                    errorMessage = "远端会话已断开，请重新连接。"
+                    return
+                }
+                switch event.payload {
+                case .directory(let directory):
+                    if directory.isLocal == true {
+                        local = Pane(directory: directory, path: directory.path)
+                    } else {
+                        remote = Pane(directory: directory, path: directory.path)
                     }
-                    statusMessage = "已通过 Sidecar \(upload ? "上传" : "下载") \(fileName)"
-                    reloadLocal()
-                    reloadRemote()
-                case .failure(let err):
-                    if let idx = transfers.firstIndex(where: { $0.id == taskId }) {
-                        transfers[idx].statusText = "失败: \(err.localizedDescription)"
+                case .fileJob(let job):
+                    guard !cancelledJobs.contains(job.id) else { continue }
+                    queuedJobs.remove(job.id)
+                    if job.id == 0, let error = job.error, !error.isEmpty {
+                        local.loading = false
+                        remote.loading = false
+                        errorMessage = "无法读取目录，请检查路径和访问权限。"
+                    } else {
+                        jobs[job.id] = job
+                        if job.done {
+                            uploads.removeValue(forKey: job.id)
+                            overrides.removeAll { $0.jobId == job.id }
+                            if let path = local.directory?.path { open(path, isRemote: false) }
+                            if let path = remote.directory?.path { open(path, isRemote: true) }
+                        }
                     }
-                    statusMessage = "传输失败：\(err.localizedDescription)"
+                case .fileOverride(let request):
+                    if !cancelledJobs.contains(request.jobId), !overrides.contains(where: { $0.id == request.id }) {
+                        overrides.append(request)
+                    }
+                default:
+                    break
                 }
             }
+        } catch {
+            ready = false
+            errorMessage = error.localizedDescription
         }
     }
 
-    private nonisolated static func uniqueDestinationURL(in dir: URL, fileName: String) -> URL {
-        let fm = FileManager.default
-        let base = dir.appendingPathComponent(fileName)
-        if !fm.fileExists(atPath: base.path) { return base }
-        let stem = base.deletingPathExtension().lastPathComponent
-        let ext = base.pathExtension
-        for idx in 1..<10_000 {
-            let name = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
-            let candidate = dir.appendingPathComponent(name)
-            if !fm.fileExists(atPath: candidate.path) { return candidate }
-        }
-        return base
+    private func call<T: Encodable & Sendable>(_ operation: KfrRdFileOperation, _ parameters: T) async throws -> KfrRdFileReply {
+        let handle = handle
+        return try await service.perform { try $0.fileCall(handle, operation: operation, parameters: parameters) }
     }
 
-    private static func enumerateDirectory(at path: String) -> [LocalFsItem] {
-        let fm = FileManager.default
-        let url = URL(fileURLWithPath: path)
-        guard let urls = try? fm.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-        return urls.compactMap { itemURL in
-            let vals = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
-            let isDir = vals?.isDirectory ?? false
-            let size = UInt64(max(0, vals?.fileSize ?? 0))
-            return LocalFsItem(
-                name: itemURL.lastPathComponent,
-                path: itemURL.path,
-                isDirectory: isDir,
-                sizeBytes: isDir ? 0 : size,
-                modifiedAt: vals?.contentModificationDate
-            )
+    private func open(_ path: String, isRemote: Bool) {
+        guard ready, !(isRemote ? remote.loading : local.loading) else { return }
+        if isRemote { remote.loading = true } else { local.loading = true }
+        errorMessage = nil
+        Task {
+            do {
+                _ = try await call(.readDirectory, DirectoryParameters(path: path, is_remote: isRemote))
+            } catch {
+                if isRemote { remote.loading = false } else { local.loading = false }
+                errorMessage = error.localizedDescription
+            }
         }
-        .sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory && !rhs.isDirectory }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+    }
+
+    private func transfer(upload: Bool) {
+        let source = upload ? local.selectedEntry : remote.selectedEntry
+        let destination = upload ? remote.directory : local.directory
+        guard ready, let source, let destination else { return }
+        guard !destination.path.isEmpty, Self.isFileName(source.name) else {
+            errorMessage = "请选择可写入的目标目录，并检查文件名。"
+            return
         }
+        let to = Self.join(destination.path, source.name)
+        Task {
+            do {
+                let reply = try await call(upload ? .upload : .download, TransferParameters(path: source.path, to: to))
+                if let id = reply.jobId, jobs[id]?.done != true {
+                    uploads[id] = upload
+                    if jobs[id] == nil { queuedJobs.insert(id) }
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func createFolder() {
+        guard let directory = remote.directory, !directory.path.isEmpty, Self.isFileName(folderName) else {
+            errorMessage = "请打开远端目标目录并输入有效的文件夹名称。"
+            return
+        }
+        let path = Self.join(directory.path, folderName)
+        Task { await mutate(.createDirectory, DirectoryParameters(path: path, is_remote: true)) }
+    }
+
+    private func mutate<T: Encodable & Sendable>(_ operation: KfrRdFileOperation, _ parameters: T) async {
+        guard ready else { return }
+        do {
+            let reply = try await call(operation, parameters)
+            if let id = reply.jobId, jobs[id] == nil { queuedJobs.insert(id) }
+        }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    private func cancel(_ id: Int32) {
+        Task {
+            do {
+                _ = try await call(.cancel, JobParameters(job_id: id))
+                cancelledJobs.insert(id)
+                queuedJobs.remove(id)
+                jobs.removeValue(forKey: id)
+                uploads.removeValue(forKey: id)
+                overrides.removeAll { $0.jobId == id }
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func confirm(_ request: KfrRdFileOverride, overwrite: Bool) {
+        guard let upload = request.isUpload ?? uploads[request.jobId] else {
+            errorMessage = "无法确认传输方向，请取消该任务后重试。"
+            return
+        }
+        submittingOverride = true
+        Task {
+            defer { submittingOverride = false }
+            do {
+                _ = try await call(.confirmOverride, OverrideParameters(job_id: request.jobId,
+                    file_num: request.fileNum, need_override: overwrite, is_upload: upload))
+                overrides.removeAll { $0.id == request.id }
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private static func isFileName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\\") && !name.utf8.contains(0)
+    }
+
+    private static func join(_ parent: String, _ name: String) -> String {
+        if parent.hasSuffix("/") || parent.hasSuffix("\\") { return parent + name }
+        let windowsPath = parent.contains("\\") || parent.dropFirst().first == ":"
+        return parent + (windowsPath ? "\\" : "/") + name
     }
 }

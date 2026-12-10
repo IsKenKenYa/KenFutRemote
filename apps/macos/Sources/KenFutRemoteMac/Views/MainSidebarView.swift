@@ -4,19 +4,6 @@
 import AppKit
 import SwiftUI
 
-enum MainSheetModal: Identifiable {
-    case fileTransfer(DeviceItem)
-    case terminal(DeviceItem)
-    case portForward(DeviceItem)
-
-    var id: String {
-        switch self {
-        case .fileTransfer(let dev): "file-\(dev.id)"
-        case .terminal(let dev): "term-\(dev.id)"
-        case .portForward(let dev): "port-\(dev.id)"
-        }
-    }
-}
 
 struct MainSidebarView: View {
     @Bindable var store: AppStore
@@ -27,7 +14,6 @@ struct MainSidebarView: View {
     @State private var sharedExpanded = true
     @State private var assistExpanded = true
     @State private var showQuickParamsPopover = false
-    @State private var activeModal: MainSheetModal?
     @State private var rustDeskConnection: DeviceItem?
     @State private var rustDeskViewOnly = false
     @State private var rustDeskPassword = ""
@@ -35,19 +21,18 @@ struct MainSidebarView: View {
     @State private var rustDeskAlias = ""
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-                .frame(width: 232)
-                .frame(maxHeight: .infinity)
-                .background(CcPalette.bgSidebar)
-
-            Rectangle()
-                .fill(CcPalette.borderHairline)
-                .frame(width: 1)
-
-            mainStage
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(CcPalette.bgContent)
+        VStack(spacing: 0) {
+            IncomingSecurityView(store: store)
+            HStack(spacing: 0) {
+                sidebar
+                    .frame(width: 232)
+                    .frame(maxHeight: .infinity)
+                    .background(CcPalette.bgSidebar)
+                Rectangle().fill(CcPalette.borderHairline).frame(width: 1)
+                mainStage
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(CcPalette.bgContent)
+            }
         }
         .ignoresSafeArea(.container, edges: .top)
         .task {
@@ -61,9 +46,6 @@ struct MainSidebarView: View {
         }
         .sheet(item: $editingRustDeskPeer) { device in
             rustDeskAliasSheet(device)
-        }
-        .sheet(item: $activeModal) { modal in
-            modalSheetContent(modal)
         }
         .alert(
             "提示",
@@ -302,14 +284,11 @@ struct MainSidebarView: View {
                         store: store,
                         device: device,
                         onLaunchSession: { dev, viewOnly in
-                            Task { await launchSession(device: dev, viewOnly: viewOnly) }
+                            launchSession(device: dev, viewOnly: viewOnly)
                         },
                         onOpenStreamWindow: { sessionId in
                             openWindow(id: "stream-session", value: sessionId)
-                        },
-                        onOpenFileTransfer: { dev in activeModal = .fileTransfer(dev) },
-                        onOpenTerminal: { dev in activeModal = .terminal(dev) },
-                        onOpenPortForward: { dev in activeModal = .portForward(dev) }
+                        }
                     )
                 } else {
                     emptyStage
@@ -317,22 +296,16 @@ struct MainSidebarView: View {
             case .directDevices:
                 DirectDevicesView(store: store)
             case .allDevices:
-                let savedEps = Set(store.savedHosts.map(\.endpoint))
                 DeviceGridView(
                     devices: store.allKnownDevices,
-                    savedEndpoints: savedEps,
-                    pairedEndpoints: Set(store.savedHosts.filter(\.paired).map(\.endpoint)),
                     rustDeskPeerIDs: Set(store.rustDeskPeers.map(\.id)),
-                    rttProvider: { store.rttMs(for: $0) },
                     onRefresh: { refreshDevices() },
                     onSelect: { device in store.selectedDestination = .device(device.id) },
-                    onConnect: { device in Task { await launchSession(device: device, viewOnly: false) } },
-                    onWatch: { device in Task { await launchSession(device: device, viewOnly: true) } },
-                    onFileTransfer: { device in activeModal = .fileTransfer(device) },
-                    onTerminal: { device in activeModal = .terminal(device) },
+                    onConnect: { device in launchSession(device: device, viewOnly: false) },
+                    onWatch: { device in launchSession(device: device, viewOnly: true) },
                     onToggleFavorite: { device in toggleFavorite(device) },
                     onEditAddressBook: { device in beginEditAddressBook(device) },
-                    onRevokeOrRemove: { device in revokeOrRemove(device, savedEndpoints: savedEps) }
+                    onRevokeOrRemove: { device in revokeOrRemove(device) }
                 )
             case .remoteAssist:
                 RemoteAssistView(store: store)
@@ -347,7 +320,7 @@ struct MainSidebarView: View {
             if let device = store.selectedDevice {
                 CcStatusPill(
                     online: device.isOnline,
-                    rttMs: device.isOnline ? store.rttMs(for: device).map(Int.init) : nil
+                    rttMs: nil
                 )
 
                 Text(device.displayName)
@@ -404,15 +377,9 @@ struct MainSidebarView: View {
     }
 
     private func peerMoreMenu(_ device: DeviceItem) -> some View {
-        let savedEps = Set(store.savedHosts.map(\.endpoint))
-        let isSaved = device.observedAddress.map { savedEps.contains($0) } ?? false
         return Menu {
             Button("刷新在线状态", systemImage: KfrIcon.refresh.rawValue) {
-                if let addr = device.observedAddress {
-                    Task { await store.probeSingleHost(endpoint: addr) }
-                } else {
-                    refreshDevices()
-                }
+                refreshDevices()
             }
             if let addr = device.observedAddress {
                 Button("复制设备地址 (\(addr))", systemImage: KfrIcon.copy.rawValue) {
@@ -429,17 +396,7 @@ struct MainSidebarView: View {
                 Button("编辑别名…", systemImage: KfrIcon.edit.rawValue) { beginEditAddressBook(device) }
                 Divider()
                 Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive) {
-                    revokeOrRemove(device, savedEndpoints: savedEps)
-                }
-            } else if isSaved {
-                Divider()
-                Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive) {
-                    if let address = device.observedAddress {
-                        store.removeSavedHost(address)
-                        if let first = store.ownedDevices.first {
-                            store.selectedDestination = .device(first.id)
-                        }
-                    }
+                    revokeOrRemove(device)
                 }
             }
         } label: {
@@ -466,7 +423,7 @@ struct MainSidebarView: View {
 
     private var quickStreamParamsPopover: some View {
         VStack(alignment: .leading, spacing: CcSpace.s3) {
-            Text("串流画质与帧率")
+            Text("串流帧率")
                 .font(CcType.bodySemibold)
                 .foregroundStyle(CcPalette.textPrimary)
 
@@ -476,31 +433,6 @@ struct MainSidebarView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .controlSize(.small)
-
-            HStack {
-                Text("目标码率")
-                    .font(CcType.footnote)
-                    .foregroundStyle(CcPalette.textSecondary)
-                Spacer()
-                Text("\(Int(store.settings.bitrateMbps)) Mbps")
-                    .font(CcType.footnoteMedium.monospacedDigit())
-                    .foregroundStyle(CcPalette.textPrimary)
-            }
-            Slider(
-                value: Binding(
-                    get: { Double(store.settings.bitrateKbps) / 1000.0 },
-                    set: { store.settings.bitrateKbps = Int(($0 * 1000.0).rounded()) }
-                ),
-                in: 4...200,
-                step: 2
-            )
-
-            Picker("视频编码", selection: $store.settings.codec) {
-                ForEach(VideoCodec.allCases) { codec in
-                    Text(codec.displayName).tag(codec)
-                }
-            }
             .controlSize(.small)
         }
         .padding(CcSpace.s4)
@@ -572,63 +504,23 @@ struct MainSidebarView: View {
     }
 
     @ViewBuilder
-    private func modalSheetContent(_ modal: MainSheetModal) -> some View {
-        switch modal {
-        case .fileTransfer(let device):
-            let trustedLocal = device.id == "local-this-mac"
-                && device.ownerUsername == nil
-                && device.observedAddress == nil
-            FileTransferSplitView(
-                device: device,
-                isLocalDevice: trustedLocal,
-                unifiedCore: store.unifiedCore,
-                sidecar: SidecarClientBridge(rustCore: store.rustCore)
-            ) {
-                activeModal = nil
-            }
-        case .terminal(let device):
-            let trustedLocal = device.id == "local-this-mac"
-                && device.ownerUsername == nil
-                && device.observedAddress == nil
-            TerminalSessionView(
-                device: device,
-                isLocalDevice: trustedLocal,
-                unifiedCore: store.unifiedCore,
-                sidecar: SidecarClientBridge(rustCore: store.rustCore)
-            ) {
-                activeModal = nil
-            }
-        case .portForward(let device):
-            PortForwardPanelView(
-                device: device,
-                rustCore: store.rustCore,
-                unifiedCore: store.unifiedCore,
-                sidecar: SidecarClientBridge(rustCore: store.rustCore)
-            ) {
-                activeModal = nil
-            }
-        }
-    }
-
     // MARK: - Actions
 
     private func refreshDevices() {
-        Task {
-            await store.probeAllSavedHosts()
+        _ = Task {
             do { try await store.refreshRustDeskPeers() }
             catch { store.alertMessage = error.localizedDescription }
         }
     }
 
-    private func launchSession(device: DeviceItem, viewOnly: Bool) async {
-        if store.rustDeskPeers.contains(where: { $0.id == device.id }) {
+    private func launchSession(device: DeviceItem, viewOnly: Bool) {
+        if device.id == "local-this-mac" {
+            let session = store.openLocalPreview()
+            openWindow(id: "stream-session", value: session.id)
+        } else {
             rustDeskPassword = ""
             rustDeskViewOnly = viewOnly
             rustDeskConnection = device
-            return
-        }
-        if let session = await store.connect(device: device, viewOnly: viewOnly) {
-            openWindow(id: "stream-session", value: session.id)
         }
     }
 
@@ -643,13 +535,8 @@ struct MainSidebarView: View {
         editingRustDeskPeer = device
     }
 
-    private func revokeOrRemove(_ device: DeviceItem, savedEndpoints: Set<String>) {
-        if let endpoint = device.observedAddress, savedEndpoints.contains(endpoint) {
-            store.removeSavedHost(endpoint)
-            store.selectedDestination = .allDevices
-        } else if store.rustDeskPeers.contains(where: { $0.id == device.id }) {
-            Task { await store.changeRustDeskPeer("remove_peer", id: device.id) }
-        }
+    private func revokeOrRemove(_ device: DeviceItem) {
+        _ = Task { await store.changeRustDeskPeer("remove_peer", id: device.id) }
     }
 }
 

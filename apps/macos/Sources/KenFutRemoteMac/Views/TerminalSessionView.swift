@@ -1,311 +1,208 @@
-// KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// Independent native PTY terminal panel backed by `:52888` `kfr-sidecar-v1` remote PTY or local shell.
-
-import AppKit
-import Foundation
 import SwiftUI
 
 struct TerminalSessionView: View {
-    let device: DeviceItem
-    let isLocalDevice: Bool
-    let unifiedCore: KfrUnifiedCoreBridge?
-    let sidecar: SidecarClientBridge
-    let onClose: () -> Void
+    let service: KfrRdService
+    let peerId: String
+    let peerName: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var handle: UInt64?
+    @State private var attempt = UUID()
+    @State private var nextPassword = ""
+    @State private var challenge: KfrRdAuthenticationChallenge?
+    @State private var size = TerminalSize(terminal_id: 0, rows: 24, cols: 80)
+    @State private var opened = false
+    @State private var transcript = ""
+    @State private var command = ""
+    @State private var status = "正在连接远端终端…"
+    @State private var errorMessage: String?
+    @State private var sending = false
 
-    @State private var outputLog: String = ""
-    @State private var commandInput: String = ""
-    @State private var isRunningCommand: Bool = false
-    @State private var workingDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
-    @State private var shellPath: String = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-    @State private var remotePtyHandleBits: UInt?
-    @State private var pollTask: Task<Void, Never>?
-    @State private var activeWriteCount: Int = 0
-    @State private var passcodeInput: String = ""
-    @State private var needsPasscode: Bool = false
+    private struct TerminalSize: Encodable, Equatable, Sendable {
+        let terminal_id: Int32
+        let rows: UInt16
+        let cols: UInt16
+    }
 
-    private var canExecute: Bool {
-        isLocalDevice || remotePtyHandleBits != nil
+    private struct TerminalInput: Encodable, Sendable {
+        let terminal_id: Int32
+        let data: String
+    }
+
+    private struct TerminalID: Encodable, Sendable {
+        let terminal_id: Int32
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            if !isLocalDevice && needsPasscode {
-                HStack(spacing: 8) {
-                    Text("请输入 6 位验证码以启动远端 PTY：")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    SecureField("6 位验证码", text: $passcodeInput)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 120)
-                    Button("连接") {
-                        connectRemotePty(passcode: passcodeInput)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(passcodeInput.count < 6)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-            }
-            Divider()
-            ScrollViewReader { proxy in
-                ScrollView {
-                    Text(outputLog.isEmpty ? "已就绪 · \(device.displayName)\n输入命令后按回车执行。" : outputLog)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(Color(red: 0.88, green: 0.94, blue: 0.90))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                        .padding(14)
-                        .id("terminal-bottom")
-                }
-                .background(Color(red: 0.08, green: 0.09, blue: 0.11))
-                .onChange(of: outputLog) { _, _ in
-                    proxy.scrollTo("terminal-bottom", anchor: .bottom)
-                }
-            }
-            Divider()
-            inputBar
-        }
-        .frame(minWidth: 760, minHeight: 500)
-        .onAppear {
-            if isLocalDevice {
-                if outputLog.isEmpty {
-                    outputLog = "本机终端已连接 · 工作目录 \(workingDirectory)\n"
-                }
-            } else {
-                connectRemotePty(passcode: nil)
-            }
-        }
-        .onDisappear {
-            closeRemotePty()
-        }
-    }
-
-    private var headerBar: some View {
-        HStack(spacing: 12) {
-            Image(systemName: KfrIcon.terminal.rawValue)
-                .foregroundStyle(CcPalette.accentText)
-            CcStatusDot(color: isLocalDevice || remotePtyHandleBits != nil ? CcPalette.success : CcPalette.textTertiary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("远程终端 · \(device.displayName)")
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("远程终端 · \(peerName)", systemImage: "terminal")
                     .font(.headline)
-                Text("\(device.observedAddress ?? "本机") · \(isLocalDevice ? shellPath : "kfr-sidecar-v1 PTY")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(status).foregroundStyle(.secondary)
+                Button("关闭") { dismiss() }
             }
-            Spacer()
-            Button("清屏") {
-                outputLog = ""
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button("关闭") {
-                closeRemotePty()
-                onClose()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-    }
-
-    private var inputBar: some View {
-        HStack(spacing: 10) {
-            Text("$")
-                .font(.system(size: 13, weight: .bold, design: .monospaced))
-                .foregroundStyle(CcPalette.accentText)
-            TextField("输入 Shell 命令，例如 uname -a / ls -la", text: $commandInput)
-                .textFieldStyle(.plain)
-                .font(.system(size: 13, design: .monospaced))
-                .onSubmit {
-                    runCurrentCommand()
-                }
-            Button {
-                runCurrentCommand()
-            } label: {
-                if isRunningCommand {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Text("执行")
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(!canExecute || isRunningCommand || commandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color(nsColor: .controlBackgroundColor))
-    }
-
-    private func connectRemotePty(passcode: String?) {
-        guard let endpoint = device.observedAddress, !endpoint.isEmpty else {
-            outputLog += "设备缺少直连地址，请完成直连配对后重试。\n"
-            return
-        }
-        guard let unifiedCore else {
-            outputLog += "远程终端未就绪，请重新打开应用。\n"
-            return
-        }
-        outputLog += "正在连接 \(device.displayName) 的终端…\n"
-        let clientName = Host.current().localizedName ?? "KenFutRemote-Mac"
-        let bridge = sidecar
-        Task {
-            let res = await unifiedCore.directConnect(
-                endpointAddr: endpoint,
-                passcode: passcode,
-                pairPermanently: false,
-                clientDisplayName: clientName
-            )
-            guard res.accepted, let sid = res.session_id, !res.spki_sha256_hex.isEmpty else {
-                await MainActor.run {
-                    if res.needs_passcode {
-                        needsPasscode = true
-                        outputLog += "请输入 6 位验证码以连接远程终端。\n"
-                    } else {
-                        outputLog += "认证失败 · \(res.error ?? res.reason ?? "未知错误")\n"
+            GeometryReader { geometry in
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        Text(verbatim: transcript)
+                            .font(.system(size: 12, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Color.clear.frame(height: 1).id("终端末尾")
                     }
+                    .padding(8)
+                    .background(.black.opacity(0.08), in: .rect(cornerRadius: 8))
+                    .onChange(of: transcript) { _, _ in proxy.scrollTo("终端末尾", anchor: .bottom) }
                 }
-                return
+                .onChange(of: geometry.size, initial: true) { _, size in resize(size) }
             }
-            let ctx = SidecarSessionContext(
-                endpoint: res.endpoint.isEmpty ? endpoint : res.endpoint,
-                spkiSha256Hex: res.spki_sha256_hex,
-                sessionId: sid
-            )
-            let handleBits: UInt? = await Task.detached {
-                bridge.openPty(ctx: ctx, cols: 120, rows: 36).map { UInt(bitPattern: $0) }
-            }.value
-            await MainActor.run {
-                if let handleBits {
-                    needsPasscode = false
-                    remotePtyHandleBits = handleBits
-                    outputLog += "远程终端已连接 \(ctx.endpoint)\n"
-                    startRemotePollLoop(handleBits: handleBits)
-                } else {
-                    outputLog += "无法启动远程终端，请检查远端控制权限。\n"
-                }
+            HStack {
+                TextField("输入命令", text: $command)
+                    .font(.system(.body, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(sendCommand)
+                Button("发送", action: sendCommand).disabled(command.isEmpty)
+                Button("中断命令") { send("\u{03}") }
             }
+            .disabled(!opened || sending)
+            if let errorMessage {
+                Text(errorMessage).font(.footnote).foregroundStyle(CcPalette.danger)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 680, minHeight: 420)
+        .task(id: attempt) { await connect(attempt: attempt) }
+        .sheet(item: $challenge) { challenge in
+            SessionAuthenticationSheet(challenge: challenge, submit: { code, trusted in
+                try await authenticate(challenge, code: code, trusted: trusted)
+            }, cancel: { dismiss() })
+            .id(challenge.id)
         }
     }
 
-    private func startRemotePollLoop(handleBits: UInt) {
-        pollTask?.cancel()
-        let bridge = sidecar
-        pollTask = Task.detached {
-            while !Task.isCancelled {
-                guard let ptr = UnsafeMutableRawPointer(bitPattern: handleBits) else { break }
-                guard let poll = bridge.pollPty(ptr, timeoutMs: 120) else { break }
-                if let text = poll.output, !text.isEmpty {
-                    await MainActor.run {
-                        outputLog += text
-                    }
-                }
-                if poll.exited == true {
-                    let code = poll.exit_code ?? 0
-                    await MainActor.run {
-                        outputLog += "\n远程终端已退出 · 退出码 \(code)\n"
-                    }
-                    break
-                }
-            }
-        }
-    }
-
-    private func closeRemotePty() {
-        let task = pollTask
-        pollTask = nil
-        task?.cancel()
-        if let bits = remotePtyHandleBits {
-            remotePtyHandleBits = nil
-            let bridge = sidecar
-            Task {
-                // 等待轮询任务彻底退出 FFI 后再释放 PTY 句柄，避免关闭窗口时发生悬空访问。
-                await task?.value
-                while activeWriteCount > 0 {
-                    try? await Task.sleep(nanoseconds: 10_000_000)
-                }
-                await Task.detached {
-                    if let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
-                        bridge.closePty(ptr)
-                    }
-                }.value
-            }
-        }
-    }
-
-    private func runCurrentCommand() {
-        let cmd = commandInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cmd.isEmpty, !isRunningCommand else { return }
-        commandInput = ""
-        if cmd == "clear" {
-            outputLog = ""
-            return
-        }
-
-        if let bits = remotePtyHandleBits {
-            let bridge = sidecar
-            activeWriteCount += 1
-            Task {
-                await Task.detached {
-                    if let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
-                        _ = bridge.writePty(ptr, text: cmd + "\n")
-                    }
-                }.value
-                activeWriteCount = max(0, activeWriteCount - 1)
-            }
-            return
-        }
-
-        guard isLocalDevice else { return }
-        outputLog += "\n$ \(cmd)\n"
-        isRunningCommand = true
-        let shell = shellPath
-        let cwd = workingDirectory
-        Task.detached {
-            let result = Self.executeShellCommand(shell: shell, workingDirectory: cwd, command: cmd)
-            await MainActor.run {
-                if !result.output.isEmpty {
-                    outputLog += result.output
-                    if !result.output.hasSuffix("\n") { outputLog += "\n" }
-                }
-                if result.exitCode != 0 {
-                    outputLog += "退出码 \(result.exitCode)\n"
-                }
-                isRunningCommand = false
-            }
-        }
-    }
-
-    private nonisolated static func executeShellCommand(
-        shell: String,
-        workingDirectory: String,
-        command: String
-    ) -> (output: String, exitCode: Int32) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: shell)
-        process.arguments = ["-c", command]
-        process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
-        var env = ProcessInfo.processInfo.environment
-        env["TERM"] = "xterm-256color"
-        env["KFR_IN_MUX"] = "1"
-        process.environment = env
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
+    private func connect(attempt current: UUID) async {
+        errorMessage = nil
+        status = "正在连接远端终端…"
+        let password = nextPassword
+        nextPassword = ""
+        var link: KfrRdSessionLink?
+        var requestedTerminal = false
         do {
-            try process.run()
-            process.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            return (String(data: data, encoding: .utf8) ?? "", process.terminationStatus)
+            let openedLink = try await service.openSession(peerId: peerId, password: password, mode: .terminal)
+            link = openedLink
+            guard openedLink.supportsTerminal else { throw KfrRdBridgeError.missingSymbol("kfr_rd_session_terminal_call") }
+            if current == attempt && !Task.isCancelled {
+                handle = openedLink.handle
+                terminalEvents: for await event in openedLink.events where event.sessionHandle == openedLink.handle {
+                    guard current == attempt, !Task.isCancelled else { break }
+                    switch event.payload {
+                    case .authentication(let required):
+                        opened = false
+                        status = "等待身份验证"
+                        challenge = required
+                    case .terminal(let output) where output.terminalId == size.terminal_id:
+                        if output.closed {
+                            status = opened ? "终端已关闭" : "远端未能打开终端"
+                            opened = false
+                            requestedTerminal = false
+                            break terminalEvents
+                        } else if let error = output.error, !error.isEmpty {
+                            errorMessage = "远端终端报错，请检查对方设备的终端权限。"
+                        } else {
+                            opened = true
+                            status = "已连接"
+                            transcript.append(String(decoding: output.data, as: UTF8.self))
+                            if transcript.utf8.count > 65_536 {
+                                transcript = String(transcript.suffix(16_384))
+                            }
+                        }
+                    default:
+                        break
+                    }
+                    if event.type == .sessionState {
+                        if event.state == "connected", !requestedTerminal {
+                            challenge = nil
+                            status = "正在打开远端终端…"
+                            try await call(openedLink.handle, .open, size)
+                            requestedTerminal = true
+                        } else if event.state == "error", challenge != nil {
+                            continue
+                        } else if ["closed", "disconnected", "failed", "error"].contains(event.state ?? "") {
+                            if challenge != nil { continue }
+                            status = "远端会话已结束"
+                            opened = false
+                            break
+                        }
+                    }
+                }
+            }
         } catch {
-            return (error.localizedDescription, -1)
+            if current == attempt {
+                errorMessage = error.localizedDescription
+                status = "连接已停止"
+            }
+        }
+        if let link {
+            if requestedTerminal {
+                do { try await call(link.handle, .close, TerminalID(terminal_id: size.terminal_id)) }
+                catch {
+                    if current == attempt && !Task.isCancelled { errorMessage = error.localizedDescription }
+                }
+            }
+            await service.closeSession(link.handle)
+        }
+        if current == attempt {
+            handle = nil
+            opened = false
+        }
+    }
+
+    private func authenticate(_ challenge: KfrRdAuthenticationChallenge, code: String, trusted: Bool) async throws {
+        guard let handle, self.challenge?.id == challenge.id else { return }
+        if challenge.isTwoFactor {
+            try await service.perform { try $0.submitTwoFactor(handle, code: code, trustDevice: trusted) }
+            if self.challenge?.id == challenge.id { self.challenge = nil }
+        } else {
+            self.challenge = nil
+            nextPassword = code
+            attempt = UUID()
+        }
+    }
+
+    private func call<T: Encodable & Sendable>(_ handle: UInt64, _ operation: KfrRdTerminalOperation, _ parameters: T) async throws {
+        try await service.perform { try $0.terminalCall(handle, operation: operation, parameters: parameters) }
+    }
+
+    private func resize(_ viewport: CGSize) {
+        let newSize = TerminalSize(terminal_id: size.terminal_id,
+            rows: UInt16(clamping: max(1, Int((viewport.height - 16) / 16))),
+            cols: UInt16(clamping: max(1, Int((viewport.width - 16) / 8))))
+        guard newSize != size else { return }
+        size = newSize
+        guard opened, let handle else { return }
+        Task {
+            do { try await call(handle, .resize, newSize) }
+            catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func sendCommand() {
+        guard !command.isEmpty else { return }
+        send(command + "\r", clearCommand: true)
+    }
+
+    private func send(_ text: String, clearCommand: Bool = false) {
+        guard opened, let handle, !sending else { return }
+        sending = true
+        let input = TerminalInput(terminal_id: size.terminal_id, data: text)
+        Task {
+            defer { sending = false }
+            do {
+                try await call(handle, .input, input)
+                if clearCommand { command = "" }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

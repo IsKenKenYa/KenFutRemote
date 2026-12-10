@@ -9,12 +9,10 @@ struct StreamConnectionQualityPanel: View {
     let isLocalMacLoopback: Bool
     let routeLabel: String
     let rdStats: KfrRdSessionStats?
-    let liveTiming: MediaTimingSnapshotDTO?
     let measuredRenderFps: Double
     let measuredCaptureFps: Double
     let displayRefreshHz: Double
     let activeTargetFps: Int
-    let activeBitrateKbps: UInt32
     let measuredGpuMs: Double
     let measuredEncodeMs: Double
     let coalescedDrops: Int
@@ -54,46 +52,21 @@ struct StreamConnectionQualityPanel: View {
         if let rtt = rdStats?.rttMs, rtt > 0 {
             return String(format: "%.0f ms", rtt)
         }
-        if let timing = liveTiming, timing.samples > 0 {
-            return "\(MediaTimingSnapshotDTO.formatUsAsMs(timing.network.p50)) ms"
-        }
         return isLocalMacLoopback ? "0 ms" : "—"
-    }
-
-    private var timingRowLabel: String {
-        liveTiming.map { $0.samples > 0 ? "组装 P90" : "抖动" } ?? "抖动"
-    }
-
-    private var timingRowValue: String {
-        if let timing = liveTiming, timing.samples > 0 {
-            return "\(MediaTimingSnapshotDTO.formatUsAsMs(timing.recv_to_assembly.p90)) ms"
-        }
-        return "—"
     }
 
     private var bitrateLabel: String {
         if let kbps = rdStats?.bitrateKbps, kbps > 0 {
             return String(format: "%.1f Mbps", kbps / 1000.0)
         }
-        return String(format: "%.1f Mbps", Double(activeBitrateKbps) / 1000.0)
-    }
-
-    private var dropsLabel: String {
-        let total = coalescedDrops + Int(liveTiming?.dropped ?? 0)
-        return "\(total)"
-    }
-
-    private var decodeLabel: String {
-        if let timing = liveTiming, timing.samples > 0 {
-            return "\(MediaTimingSnapshotDTO.formatUsAsMs(timing.decode.p50)) ms"
-        }
         return "—"
     }
 
+    private var dropsLabel: String {
+        "\(coalescedDrops)"
+    }
+
     private var renderLabel: String {
-        if let timing = liveTiming, timing.samples > 0 {
-            return "\(MediaTimingSnapshotDTO.formatUsAsMs(timing.render.p50)) ms"
-        }
         return measuredGpuMs > 0 ? String(format: "%.2f ms", measuredGpuMs) : "—"
     }
 
@@ -171,13 +144,11 @@ struct StreamConnectionQualityPanel: View {
             overlayDivider
 
             metricRow("RTT", rttLabel)
-            metricRow(timingRowLabel, timingRowValue)
             metricRow("码率", bitrateLabel)
             metricRow("丢帧", dropsLabel)
 
             overlayDivider
 
-            metricRow("解码", decodeLabel)
             metricRow("呈现", renderLabel)
         }
         .padding(.horizontal, 14)

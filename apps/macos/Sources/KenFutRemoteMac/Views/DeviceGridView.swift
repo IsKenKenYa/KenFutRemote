@@ -5,16 +5,11 @@ import SwiftUI
 
 struct DeviceGridView: View {
     let devices: [DeviceItem]
-    let savedEndpoints: Set<String>
-    let pairedEndpoints: Set<String>
     let rustDeskPeerIDs: Set<String>
-    let rttProvider: (DeviceItem) -> UInt32?
     let onRefresh: () -> Void
     let onSelect: (DeviceItem) -> Void
     let onConnect: (DeviceItem) -> Void
     let onWatch: (DeviceItem) -> Void
-    let onFileTransfer: (DeviceItem) -> Void
-    let onTerminal: (DeviceItem) -> Void
     let onToggleFavorite: (DeviceItem) -> Void
     let onEditAddressBook: (DeviceItem) -> Void
     let onRevokeOrRemove: (DeviceItem) -> Void
@@ -47,19 +42,12 @@ struct DeviceGridView: View {
                 } else {
                     LazyVGrid(columns: columns, spacing: CcSpace.s4) {
                         ForEach(filteredDevices) { device in
-                            let isSavedDirect = device.observedAddress.map { savedEndpoints.contains($0) } ?? false
-                            let isPaired = device.observedAddress.map { pairedEndpoints.contains($0) } ?? false
                             DeviceGridCard(
                                 device: device,
-                                rttMs: device.isOnline ? rttProvider(device).map(Int.init) : nil,
-                                isSavedDirect: isSavedDirect,
-                                isPaired: isPaired,
                                 isRustDeskPeer: rustDeskPeerIDs.contains(device.id),
                                 onSelect: { onSelect(device) },
                                 onConnect: { onConnect(device) },
                                 onWatch: { onWatch(device) },
-                                onFileTransfer: { onFileTransfer(device) },
-                                onTerminal: { onTerminal(device) },
                                 onToggleFavorite: { onToggleFavorite(device) },
                                 onEditAddressBook: { onEditAddressBook(device) },
                                 onRevokeOrRemove: { onRevokeOrRemove(device) }
@@ -131,15 +119,10 @@ struct DeviceGridView: View {
 
 private struct DeviceGridCard: View {
     let device: DeviceItem
-    let rttMs: Int?
-    let isSavedDirect: Bool
-    let isPaired: Bool
     let isRustDeskPeer: Bool
     let onSelect: () -> Void
     let onConnect: () -> Void
     let onWatch: () -> Void
-    let onFileTransfer: () -> Void
-    let onTerminal: () -> Void
     let onToggleFavorite: () -> Void
     let onEditAddressBook: () -> Void
     let onRevokeOrRemove: () -> Void
@@ -164,7 +147,7 @@ private struct DeviceGridCard: View {
                         if device.isOnline {
                             HStack(spacing: 5) {
                                 CcStatusDot(color: CcPalette.overlayLiveDot)
-                                Text(rttMs.map { "\($0) ms" } ?? "在线")
+                                Text("在线")
                                     .font(CcType.caption.monospacedDigit())
                                     .foregroundStyle(.white)
                             }
@@ -243,19 +226,12 @@ private struct DeviceGridCard: View {
                 .disabled(!device.isOnline && !isRustDeskPeer)
             Button("仅观看", systemImage: KfrIcon.viewOnly.rawValue, action: onWatch)
                 .disabled(!device.isOnline && !isRustDeskPeer)
-            if !isRustDeskPeer && !isLocalMac {
-                Divider()
-                Button("文件传输", systemImage: KfrIcon.fileTransfer.rawValue, action: onFileTransfer)
-                    .disabled(!device.isOnline)
-                Button("终端", systemImage: KfrIcon.terminal.rawValue, action: onTerminal)
-                    .disabled(!device.isOnline)
-            }
             if isRustDeskPeer {
                 Divider()
                 Button(isFavorite ? "取消收藏" : "收藏设备", systemImage: KfrIcon.favorite.rawValue, action: onToggleFavorite)
                 Button("编辑别名…", systemImage: KfrIcon.edit.rawValue, action: onEditAddressBook)
             }
-            if (isSavedDirect || isRustDeskPeer) && !isLocalMac {
+            if isRustDeskPeer && !isLocalMac {
                 Divider()
                 Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive, action: onRevokeOrRemove)
             }
@@ -265,7 +241,6 @@ private struct DeviceGridCard: View {
     private var statusText: String {
         if isLocalMac { return "本机" }
         if !device.isOnline { return isRustDeskPeer ? "离线" : "离线" }
-        if isPaired { return "免码直连" }
         return isRustDeskPeer ? "在线" : "直连"
     }
 }

@@ -11,38 +11,110 @@
 
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="KfrSidebarBrush" Color="#DDF8F8F8" />
-                    <SolidColorBrush x:Key="KfrStageBrush" Color="#D9FFFFFF" />
+                    <SolidColorBrush x:Key="KfrCanvasBrush" Color="#F5F6F8" />
+                    <SolidColorBrush x:Key="KfrSidebarBrush" Color="#EEF0F3" />
+                    <SolidColorBrush x:Key="KfrStageBrush" Color="#FFFFFF" />
                     <SolidColorBrush x:Key="KfrCardBrush" Color="#FFFFFF" />
-                    <SolidColorBrush x:Key="KfrHoverBrush" Color="#0F000000" />
-                    <SolidColorBrush x:Key="KfrHighlightBrush" Color="#0F000000" />
-                    <SolidColorBrush x:Key="KfrTextBrush" Color="#18181B" />
-                    <SolidColorBrush x:Key="KfrMutedBrush" Color="#52525B" />
+                    <SolidColorBrush x:Key="KfrSubtleBrush" Color="#F0F1F4" />
+                    <SolidColorBrush x:Key="KfrBrandBadgeBrush" Color="#F0F1F4" />
+                    <SolidColorBrush x:Key="KfrHoverBrush" Color="Black" Opacity="0.05" />
+                    <SolidColorBrush x:Key="KfrSelectedBrush" Color="#3563E9" Opacity="0.10" />
+                    <SolidColorBrush x:Key="KfrBorderBrush" Color="Black" Opacity="0.08" />
+                    <SolidColorBrush x:Key="KfrStrongBorderBrush" Color="Black" Opacity="0.14" />
+                    <SolidColorBrush x:Key="KfrTextBrush" Color="#1A1B1F" />
+                    <SolidColorBrush x:Key="KfrMutedBrush" Color="#5B5F68" />
+                    <SolidColorBrush x:Key="KfrTertiaryBrush" Color="#8A8E97" />
+                    <SolidColorBrush x:Key="KfrAccentBrush" Color="#3563E9" />
+                    <SolidColorBrush x:Key="KfrAccentHoverBrush" Color="#2B55D6" />
+                    <SolidColorBrush x:Key="KfrAccentTextBrush" Color="#3563E9" />
+                    <SolidColorBrush x:Key="KfrSuccessBrush" Color="#16A34A" />
+                    <SolidColorBrush x:Key="KfrSuccessTextBrush" Color="#15803D" />
+                    <SolidColorBrush x:Key="KfrSuccessBgBrush" Color="#16A34A" Opacity="0.12" />
+                    <SolidColorBrush x:Key="KfrWarningBrush" Color="#D97706" />
+                    <SolidColorBrush x:Key="KfrWarningBgBrush" Color="#D97706" Opacity="0.10" />
+                    <SolidColorBrush x:Key="KfrDangerBrush" Color="#DC2626" />
+                    <SolidColorBrush x:Key="KfrDangerBgBrush" Color="#DC2626" Opacity="0.08" />
+                    <Color x:Key="KfrHeroA">#2D3E6E</Color>
+                    <Color x:Key="KfrHeroB">#18213D</Color>
+                    <Color x:Key="KfrHeroOfflineA">#9A9EA8</Color>
+                    <Color x:Key="KfrHeroOfflineB">#6E727C</Color>
+                    <SolidColorBrush x:Key="KfrShadow1Brush" Color="Black" Opacity="0.06" />
+                    <SolidColorBrush x:Key="KfrShadow2Brush" Color="Black" Opacity="0.12" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="KfrSidebarBrush" Color="#DD202022" />
-                    <SolidColorBrush x:Key="KfrStageBrush" Color="#D91C1C1E" />
-                    <SolidColorBrush x:Key="KfrCardBrush" Color="#272729" />
-                    <SolidColorBrush x:Key="KfrHoverBrush" Color="#1FFFFFFF" />
-                    <SolidColorBrush x:Key="KfrHighlightBrush" Color="#1FFFFFFF" />
-                    <SolidColorBrush x:Key="KfrTextBrush" Color="#F4F4F5" />
-                    <SolidColorBrush x:Key="KfrMutedBrush" Color="#A1A1AA" />
+                    <SolidColorBrush x:Key="KfrCanvasBrush" Color="#161618" />
+                    <SolidColorBrush x:Key="KfrSidebarBrush" Color="#1C1C1F" />
+                    <SolidColorBrush x:Key="KfrStageBrush" Color="#1E1E21" />
+                    <SolidColorBrush x:Key="KfrCardBrush" Color="#26262A" />
+                    <SolidColorBrush x:Key="KfrSubtleBrush" Color="#2C2C31" />
+                    <SolidColorBrush x:Key="KfrBrandBadgeBrush" Color="#F2F3F5" />
+                    <SolidColorBrush x:Key="KfrHoverBrush" Color="White" Opacity="0.06" />
+                    <SolidColorBrush x:Key="KfrSelectedBrush" Color="#7096FF" Opacity="0.18" />
+                    <SolidColorBrush x:Key="KfrBorderBrush" Color="White" Opacity="0.08" />
+                    <SolidColorBrush x:Key="KfrStrongBorderBrush" Color="White" Opacity="0.16" />
+                    <SolidColorBrush x:Key="KfrTextBrush" Color="#F2F3F5" />
+                    <SolidColorBrush x:Key="KfrMutedBrush" Color="#A4A8B2" />
+                    <SolidColorBrush x:Key="KfrTertiaryBrush" Color="#767A84" />
+                    <SolidColorBrush x:Key="KfrAccentBrush" Color="#3D6CF0" />
+                    <SolidColorBrush x:Key="KfrAccentHoverBrush" Color="#5580F5" />
+                    <SolidColorBrush x:Key="KfrAccentTextBrush" Color="#8AA8FF" />
+                    <SolidColorBrush x:Key="KfrSuccessBrush" Color="#34C759" />
+                    <SolidColorBrush x:Key="KfrSuccessTextBrush" Color="#4ADE80" />
+                    <SolidColorBrush x:Key="KfrSuccessBgBrush" Color="#34C759" Opacity="0.14" />
+                    <SolidColorBrush x:Key="KfrWarningBrush" Color="#FBBF24" />
+                    <SolidColorBrush x:Key="KfrWarningBgBrush" Color="#FBBF24" Opacity="0.12" />
+                    <SolidColorBrush x:Key="KfrDangerBrush" Color="#F87171" />
+                    <SolidColorBrush x:Key="KfrDangerBgBrush" Color="#F87171" Opacity="0.12" />
+                    <Color x:Key="KfrHeroA">#2A3A66</Color>
+                    <Color x:Key="KfrHeroB">#121829</Color>
+                    <Color x:Key="KfrHeroOfflineA">#3A3C42</Color>
+                    <Color x:Key="KfrHeroOfflineB">#26272B</Color>
+                    <SolidColorBrush x:Key="KfrShadow1Brush" Color="Black" Opacity="0.40" />
+                    <SolidColorBrush x:Key="KfrShadow2Brush" Color="Black" Opacity="0.45" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="HighContrast">
+                    <SolidColorBrush x:Key="KfrCanvasBrush" Color="{ThemeResource SystemColorWindowColor}" />
                     <SolidColorBrush x:Key="KfrSidebarBrush" Color="{ThemeResource SystemColorWindowColor}" />
                     <SolidColorBrush x:Key="KfrStageBrush" Color="{ThemeResource SystemColorWindowColor}" />
                     <SolidColorBrush x:Key="KfrCardBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="KfrSubtleBrush" Color="{ThemeResource SystemColorWindowColor}" />
                     <SolidColorBrush x:Key="KfrHoverBrush" Color="{ThemeResource SystemColorWindowColor}" />
-                    <SolidColorBrush x:Key="KfrHighlightBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="KfrSelectedBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="KfrBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="KfrStrongBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
                     <SolidColorBrush x:Key="KfrTextBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
                     <SolidColorBrush x:Key="KfrMutedBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="KfrTertiaryBrush" Color="{ThemeResource SystemColorGrayTextColor}" />
+                    <SolidColorBrush x:Key="KfrAccentBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="KfrAccentHoverBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="KfrAccentTextBrush" Color="{ThemeResource SystemColorHotlightColor}" />
+                    <SolidColorBrush x:Key="KfrOnAccentBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
+                    <SolidColorBrush x:Key="KfrSuccessBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="KfrSuccessTextBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="KfrSuccessBgBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="KfrWarningBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="KfrWarningBgBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="KfrDangerBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="KfrDangerBgBrush" Color="{ThemeResource SystemColorWindowColor}" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
             <CornerRadius x:Key="KfrOuterRadius">16</CornerRadius>
             <CornerRadius x:Key="KfrInnerRadius">8</CornerRadius>
             <FontFamily x:Key="KfrIconFont">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
-            <SolidColorBrush x:Key="KfrAccentBlueBrush" Color="#0A84FF" />
-            <SolidColorBrush x:Key="KfrOnlineGreenBrush" Color="#22C55E" />
+            <Color x:Key="KfrBrandBlue1">#668DFF</Color>
+            <Color x:Key="KfrBrandBlue2">#2346CD</Color>
+            <Color x:Key="KfrBrandGoldLight">#FED71A</Color>
+            <Color x:Key="KfrBrandGold">#FCA106</Color>
+            <SolidColorBrush x:Key="KfrOnAccentBrush" Color="White" />
+            <SolidColorBrush x:Key="KfrOverlayBgBrush" Color="#141418" Opacity="0.72" />
+            <SolidColorBrush x:Key="KfrOverlayBorderBrush" Color="White" Opacity="0.12" />
+            <SolidColorBrush x:Key="KfrOverlayTextBrush" Color="#F4F4F5" />
+            <SolidColorBrush x:Key="KfrOverlayMutedBrush" Color="#F4F4F5" Opacity="0.68" />
+            <SolidColorBrush x:Key="KfrOverlayButtonBrush" Color="White" Opacity="0.10" />
+            <SolidColorBrush x:Key="KfrOverlayButtonHoverBrush" Color="White" Opacity="0.18" />
+            <SolidColorBrush x:Key="KfrOverlayLiveBrush" Color="#4ADE80" />
+            <SolidColorBrush x:Key="KfrOverlayDangerBrush" Color="#DC2626" />
+            <SolidColorBrush x:Key="KfrOverlayWarningBrush" Color="#FBBF24" />
         </ResourceDictionary>
     </Application.Resources>
 </Application>

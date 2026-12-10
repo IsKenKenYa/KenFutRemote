@@ -1,6 +1,6 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
 // Transparent AppKit pointer/scroll capture view forwarding aspect-fit normalized (0..1)
-// mouse coordinates, clicks, and scroll wheel deltas to `MacRemoteMediaClient`.
+// 将鼠标移动、点击和滚动事件交给远控会话。
 
 import AppKit
 import SwiftUI

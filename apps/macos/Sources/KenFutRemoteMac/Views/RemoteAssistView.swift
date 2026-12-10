@@ -16,24 +16,12 @@ struct RemoteAssistView: View {
     @State private var rustDeskViewOnly = false
     @State private var peerInputError: String?
 
-    @State private var assistEndpoint = ""
-    @State private var assistPasscode = ""
-    @State private var isConnectingDirect = false
-    @State private var directStatusBanner: (isError: Bool, title: String, detail: String)?
-
     var body: some View {
         ScrollView {
             VStack(spacing: CcSpace.s5) {
                 localAssistCard
                 connectPeerCard
 
-                if store.unifiedCore?.isOpen == true {
-                    legacyDirectAssistCard
-                }
-
-                if let banner = directStatusBanner {
-                    statusResultCard(banner)
-                }
             }
             .frame(maxWidth: 560)
             .padding(.horizontal, CcSpace.s6)
@@ -42,11 +30,6 @@ struct RemoteAssistView: View {
         }
         .task {
             await store.refreshRustDeskIdentity()
-        }
-        .onAppear {
-            if assistEndpoint.isEmpty {
-                assistEndpoint = store.lastLanTargetAddress
-            }
         }
     }
 
@@ -227,96 +210,6 @@ struct RemoteAssistView: View {
         .modifier(CcCardModifier(radius: CcRadius.panel))
     }
 
-    // MARK: - Legacy LAN Direct Assist (only shown when libkfr_core.dylib is loaded)
-
-    private var legacyDirectAssistCard: some View {
-        VStack(alignment: .leading, spacing: CcSpace.s3) {
-            HStack {
-                Text("局域网单端口 :52888 临时协助")
-                    .font(CcType.bodySemibold)
-                    .foregroundStyle(CcPalette.textPrimary)
-                Spacer()
-                Toggle(
-                    "允许接入",
-                    isOn: Binding(
-                        get: { store.allowRemoteAssist },
-                        set: { store.setRemoteAssistEnabled($0) }
-                    )
-                )
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(!store.permissions.isScreenCaptureGranted)
-            }
-
-            HStack(spacing: CcSpace.s3) {
-                Text("本机地址：\(store.localLanEndpoint)")
-                    .font(CcType.captionMono)
-                    .foregroundStyle(CcPalette.textSecondary)
-                    .textSelection(.enabled)
-                Text("6 位验证码：\(store.localTemporaryPasscode)")
-                    .font(CcType.footnoteMedium.monospacedDigit())
-                    .foregroundStyle(CcPalette.textPrimary)
-                    .textSelection(.enabled)
-                Spacer()
-                KfrIconButton(icon: .refresh, label: "刷新 6 位临时验证码") {
-                    store.rotateTemporaryPasscode()
-                }
-                KfrIconButton(icon: .copy, label: "复制单端口连接口令包") {
-                    copyToClipboard(
-                        ConnectionPasscodePack.format(
-                            address: store.localLanEndpoint,
-                            passcode: store.localTemporaryPasscode
-                        )
-                    )
-                }
-            }
-
-            HStack(spacing: CcSpace.s2) {
-                TextField("对方 IP（如 192.168.5.10:52888）", text: $assistEndpoint)
-                    .textFieldStyle(.roundedBorder)
-                    .onChange(of: assistEndpoint) { _, newValue in
-                        applySmartPasteIfMatched(newValue)
-                    }
-                TextField("6 位验证码", text: $assistPasscode)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 120)
-                    .onChange(of: assistPasscode) { _, newValue in
-                        applySmartPasteIfMatched(newValue)
-                    }
-                Button("开始协助") {
-                    Task { await runTemporaryAssist() }
-                }
-                .buttonStyle(KfrActionButtonStyle(variant: .secondary))
-                .disabled(isConnectingDirect || assistEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(CcSpace.s5)
-        .modifier(CcCardModifier(radius: CcRadius.panel))
-    }
-
-    private func statusResultCard(_ banner: (isError: Bool, title: String, detail: String)) -> some View {
-        HStack(alignment: .top, spacing: CcSpace.s2) {
-            Image(systemName: banner.isError ? KfrIcon.warning.rawValue : KfrIcon.checkCircle.rawValue)
-                .foregroundStyle(banner.isError ? CcPalette.warning : CcPalette.success)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(banner.title)
-                    .font(CcType.bodySemibold)
-                    .foregroundStyle(CcPalette.textPrimary)
-                Text(banner.detail)
-                    .font(CcType.footnote)
-                    .foregroundStyle(CcPalette.textSecondary)
-                    .textSelection(.enabled)
-            }
-            Spacer()
-        }
-        .padding(CcSpace.s4)
-        .background(
-            (banner.isError ? CcPalette.warningBg : CcPalette.successBg),
-            in: .rect(cornerRadius: CcRadius.card)
-        )
-    }
-
-    // MARK: - Helpers & Actions
 
     private var formattedRustDeskId: String {
         guard let raw = store.rdIdentity?.deviceId, !raw.isEmpty else { return "—" }
@@ -376,31 +269,4 @@ struct RemoteAssistView: View {
         }
     }
 
-    private func applySmartPasteIfMatched(_ raw: String) {
-        let parsed = ConnectionPasscodePack.parseSmartPaste(raw)
-        guard parsed.hasBoth, let ep = parsed.endpoint, let code = parsed.passcode else { return }
-        if assistEndpoint != ep { assistEndpoint = ep }
-        if assistPasscode != code { assistPasscode = code }
-    }
-
-    private func runTemporaryAssist() async {
-        let ep = assistEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let code = assistPasscode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard code.count == 6 && code.allSatisfy(\.isNumber) else {
-            directStatusBanner = (true, "验证码格式无效", "请输入对方屏幕上的 6 位纯数字验证码。")
-            return
-        }
-        isConnectingDirect = true
-        defer { isConnectingDirect = false }
-        let outcome = await store.temporaryAssistConnect(endpoint: ep, passcode: code)
-        if outcome.ok, let target = outcome.device {
-            assistPasscode = ""
-            directStatusBanner = (false, outcome.message, "地址：\(outcome.result.media_endpoint)")
-            if let session = await store.connect(device: target, viewOnly: false) {
-                openWindow(id: "stream-session", value: session.id)
-            }
-        } else {
-            directStatusBanner = (true, "临时协助未通过", outcome.message)
-        }
-    }
 }

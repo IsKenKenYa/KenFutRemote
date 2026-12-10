@@ -5,9 +5,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Diagnostics;
-using KenFutRemote.WinUI.Media;
 using KenFutRemote.WinUI.Rendering;
 using KenFutRemote.WinUI.Views;
 
@@ -164,7 +162,6 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
     private Thread? _windowThread;
     private LocalSurfacePreview? _loopback;
-    private WindowsRemoteMediaClient? _remoteClient;
     private RustDeskStreamFrames? _rustDeskFrames;
     private D3D11VideoSurface? _remoteSurface;
     private bool _detachingRemoteSurface;
@@ -174,30 +171,16 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private RECT _windowedRect;
 
     public IntPtr NativeHwnd { get; private set; } = IntPtr.Zero;
-    public bool IsOpen => NativeHwnd != IntPtr.Zero;
 
     public event Action? Closed;
 
-    public void Launch(
-        string deviceName,
-        int targetFps,
-        bool allowTearing,
-        bool excludeFromCapture = true,
-        RustCoreControllerClient? rustCore = null,
-        WindowsDiagnosticsManager? diagnostics = null,
-        WindowsRemoteMediaClient? remoteClient = null)
-        => Launch(deviceName, targetFps, allowTearing, excludeFromCapture, rustCore, diagnostics, remoteClient, null);
-
     internal void Launch(
         string deviceName, int targetFps, bool allowTearing, bool excludeFromCapture,
-        RustCoreControllerClient? rustCore, WindowsDiagnosticsManager? diagnostics,
-        WindowsRemoteMediaClient? remoteClient, RustDeskStreamFrames? rustDeskFrames)
+        WindowsDiagnosticsManager diagnostics, RustDeskStreamFrames? rustDeskFrames)
     {
         if (_windowThread is not null) return;
-        _remoteClient = remoteClient;
         _rustDeskFrames = rustDeskFrames;
-
-        _windowThread = new Thread(() => WindowThreadMain(deviceName, targetFps, allowTearing, excludeFromCapture, rustCore, diagnostics))
+        _windowThread = new Thread(() => WindowThreadMain(deviceName, targetFps, allowTearing, excludeFromCapture, diagnostics))
         {
             IsBackground = true,
             Name = "KenFutRemote.DirectFlipHwnd",
@@ -206,10 +189,6 @@ public sealed class DirectFlipStreamWindow : IDisposable
         _windowThread.Start();
     }
 
-    public void UpdateTargetFps(int targetFps)
-    {
-        _loopback?.UpdateTargetFps(targetFps);
-    }
 
     public void Close()
     {
@@ -232,8 +211,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
         int targetFps,
         bool allowTearing,
         bool excludeFromCapture,
-        RustCoreControllerClient? rustCore,
-        WindowsDiagnosticsManager? diagnostics)
+        WindowsDiagnosticsManager diagnostics)
     {
         IntPtr hInstance = GetModuleHandleW(null);
         lock (_classLock)
@@ -297,16 +275,13 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
         uint width = (uint)Math.Max(64, clientRect.Right - clientRect.Left);
         uint height = (uint)Math.Max(64, clientRect.Bottom - clientRect.Top);
-        if (_remoteClient is not null || _rustDeskFrames is not null)
+        if (_rustDeskFrames is { } frames)
         {
             var surface = new D3D11VideoSurface();
             try
             {
                 surface.InitializeForHwnd(hwnd, width, height, allowTearing, bindPrimaryOutput: false, videoSupport: true);
-                bool linked = _rustDeskFrames is { } frames
-                    ? frames.AttachDirectFlipSurface(surface)
-                    : _remoteClient?.AttachDirectFlipSurface(surface) == true;
-                if (!linked)
+                if (!frames.AttachDirectFlipSurface(surface))
                     throw new InvalidOperationException("远端会话已断开。");
                 _remoteSurface = surface;
                 SetWindowTextW(hwnd, $"{deviceName} · 观看窗口 [F11 全屏 · Esc 返回控制]");
@@ -319,7 +294,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
         }
         else
         {
-            StartLocalPreview(hwnd, width, height, deviceName, targetFps, allowTearing, rustCore, diagnostics);
+            StartLocalPreview(hwnd, width, height, deviceName, targetFps, allowTearing, diagnostics);
         }
         if (_closeRequested) Close();
 
@@ -331,7 +306,6 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
         if (_remoteSurface is { } attached)
         {
-            _remoteClient?.DetachDirectFlipSurface(attached);
             _rustDeskFrames?.DetachDirectFlipSurface(attached);
             attached.Dispose();
             _remoteSurface = null;
@@ -344,13 +318,13 @@ public sealed class DirectFlipStreamWindow : IDisposable
     }
 
     private void StartLocalPreview(IntPtr hwnd, uint width, uint height, string deviceName, int targetFps, bool allowTearing,
-        RustCoreControllerClient? rustCore, WindowsDiagnosticsManager? diagnostics)
+        WindowsDiagnosticsManager diagnostics)
     {
         _loopback = new LocalSurfacePreview();
         _loopback.TelemetryUpdated += t =>
         {
-            string jank = StreamSessionWindow.ClassifyLoopbackJank(rustCore, t);
-            diagnostics?.RecordPerfSample(t.RenderFps, t.CaptureFps, t.RenderMs, t.CaptureMs, t.CaptureWidth, t.CaptureHeight, t.PixelFormat, jank);
+            string jank = StreamSessionWindow.ClassifyLoopbackJank(t);
+            diagnostics.RecordPerfSample(t.RenderFps, t.CaptureFps, t.RenderMs, t.CaptureMs, t.CaptureWidth, t.CaptureHeight, t.PixelFormat, jank);
             if (NativeHwnd != IntPtr.Zero)
             {
                 string title = _showDetailedTelemetryInTitle
@@ -423,7 +397,6 @@ public sealed class DirectFlipStreamWindow : IDisposable
                     // Present 可能等待窗口线程处理消息，退出时也要继续处理消息。
                     _ = Task.Run(() =>
                     {
-                        _remoteClient?.DetachDirectFlipSurface(surface);
                         _rustDeskFrames?.DetachDirectFlipSurface(surface);
                         if (!PostMessageW(hWnd, WM_REMOTE_SURFACE_DETACHED, IntPtr.Zero, IntPtr.Zero))
                             Trace.TraceError("独立显示窗口未收到退出通知。");
