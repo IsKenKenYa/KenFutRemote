@@ -164,7 +164,7 @@ internal sealed record KfrRdFileEntry(
     public override string ToString() => IsDir ? $"[文件夹] {Name}" : $"{Name}　{Size:N0} 字节";
 }
 
-internal sealed record KfrRdPasswordStatus(bool HasPassword, string VerificationMethod);
+internal sealed record KfrRdPasswordStatus(bool HasPassword, string VerificationMethod, bool AllowSameAccount = true);
 internal sealed record KfrRdFileReply(bool Ok, int? JobId = null);
 
 internal sealed record KfrRdDisplay(

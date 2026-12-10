@@ -61,4 +61,30 @@ struct DesignSystemAndIconsTests {
         #expect(CcMotion.base == 0.18)
         #expect(CcMotion.slow == 0.26)
     }
+
+    @Test("SettingsTab has exact 7 tabs matching macOS design spec")
+    func settingsTabOrderAndLabels() {
+        let tabs = SettingsTab.allCases
+        #expect(tabs.map(\.rawValue) == ["常规", "安全", "串流", "键盘", "网络", "诊断", "关于"])
+        for tab in tabs {
+            #expect(!tab.symbolName.isEmpty)
+        }
+    }
+
+    @Test("Device ID grouping formats 9-digit IDs in 3-3-3 groups and preserves non-9-digit inputs")
+    func deviceIdGrouping() {
+        #expect(kfrFormatDeviceId("318905264") == "318 905 264")
+        #expect(kfrFormatDeviceId("  482117905  ") == "482 117 905")
+        #expect(kfrFormatDeviceId("") == "—")
+        #expect(kfrFormatDeviceId("   ") == "—")
+        #expect(kfrFormatDeviceId("192.168.1.20") == "192.168.1.20")
+    }
+
+    @Test("KfrAppearanceMode maps to expected SwiftUI ColorScheme values")
+    func appearanceModeMapping() {
+        #expect(KfrAppearanceMode.system.colorScheme == nil)
+        #expect(KfrAppearanceMode.light.colorScheme == .light)
+        #expect(KfrAppearanceMode.dark.colorScheme == .dark)
+        #expect(KfrAppearanceMode.allCases.map(\.title) == ["跟随系统", "浅色", "深色"])
+    }
 }

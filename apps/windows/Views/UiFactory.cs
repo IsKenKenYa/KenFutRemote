@@ -41,9 +41,23 @@ internal static class UiFactory
         ? ResourceBrush("KfrOnAccentBrush") : ThemeBrush("KfrBrandBadgeBrush");
     public static SolidColorBrush Transparent { get; } = Brush(0, 0, 0, 0);
 
-    private static ResourceDictionary CurrentPalette => (ResourceDictionary)Application.Current.Resources.ThemeDictionaries[
-        Accessibility.HighContrast ? "HighContrast" :
-        Application.Current.RequestedTheme == ApplicationTheme.Light ? "Light" : "Dark"];
+    public static ElementTheme ActiveTheme { get; set; } = ElementTheme.Default;
+
+    private static ResourceDictionary CurrentPalette
+    {
+        get
+        {
+            if (Accessibility.HighContrast)
+                return (ResourceDictionary)Application.Current.Resources.ThemeDictionaries["HighContrast"];
+            string key = ActiveTheme switch
+            {
+                ElementTheme.Light => "Light",
+                ElementTheme.Dark => "Dark",
+                _ => Application.Current.RequestedTheme == ApplicationTheme.Light ? "Light" : "Dark",
+            };
+            return (ResourceDictionary)Application.Current.Resources.ThemeDictionaries[key];
+        }
+    }
 
     private static SolidColorBrush ThemeBrush(string key) => (SolidColorBrush)CurrentPalette[key];
     private static SolidColorBrush ResourceBrush(string key) => (SolidColorBrush)Application.Current.Resources[key];
@@ -139,7 +153,7 @@ internal static class UiFactory
         return caption;
     }
 
-    public static Button PrimaryButton(string label, RoutedEventHandler onClick, double minWidth = 0)
+    public static Button PrimaryButton(string label, RoutedEventHandler? onClick = null, double minWidth = 0)
     {
         var btn = new Button
         {
@@ -153,7 +167,7 @@ internal static class UiFactory
         };
         SetButtonHover(btn, ThemeBrush("KfrAccentHoverBrush"), OnAccent);
         Tabular(btn);
-        btn.Click += onClick;
+        if (onClick is not null) btn.Click += onClick;
         return btn;
     }
 
@@ -204,6 +218,147 @@ internal static class UiFactory
             CloseButtonText = closeText,
         };
         await dlg.ShowAsync();
+    }
+
+    public static string FormatDeviceId(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "—";
+        string compact = raw.Trim().Replace(" ", "");
+        if (compact.Length >= 6 && compact.All(char.IsAsciiDigit))
+        {
+            var sb = new System.Text.StringBuilder(compact.Length + compact.Length / 3);
+            for (int i = 0; i < compact.Length; i++)
+            {
+                if (i > 0 && i % 3 == 0) sb.Append(' ');
+                sb.Append(compact[i]);
+            }
+            return sb.ToString();
+        }
+        return raw.Trim();
+    }
+
+    public static void CopyToClipboard(string text)
+    {
+        var package = new Windows.ApplicationModel.DataTransfer.DataPackage();
+        package.SetText(text);
+        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+    }
+
+    public static TextBlock SettingsGroupTitle(string text, bool isFirst = false) => new()
+    {
+        Text = text,
+        FontSize = 14,
+        FontWeight = FontWeights.SemiBold,
+        Foreground = SubtleText,
+        Margin = new Thickness(0, isFirst ? 0 : 16, 0, 6),
+    };
+
+    public static Border SettingsCard(string glyph, string title, string? description, FrameworkElement rightControl)
+    {
+        var grid = new Grid { ColumnSpacing = 14 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var icon = Icon(glyph, 18, SubtleText);
+        icon.VerticalAlignment = VerticalAlignment.Center;
+        grid.Children.Add(icon);
+
+        var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
+        textStack.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 14,
+            Foreground = SubtleText,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        if (!string.IsNullOrWhiteSpace(description))
+            textStack.Children.Add(Caption(description));
+        Grid.SetColumn(textStack, 1);
+        grid.Children.Add(textStack);
+
+        rightControl.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(rightControl, 2);
+        grid.Children.Add(rightControl);
+
+        return new Border
+        {
+            CornerRadius = ControlRadius,
+            Background = CardBg,
+            BorderBrush = CardBorder,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(16, 12, 16, 12),
+            MinHeight = 62,
+            Child = grid,
+        };
+    }
+
+    public static ToggleSwitch SettingsToggle(bool isOn, RoutedEventHandler? onToggled = null)
+    {
+        var toggle = new ToggleSwitch
+        {
+            IsOn = isOn,
+            OnContent = "开",
+            OffContent = "关",
+            MinWidth = 0,
+            Margin = new Thickness(0),
+        };
+        if (onToggled is not null) toggle.Toggled += onToggled;
+        return toggle;
+    }
+
+    public static Border SegmentedControl(IReadOnlyList<string> options, int selectedIndex, Action<int> onSelect)
+    {
+        var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
+        var buttons = new List<Button>(options.Count);
+        int current = Math.Clamp(selectedIndex, 0, Math.Max(0, options.Count - 1));
+
+        void RefreshStyles()
+        {
+            for (int i = 0; i < buttons.Count; i++)
+            {
+                bool active = i == current;
+                buttons[i].Background = active ? CardBg : Transparent;
+                buttons[i].Foreground = active ? SubtleText : MutedText;
+                buttons[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+                SetButtonHover(buttons[i], active ? CardBg : HoverBg, SubtleText);
+            }
+        }
+
+        for (int i = 0; i < options.Count; i++)
+        {
+            int index = i;
+            var btn = new Button
+            {
+                Content = options[i],
+                FontSize = 13,
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(12, 4, 12, 4),
+                MinHeight = 28,
+            };
+            Tabular(btn);
+            btn.Click += (_, _) =>
+            {
+                if (current == index) return;
+                current = index;
+                RefreshStyles();
+                onSelect(index);
+            };
+            buttons.Add(btn);
+            panel.Children.Add(btn);
+        }
+
+        RefreshStyles();
+        return new Border
+        {
+            CornerRadius = ControlRadius,
+            Background = SubtleBg,
+            BorderBrush = CardBorder,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(2),
+            Child = panel,
+        };
     }
 
 }

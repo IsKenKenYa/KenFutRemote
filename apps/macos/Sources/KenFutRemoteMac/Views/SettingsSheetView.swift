@@ -1,25 +1,30 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// 独立设置窗口（常规 / 权限与安全 / 串流 / 网络 / 诊断与日志），统一引用 CcPalette / CcType / KfrIcon。
+// 独立设置窗口（7 页签 + macOS 26 顶部玻璃页签栏 + 圆角分组表单），遵循 docs/design/kfr-design-pages.html #settings 规范。
 
+import AppKit
 import ServiceManagement
 import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "常规"
-    case permissions = "权限与安全"
+    case security = "安全"
     case stream = "串流"
+    case keyboard = "键盘"
     case network = "网络"
-    case diagnostics = "诊断与日志"
+    case diagnostics = "诊断"
+    case about = "关于"
 
     var id: String { rawValue }
 
     var symbolName: String {
         switch self {
         case .general: KfrIcon.settings.rawValue
-        case .permissions: KfrIcon.secure.rawValue
+        case .security: KfrIcon.secure.rawValue
         case .stream: KfrIcon.monitor.rawValue
+        case .keyboard: KfrIcon.keyboard.rawValue
         case .network: "globe"
-        case .diagnostics: KfrIcon.activity.rawValue
+        case .diagnostics: KfrIcon.diagnostics.rawValue
+        case .about: KfrIcon.info.rawValue
         }
     }
 }
@@ -27,19 +32,19 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 struct SettingsSheetView: View {
     @Bindable var store: AppStore
     @Environment(\.dismissWindow) private var dismissWindow
-    @State private var selectedTab: SettingsTab
+    @AppStorage("kfr.appearance") private var appearanceRaw: String = KfrAppearanceMode.system.rawValue
 
+    @State private var selectedTab: SettingsTab
     @State private var launchStatus: String?
     @State private var launchAtLogin = false
     @State private var changingLaunchAtLogin = false
     @State private var serverConfig = RustDeskServerConfig()
     @State private var networkStatus: (isError: Bool, text: String)?
     @State private var networkBusy = false
-    @State private var username = ""
-    @State private var password = ""
-    @State private var totpCode = ""
-    @State private var accountStatus: (isError: Bool, text: String)?
-    @State private var accountBusy = false
+    @State private var copiedVersion = false
+    @State private var showThirdPartyNotices = false
+
+    private static let settingsFrameRates = [30, 60, 120, 165]
 
     init(store: AppStore) {
         self.store = store
@@ -48,30 +53,36 @@ struct SettingsSheetView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            headerBar
-            tabStrip
-            Rectangle().fill(CcPalette.borderHairline).frame(height: 1)
+            settingsHeader
+            Rectangle().fill(CcPalette.macRowLine).frame(height: 0.5)
 
             ScrollView {
-                VStack(spacing: CcSpace.s4) {
+                VStack(alignment: .leading, spacing: CcSpace.s4) {
                     switch selectedTab {
                     case .general:
                         generalTab
-                    case .permissions:
-                        permissionsTab
+                    case .security:
+                        securityTab
                     case .stream:
                         streamTab
+                    case .keyboard:
+                        keyboardTab
                     case .network:
                         networkTab
                     case .diagnostics:
                         diagnosticsTab
+                    case .about:
+                        aboutTab
                     }
                 }
-                .padding(CcSpace.s5)
+                .padding(.horizontal, CcSpace.s5)
+                .padding(.top, 18)
+                .padding(.bottom, 22)
             }
         }
-        .frame(width: 640, height: 540)
-        .background(CcPalette.bgWindow)
+        .ignoresSafeArea(.container, edges: .top)
+        .frame(width: 680, height: 560)
+        .background(CcPalette.bgContent)
         .onAppear {
             selectedTab = store.settingsInitialTab
             launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -81,195 +92,187 @@ struct SettingsSheetView: View {
         .onChange(of: store.settingsInitialTab) { _, nextTab in
             selectedTab = nextTab
         }
-    }
-
-    private var headerBar: some View {
-        ZStack {
-            Text("设置")
-                .font(CcType.title2)
-                .foregroundStyle(CcPalette.textPrimary)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, CcSpace.s5)
-        .padding(.top, CcSpace.s4)
-        .padding(.bottom, CcSpace.s2)
         .onExitCommand {
             dismissWindow(id: "settings")
         }
+        .sheet(isPresented: $showThirdPartyNotices) {
+            thirdPartyNoticesSheet
+        }
     }
 
-    private var tabStrip: some View {
-        HStack(spacing: CcSpace.s2) {
-            ForEach(SettingsTab.allCases) { tab in
-                let isSelected = selectedTab == tab
-                Button {
-                    selectedTab = tab
-                } label: {
-                    VStack(spacing: 4) {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: tab.symbolName)
-                                .font(.system(size: 17, weight: .regular))
-                            if tab == .permissions && store.permissions.missingHostPermissionsCount > 0 {
-                                CcStatusDot(color: CcPalette.warning)
-                                    .offset(x: 4, y: -2)
+    // MARK: - macOS Glass Toolbar Header + 7 Compact Tabs
+
+    private var settingsHeader: some View {
+        VStack(spacing: 4) {
+            ZStack {
+                Text(selectedTab.rawValue)
+                    .font(CcType.bodySemibold)
+                    .foregroundStyle(CcPalette.textPrimary)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 36)
+
+            HStack(spacing: 2) {
+                ForEach(SettingsTab.allCases) { tab in
+                    let isSelected = selectedTab == tab
+                    Button {
+                        selectedTab = tab
+                    } label: {
+                        VStack(spacing: 3) {
+                            ZStack(alignment: .topTrailing) {
+                                Image(systemName: tab.symbolName)
+                                    .font(.system(size: 18, weight: .regular))
+                                if tab == .security && store.permissions.missingHostPermissionsCount > 0 {
+                                    CcStatusDot(color: CcPalette.warning)
+                                        .offset(x: 4, y: -2)
+                                }
+                            }
+                            Text(tab.rawValue)
+                                .font(.system(size: 11, weight: isSelected ? .medium : .regular))
+                        }
+                        .foregroundStyle(isSelected ? CcPalette.accentText : CcPalette.textSecondary)
+                        .frame(width: 68, height: 50)
+                        .background(
+                            isSelected ? CcPalette.macTabSelectedBg : Color.clear,
+                            in: .rect(cornerRadius: 10)
+                        )
+                        .overlay {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .strokeBorder(CcPalette.macTabSelectedBorder, lineWidth: 0.5)
                             }
                         }
-                        Text(tab.rawValue)
-                            .font(CcType.caption)
+                        .shadow(
+                            color: isSelected ? CcPalette.shadow1Opacity : .clear,
+                            radius: 3,
+                            y: 1
+                        )
+                        .contentShape(.rect(cornerRadius: 10))
                     }
-                    .foregroundStyle(isSelected ? CcPalette.accentText : CcPalette.textSecondary)
-                    .frame(width: 76, height: 52)
-                    .background(
-                        isSelected ? CcPalette.bgElevated : .clear,
-                        in: .rect(cornerRadius: CcRadius.row)
-                    )
-                    .overlay {
-                        if isSelected {
-                            RoundedRectangle(cornerRadius: CcRadius.row)
-                                .strokeBorder(CcPalette.borderHairline, lineWidth: 1)
-                        }
-                    }
-                    .contentShape(.rect(cornerRadius: CcRadius.row))
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
                 }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
             }
+            .padding(.bottom, 10)
         }
-        .padding(.bottom, CcSpace.s3)
+        .padding(.horizontal, 10)
+        .background(.ultraThinMaterial)
     }
 
-    // MARK: - Tab 1: General
+    // MARK: - Tab 1: 常规
 
     private var generalTab: some View {
-        VStack(spacing: CcSpace.s4) {
-            settingsCard {
-                PermanentPasswordSettingsView(service: store.rdService)
+        VStack(alignment: .leading, spacing: CcSpace.s4) {
+            MacSettingsGroup(title: "启动") {
+                MacSettingsRow(
+                    title: "开机自动启动",
+                    subtitle: "登录系统后在后台启动，可随时被已配对设备连接"
+                ) {
+                    Toggle("开机自动启动", isOn: Binding(
+                        get: { launchAtLogin },
+                        set: { enabled in
+                            Task {
+                                changingLaunchAtLogin = true
+                                defer {
+                                    launchAtLogin = SMAppService.mainApp.status == .enabled
+                                    changingLaunchAtLogin = false
+                                }
+                                do {
+                                    if enabled {
+                                        try await Task.detached { try SMAppService.mainApp.register() }.value
+                                    } else {
+                                        try await Task.detached { try SMAppService.mainApp.unregister() }.value
+                                    }
+                                    launchStatus = SMAppService.mainApp.status == .requiresApproval
+                                        ? "请在系统设置的登录项中允许 KenFutRemote。" : nil
+                                } catch {
+                                    launchStatus = error.localizedDescription
+                                }
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(changingLaunchAtLogin)
+                }
+
+                if let launchStatus {
+                    MacFormDivider()
+                    Text(launchStatus)
+                        .font(.system(size: 11))
+                        .foregroundStyle(CcPalette.textSecondary)
+                        .padding(.horizontal, CcSpace.s3)
+                        .padding(.vertical, CcSpace.s2)
+                }
             }
 
-            settingsCard {
-                VStack(spacing: CcSpace.s3) {
-                    HStack(spacing: CcSpace.s3) {
-                        Toggle("开机自启动", isOn: Binding(
-                            get: { launchAtLogin },
-                            set: { enabled in
-                                Task {
-                                    changingLaunchAtLogin = true
-                                    defer {
-                                        launchAtLogin = SMAppService.mainApp.status == .enabled
-                                        changingLaunchAtLogin = false
-                                    }
-                                    do {
-                                        if enabled {
-                                            try await Task.detached { try SMAppService.mainApp.register() }.value
-                                        } else {
-                                            try await SMAppService.mainApp.unregister()
-                                        }
-                                        launchStatus = SMAppService.mainApp.status == .requiresApproval
-                                            ? "请在系统设置的登录项中允许 KenFutRemote。" : nil
-                                    } catch {
-                                        launchStatus = error.localizedDescription
-                                    }
-                                }
-                            }
-                        ))
-                        .toggleStyle(.checkbox)
-                        .disabled(changingLaunchAtLogin)
-                        Spacer(minLength: 0)
-                    }
-
-                    if let launchStatus {
-                        Text(launchStatus)
-                            .font(CcType.footnote)
-                            .foregroundStyle(CcPalette.textSecondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    hairlineDivider
-
-                    HStack(spacing: CcSpace.s3) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("本地隐私屏遮罩与静音测试（Ctrl+Option+Shift+P 退出）")
-                                .font(CcType.bodyMedium)
-                            Text("被控时黑屏遮罩物理显示器并静音本机扬声器，断连或锁屏后自动恢复。")
-                                .font(CcType.footnote)
-                                .foregroundStyle(CcPalette.textSecondary)
+            MacSettingsGroup(title: "外观") {
+                MacSettingsRow(title: "外观") {
+                    Picker("外观", selection: $appearanceRaw) {
+                        ForEach(KfrAppearanceMode.allCases) { mode in
+                            Text(mode.title).tag(mode.rawValue)
                         }
-                        Spacer(minLength: 0)
-                        Toggle("本地隐私屏遮罩与静音测试", isOn: Binding(
-                            get: { store.privacyScreen.isActive },
-                            set: { enabled in
-                                if enabled {
-                                    store.privacyScreen.activate(muteLocalSpeaker: true)
-                                } else {
-                                    store.privacyScreen.deactivate()
-                                }
-                            }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 220)
+                }
+            }
+
+            MacSettingsGroup(title: "被控") {
+                MacSettingsRow(
+                    title: "被控时遮挡本机屏幕并静音",
+                    subtitle: "物理显示器显示黑屏、扬声器静音；断开或锁屏后自动恢复（Ctrl+Option+Shift+P 退出）"
+                ) {
+                    Toggle("被控时遮挡本机屏幕并静音", isOn: Binding(
+                        get: { store.privacyScreen.isActive },
+                        set: { enabled in
+                            if enabled {
+                                store.privacyScreen.activate(muteLocalSpeaker: true)
+                            } else {
+                                store.privacyScreen.deactivate()
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
                 }
             }
         }
     }
 
-    // MARK: - Tab 2: Permissions & Security
+    // MARK: - Tab 2: 安全
 
-    private var permissionsTab: some View {
-        VStack(spacing: CcSpace.s4) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("macOS 系统隐私权限检查")
-                        .font(CcType.bodySemibold)
-                        .foregroundStyle(CcPalette.textPrimary)
-                    Text("在系统设置勾选授权后切回本窗口将自动刷新状态（录屏权限通常需重启应用生效）。")
-                        .font(CcType.footnote)
-                        .foregroundStyle(CcPalette.textSecondary)
+    private var securityTab: some View {
+        VStack(alignment: .leading, spacing: CcSpace.s4) {
+            PermanentPasswordSettingsView(service: store.rdService)
+
+            MacSettingsGroup(title: "系统权限") {
+                ForEach(Array(MacPermissionKind.allCases.enumerated()), id: \.element.id) { index, kind in
+                    if index > 0 { MacFormDivider() }
+                    permissionRow(kind)
                 }
-                Spacer()
-                HStack(spacing: CcSpace.s2) {
-                    Button {
-                        store.permissions.refreshAllNoPrompt()
-                    } label: {
-                        Label("刷新状态", systemImage: KfrIcon.refresh.rawValue)
-                    }
-                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
 
-                    if store.permissions.isAppBundle {
-                        Button {
-                            store.permissions.relaunchApp()
-                        } label: {
-                            Label("重启应用", systemImage: KfrIcon.power.rawValue)
+                MacFormDivider()
+
+                let diag = store.permissions.diagnostics
+                MacSettingsRow(
+                    title: "签名与运行状态",
+                    subtitle: "\(diag.signingSummary) · \(diag.isAppBundle ? ".app 应用包" : "裸二进制") · PID \(diag.processId)"
+                ) {
+                    HStack(spacing: CcSpace.s2) {
+                        Button("刷新状态") {
+                            store.permissions.refreshAllNoPrompt()
                         }
                         .buttonStyle(KfrActionButtonStyle(variant: .secondary))
-                    }
-                }
-            }
 
-            settingsCard {
-                VStack(spacing: CcSpace.s3) {
-                    ForEach(Array(MacPermissionKind.allCases.enumerated()), id: \.element.id) { index, kind in
-                        if index > 0 { hairlineDivider }
-                        permissionRow(kind)
+                        if store.permissions.isAppBundle {
+                            Button("重启应用") {
+                                store.permissions.relaunchApp()
+                            }
+                            .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                        }
                     }
-                }
-            }
-
-
-            settingsCard {
-                let diag = store.permissions.diagnostics
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("当前进程与签名")
-                        .font(CcType.bodySemibold)
-                    HStack(spacing: 6) {
-                        CcStatusDot(color: (diag.isAdHocSigned || !diag.isAppBundle) ? CcPalette.warning : CcPalette.success)
-                        Text("签名：\(diag.signingSummary)")
-                            .font(CcType.footnote)
-                            .foregroundStyle(diag.isAdHocSigned ? CcPalette.warning : CcPalette.textSecondary)
-                    }
-                    Text("运行形态：\(diag.isAppBundle ? ".app 应用包" : "裸二进制") · PID \(diag.processId)")
-                        .font(CcType.footnote.monospacedDigit())
-                        .foregroundStyle(CcPalette.textSecondary)
                 }
             }
         }
@@ -278,50 +281,20 @@ struct SettingsSheetView: View {
     private func permissionRow(_ kind: MacPermissionKind) -> some View {
         let state = store.permissions.states[kind] ?? .unknown
         let granted = state.isEffectivelyGranted
-        let statusColor: Color = switch state {
-        case .granted: CcPalette.success
-        case .grantedViaAccessibility: CcPalette.accentText
-        case .denied: CcPalette.warning
-        case .unknown: CcPalette.textTertiary
-        }
 
-        return HStack(alignment: .center, spacing: CcSpace.s3) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(kind.title)
-                        .font(CcType.bodyMedium)
-                    if kind.isRequiredForHostControl {
-                        Text("必需")
-                            .font(CcType.caption)
-                            .foregroundStyle(CcPalette.warning)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(CcPalette.warningBg, in: Capsule())
-                    }
-                }
-                Text(kind.subtitle)
-                    .font(CcType.footnote)
-                    .foregroundStyle(CcPalette.textSecondary)
-            }
-
-            Spacer()
-
+        return MacSettingsRow(title: kind.title, subtitle: kind.subtitle) {
             HStack(spacing: CcSpace.s2) {
-                HStack(spacing: 5) {
-                    CcStatusDot(color: statusColor)
-                    Text(state.label)
-                        .font(CcType.footnoteMedium)
-                        .foregroundStyle(granted ? statusColor : CcPalette.textSecondary)
-                }
-
-                if !granted {
-                    Button("前往设置") {
-                        store.permissions.requestOrOpenSettings(for: kind)
-                    }
-                    .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                if granted {
+                    Label(state == .grantedViaAccessibility ? "已覆盖" : "已授权", systemImage: KfrIcon.checkCircle.rawValue)
+                        .font(CcType.footnote)
+                        .foregroundStyle(CcPalette.successText)
                 } else {
-                    Button("打开设置") {
-                        store.permissions.openSystemSettings(for: kind)
+                    Label("未授权", systemImage: KfrIcon.warning.rawValue)
+                        .font(CcType.footnote)
+                        .foregroundStyle(CcPalette.warning)
+
+                    Button("前往授权") {
+                        store.permissions.requestOrOpenSettings(for: kind)
                     }
                     .buttonStyle(KfrActionButtonStyle(variant: .secondary))
                 }
@@ -329,196 +302,237 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Tab 3: Stream
+    // MARK: - Tab 3: 串流
 
     private var streamTab: some View {
-        settingsCard {
-            VStack(spacing: CcSpace.s4) {
-                HStack {
-                    Text("采集分辨率档位")
-                        .font(CcType.bodyMedium)
-                    Spacer()
-                    Picker("", selection: $store.settings.captureResolution) {
+        VStack(alignment: .leading, spacing: CcSpace.s4) {
+            MacSettingsGroup(title: "画面") {
+                MacSettingsRow(
+                    title: "采集分辨率",
+                    subtitle: "降低分辨率可减少带宽占用"
+                ) {
+                    Picker("采集分辨率", selection: $store.settings.captureResolution) {
                         ForEach(CaptureResolutionPreset.allCases) { preset in
                             Text(preset.displayName).tag(preset)
                         }
                     }
                     .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 260)
+                    .frame(width: 150)
                 }
 
-                hairlineDivider
+                MacFormDivider()
 
-                HStack {
-                    Text("目标帧率")
-                        .font(CcType.bodyMedium)
-                    Spacer()
-                    Picker("", selection: $store.settings.targetFps) {
-                        ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
-                            Text("\(fps) FPS").monospacedDigit().tag(fps)
+                MacSettingsRow(title: "目标帧率") {
+                    Picker("目标帧率", selection: $store.settings.targetFps) {
+                        ForEach(Self.settingsFrameRates, id: \.self) { fps in
+                            Text("\(fps)").monospacedDigit().tag(fps)
                         }
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 280)
+                    .frame(width: 220)
                 }
+            }
 
-                HStack {
-                    Spacer()
-                    Button("完成") {
-                        dismissWindow(id: "settings")
+            MacSettingsGroup(title: "硬件") {
+                if let hw = store.diagnostics.hardwareProfile {
+                    let codecs = [
+                        hw.videoToolbox.h264HwDecode ? "H.264" : nil,
+                        hw.videoToolbox.hevcHwDecode ? "H.265" : nil,
+                        hw.videoToolbox.av1HwDecode ? "AV1" : nil,
+                    ].compactMap { $0 }.joined(separator: " · ")
+
+                    MacSettingsRow(
+                        title: "硬件编解码",
+                        subtitle: "\(codecs.isEmpty ? "软件回退" : "\(codecs) 可用") · \(hw.gpuName)"
+                    ) {
+                        Label("VideoToolbox", systemImage: KfrIcon.checkCircle.rawValue)
+                            .font(CcType.footnote)
+                            .foregroundStyle(CcPalette.successText)
                     }
-                    .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                } else {
+                    MacSettingsRow(title: "硬件编解码", subtitle: "正在探测 VideoToolbox 支持情况") {
+                        Button("刷新探测") {
+                            store.diagnostics.refreshHardwareProfile(engineAbiVersion: store.engineAbiVersion)
+                        }
+                        .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                    }
                 }
-
-                hairlineDivider
-                StreamKeyboardControls(settings: $store.streamKeyboardSettings)
             }
         }
     }
 
-    // MARK: - Tab 4: Network
+    // MARK: - Tab 4: 键盘
+
+    private var keyboardTab: some View {
+        VStack(alignment: .leading, spacing: CcSpace.s4) {
+            MacSettingsGroup(title: "键盘映射") {
+                MacSettingsRow(
+                    title: "智能匹配目标系统",
+                    subtitle: "按远端系统自动交换 Ctrl 与 ⌘ / Win"
+                ) {
+                    Toggle("智能匹配目标系统", isOn: $store.streamKeyboardSettings.smartMatch)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+
+                MacFormDivider()
+
+                MacSettingsRow(title: "Ctrl 映射到") {
+                    modifierPicker(selection: $store.streamKeyboardSettings.control)
+                }
+                .disabled(store.streamKeyboardSettings.smartMatch)
+                .opacity(store.streamKeyboardSettings.smartMatch ? 0.5 : 1)
+
+                MacFormDivider()
+
+                MacSettingsRow(title: "⌘ / Win 映射到") {
+                    modifierPicker(selection: $store.streamKeyboardSettings.command)
+                }
+                .disabled(store.streamKeyboardSettings.smartMatch)
+                .opacity(store.streamKeyboardSettings.smartMatch ? 0.5 : 1)
+
+                MacFormDivider()
+
+                MacSettingsRow(title: "Alt / Option 映射到") {
+                    modifierPicker(selection: $store.streamKeyboardSettings.alt)
+                }
+                .disabled(store.streamKeyboardSettings.smartMatch)
+                .opacity(store.streamKeyboardSettings.smartMatch ? 0.5 : 1)
+            }
+
+            MacSettingsGroup(title: "快捷键") {
+                MacSettingsRow(
+                    title: "向远端透传系统快捷键",
+                    subtitle: "例如 ⌘Tab / Alt+Tab、Win 键；关闭后由本机系统处理"
+                ) {
+                    Toggle("向远端透传系统快捷键", isOn: $store.streamKeyboardSettings.systemShortcutPassthrough)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+            }
+        }
+    }
+
+    private func modifierPicker(selection: Binding<StreamModifier>) -> some View {
+        Picker("", selection: selection) {
+            ForEach(StreamModifier.allCases) { modifier in
+                Text(modifier.rawValue).tag(modifier)
+            }
+        }
+        .labelsHidden()
+        .frame(width: 120)
+    }
+
+    // MARK: - Tab 5: 网络
 
     private var networkTab: some View {
-        VStack(spacing: CcSpace.s4) {
-            serverConfigCard
-            accountCard
+        VStack(alignment: .leading, spacing: CcSpace.s4) {
+            MacSettingsGroup(title: "服务器（兼容 RustDesk）") {
+                MacSettingsRow(title: "ID 服务器") {
+                    TextField("例如：id.example.test:21116", text: $serverConfig.idServer)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 240)
+                }
+                MacFormDivider()
+                MacSettingsRow(title: "中继服务器") {
+                    TextField("例如：relay.example.test:21117", text: $serverConfig.relayServer)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 240)
+                }
+                MacFormDivider()
+                MacSettingsRow(title: "API 服务器") {
+                    TextField("例如：https://api.example.test", text: $serverConfig.apiServer)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 240)
+                }
+                MacFormDivider()
+                MacSettingsRow(title: "公钥 Key") {
+                    TextField("id_ed25519.pub 内容", text: $serverConfig.key)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 240)
+                }
+                MacFormDivider()
+                MacSettingsRow(
+                    title: "从剪贴板导入配置",
+                    subtitle: "粘贴四项服务器配置后自动填入，请核对后保存"
+                ) {
+                    HStack(spacing: CcSpace.s2) {
+                        Button("一键粘贴") {
+                            do {
+                                serverConfig = try RustDeskServerConfig.parse(
+                                    NSPasteboard.general.string(forType: .string) ?? ""
+                                )
+                                networkStatus = (false, "已填入配置，请核对后保存。")
+                            } catch {
+                                networkStatus = (true, error.localizedDescription)
+                            }
+                        }
+                        .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+
+                        Button("保存") {
+                            Task { await updateServerConfig(save: true) }
+                        }
+                        .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                    }
+                }
+
+                if let networkStatus {
+                    MacFormDivider()
+                    Label(
+                        networkStatus.text,
+                        systemImage: networkStatus.isError ? KfrIcon.warning.rawValue : KfrIcon.checkCircle.rawValue
+                    )
+                    .font(CcType.footnote)
+                    .foregroundStyle(networkStatus.isError ? CcPalette.danger : CcPalette.successText)
+                    .padding(.horizontal, CcSpace.s3)
+                    .padding(.vertical, CcSpace.s2)
+                }
+            }
+            .disabled(networkBusy)
         }
         .task { await updateServerConfig(save: false) }
     }
 
-    private var serverConfigCard: some View {
-        settingsCard {
-            VStack(alignment: .leading, spacing: CcSpace.s3) {
-                Text("RustDesk 兼容服务器")
-                    .font(CcType.title3)
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 10) {
-                    GridRow {
-                        Text("ID 服务器").font(CcType.footnoteMedium)
-                        TextField("例如：id.example.test:21116", text: $serverConfig.idServer).labelsHidden()
-                    }
-                    GridRow {
-                        Text("中继服务器").font(CcType.footnoteMedium)
-                        TextField("例如：relay.example.test:21117", text: $serverConfig.relayServer).labelsHidden()
-                    }
-                    GridRow {
-                        Text("API 服务器").font(CcType.footnoteMedium)
-                        TextField("例如：https://api.example.test", text: $serverConfig.apiServer).labelsHidden()
-                    }
-                    GridRow {
-                        Text("公钥 Key").font(CcType.footnoteMedium)
-                        TextField("id_ed25519.pub 内容", text: $serverConfig.key).labelsHidden()
-                    }
-                }
-                HStack(spacing: CcSpace.s2) {
-                    Button {
-                        do {
-                            serverConfig = try RustDeskServerConfig.parse(
-                                NSPasteboard.general.string(forType: .string) ?? ""
-                            )
-                            networkStatus = (false, "已填入配置，请核对后保存。")
-                        } catch {
-                            networkStatus = (true, error.localizedDescription)
-                        }
-                    } label: {
-                        Label("一键粘贴配置", systemImage: KfrIcon.clipboard.rawValue)
-                    }
-                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
-
-                    Spacer()
-
-                    Button("读取配置") { Task { await updateServerConfig(save: false) } }
-                        .buttonStyle(KfrActionButtonStyle(variant: .secondary))
-
-                    Button("保存") { Task { await updateServerConfig(save: true) } }
-                        .buttonStyle(KfrActionButtonStyle(variant: .primary))
-                }
-                if let networkStatus {
-                    Label(networkStatus.text, systemImage: networkStatus.isError ? KfrIcon.warning.rawValue : KfrIcon.checkCircle.rawValue)
-                        .font(CcType.footnote)
-                        .foregroundStyle(networkStatus.isError ? CcPalette.danger : CcPalette.successText)
-                }
-            }
-            .textFieldStyle(.roundedBorder)
-            .disabled(networkBusy)
-        }
-    }
-
-    private var accountCard: some View {
-        settingsCard {
-            VStack(alignment: .leading, spacing: CcSpace.s3) {
-                Text("RustDesk 账号")
-                    .font(CcType.title3)
-
-                if let account = store.rustDeskAccount {
-                    HStack {
-                        LabeledContent("已登录", value: account)
-                            .font(CcType.bodyMedium)
-                        Spacer()
-                        Button("退出登录") { Task { await updateAccount(logout: true) } }
-                            .buttonStyle(KfrActionButtonStyle(variant: .danger))
-                    }
-                } else {
-                    TextField("用户名", text: $username)
-                    SecureField("密码", text: $password)
-                    TextField("动态验证码（可选）", text: $totpCode)
-                    HStack {
-                        Spacer()
-                        Button("登录") { Task { await updateAccount(logout: false) } }
-                            .buttonStyle(KfrActionButtonStyle(variant: .primary))
-                            .disabled(username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
-                    }
-                }
-                if let accountStatus {
-                    Label(accountStatus.text, systemImage: accountStatus.isError ? KfrIcon.warning.rawValue : KfrIcon.checkCircle.rawValue)
-                        .font(CcType.footnote)
-                        .foregroundStyle(accountStatus.isError ? CcPalette.danger : CcPalette.successText)
-                }
-            }
-            .textFieldStyle(.roundedBorder)
-            .disabled(accountBusy)
-        }
-    }
-
-    // MARK: - Tab 5: Diagnostics
+    // MARK: - Tab 6: 诊断
 
     private var diagnosticsTab: some View {
         @Bindable var diag = store.diagnostics
-        return VStack(spacing: CcSpace.s4) {
-            settingsCard {
-                VStack(alignment: .leading, spacing: CcSpace.s3) {
-                    Text("诊断日志与性能记录（默认关闭）")
-                        .font(CcType.bodySemibold)
+        return VStack(alignment: .leading, spacing: CcSpace.s4) {
+            MacSettingsGroup(title: "记录（默认关闭）") {
+                MacSettingsRow(
+                    title: "详细诊断日志",
+                    subtitle: "自动隐藏密码、Token 与哈希；4 MB 滚动保存至 ~/Library/Logs/KenFutRemote/"
+                ) {
+                    Toggle("详细诊断日志", isOn: $diag.verboseLoggingEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
 
-                    Toggle(isOn: $diag.verboseLoggingEnabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("开启详细诊断日志（自动脱敏 + 4MB 滚动日志）")
-                                .font(CcType.bodyMedium)
-                            Text("写入 ~/Library/Logs/KenFutRemote/kfr-macos.jsonl，自动隐藏口令、Token 与哈希。")
-                                .font(CcType.footnote)
-                                .foregroundStyle(CcPalette.textSecondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
+                MacFormDivider()
 
-                    hairlineDivider
+                MacSettingsRow(
+                    title: "串流性能记录",
+                    subtitle: "每秒 2 次采样：帧率、GPU 耗时、内存与卡顿原因"
+                ) {
+                    Toggle("串流性能记录", isOn: $diag.perfRecordingEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+            }
 
-                    Toggle(isOn: $diag.perfRecordingEnabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("开启串流性能指标记录（2Hz 低频采样）")
-                                .font(CcType.bodyMedium)
-                            Text("记录呈像/采集 FPS、GPU 耗时、内存占用与卡顿归因。")
-                                .font(CcType.footnote)
-                                .foregroundStyle(CcPalette.textSecondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
-
-                    hairlineDivider
-
+            MacSettingsGroup(title: "导出") {
+                MacSettingsRow(
+                    title: "导出脱敏诊断包",
+                    subtitle: "包含日志、性能样本与硬件信息，不含任何凭据"
+                ) {
                     HStack(spacing: CcSpace.s2) {
-                        Button {
+                        Button("清空缓冲") {
+                            store.diagnostics.clearInMemoryBuffers()
+                        }
+                        .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+
+                        Button("导出…") {
                             do {
                                 let url = try store.diagnostics.exportDiagnosticBundle(
                                     permissions: store.permissions,
@@ -528,63 +542,25 @@ struct SettingsSheetView: View {
                             } catch {
                                 store.alertMessage = "导出诊断包失败：\(error.localizedDescription)"
                             }
-                        } label: {
-                            Label("导出脱敏诊断包", systemImage: KfrIcon.upload.rawValue)
                         }
                         .buttonStyle(KfrActionButtonStyle(variant: .primary))
-
-                        Button("刷新硬件探测") {
-                            store.diagnostics.refreshHardwareProfile(engineAbiVersion: store.engineAbiVersion)
-                        }
-                        .buttonStyle(KfrActionButtonStyle(variant: .secondary))
-
-                        Button("清空内存缓冲") {
-                            store.diagnostics.clearInMemoryBuffers()
-                        }
-                        .buttonStyle(KfrActionButtonStyle(variant: .ghost))
-
-                        Spacer()
                     }
+                }
 
-                    if let exported = store.diagnostics.lastExportedURL {
-                        Text("最近导出：\(exported.lastPathComponent)")
-                            .font(CcType.captionMono)
-                            .foregroundStyle(CcPalette.successText)
-                    }
+                if let exported = store.diagnostics.lastExportedURL {
+                    MacFormDivider()
+                    Text("最近导出：\(exported.lastPathComponent)")
+                        .font(CcType.captionMono)
+                        .foregroundStyle(CcPalette.successText)
+                        .padding(.horizontal, CcSpace.s3)
+                        .padding(.vertical, CcSpace.s2)
                 }
             }
 
-            if let hw = store.diagnostics.hardwareProfile {
-                settingsCard {
-                    VStack(alignment: .leading, spacing: CcSpace.s2) {
-                        Text("GPU 与 VideoToolbox 硬件编解码")
-                            .font(CcType.bodySemibold)
-                        Text("GPU：\(hw.gpuName) · \(hw.gpuUnifiedMemory ? "统一内存" : "独立显存") · \(hw.cpuCores) 核 · 进程内存 \(String(format: "%.1f", hw.processFootprintMiB)) MiB")
-                            .font(CcType.footnote.monospacedDigit())
-                            .foregroundStyle(CcPalette.textSecondary)
-                        Text("RustDesk 引擎：\(store.rdIdentity != nil ? "已就绪 (libkfr_rd_bridge.dylib)" : (store.rdIdentityError ?? "未初始化"))")
-                            .font(CcType.footnote.monospacedDigit())
-                            .foregroundStyle(store.rdIdentity != nil ? CcPalette.successText : CcPalette.warning)
-                        HStack(spacing: CcSpace.s3) {
-                            codecBadge("H.264", dec: hw.videoToolbox.h264HwDecode, enc: hw.videoToolbox.h264HwEncode)
-                            codecBadge("HEVC", dec: hw.videoToolbox.hevcHwDecode, enc: hw.videoToolbox.hevcHwEncode)
-                            codecBadge("AV1", dec: hw.videoToolbox.av1HwDecode, enc: hw.videoToolbox.av1HwEncode)
-                        }
-                        .padding(.top, 2)
-                    }
-                }
-            }
-
-            settingsCard {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("最近诊断日志（\(store.diagnostics.recentLogs.count) 条 · 性能样本 \(store.diagnostics.recentPerfSamples.count) 条）")
-                        .font(CcType.bodySemibold)
-                    if store.diagnostics.recentLogs.isEmpty {
-                        Text("暂无日志（默认关闭；如需排查显卡或网络问题请打开上方开关）。")
-                            .font(CcType.footnote)
-                            .foregroundStyle(CcPalette.textTertiary)
-                    } else {
-                        ForEach(store.diagnostics.recentLogs.suffix(8)) { item in
+            if !store.diagnostics.recentLogs.isEmpty {
+                MacSettingsGroup(title: "最近日志（\(store.diagnostics.recentLogs.count) 条 · 性能样本 \(store.diagnostics.recentPerfSamples.count) 条）") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(store.diagnostics.recentLogs.suffix(6)) { item in
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 CcStatusDot(color: item.level == "ERROR" ? CcPalette.danger : CcPalette.textTertiary)
                                 Text("\(item.level) · \(item.category) · \(item.message)")
@@ -594,33 +570,99 @@ struct SettingsSheetView: View {
                             }
                         }
                     }
+                    .padding(CcSpace.s3)
                 }
             }
         }
     }
 
-    // MARK: - Network Actions & Shared Helpers
+    // MARK: - Tab 7: 关于
 
-    private func updateAccount(logout: Bool) async {
-        guard !accountBusy else { return }
-        accountBusy = true
-        defer { accountBusy = false }
-        do {
-            if logout {
-                try await store.signOutOfRustDesk()
-                accountStatus = (false, "已退出登录。")
-            } else {
-                try await store.signInToRustDesk(
-                    username: username.trimmingCharacters(in: .whitespacesAndNewlines),
-                    password: password,
-                    totpCode: totpCode.isEmpty ? nil : totpCode
-                )
-                password = ""
-                totpCode = ""
-                accountStatus = (false, "登录成功。")
+    private var aboutTab: some View {
+        VStack(alignment: .leading, spacing: CcSpace.s4) {
+            MacSettingsGroup {
+                MacSettingsRow(
+                    title: "KenFutRemote",
+                    subtitle: "版本 \(appVersionString) · AGPL-3.0-only"
+                ) {
+                    Button(copiedVersion ? "已复制" : "复制版本信息") {
+                        copyVersionInfo()
+                    }
+                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                }
+
+                MacFormDivider()
+
+                MacSettingsRow(
+                    title: "第三方许可",
+                    subtitle: "Font Awesome Free、Lucide、RustDesk 协议组件等"
+                ) {
+                    Button("查看") {
+                        showThirdPartyNotices = true
+                    }
+                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                }
             }
-        } catch {
-            accountStatus = (true, error.localizedDescription)
+        }
+    }
+
+    private var thirdPartyNoticesSheet: some View {
+        VStack(alignment: .leading, spacing: CcSpace.s3) {
+            Text("第三方开源许可说明")
+                .font(CcType.title3)
+                .foregroundStyle(CcPalette.textPrimary)
+
+            ScrollView {
+                Text("""
+                KenFutRemote 以 GNU Affero General Public License v3.0 (AGPL-3.0-only) 许可发布。
+
+                本应用使用了以下开源组件与图标资源：
+                • Font Awesome Free (CC BY 4.0 / MIT) — 平台品牌矢量图标
+                • Lucide Icons (ISC License) — 界面语义图标参考
+                • RustDesk 核心协议桥接组件 (AGPL-3.0-only)
+                • Apple SwiftUI / Metal / VideoToolbox 系统框架
+
+                完整清单与许可证全文请参阅仓库根目录 THIRD_PARTY_NOTICES.md 与 LICENSE 文件。
+                """)
+                .font(CcType.footnote)
+                .foregroundStyle(CcPalette.textSecondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+            }
+            .frame(height: 180)
+
+            HStack {
+                Spacer()
+                Button("关闭") { showThirdPartyNotices = false }
+                    .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(CcSpace.s5)
+        .frame(width: 440)
+    }
+
+    // MARK: - Helpers
+
+    private var appVersionString: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+        if let build, !build.isEmpty, build != short {
+            return "\(short) (\(build))"
+        }
+        return short
+    }
+
+    private func copyVersionInfo() {
+        let os = ProcessInfo.processInfo.operatingSystemVersionString
+        let abi = store.engineAbiVersion.map { "ABI v\($0)" } ?? "未加载"
+        let info = "KenFutRemote \(appVersionString) (AGPL-3.0-only)\nmacOS \(os)\nEngine: \(abi)"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(info, forType: .string)
+        copiedVersion = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            copiedVersion = false
         }
     }
 
@@ -639,32 +681,6 @@ struct SettingsSheetView: View {
         } catch {
             networkStatus = (true, error.localizedDescription)
         }
-    }
-
-    private func codecBadge(_ name: String, dec: Bool, enc: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(name)
-                .font(CcType.footnoteMedium)
-            Text("硬解:\(dec ? "✓" : "✗")  硬编:\(enc ? "✓" : "✗")")
-                .font(CcType.captionMono)
-                .foregroundStyle(dec ? CcPalette.successText : CcPalette.textSecondary)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(CcPalette.bgSubtle, in: .rect(cornerRadius: CcRadius.row))
-    }
-
-    private var hairlineDivider: some View {
-        Rectangle()
-            .fill(CcPalette.borderHairline)
-            .frame(height: 1)
-    }
-
-    private func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        content()
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(CcSpace.s4)
-            .modifier(CcCardModifier(radius: CcRadius.panel))
     }
 }
 

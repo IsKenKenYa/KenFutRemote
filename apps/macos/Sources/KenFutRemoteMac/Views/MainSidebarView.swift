@@ -11,8 +11,8 @@ struct MainSidebarView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var ownedExpanded = true
-    @State private var sharedExpanded = true
     @State private var assistExpanded = true
+    @State private var showAccountPopover = false
     @State private var showQuickParamsPopover = false
     @State private var rustDeskConnection: DeviceItem?
     @State private var rustDeskViewOnly = false
@@ -21,25 +21,32 @@ struct MainSidebarView: View {
     @State private var rustDeskAlias = ""
 
     var body: some View {
-        VStack(spacing: 0) {
-            IncomingSecurityView(store: store)
-            HStack(spacing: 0) {
-                sidebar
-                    .frame(width: 232)
-                    .frame(maxHeight: .infinity)
-                    .background(CcPalette.bgSidebar)
-                Rectangle().fill(CcPalette.borderHairline).frame(width: 1)
-                mainStage
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(CcPalette.bgContent)
-            }
+        HStack(spacing: 0) {
+            sidebar
+                .frame(width: 240)
+                .frame(maxHeight: .infinity)
+                .modifier(CcGlassSurface(shape: RoundedRectangle(cornerRadius: CcRadius.card), shadowRadius: 10, shadowY: 4))
+                .padding(.leading, CcSpace.s2)
+                .padding(.vertical, CcSpace.s2)
+
+            mainStage
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(CcPalette.bgContent)
         .ignoresSafeArea(.container, edges: .top)
         .task {
             await store.bootstrap()
         }
         .onChange(of: store.settingsOpenRequestToken) { _, _ in
             openWindow(id: "settings")
+        }
+        .sheet(
+            item: Binding(
+                get: { store.incomingRequests.first },
+                set: { _ in }
+            )
+        ) { peer in
+            IncomingRequestDialogView(store: store, peer: peer)
         }
         .sheet(item: $rustDeskConnection) { device in
             rustDeskConnectSheet(device)
@@ -64,7 +71,13 @@ struct MainSidebarView: View {
 
     private var sidebar: some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: 44)
+            Spacer().frame(height: 36)
+
+            if !store.incomingControllers.isEmpty {
+                IncomingSecurityView(store: store)
+                    .padding(.horizontal, CcSpace.s2)
+                    .padding(.bottom, CcSpace.s2)
+            }
 
             if let session = store.activeSession {
                 activeSessionBanner(session)
@@ -121,8 +134,6 @@ struct MainSidebarView: View {
                 .padding(.horizontal, CcSpace.s2)
                 .padding(.bottom, CcSpace.s4)
             }
-
-            sidebarFooter
         }
     }
 
@@ -170,7 +181,7 @@ struct MainSidebarView: View {
                     .foregroundStyle(CcPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Button("前往设置") {
-                    store.openSettings(tab: .permissions)
+                    store.openSettings(tab: .security)
                 }
                 .buttonStyle(KfrActionButtonStyle(variant: .secondary))
                 .padding(.top, 2)
@@ -210,50 +221,12 @@ struct MainSidebarView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .padding(.top, CcSpace.s3)
 
             if isExpanded.wrappedValue {
                 content()
             }
-        }
-    }
-
-    private var sidebarFooter: some View {
-        HStack(spacing: CcSpace.s2) {
-            Button {
-                store.openSettings(tab: .network)
-            } label: {
-                HStack(spacing: CcSpace.s2) {
-                    Circle()
-                        .fill(CcPalette.bgSelected)
-                        .frame(width: 24, height: 24)
-                        .overlay {
-                            Image(systemName: KfrIcon.account.rawValue)
-                                .font(.system(size: 13))
-                                .foregroundStyle(CcPalette.accentText)
-                        }
-                    Text(store.rustDeskAccount ?? "未登录账号")
-                        .font(CcType.footnote)
-                        .foregroundStyle(store.rustDeskAccount == nil ? CcPalette.textSecondary : CcPalette.textPrimary)
-                        .lineLimit(1)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("账户与网络设置")
-
-            Spacer()
-
-            KfrIconButton(icon: .settings, label: "设置 (⌘,)") {
-                store.openSettings(tab: .general)
-            }
-        }
-        .padding(.horizontal, CcSpace.s3)
-        .padding(.vertical, 10)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(CcPalette.borderHairline)
-                .frame(height: 1)
         }
     }
 
@@ -329,33 +302,54 @@ struct MainSidebarView: View {
 
             Spacer()
 
-            HStack(spacing: 2) {
-                if store.selectedDevice != nil {
-                    KfrIconButton(icon: .monitor, label: "串流参数设置") {
-                        showQuickParamsPopover.toggle()
-                    }
-                    .popover(isPresented: $showQuickParamsPopover, arrowEdge: .bottom) {
-                        quickStreamParamsPopover
-                    }
+            if store.selectedDevice != nil {
+                KfrIconButton(icon: .monitor, label: "串流参数设置") {
+                    showQuickParamsPopover.toggle()
                 }
-
-                KfrIconButton(icon: .refresh, label: "刷新设备状态") {
-                    refreshDevices()
-                }
-
-                KfrIconButton(icon: .diagnostics, label: "诊断与日志") {
-                    store.openSettings(tab: .diagnostics)
+                .popover(isPresented: $showQuickParamsPopover, arrowEdge: .bottom) {
+                    quickStreamParamsPopover
                 }
             }
+
+            toolbarGlassPill
         }
         .padding(.leading, CcSpace.s6)
-        .padding(.trailing, CcSpace.s3)
+        .padding(.trailing, CcSpace.s4)
         .frame(height: 52)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(CcPalette.borderHairline)
-                .frame(height: 1)
+    }
+
+    /// 右上角浮动玻璃工具栏胶囊（全部设备 / 刷新 / 账户 / 设置），对应 kfr-design-pages.html .gpill。
+    private var toolbarGlassPill: some View {
+        HStack(spacing: 2) {
+            KfrGlassPillButton(
+                icon: .allDevices,
+                label: "全部设备",
+                active: store.selectedDestination == .allDevices
+            ) {
+                store.selectedDestination = .allDevices
+            }
+
+            KfrGlassPillButton(icon: .refresh, label: "刷新设备状态") {
+                refreshDevices()
+            }
+
+            KfrGlassPillButton(
+                icon: .account,
+                label: store.rustDeskAccount.map { "账户 (\($0))" } ?? "登录账户",
+                active: showAccountPopover
+            ) {
+                showAccountPopover.toggle()
+            }
+            .popover(isPresented: $showAccountPopover, arrowEdge: .bottom) {
+                AccountPopoverView(store: store)
+            }
+
+            KfrGlassPillButton(icon: .settings, label: "设置 (⌘,)") {
+                store.openSettings(tab: .general)
+            }
         }
+        .padding(3)
+        .modifier(CcGlassSurface(shape: Capsule(), interactive: true, shadowRadius: 8, shadowY: 2))
     }
 
     private func peerMoreMenu(_ device: DeviceItem) -> some View {
@@ -580,8 +574,37 @@ private struct KfrSidebarDeviceRow: View {
             .contentShape(.rect(cornerRadius: CcRadius.row))
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { hovering = $0 }
         .accessibilityLabel("\(cleanName)，\(device.isOnline ? "在线" : "离线")")
+    }
+}
+
+private struct KfrGlassPillButton: View {
+    let icon: KfrIcon
+    let label: String
+    var active: Bool = false
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon.rawValue)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(active ? CcPalette.accentText : CcPalette.textPrimary.opacity(hovering ? 1.0 : 0.85))
+                .frame(width: 32, height: 28)
+                .background(
+                    (active || hovering) ? CcPalette.bgHover : Color.clear,
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering = $0 }
+        .help(label)
+        .accessibilityLabel(label)
     }
 }
 
@@ -618,6 +641,7 @@ private struct KfrSidebarActionRow: View {
             .contentShape(.rect(cornerRadius: CcRadius.row))
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { hovering = $0 }
     }
 }

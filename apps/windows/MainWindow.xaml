@@ -24,6 +24,7 @@
             <Grid.RowDefinitions>
                 <RowDefinition Height="44" />
                 <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
             <!-- Top Drag Area (mirrors macOS traffic-light breathing space) -->
@@ -170,6 +171,15 @@
 
                 </StackPanel>
             </ScrollViewer>
+
+            <!-- 底部固定设置入口（WinUI 3 NavigationView 规范） -->
+            <Border
+                Grid.Row="2"
+                BorderBrush="{ThemeResource KfrBorderBrush}"
+                BorderThickness="0,1,0,0"
+                Padding="12,8,12,12">
+                <Grid x:Name="SidebarFooterHost" />
+            </Border>
         </Grid>
 
         <!-- Right Main Stage -->
@@ -204,7 +214,7 @@
                 <!-- Middle: Draggable spacer -->
                 <Border x:Name="HeaderDragSpacer" Grid.Column="1" Background="Transparent" />
 
-                <!-- Right: Floating Pill Utility Group (4 icons, matching macOS) -->
+                <!-- Right: Floating Pill Utility Group (全部设备 / 刷新 / 账户) -->
                 <Border
                     Grid.Column="2"
                     CornerRadius="{StaticResource KfrOuterRadius}"
@@ -225,7 +235,7 @@
                         </Button>
                         <Button
                             Click="OnSyncClick"
-                            ToolTipService.ToolTip="刷新 RustDesk 设备"
+                            ToolTipService.ToolTip="刷新设备列表"
                             Background="Transparent"
                             BorderThickness="0"
                             CornerRadius="{StaticResource KfrInnerRadius}"
@@ -233,22 +243,16 @@
                             <FontIcon Glyph="&#xE72C;" FontSize="13" Foreground="{ThemeResource KfrMutedBrush}" />
                         </Button>
                         <Button
-                            Click="OnGpuDiagnosticsClick"
-                            ToolTipService.ToolTip="硬件与 Intel 显卡诊断"
+                            x:Name="AccountButton"
+                            ToolTipService.ToolTip="账户"
                             Background="Transparent"
                             BorderThickness="0"
                             CornerRadius="{StaticResource KfrInnerRadius}"
                             Padding="8,5">
-                            <FontIcon Glyph="&#xE950;" FontSize="13" Foreground="{ThemeResource KfrAccentTextBrush}" />
-                        </Button>
-                        <Button
-                            Click="OnSettingsClick"
-                            ToolTipService.ToolTip="打开设置面板"
-                            Background="Transparent"
-                            BorderThickness="0"
-                            CornerRadius="{StaticResource KfrInnerRadius}"
-                            Padding="8,5">
-                            <FontIcon Glyph="&#xE700;" FontSize="13" Foreground="{ThemeResource KfrMutedBrush}" />
+                            <FontIcon Glyph="&#xE77B;" FontSize="13" Foreground="{ThemeResource KfrMutedBrush}" />
+                            <Button.Flyout>
+                                <Flyout x:Name="AccountFlyout" Opening="OnAccountFlyoutOpening" />
+                            </Button.Flyout>
                         </Button>
                     </StackPanel>
                 </Border>

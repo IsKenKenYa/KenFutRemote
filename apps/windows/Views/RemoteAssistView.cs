@@ -1,6 +1,9 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
+// 远程协助视图：本设备凭据卡（三位分组 ID、默认隐藏密码）+ 连接伙伴设备卡。
+
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Models;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -10,89 +13,288 @@ internal static class RemoteAssistView
 {
     internal static UIElement BuildRustDesk(KfrRdBridgeClient bridge, Action<string, string, DevicePlatform, bool> connect)
     {
-        var localCard = new StackPanel { Spacing = 12 };
-        var localHeader = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        localHeader.Children.Add(KfrIcons.PlatformBadge(DevicePlatform.Windows, 24));
-        var localTitle = UiFactory.Title("本机连接信息");
+        string rawId = "";
+        string rawPassword = "";
+        bool passwordVisible = false;
+        bool allowAssist = true;
+        bool loading = false;
+
+        // ===== 上半卡：本设备 =====
+        var localCardRoot = new StackPanel { Spacing = 0 };
+
+        var localHeader = new Grid { Padding = new Thickness(18, 12, 18, 12) };
+        localHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        localHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var localTitle = UiFactory.Title("本设备", 15);
         localTitle.VerticalAlignment = VerticalAlignment.Center;
         localHeader.Children.Add(localTitle);
-        localCard.Children.Add(localHeader);
 
-        var identity = UiFactory.Title("—", 22);
-        var password = UiFactory.Title("—", 15);
-        identity.FontFamily = password.FontFamily = UiFactory.MonoFont;
-        identity.IsTextSelectionEnabled = password.IsTextSelectionEnabled = true;
+        var assistToggle = UiFactory.SettingsToggle(true);
+        var headerRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
+        var allowLabel = UiFactory.Caption("允许他人远程协助", UiFactory.SubtleText, wrap: false);
+        allowLabel.VerticalAlignment = VerticalAlignment.Center;
+        headerRight.Children.Add(allowLabel);
+        headerRight.Children.Add(assistToggle);
+        Grid.SetColumn(headerRight, 1);
+        localHeader.Children.Add(headerRight);
+
+        localCardRoot.Children.Add(localHeader);
+        localCardRoot.Children.Add(new Border { Height = 1, Background = UiFactory.CardBorder });
+
+        var identityText = new TextBlock
+        {
+            Text = "—",
+            FontSize = 28,
+            FontWeight = FontWeights.Bold,
+            FontFamily = UiFactory.MonoFont,
+            Foreground = UiFactory.SubtleText,
+            IsTextSelectionEnabled = true,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        UiFactory.Tabular(identityText);
+
+        var passwordText = new TextBlock
+        {
+            Text = "••••••••",
+            FontSize = 22,
+            FontWeight = FontWeights.SemiBold,
+            FontFamily = UiFactory.MonoFont,
+            Foreground = UiFactory.SubtleText,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        UiFactory.Tabular(passwordText);
+
+        var eyeIcon = UiFactory.Icon("\uE7B3", 16, UiFactory.MutedText);
+        var eyeButton = new Button
+        {
+            Content = eyeIcon,
+            Background = UiFactory.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(6),
+            CornerRadius = UiFactory.ControlRadius,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        ToolTipService.SetToolTip(eyeButton, "显示或隐藏密码");
+        UiFactory.SetButtonHover(eyeButton, UiFactory.HoverBg, UiFactory.SubtleText);
+
+        var refreshButton = new Button
+        {
+            Content = UiFactory.Icon("\uE72C", 15, UiFactory.MutedText),
+            Background = UiFactory.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(6),
+            CornerRadius = UiFactory.ControlRadius,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        ToolTipService.SetToolTip(refreshButton, "刷新一次性密码");
+        UiFactory.SetButtonHover(refreshButton, UiFactory.HoverBg, UiFactory.SubtleText);
+
+        var shareContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        shareContent.Children.Add(UiFactory.Icon("\uE8C8", 14, UiFactory.SubtleText));
+        shareContent.Children.Add(new TextBlock { Text = "复制并分享", FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+        var shareButton = new Button
+        {
+            Content = shareContent,
+            Background = UiFactory.SubtleBg,
+            Foreground = UiFactory.SubtleText,
+            BorderBrush = UiFactory.StrongBorder,
+            BorderThickness = new Thickness(1),
+            CornerRadius = UiFactory.ControlRadius,
+            Padding = new Thickness(12, 7, 12, 7),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
         var status = UiFactory.Caption("");
-        bool loading = false;
-        async Task LoadIdentity(bool rotate)
+        status.Visibility = Visibility.Collapsed;
+
+        void UpdatePasswordDisplay()
+        {
+            bool showPlain = allowAssist && passwordVisible && rawPassword.Length > 0;
+            passwordText.Text = showPlain ? rawPassword : "••••••••";
+            passwordText.IsTextSelectionEnabled = showPlain;
+            eyeIcon.Glyph = showPlain ? "\uED1A" : "\uE7B3";
+        }
+
+        async Task LoadIdentityAsync(bool rotate)
         {
             if (loading) return;
             loading = true;
+            refreshButton.IsEnabled = false;
             try
             {
                 if (rotate)
                 {
-                    string refreshed = await Task.Run(bridge.RefreshOneTimePassword);
-                    password.Text = refreshed;
+                    rawPassword = await Task.Run(bridge.RefreshOneTimePassword);
                 }
                 else
                 {
                     var local = await Task.Run(bridge.GetLocalIdentity);
-                    identity.Text = local.DeviceId;
-                    password.Text = local.OneTimePassword;
+                    rawId = local.DeviceId;
+                    rawPassword = local.OneTimePassword;
+                    identityText.Text = UiFactory.FormatDeviceId(rawId);
                 }
+                UpdatePasswordDisplay();
                 status.Text = "";
+                status.Visibility = Visibility.Collapsed;
             }
-            catch (Exception error) { status.Text = error.Message; }
-            finally { loading = false; }
+            catch (Exception error)
+            {
+                status.Text = error.Message;
+                status.Foreground = UiFactory.DangerRed;
+                status.Visibility = Visibility.Visible;
+            }
+            finally
+            {
+                loading = false;
+                refreshButton.IsEnabled = allowAssist;
+            }
         }
-        localCard.Children.Add(UiFactory.Caption("本机 ID"));
-        localCard.Children.Add(identity);
-        localCard.Children.Add(UiFactory.Caption("一次性密码"));
-        var passwordRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
-        password.VerticalAlignment = VerticalAlignment.Center;
-        passwordRow.Children.Add(password);
-        passwordRow.Children.Add(UiFactory.SecondaryButton("刷新一次性密码", async (_, _) => await LoadIdentity(true)));
-        localCard.Children.Add(passwordRow);
-        localCard.Children.Add(status);
 
-        var body = new StackPanel { Spacing = 12 };
-        body.Children.Add(UiFactory.Title("连接对方设备"));
-        var peer = new TextBox { Header = "对方设备 ID" };
-        var secret = new PasswordBox { Header = "对方设备密码" };
-        var platform = new ComboBox { Header = "对方系统" };
-        foreach (var option in Enum.GetValues<DevicePlatform>())
+        eyeButton.Click += (_, _) =>
         {
-            var label = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            label.Children.Add(KfrIcons.PlatformBadge(option, 24));
-            var name = UiFactory.Caption(option.DisplayName(), UiFactory.SubtleText, wrap: false);
-            name.VerticalAlignment = VerticalAlignment.Center;
-            label.Children.Add(name);
-            var item = new ComboBoxItem { Content = label, Tag = option };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item, option.DisplayName());
-            platform.Items.Add(item);
+            if (!allowAssist) return;
+            passwordVisible = !passwordVisible;
+            UpdatePasswordDisplay();
+        };
+        refreshButton.Click += async (_, _) => await LoadIdentityAsync(true);
+        shareButton.Click += (_, _) =>
+        {
+            if (!allowAssist || string.IsNullOrWhiteSpace(rawId)) return;
+            string formatted = UiFactory.FormatDeviceId(rawId);
+            string payload = string.IsNullOrWhiteSpace(rawPassword)
+                ? $"设备 ID：{formatted}"
+                : $"设备 ID：{formatted}\n一次性密码：{rawPassword}";
+            UiFactory.CopyToClipboard(payload);
+            status.Text = "已复制设备 ID 与密码到剪贴板。";
+            status.Foreground = UiFactory.SuccessText;
+            status.Visibility = Visibility.Visible;
+        };
+
+        var credGrid = new Grid { ColumnSpacing = 32, RowSpacing = 6 };
+        credGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        credGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        credGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        credGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        credGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        credGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var idLabel = UiFactory.Caption("设备 ID");
+        credGrid.Children.Add(idLabel);
+
+        var pwLabel = UiFactory.Caption("密码 · 一次性密码");
+        Grid.SetColumn(pwLabel, 1);
+        credGrid.Children.Add(pwLabel);
+
+        Grid.SetRow(identityText, 1);
+        credGrid.Children.Add(identityText);
+
+        var pwRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        pwRow.Children.Add(passwordText);
+        pwRow.Children.Add(eyeButton);
+        pwRow.Children.Add(refreshButton);
+        Grid.SetRow(pwRow, 1);
+        Grid.SetColumn(pwRow, 1);
+        credGrid.Children.Add(pwRow);
+
+        Grid.SetRow(shareButton, 1);
+        Grid.SetColumn(shareButton, 2);
+        credGrid.Children.Add(shareButton);
+
+        var pwHint = UiFactory.Caption("每次远控结束后刷新");
+        Grid.SetRow(pwHint, 2);
+        Grid.SetColumn(pwHint, 1);
+        credGrid.Children.Add(pwHint);
+
+        var localBody = new StackPanel { Spacing = 10, Padding = new Thickness(18, 16, 18, 16) };
+        localBody.Children.Add(credGrid);
+        localBody.Children.Add(status);
+        localCardRoot.Children.Add(localBody);
+
+        assistToggle.Toggled += (_, _) =>
+        {
+            allowAssist = assistToggle.IsOn;
+            if (!allowAssist) passwordVisible = false;
+            localBody.Opacity = allowAssist ? 1.0 : 0.45;
+            localBody.IsHitTestVisible = allowAssist;
+            eyeButton.IsEnabled = refreshButton.IsEnabled = shareButton.IsEnabled = allowAssist;
+            UpdatePasswordDisplay();
+        };
+
+        // ===== 下半卡：连接伙伴设备 =====
+        var partnerCardRoot = new StackPanel { Spacing = 0 };
+        var partnerHeader = new Border { Padding = new Thickness(18, 12, 18, 12), Child = UiFactory.Title("连接伙伴设备", 15) };
+        partnerCardRoot.Children.Add(partnerHeader);
+        partnerCardRoot.Children.Add(new Border { Height = 1, Background = UiFactory.CardBorder });
+
+        var peerBox = new TextBox { Header = "伙伴的设备 ID 或 IP 地址", PlaceholderText = "例如 482 117 905" };
+        var secretBox = new PasswordBox { Header = "密码", PlaceholderText = "一次性或固定密码" };
+
+        void DispatchConnect(bool viewOnly)
+        {
+            string targetId = peerBox.Text.Trim().Replace(" ", "");
+            if (targetId.Length == 0) return;
+            connect(targetId, secretBox.Password, DevicePlatform.Windows, viewOnly);
+            secretBox.Password = "";
         }
-        platform.SelectedIndex = 0;
-        var viewOnly = new CheckBox { Content = "仅查看" };
-        var submit = UiFactory.PrimaryButton("连接", (_, _) =>
+
+        var connectButton = UiFactory.PrimaryButton("连接", (_, _) => DispatchConnect(viewOnly: false));
+        connectButton.VerticalAlignment = VerticalAlignment.Bottom;
+        connectButton.IsEnabled = false;
+
+        var viewOnlyContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        viewOnlyContent.Children.Add(UiFactory.Icon("\uE7B3", 14, UiFactory.SubtleText));
+        viewOnlyContent.Children.Add(new TextBlock { Text = "仅观看", FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+        var viewOnlyButton = new Button
         {
-            if (platform.SelectedItem is not ComboBoxItem { Tag: DevicePlatform targetPlatform }) return;
-            connect(peer.Text.Trim(), secret.Password, targetPlatform, viewOnly.IsChecked == true);
-            secret.Password = "";
-        });
-        submit.IsEnabled = false;
-        peer.TextChanged += (_, _) => submit.IsEnabled = !string.IsNullOrWhiteSpace(peer.Text);
-        body.Children.Add(peer);
-        body.Children.Add(secret);
-        body.Children.Add(platform);
-        body.Children.Add(viewOnly);
-        body.Children.Add(submit);
-        localCard.Loaded += async (_, _) => await LoadIdentity(false);
+            Content = viewOnlyContent,
+            Background = UiFactory.SubtleBg,
+            Foreground = UiFactory.SubtleText,
+            BorderBrush = UiFactory.StrongBorder,
+            BorderThickness = new Thickness(1),
+            CornerRadius = UiFactory.ControlRadius,
+            Padding = new Thickness(12, 7, 12, 7),
+            VerticalAlignment = VerticalAlignment.Bottom,
+            IsEnabled = false,
+        };
+        viewOnlyButton.Click += (_, _) => DispatchConnect(viewOnly: true);
+
+        peerBox.TextChanged += (_, _) =>
+        {
+            bool hasTarget = !string.IsNullOrWhiteSpace(peerBox.Text);
+            connectButton.IsEnabled = viewOnlyButton.IsEnabled = hasTarget;
+        };
+
+        var inputGrid = new Grid { ColumnSpacing = 10 };
+        inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        inputGrid.Children.Add(peerBox);
+        Grid.SetColumn(secretBox, 1);
+        inputGrid.Children.Add(secretBox);
+        Grid.SetColumn(connectButton, 2);
+        inputGrid.Children.Add(connectButton);
+        Grid.SetColumn(viewOnlyButton, 3);
+        inputGrid.Children.Add(viewOnlyButton);
+
+        var partnerBody = new StackPanel { Spacing = 12, Padding = new Thickness(18, 16, 18, 16) };
+        partnerBody.Children.Add(inputGrid);
+        partnerCardRoot.Children.Add(partnerBody);
+
+        localCardRoot.Loaded += async (_, _) => await LoadIdentityAsync(false);
+
         return new StackPanel
         {
-            Spacing = 16, MaxWidth = 600,
-            Children = { UiFactory.Card(localCard), UiFactory.Card(body) },
+            Spacing = 14,
+            MaxWidth = 840,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Children =
+            {
+                UiFactory.Card(localCardRoot, new Thickness(0)),
+                UiFactory.Card(partnerCardRoot, new Thickness(0)),
+            },
         };
     }
-
 }

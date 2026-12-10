@@ -1,9 +1,10 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// Thin WinUI 3 navigation container & lifecycle shell (strictly <= 200 lines per AGENTS.md Rule 1).
+// WinUI 3 主窗口导航容器与会话生命周期壳。
 
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Models;
 using KenFutRemote.WinUI.Views;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
@@ -14,7 +15,10 @@ namespace KenFutRemote.WinUI;
 public sealed partial class MainWindow : Window
 {
     private enum RouteKind { DeviceDetail, AllDevices, RemoteAssist, Settings }
-    private readonly Dictionary<uint, InfoBar> _incoming = [];
+
+    private readonly Dictionary<uint, KfrRdEvent> _incomingConnected = [];
+    private readonly Dictionary<uint, ContentDialog> _pendingRequestDialogs = [];
+    private readonly HashSet<uint> _remoteClosedRequests = [];
     private readonly HashSet<StreamSessionWindow> _sessions = [];
 
     private readonly AppShellController _ctrl;
@@ -34,7 +38,13 @@ public sealed partial class MainWindow : Window
         ConfigureWindowChrome();
         RefreshAll();
         _ctrl.RustDesk.EventReceived += OnRustDeskEvent;
-        ShellRoot.Loaded += async (_, _) => await RefreshRustDeskPeersAsync(showError: true);
+        _ctrl.ThemeChanged += ApplyRequestedTheme;
+        ShellRoot.Loaded += async (_, _) =>
+        {
+            await RefreshRustDeskPeersAsync(showError: true);
+            try { await Task.Run(_ctrl.RustDesk.GetLocalIdentity); }
+            catch (KfrRdBridgeException) { /* 冷启动预取登录态允许桥接尚未就绪时静默跳过 */ }
+        };
         AppWindow.Closing += async (_, args) =>
         {
             if (_allowClose) return;
@@ -42,6 +52,7 @@ public sealed partial class MainWindow : Window
             if (_closed) return;
             _closed = true;
             _ctrl.RustDesk.EventReceived -= OnRustDeskEvent;
+            _ctrl.ThemeChanged -= ApplyRequestedTheme;
             _streamWindow = null;
             var windows = _sessions.ToArray();
             try
@@ -60,13 +71,27 @@ public sealed partial class MainWindow : Window
         AppWindow.Resize(new SizeInt32(1140, 720));
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"));
         BrandLogoImage.Source = new SvgImageSource(new Uri("ms-appx:///Assets/logo.svg"));
+        UiFactory.ActiveTheme = ShellRoot.ActualTheme;
         ShellRoot.ActualThemeChanged += (_, _) =>
         {
+            UiFactory.ActiveTheme = ShellRoot.ActualTheme;
             ApplyTitleBarTheme();
             RebuildSidebar();
             RenderStage();
+            RebuildIncomingBanner();
         };
         ApplyTitleBarTheme();
+    }
+
+    private void ApplyRequestedTheme(ElementTheme theme)
+    {
+        if (_closed) return;
+        ShellRoot.RequestedTheme = theme;
+        UiFactory.ActiveTheme = theme == ElementTheme.Default ? ShellRoot.ActualTheme : theme;
+        ApplyTitleBarTheme();
+        RebuildSidebar();
+        RenderStage();
+        RebuildIncomingBanner();
     }
 
     private void ApplyTitleBarTheme()
@@ -112,9 +137,13 @@ public sealed partial class MainWindow : Window
         AssistPanel.Children.Clear();
         if (_assistExpanded)
         {
-            AssistPanel.Children.Add(SidebarRenderer.NavButton("远程协助", "\uE710", _route == RouteKind.RemoteAssist, null, () => Navigate(RouteKind.RemoteAssist)));
-            AssistPanel.Children.Add(SidebarRenderer.NavButton("设置", "\uE713", _route == RouteKind.Settings, null, () => Navigate(RouteKind.Settings)));
+            AssistPanel.Children.Add(SidebarRenderer.NavButton("开始协助", "\uE8AB", _route == RouteKind.RemoteAssist, null,
+                () => Navigate(RouteKind.RemoteAssist)));
         }
+
+        SidebarFooterHost.Children.Clear();
+        SidebarFooterHost.Children.Add(SidebarRenderer.NavButton("设置", "\uE713", _route == RouteKind.Settings, null,
+            () => Navigate(RouteKind.Settings)));
     }
 
     private void RenderStage()
@@ -183,11 +212,13 @@ public sealed partial class MainWindow : Window
             OpenSession(_ctrl.CreateSession(device, "", mode));
             return;
         }
+        if (ShellRoot.XamlRoot is not { } xamlRoot) return;
         var password = new PasswordBox { Header = "设备密码" };
         var dialog = new ContentDialog
         {
-            XamlRoot = ShellRoot.XamlRoot, Title = device.DisplayName, Content = password,
+            XamlRoot = xamlRoot, Title = device.DisplayName, Content = password,
             PrimaryButtonText = "连接", CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
         };
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             OpenSession(_ctrl.CreateSession(device, password.Password, mode));
@@ -235,78 +266,192 @@ public sealed partial class MainWindow : Window
     private void OnToggleSharedSection(object sender, RoutedEventArgs e) { _sharedExpanded = !_sharedExpanded; SharedChevron.Glyph = _sharedExpanded ? "\uE70E" : "\uE70D"; RebuildSidebar(); }
     private void OnToggleAssistSection(object sender, RoutedEventArgs e) { _assistExpanded = !_assistExpanded; AssistChevron.Glyph = _assistExpanded ? "\uE70E" : "\uE70D"; RebuildSidebar(); }
     private void OnAllDevicesClick(object sender, RoutedEventArgs e) => Navigate(RouteKind.AllDevices);
-    private void OnGpuDiagnosticsClick(object sender, RoutedEventArgs e) { _settingsTab = 3; Navigate(RouteKind.Settings); }
-    private void OnSettingsClick(object sender, RoutedEventArgs e) => Navigate(RouteKind.Settings);
     private async void OnSyncClick(object sender, RoutedEventArgs e) => await RefreshRustDeskPeersAsync(showError: true);
+
+    private void OnAccountFlyoutOpening(object? sender, object e)
+    {
+        AccountFlyout.Content = AccountFlyoutView.Build(
+            _ctrl,
+            () => Navigate(RouteKind.AllDevices),
+            () => RefreshRustDeskPeersAsync(showError: false),
+            () => AccountFlyout.Hide());
+    }
 
     private void OnRustDeskEvent(KfrRdEvent message)
     {
         if (message.Type == "peers_changed")
             DispatcherQueue.TryEnqueue(async () => await RefreshRustDeskPeersAsync(showError: false));
         if (message.ConnectionId is { } id && message.Type is "incoming_request" or "incoming_connected" or "incoming_closed")
-            DispatcherQueue.TryEnqueue(() => UpdateIncoming(id, message));
+            DispatcherQueue.TryEnqueue(() => HandleIncomingEvent(id, message));
     }
 
-    private void UpdateIncoming(uint id, KfrRdEvent message)
+    private void HandleIncomingEvent(uint id, KfrRdEvent message)
     {
         if (_closed) return;
-        if (message.Type == "incoming_request" &&
-            (message.Authorized != false || _incoming.ContainsKey(id))) return;
-
-        RemoveIncoming(id);
-        if (message.Type == "incoming_closed") return;
-
-        bool connected = message.Type == "incoming_connected";
-        string identity = $"主控 ID：{message.PeerId}";
-        if (!string.IsNullOrWhiteSpace(message.Name)) identity = $"{message.Name}　{identity}";
-        if (!string.IsNullOrWhiteSpace(message.Ip)) identity += $"　IP：{message.Ip}";
-        var feedback = UiFactory.Caption("");
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var banner = new InfoBar
+        switch (message.Type)
         {
-            IsOpen = true, IsClosable = false,
-            Severity = connected ? InfoBarSeverity.Error : InfoBarSeverity.Warning,
-            Title = connected ? "本机被控中" : "收到远程控制请求",
-            Message = identity,
-            Content = new StackPanel { Spacing = 4, Children = { actions, feedback } },
-        };
+            case "incoming_request":
+                if (message.Authorized != false || _pendingRequestDialogs.ContainsKey(id) || _incomingConnected.ContainsKey(id))
+                    return;
+                _ = ShowIncomingRequestDialogAsync(id, message);
+                break;
+            case "incoming_connected":
+                if (_pendingRequestDialogs.TryGetValue(id, out var pending)) pending.Hide();
+                _incomingConnected[id] = message;
+                RebuildIncomingBanner();
+                break;
+            case "incoming_closed":
+                _incomingConnected.Remove(id);
+                if (_pendingRequestDialogs.TryGetValue(id, out var dialog))
+                {
+                    _remoteClosedRequests.Add(id);
+                    dialog.Hide();
+                }
+                RebuildIncomingBanner();
+                break;
+        }
+    }
 
-        async Task SendAsync(Action<uint> command, string pending, bool removeWhenSent = false)
+    private void RebuildIncomingBanner()
+    {
+        IncomingStatusHost.Children.Clear();
+        if (_incomingConnected.Count == 0) return;
+
+        string summary;
+        if (_incomingConnected.Count == 1)
         {
-            foreach (Button button in actions.Children) button.IsEnabled = false;
-            feedback.Text = "正在处理…";
+            var only = _incomingConnected.Values.First();
+            string formattedId = UiFactory.FormatDeviceId(only.PeerId);
+            string who = string.IsNullOrWhiteSpace(only.Name) ? $"ID {formattedId}" : $"{only.Name}（ID {formattedId}）";
+            summary = $"{who} 正在控制此电脑";
+        }
+        else
+        {
+            var names = _incomingConnected.Values.Select(item =>
+                string.IsNullOrWhiteSpace(item.Name) ? UiFactory.FormatDeviceId(item.PeerId) : item.Name);
+            summary = $"{_incomingConnected.Count} 台设备正在控制此电脑（{string.Join("、", names)}）";
+        }
+
+        var disconnectAll = UiFactory.SecondaryButton("断开所有远控");
+        disconnectAll.Click += async (_, _) =>
+        {
+            disconnectAll.IsEnabled = false;
+            uint[] ids = _incomingConnected.Keys.ToArray();
             try
             {
-                await Task.Run(() => command(id));
-                if (_incoming.GetValueOrDefault(id) != banner) return;
-                if (removeWhenSent) RemoveIncoming(id);
-                else feedback.Text = pending;
+                await Task.Run(() =>
+                {
+                    foreach (uint connId in ids) _ctrl.RustDesk.DisconnectIncoming(connId);
+                });
             }
             catch (KfrRdBridgeException error)
             {
-                if (_incoming.GetValueOrDefault(id) != banner) return;
-                feedback.Text = error.Message;
-                foreach (Button button in actions.Children) button.IsEnabled = true;
+                if (!_closed && ShellRoot.XamlRoot is { } xamlRoot)
+                    await UiFactory.ShowMessageAsync(xamlRoot, "断开远控失败", error.Message);
+                disconnectAll.IsEnabled = true;
             }
-        }
+        };
 
-        if (connected)
-            actions.Children.Add(UiFactory.SecondaryButton("立即断开",
-                async (_, _) => await SendAsync(_ctrl.RustDesk.DisconnectIncoming, "等待连接关闭…"), UiFactory.DangerRed));
-        else
+        var banner = new InfoBar
         {
-            actions.Children.Add(UiFactory.PrimaryButton("接受", async (_, _) => await SendAsync(_ctrl.RustDesk.AcceptIncoming, "等待远端连接…")));
-            actions.Children.Add(UiFactory.SecondaryButton("拒绝", async (_, _) => await SendAsync(_ctrl.RustDesk.RejectIncoming, "", removeWhenSent: true)));
-        }
-        _incoming.Add(id, banner);
+            IsOpen = true,
+            IsClosable = false,
+            Severity = InfoBarSeverity.Informational,
+            Title = "被控中",
+            Message = summary,
+            ActionButton = disconnectAll,
+            Margin = new Thickness(24, 12, 24, 0),
+        };
         IncomingStatusHost.Children.Add(banner);
     }
 
-    private void RemoveIncoming(uint id)
+    private async Task ShowIncomingRequestDialogAsync(uint id, KfrRdEvent message)
     {
-        if (_incoming.Remove(id, out var banner)) IncomingStatusHost.Children.Remove(banner);
-    }
+        if (_closed || ShellRoot.XamlRoot is not { } xamlRoot) return;
 
+        string formattedId = UiFactory.FormatDeviceId(message.PeerId);
+        string meta = string.IsNullOrWhiteSpace(message.Ip) ? $"ID {formattedId}" : $"ID {formattedId} · {message.Ip}";
+
+        var callerText = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        callerText.Children.Add(new TextBlock
+        {
+            Text = string.IsNullOrWhiteSpace(message.Name) ? "未知设备" : message.Name,
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = UiFactory.SubtleText,
+        });
+        var metaText = UiFactory.Caption(meta);
+        metaText.FontFamily = UiFactory.MonoFont;
+        callerText.Children.Add(metaText);
+
+        var callerRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        callerRow.Children.Add(UiFactory.Icon("\uE7F4", 20, UiFactory.MutedText));
+        callerRow.Children.Add(callerText);
+
+        var body = new StackPanel { Spacing = 12 };
+        body.Children.Add(UiFactory.Caption("通过设备 ID 与一次性密码验证"));
+        body.Children.Add(new Border
+        {
+            CornerRadius = UiFactory.ControlRadius,
+            Background = UiFactory.SubtleBg,
+            Padding = new Thickness(12, 10, 12, 10),
+            Child = callerRow,
+        });
+
+        int remaining = 30;
+        var dialog = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            Title = "有设备请求控制此电脑",
+            Content = body,
+            PrimaryButtonText = "允许",
+            CloseButtonText = $"拒绝（{remaining}）",
+            DefaultButton = ContentDialogButton.Primary,
+        };
+
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromSeconds(1);
+        timer.Tick += (_, _) =>
+        {
+            remaining--;
+            if (remaining <= 0)
+            {
+                timer.Stop();
+                dialog.Hide();
+            }
+            else
+            {
+                dialog.CloseButtonText = $"拒绝（{remaining}）";
+            }
+        };
+
+        _pendingRequestDialogs[id] = dialog;
+        timer.Start();
+        ContentDialogResult result;
+        try
+        {
+            result = await dialog.ShowAsync();
+        }
+        finally
+        {
+            timer.Stop();
+            _pendingRequestDialogs.Remove(id);
+        }
+
+        if (_closed || _remoteClosedRequests.Remove(id)) return;
+        try
+        {
+            if (result == ContentDialogResult.Primary)
+                await Task.Run(() => _ctrl.RustDesk.AcceptIncoming(id));
+            else
+                await Task.Run(() => _ctrl.RustDesk.RejectIncoming(id));
+        }
+        catch (KfrRdBridgeException error)
+        {
+            if (!_closed && ShellRoot.XamlRoot is { } root)
+                await UiFactory.ShowMessageAsync(root, "处理连接请求失败", error.Message);
+        }
+    }
 
     private async Task RefreshRustDeskPeersAsync(bool showError)
     {
@@ -322,8 +467,8 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception error)
         {
-            if (showError && !_closed)
-                await UiFactory.ShowMessageAsync(Content.XamlRoot, "同步设备失败", error.Message);
+            if (showError && !_closed && ShellRoot.XamlRoot is { } xamlRoot)
+                await UiFactory.ShowMessageAsync(xamlRoot, "同步设备失败", error.Message);
             else System.Diagnostics.Debug.WriteLine($"读取 RustDesk 设备失败（{error.GetType().Name}）。");
         }
     }
@@ -337,19 +482,22 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception error)
         {
-            await UiFactory.ShowMessageAsync(Content.XamlRoot, "更新设备失败", error.Message);
+            if (ShellRoot.XamlRoot is { } xamlRoot)
+                await UiFactory.ShowMessageAsync(xamlRoot, "更新设备失败", error.Message);
         }
     }
 
     private async Task EditRustDeskAliasAsync(DeviceItem device)
     {
+        if (ShellRoot.XamlRoot is not { } xamlRoot) return;
         string name = device.DisplayName;
         if (name.StartsWith("★ ", StringComparison.Ordinal)) name = name[2..];
         var alias = new TextBox { Header = "设备别名", Text = name };
         var dialog = new ContentDialog
         {
-            Title = "修改设备别名", XamlRoot = Content.XamlRoot, Content = alias,
+            Title = "修改设备别名", XamlRoot = xamlRoot, Content = alias,
             PrimaryButtonText = "保存", CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
         };
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             await ChangeRustDeskPeerAsync("set_peer_alias", new { id = device.Id, alias = alias.Text.Trim() });

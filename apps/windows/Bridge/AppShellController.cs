@@ -1,6 +1,7 @@
 using System.Text.Json;
 using KenFutRemote.WinUI.Diagnostics;
 using KenFutRemote.WinUI.Models;
+using Microsoft.UI.Xaml;
 
 namespace KenFutRemote.WinUI.Bridge;
 
@@ -13,13 +14,26 @@ internal sealed class AppShellController : IDisposable
     public WindowsDiagnosticsManager Diagnostics { get; } = new();
     public IReadOnlyList<DeviceItem> RustDeskPeers { get; private set; } = [];
     public KeyboardMapping KeyboardMapping { get; private set; } = new();
+    public ElementTheme AppTheme { get; private set; } = ElementTheme.Default;
+    public bool AutoStartEnabled { get; set; } = true;
+    public bool BlockLocalScreenOnControl { get; set; }
+    public string CaptureResolution { get; set; } = "原始分辨率";
+    public int TargetFps { get; set; } = 60;
     public event Action<KeyboardMapping>? KeyboardMappingChanged;
+    public event Action<ElementTheme>? ThemeChanged;
 
     public void SetKeyboardMapping(KeyboardMapping mapping)
     {
         if (KeyboardMapping == mapping) return;
         KeyboardMapping = mapping;
         KeyboardMappingChanged?.Invoke(mapping);
+    }
+
+    public void SetAppTheme(ElementTheme theme)
+    {
+        if (AppTheme == theme) return;
+        AppTheme = theme;
+        ThemeChanged?.Invoke(theme);
     }
 
     public DeviceItem LocalDeviceItem => new()

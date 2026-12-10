@@ -25,9 +25,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct KenFutRemoteApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store: AppStore
+    @AppStorage("kfr.appearance") private var appearanceRaw: String = KfrAppearanceMode.system.rawValue
 
     init() {
         _store = State(initialValue: AppStore())
+    }
+
+    private var preferredScheme: ColorScheme? {
+        KfrAppearanceMode(rawValue: appearanceRaw)?.colorScheme
     }
 
     var body: some Scene {
@@ -35,6 +40,7 @@ struct KenFutRemoteApp: App {
             MainSidebarView(store: store)
                 .frame(minWidth: 880, minHeight: 560)
                 .background(WindowChromeConfigurator())
+                .preferredColorScheme(preferredScheme)
                 .onAppear {
                     appDelegate.onWillTerminate = { [store] in
                         store.shutdownForExit()
@@ -56,6 +62,8 @@ struct KenFutRemoteApp: App {
         // (kAEQuitApplication / Cmd+Q) is never blocked by a window-modal sheet.
         Window("设置", id: "settings") {
             SettingsSheetView(store: store)
+                .background(WindowChromeConfigurator())
+                .preferredColorScheme(preferredScheme)
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
@@ -66,6 +74,7 @@ struct KenFutRemoteApp: App {
                let input = store.streamInputs[id] {
                 StreamSessionWindowHost(session: session, input: input, store: store)
                     .frame(minWidth: 960, minHeight: 540)
+                    .preferredColorScheme(preferredScheme)
             } else {
                 EndedStreamWindowAutoDismissView()
             }

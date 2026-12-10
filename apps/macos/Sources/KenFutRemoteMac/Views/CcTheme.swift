@@ -23,6 +23,12 @@ enum CcPalette {
     static let borderHairline = Color(nsColor: .adaptive(light: 0x000000, lightAlpha: 0.08, dark: 0xFFFFFF, darkAlpha: 0.08))
     static let borderStrong = Color(nsColor: .adaptive(light: 0x000000, lightAlpha: 0.14, dark: 0xFFFFFF, darkAlpha: 0.16))
 
+    // macOS 26 分组表单与页签表面令牌（对应 kfr-design-pages.html --mac-form / --mac-row-line）
+    static let macFormBg = Color(nsColor: .adaptive(light: 0x000000, lightAlpha: 0.035, dark: 0xFFFFFF, darkAlpha: 0.05))
+    static let macRowLine = Color(nsColor: .adaptive(light: 0x000000, lightAlpha: 0.07, dark: 0xFFFFFF, darkAlpha: 0.07))
+    static let macTabSelectedBg = Color(nsColor: .adaptive(light: 0xFFFFFF, lightAlpha: 0.78, dark: 0xFFFFFF, darkAlpha: 0.12))
+    static let macTabSelectedBorder = Color(nsColor: .adaptive(light: 0xFFFFFF, lightAlpha: 0.90, dark: 0xFFFFFF, darkAlpha: 0.16))
+
     static let textPrimary = Color(nsColor: .adaptive(light: 0x1A1B1F, dark: 0xF2F3F5))
     static let textSecondary = Color(nsColor: .adaptive(light: 0x5B5F68, dark: 0xA4A8B2))
     static let textTertiary = Color(nsColor: .adaptive(light: 0x8A8E97, dark: 0x767A84))
@@ -409,5 +415,101 @@ struct KfrDeviceThumbnailBackdrop: View {
                 .foregroundStyle(Color.white.opacity(device.isOnline ? 0.86 : 0.50))
         }
         .clipped()
+    }
+}
+
+enum KfrAppearanceMode: String, CaseIterable, Identifiable, Sendable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+/// 将 9 位纯数字设备 ID 格式化为 3-3-3 分组（如 `318 905 264`）；其他格式保持原样。
+func kfrFormatDeviceId(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "—" }
+    let digits = trimmed.filter(\.isNumber)
+    if digits.count == 9, digits.count == trimmed.count {
+        return "\(digits.prefix(3)) \(digits.dropFirst(3).prefix(3)) \(digits.suffix(3))"
+    }
+    return trimmed
+}
+
+struct MacSettingsGroup<Content: View>: View {
+    var title: String? = nil
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let title, !title.isEmpty {
+                Text(title)
+                    .font(CcType.caption)
+                    .foregroundStyle(CcPalette.textSecondary)
+                    .padding(.leading, 10)
+            }
+            VStack(spacing: 0) {
+                content()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(CcPalette.macFormBg, in: .rect(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(CcPalette.macRowLine, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+struct MacSettingsRow<Control: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    @ViewBuilder let control: () -> Control
+
+    var body: some View {
+        HStack(alignment: .center, spacing: CcSpace.s3) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(CcType.body)
+                    .foregroundStyle(CcPalette.textPrimary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(CcPalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: CcSpace.s2)
+            control()
+        }
+        .padding(.horizontal, CcSpace.s3)
+        .padding(.vertical, CcSpace.s2)
+        .frame(minHeight: 40)
+    }
+}
+
+struct MacFormDivider: View {
+    var body: some View {
+        Rectangle()
+            .fill(CcPalette.macRowLine)
+            .frame(height: 0.5)
     }
 }

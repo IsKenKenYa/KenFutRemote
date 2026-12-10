@@ -1,140 +1,260 @@
+// KenFutRemote macOS Native Shell (AGPL-3.0-only)
+// 被控状态侧栏卡片、入站连接请求确认弹窗、安全密码设置分组与会话认证弹窗。
+
 import SwiftUI
 
+/// 左侧栏顶部的「本机被控中」紧凑蓝玻璃提示卡，遵循 docs/design/kfr-design-pages.html #main .ctrl-banner。
 struct IncomingSecurityView: View {
     let store: AppStore
 
     var body: some View {
-        if !store.incomingControllers.isEmpty || !store.incomingRequests.isEmpty {
-            VStack(spacing: 8) {
-                ForEach(store.incomingControllers) { peer in
-                    HStack(spacing: 12) {
-                        Label("本机被控中", systemImage: "exclamationmark.shield.fill")
-                            .font(.headline)
-                            .foregroundStyle(CcPalette.danger)
-                        Text(peer.name.isEmpty ? peer.peerId : "\(peer.name) · \(peer.peerId)")
-                            .lineLimit(1)
-                        Spacer()
-                        action(.disconnect, peer: peer, destructive: true)
-                    }
-                    .padding(12)
-                    .background(CcPalette.warningBg, in: .rect(cornerRadius: 8))
+        if !store.incomingControllers.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "rectangle.inset.filled.and.person.filled")
+                        .font(.system(size: 13, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text("本机被控中")
+                        .font(CcType.bodySemibold)
                 }
-                if let peer = store.incomingRequests.first {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Label("远程控制请求", systemImage: "person.badge.shield.checkmark")
-                                .font(.headline)
-                            Text("\(peer.name) · ID \(peer.peerId) · \(peer.ip)")
-                                .textSelection(.enabled)
-                        }
-                        Spacer()
-                        action(.reject, peer: peer, destructive: true)
-                        action(.accept, peer: peer, destructive: false)
-                    }
-                    .padding(12)
-                    .background(.regularMaterial, in: .rect(cornerRadius: 8))
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 32)
-            .padding(.bottom, 8)
-            .background(CcPalette.bgContent)
-        }
-    }
+                .foregroundStyle(.white)
 
-    private func action(_ action: KfrRdIncomingAction, peer: KfrRdIncomingPeer, destructive: Bool) -> some View {
-        Button(action.label, role: destructive ? .destructive : nil) {
-            Task { await store.respondToIncoming(action, peer: peer) }
+                Text("\(store.incomingControllers.count) 台设备正在控制此电脑")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.white.opacity(0.90))
+
+                VStack(spacing: 6) {
+                    ForEach(store.incomingControllers) { peer in
+                        HStack(spacing: 6) {
+                            Image(systemName: KfrIcon.device.rawValue)
+                                .font(.system(size: 12))
+                                .foregroundStyle(Color.white.opacity(0.92))
+                                .accessibilityHidden(true)
+
+                            Text(peer.name.isEmpty ? kfrFormatDeviceId(peer.peerId) : peer.name)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 4)
+
+                            Button("断开") {
+                                Task { await store.respondToIncoming(.disconnect, peer: peer) }
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(srgbHex: 0xB42318))
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(Color.white.opacity(0.92), in: .rect(cornerRadius: 6))
+                            .disabled(store.pendingIncomingActions.contains(peer.id))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.16), in: .rect(cornerRadius: 8))
+                    }
+                }
+                .padding(.top, 2)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                LinearGradient(
+                    colors: [
+                        Color(srgbHex: 0x3563E9, alpha: 0.92),
+                        Color(srgbHex: 0x5580F5, alpha: 0.88),
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: .rect(cornerRadius: 10)
+            )
+            .shadow(color: Color(srgbHex: 0x3563E9, alpha: 0.30), radius: 10, y: 4)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(destructive ? CcPalette.danger : CcPalette.accent)
-        .disabled(store.pendingIncomingActions.contains(peer.id))
     }
 }
 
+/// 临时远程协助入站连接请求确认弹窗（macOS 按钮顺序：左「拒绝」，右主按钮「允许」）。
+struct IncomingRequestDialogView: View {
+    let store: AppStore
+    let peer: KfrRdIncomingPeer
+
+    private var busy: Bool {
+        store.pendingIncomingActions.contains(peer.id)
+    }
+
+    var body: some View {
+        VStack(spacing: CcSpace.s4) {
+            VStack(spacing: CcSpace.s2) {
+                Image(systemName: KfrIcon.secure.rawValue)
+                    .font(.system(size: 36, weight: .regular))
+                    .foregroundStyle(CcPalette.accentText)
+                    .accessibilityHidden(true)
+
+                Text("有设备请求控制此电脑")
+                    .font(CcType.title3)
+                    .foregroundStyle(CcPalette.textPrimary)
+
+                Text("通过设备 ID 与一次性密码验证")
+                    .font(CcType.footnote)
+                    .foregroundStyle(CcPalette.textSecondary)
+            }
+
+            HStack(spacing: CcSpace.s3) {
+                Image(systemName: KfrIcon.device.rawValue)
+                    .font(.system(size: 18))
+                    .foregroundStyle(CcPalette.textSecondary)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(peer.name.isEmpty ? "远端设备" : peer.name)
+                        .font(CcType.bodyMedium)
+                        .foregroundStyle(CcPalette.textPrimary)
+                        .lineLimit(1)
+                    Text("ID \(kfrFormatDeviceId(peer.peerId)) · \(peer.ip)")
+                        .font(CcType.captionMono)
+                        .foregroundStyle(CcPalette.textSecondary)
+                        .textSelection(.enabled)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, CcSpace.s3)
+            .padding(.vertical, 10)
+            .background(CcPalette.bgSubtle, in: .rect(cornerRadius: 10))
+
+            HStack(spacing: CcSpace.s2) {
+                Button("拒绝") {
+                    Task { await store.respondToIncoming(.reject, peer: peer) }
+                }
+                .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                .frame(maxWidth: .infinity)
+                .keyboardShortcut(.cancelAction)
+                .disabled(busy)
+
+                Button("允许") {
+                    Task { await store.respondToIncoming(.accept, peer: peer) }
+                }
+                .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                .frame(maxWidth: .infinity)
+                .keyboardShortcut(.defaultAction)
+                .disabled(busy)
+            }
+        }
+        .padding(CcSpace.s5)
+        .frame(width: 400)
+        .interactiveDismissDisabled()
+    }
+}
+
+/// 设置「安全」页签中的访问权限与密码分组表单。
 struct PermanentPasswordSettingsView: View {
     let service: KfrRdService
     @State private var status: KfrRdPermanentPasswordStatus?
     @State private var method: KfrRdVerificationMethod?
     @State private var password = ""
     @State private var busy = false
-    @State private var errorMessage: String?
+    @State private var feedback: (isError: Bool, text: String)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: CcSpace.s3) {
-            HStack(spacing: CcSpace.s3) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("允许同账号控制本设备").font(CcType.bodyMedium)
-                    Text("同一账号名下的个人设备无需输入密码，直接一键连接。")
-                        .font(CcType.footnote)
-                        .foregroundStyle(CcPalette.textSecondary)
-                }
-                Spacer(minLength: 0)
-                Toggle("允许同账号控制本设备", isOn: Binding(
-                    get: { status?.allowSameAccount ?? true },
-                    set: { enabled in Task { await updateSameAccount(enabled) } }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .disabled(status == nil || busy)
-            }
-            Divider()
-            HStack {
-                Text("远程协助访问密码").font(CcType.bodySemibold)
-                Spacer()
-                if let status {
-                    Text(status.hasPassword ? "已设置固定密码" : "未设置固定密码")
-                        .foregroundStyle(.secondary)
-                }
-                Button("刷新") { Task { await update(save: false) } }
-                    .disabled(busy)
-            }
-            Picker("验证方式", selection: $method) {
-                if method == nil {
-                    Text(status?.verificationMethod ?? "请选择").tag(nil as KfrRdVerificationMethod?)
-                }
-                ForEach(KfrRdVerificationMethod.allCases) { method in
-                    Text(method.label).tag(Optional(method))
-                }
-            }
-            .disabled(status == nil || busy)
-            HStack {
-                SecureField("输入固定密码", text: $password)
-                    .textFieldStyle(.roundedBorder)
+        VStack(alignment: .leading, spacing: CcSpace.s4) {
+            MacSettingsGroup(title: "访问权限") {
+                MacSettingsRow(
+                    title: "允许同账号设备控制本机",
+                    subtitle: "已登录同一账号的设备可以直接连接"
+                ) {
+                    Toggle("允许同账号设备控制本机", isOn: Binding(
+                        get: { status?.allowSameAccount ?? true },
+                        set: { enabled in Task { await updateSameAccount(enabled) } }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
                     .disabled(status == nil || busy)
-                Button("保存") { Task { await update(save: true) } }
-                    .disabled(status == nil || method == nil || password.isEmpty || busy)
+                }
             }
-            if busy { ProgressView().controlSize(.small) }
-            if let errorMessage {
-                Text(errorMessage).font(.footnote).foregroundStyle(CcPalette.danger)
+
+            MacSettingsGroup(title: "密码") {
+                MacSettingsRow(title: "密码验证方式") {
+                    Picker("密码验证方式", selection: $method) {
+                        if method == nil {
+                            Text(status?.verificationMethod ?? "请选择").tag(nil as KfrRdVerificationMethod?)
+                        }
+                        ForEach(KfrRdVerificationMethod.allCases) { item in
+                            Text(item.label).tag(Optional(item))
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 200)
+                    .disabled(status == nil || busy)
+                }
+
+                MacFormDivider()
+
+                MacSettingsRow(
+                    title: "固定密码",
+                    subtitle: passwordSubtitle
+                ) {
+                    HStack(spacing: CcSpace.s2) {
+                        SecureField("输入新固定密码", text: $password)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 168)
+                            .disabled(status == nil || busy)
+                            .onSubmit { Task { await update(save: true) } }
+
+                        Button("保存") {
+                            Task { await update(save: true) }
+                        }
+                        .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                        .disabled(status == nil || method == nil || password.isEmpty || busy)
+                    }
+                }
+
+                if let feedback {
+                    MacFormDivider()
+                    HStack(spacing: 6) {
+                        Image(systemName: feedback.isError ? KfrIcon.warning.rawValue : KfrIcon.checkCircle.rawValue)
+                        Text(feedback.text)
+                    }
+                    .font(CcType.footnote)
+                    .foregroundStyle(feedback.isError ? CcPalette.danger : CcPalette.successText)
+                    .padding(.horizontal, CcSpace.s3)
+                    .padding(.vertical, CcSpace.s2)
+                }
             }
         }
         .task { await update(save: false) }
     }
 
+    private var passwordSubtitle: String {
+        guard let status else { return "正在读取当前配置…" }
+        return status.hasPassword ? "已设置 · 用于无人值守连接" : "未设置固定密码"
+    }
+
     private func update(save: Bool) async {
         guard !busy else { return }
         busy = true
-        errorMessage = nil
+        feedback = nil
         defer { busy = false }
         do {
             if save, let method {
                 try await service.setPermanentPassword(password, verificationMethod: method)
                 password = ""
+                feedback = (false, "已更新固定密码与验证方式。")
             }
             let current = try await service.permanentPasswordStatus()
             status = current
             method = KfrRdVerificationMethod(rawValue: current.verificationMethod)
         } catch {
-            errorMessage = error.localizedDescription
+            feedback = (true, error.localizedDescription)
         }
     }
 
     private func updateSameAccount(_ enabled: Bool) async {
         guard !busy else { return }
         busy = true
-        errorMessage = nil
+        feedback = nil
         defer { busy = false }
         do {
             try await service.setAllowSameAccount(enabled)
@@ -142,7 +262,7 @@ struct PermanentPasswordSettingsView: View {
             status = current
             method = KfrRdVerificationMethod(rawValue: current.verificationMethod)
         } catch {
-            errorMessage = error.localizedDescription
+            feedback = (true, error.localizedDescription)
         }
     }
 }
