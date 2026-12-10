@@ -503,7 +503,6 @@ struct MainSidebarView: View {
         .frame(width: 340)
     }
 
-    @ViewBuilder
     // MARK: - Actions
 
     private func refreshDevices() {
