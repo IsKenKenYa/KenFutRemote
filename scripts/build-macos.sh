@@ -13,6 +13,7 @@ if [[ ! -d "$VCPKG_ROOT" || -z "$(ls -A "$VCPKG_ROOT")" ]]; then
     "$repo_dir/scripts/setup-vcpkg-prebuilt.sh"
 fi
 export LIBCLANG_PATH="${LIBCLANG_PATH:-$(brew --prefix llvm)/lib}"
+export KFR_BUILD_CHANNEL="${KFR_BUILD_CHANNEL:-dev}"
 cargo --config "$bridge_dir/.cargo/config.toml" build --release --manifest-path "$bridge_dir/Cargo.toml"
 
 build_config="${KFR_BUILD_CONFIG:-release}"

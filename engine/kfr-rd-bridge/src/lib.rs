@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod diagnostics;
 mod ffi;
 mod input;
 #[cfg(target_os = "macos")]

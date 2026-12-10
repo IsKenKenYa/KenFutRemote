@@ -40,6 +40,11 @@ struct KfrRdEvent: Decodable, Sendable {
     let shape: String?
     let text: String?
     let percent: Int?
+    let errorCode: String?
+    let errorMessage: String?
+    let errorDetail: String?
+    let verboseMode: Bool?
+    let diagnosticReport: String?
     let payload: Payload?
 
     private enum CodingKeys: String, CodingKey {
@@ -49,6 +54,11 @@ struct KfrRdEvent: Decodable, Sendable {
         case onlineState = "online_state"
         case routeTag = "route_tag"
         case activeIndex = "active_index"
+        case errorCode = "error_code"
+        case errorMessage = "error_message"
+        case errorDetail = "error_detail"
+        case verboseMode = "verbose_mode"
+        case diagnosticReport = "diagnostic_report"
     }
 
     init(from decoder: Decoder) throws {
@@ -69,6 +79,11 @@ struct KfrRdEvent: Decodable, Sendable {
         shape = try values.decodeIfPresent(String.self, forKey: .shape)
         text = try values.decodeIfPresent(String.self, forKey: .text)
         percent = try values.decodeIfPresent(Int.self, forKey: .percent)
+        errorCode = try values.decodeIfPresent(String.self, forKey: .errorCode)
+        errorMessage = try values.decodeIfPresent(String.self, forKey: .errorMessage)
+        errorDetail = try values.decodeIfPresent(String.self, forKey: .errorDetail)
+        verboseMode = try values.decodeIfPresent(Bool.self, forKey: .verboseMode)
+        diagnosticReport = try values.decodeIfPresent(String.self, forKey: .diagnosticReport)
         payload = switch type {
         case .incomingRequest: .incomingRequest(try KfrRdIncomingPeer(from: decoder))
         case .incomingConnected: .incomingConnected(try KfrRdIncomingPeer(from: decoder))

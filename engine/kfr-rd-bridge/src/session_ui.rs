@@ -30,12 +30,14 @@ const ENDED: u8 = 2;
 #[derive(Clone, Default)]
 pub(crate) struct SessionUi {
     handle: u64,
+    peer_id: String,
     events: Events,
     phase: Arc<AtomicU8>,
     video: Arc<Callback<VideoCallback>>,
     telemetry: Arc<RwLock<Telemetry>>,
     jobs: Arc<AtomicI32>,
     transfers: Arc<Mutex<HashMap<i32, FileProgress>>>,
+    last_error: Arc<Mutex<Option<(String, String)>>>,
 }
 
 #[derive(Default)]
@@ -59,9 +61,10 @@ struct FileProgress {
 }
 
 impl SessionUi {
-    pub(crate) fn new(handle: u64, events: Events) -> Self {
+    pub(crate) fn new(handle: u64, peer_id: String, events: Events) -> Self {
         Self {
             handle,
+            peer_id,
             events,
             ..Self::default()
         }
@@ -70,6 +73,20 @@ impl SessionUi {
     pub(crate) fn state(&self, state: &str) {
         self.events
             .emit(json!({"type": "session_state", "session_handle": self.handle, "state": state}));
+    }
+
+    fn emit_error_state(&self, state: &str, title: &str, text: &str) {
+        let diag = crate::diagnostics::classify_connection_error(&self.peer_id, title, text);
+        self.events.emit(json!({
+            "type": "session_state",
+            "session_handle": self.handle,
+            "state": state,
+            "error_code": diag.error_code,
+            "error_message": diag.error_message,
+            "error_detail": diag.error_detail,
+            "verbose_mode": diag.verbose_mode,
+            "diagnostic_report": diag.diagnostic_report,
+        }));
     }
 
     pub(crate) fn connected(&self) -> bool {
@@ -86,7 +103,19 @@ impl SessionUi {
 
     pub(crate) fn finished(&self) {
         self.begin_stop();
-        self.state("closed");
+        let last_error = self.last_error.lock().ok().and_then(|g| g.clone());
+        crate::diagnostics::record_event(
+            hbb_common::log::Level::Info,
+            "kfr_rd_bridge::session",
+            format!(
+                "session_finished handle={} peer={} has_error={}",
+                self.handle,
+                self.peer_id,
+                last_error.is_some()
+            ),
+        );
+        let (title, text) = last_error.unwrap_or_default();
+        self.emit_error_state("closed", &title, &text);
     }
 
     pub(crate) fn stats(&self) -> Value {
@@ -292,7 +321,15 @@ impl InvokeUiSession for SessionUi {
         }
     }
 
-    fn on_connected(&self, _: ConnType) {
+    fn on_connected(&self, conn_type: ConnType) {
+        crate::diagnostics::record_event(
+            hbb_common::log::Level::Info,
+            "kfr_rd_bridge::session",
+            format!(
+                "session_connected handle={} peer={} conn_type={conn_type:?}",
+                self.handle, self.peer_id
+            ),
+        );
         if self
             .phase
             .compare_exchange(CONNECTING, CONNECTED, Ordering::AcqRel, Ordering::Acquire)
@@ -310,6 +347,14 @@ impl InvokeUiSession for SessionUi {
         } else {
             "relay"
         };
+        crate::diagnostics::record_event(
+            hbb_common::log::Level::Info,
+            "kfr_rd_bridge::session",
+            format!(
+                "route_changed handle={} peer={} route={route} direct={direct} stream_type={stream_type}",
+                self.handle, self.peer_id
+            ),
+        );
         self.telemetry.write().unwrap().route = route;
         self.events.emit(
             json!({"type": "route_changed", "session_handle": self.handle, "route_tag": route}),
@@ -405,6 +450,19 @@ impl InvokeUiSession for SessionUi {
     }
 
     fn msgbox(&self, kind: &str, title: &str, text: &str, _: &str, retry: bool) {
+        let log_level = if kind == "error" || kind.contains("error") {
+            hbb_common::log::Level::Warn
+        } else {
+            hbb_common::log::Level::Info
+        };
+        crate::diagnostics::record_event(
+            log_level,
+            "kfr_rd_bridge::session",
+            format!(
+                "msgbox handle={} peer={} kind={kind} retry={retry} title={title} text={text}",
+                self.handle, self.peer_id
+            ),
+        );
         match kind {
             "input-2fa" => self.events.emit(json!({
                 "type": "session_2fa_required", "handle": self.handle, "title": title, "text": text,
@@ -420,10 +478,12 @@ impl InvokeUiSession for SessionUi {
             }
             _ => {}
         }
-        if matches!(
-            kind,
-            "error" | "password" | "re-input-password" | "input-password"
-        ) {
+        if kind == "error" || kind.contains("error") || kind.starts_with("custom-") {
+            if let Ok(mut guard) = self.last_error.lock() {
+                *guard = Some((title.to_owned(), text.to_owned()));
+            }
+            self.emit_error_state("error", title, text);
+        } else if matches!(kind, "password" | "re-input-password" | "input-password") {
             self.state("error");
         }
     }

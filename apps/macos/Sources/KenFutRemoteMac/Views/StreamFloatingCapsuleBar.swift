@@ -569,10 +569,27 @@ struct StreamDiagnosticOverlay: View {
     let isLocalMacLoopback: Bool
     let title: String
     let message: String
+    var errorCode: String? = nil
+    var errorDetail: String? = nil
+    var diagnosticReport: String? = nil
+    var verboseMode: Bool = false
     let icon: String
     let accent: Color
     let onRequestPermission: () -> Void
     let onRetry: () -> Void
+
+    @State private var copiedFeedback = false
+
+    private var copyablePayload: String? {
+        if let diagnosticReport, !diagnosticReport.isEmpty {
+            return diagnosticReport
+        }
+        if let errorDetail, !errorDetail.isEmpty {
+            let code = errorCode ?? "KFR-CONN-1000"
+            return "Error Code: \(code)\nSummary: \(message)\nDetail: \(errorDetail)"
+        }
+        return nil
+    }
 
     var body: some View {
         VStack(spacing: CcSpace.s4) {
@@ -582,16 +599,53 @@ struct StreamDiagnosticOverlay: View {
             Text(title)
                 .font(CcType.title2)
                 .foregroundStyle(CcPalette.textPrimary)
+            if let errorCode, !errorCode.isEmpty {
+                Text("错误码：\(errorCode)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(CcPalette.textTertiary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(CcPalette.bgSubtle, in: Capsule())
+            }
             Text(message)
                 .font(CcType.body)
                 .foregroundStyle(CcPalette.textSecondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 440)
+                .frame(maxWidth: 460)
+
+            if verboseMode, let detailText = (diagnosticReport?.isEmpty == false ? diagnosticReport : errorDetail) {
+                ScrollView {
+                    Text(detailText)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(CcPalette.textSecondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: 540, maxHeight: 170)
+                .padding(10)
+                .background(CcPalette.bgSubtle, in: RoundedRectangle(cornerRadius: CcRadius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: CcRadius.control, style: .continuous)
+                        .strokeBorder(CcPalette.borderHairline, lineWidth: 0.5)
+                )
+            }
 
             HStack(spacing: CcSpace.s2) {
                 if isLocalMacLoopback {
                     Button("前往系统设置授权", action: onRequestPermission)
                         .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                }
+                if let payload = copyablePayload {
+                    Button(copiedFeedback ? "已复制诊断信息" : "复制诊断信息") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(payload, forType: .string)
+                        copiedFeedback = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(2))
+                            copiedFeedback = false
+                        }
+                    }
+                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
                 }
                 Button("重试连接", action: onRetry)
                     .buttonStyle(KfrActionButtonStyle(variant: isLocalMacLoopback ? .secondary : .primary))

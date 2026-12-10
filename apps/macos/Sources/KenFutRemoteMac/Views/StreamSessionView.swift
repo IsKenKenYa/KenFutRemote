@@ -46,6 +46,10 @@ struct StreamSessionView: View {
     @State private var captureHeight: Int = 0
     @State private var presentedFrames: Int = 0
     @State private var captureError: String?
+    @State private var captureErrorCode: String?
+    @State private var captureErrorDetail: String?
+    @State private var captureDiagnosticReport: String?
+    @State private var captureVerboseMode: Bool = false
     @State private var statusText: String = "正在初始化画面管线…"
     @State private var showNoFrameTimeoutHint = false
     @State private var isStartingCapture = false
@@ -146,12 +150,16 @@ struct StreamSessionView: View {
                     isLocalMacLoopback: isLocalMacLoopback,
                     title: isLocalMacLoopback ? "本地画面采集或渲染失败" : "远端媒体连接异常",
                     message: captureError,
+                    errorCode: captureErrorCode,
+                    errorDetail: captureErrorDetail,
+                    diagnosticReport: captureDiagnosticReport,
+                    verboseMode: captureVerboseMode,
                     icon: KfrIcon.warning.rawValue,
                     accent: CcPalette.warning,
                     onRequestPermission: { permissions.requestOrOpenSettings(for: .screenCapture) },
                     onRetry: {
                         permissions.refreshAllNoPrompt()
-                        self.captureError = nil
+                        clearCaptureError()
                         Task { await retryStreamingSession() }
                     }
                 )
@@ -353,7 +361,7 @@ struct StreamSessionView: View {
     }
 
     private func retryStreamingSession() async {
-        captureError = nil
+        clearCaptureError()
         if isLocalMacLoopback {
             if let source = captureSource {
                 captureSource = nil
@@ -464,7 +472,24 @@ struct StreamSessionView: View {
                 break
             case "closed", "disconnected", "failed", "error":
                 if authentication != nil { return true }
-                captureError = "远端会话已断开，请检查对方设备状态后重试。"
+                let incomingMessage = event.errorMessage ?? "远端会话已断开，请检查对方设备状态后重试。"
+                let incomingHasSpecificCode = event.errorCode != nil && event.errorCode != "KFR-CONN-1000"
+                if captureError == nil || incomingHasSpecificCode {
+                    captureError = incomingMessage
+                    captureErrorCode = event.errorCode
+                    captureErrorDetail = event.errorDetail
+                    captureDiagnosticReport = event.diagnosticReport
+                    #if DEBUG
+                    captureVerboseMode = event.verboseMode ?? true
+                    #else
+                    captureVerboseMode = event.verboseMode ?? false
+                    #endif
+                }
+                diagnostics.log(
+                    level: "ERROR",
+                    category: "session",
+                    "[\(event.errorCode ?? "KFR-CONN-1000")] \(incomingMessage) | \(event.errorDetail ?? "")"
+                )
                 return false
             default: break
             }
@@ -483,6 +508,14 @@ struct StreamSessionView: View {
             break
         }
         return true
+    }
+
+    private func clearCaptureError() {
+        captureError = nil
+        captureErrorCode = nil
+        captureErrorDetail = nil
+        captureDiagnosticReport = nil
+        captureVerboseMode = false
     }
 
     private func authenticate(_ challenge: KfrRdAuthenticationChallenge, code: String, trusted: Bool) async throws {
@@ -588,7 +621,7 @@ struct StreamSessionView: View {
                 bypassPreflight: bypassPreflight
             )
             captureSource = source
-            captureError = nil
+            clearCaptureError()
             statusText = "ScreenCaptureKit 已启动，正在等待首帧画面…"
 
             Task { @MainActor in

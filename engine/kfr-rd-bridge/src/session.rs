@@ -44,7 +44,7 @@ pub(crate) struct Connection {
     pending_connect: CancellationToken,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Control,
     ViewOnly,
@@ -71,7 +71,7 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
     let mut state = STATE.lock().unwrap();
     let bridge = state.as_mut().ok_or(UNAVAILABLE)?;
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    let ui = SessionUi::new(handle, bridge.events.clone());
+    let ui = SessionUi::new(handle, id.to_owned(), bridge.events.clone());
     let (sender, receiver) = mpsc::unbounded_channel();
     let effective_password = if password.is_empty() {
         crate::api::same_account_secret().unwrap_or_default()
@@ -128,6 +128,16 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
     let pending_connect = CancellationToken::new();
     let stop_connect = pending_connect.clone();
     let token = api::session_token(id);
+    crate::diagnostics::record_event(
+        hbb_common::log::Level::Info,
+        "kfr_rd_bridge::session",
+        format!(
+            "session_connect handle={handle} peer={id} mode={mode:?} has_explicit_password={} has_same_account_secret={} has_token={}",
+            !password.is_empty(),
+            password.is_empty() && !session.password.is_empty(),
+            !token.is_empty()
+        ),
+    );
     ui.state("connecting");
     let task = thread::Builder::new()
         .name(format!("kfr-rd-session-{handle}"))

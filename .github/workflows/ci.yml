@@ -88,6 +88,8 @@ jobs:
       - name: Test RustDesk bridge
         run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml test --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
       - name: Build RustDesk bridge
+        env:
+          KFR_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'dev' }}
         run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml build --release --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
       - name: Verify RustDesk bridge library
         shell: bash

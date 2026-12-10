@@ -76,13 +76,13 @@
                 Visibility="Collapsed"
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
-                MaxWidth="480"
+                MaxWidth="560"
                 CornerRadius="16"
                 Background="{ThemeResource KfrCardBrush}"
                 BorderBrush="{ThemeResource KfrBorderBrush}"
                 BorderThickness="1"
                 Padding="28">
-                <StackPanel Spacing="14" HorizontalAlignment="Center">
+                <StackPanel Spacing="12" HorizontalAlignment="Center">
                     <FontIcon
                         Glyph="&#xE7BA;"
                         FontSize="36"
@@ -94,22 +94,64 @@
                         FontWeight="SemiBold"
                         Foreground="{ThemeResource KfrTextBrush}"
                         HorizontalAlignment="Center" />
+                    <Border
+                        x:Name="ErrorCodeBadge"
+                        Visibility="Collapsed"
+                        HorizontalAlignment="Center"
+                        CornerRadius="10"
+                        Background="{ThemeResource KfrHoverBrush}"
+                        Padding="10,3">
+                        <TextBlock
+                            x:Name="ErrorCodeText"
+                            FontSize="11.5"
+                            FontFamily="Cascadia Mono, Consolas"
+                            Foreground="{ThemeResource KfrMutedBrush}" />
+                    </Border>
                     <TextBlock
                         x:Name="ErrorDetailText"
                         FontSize="13"
                         Foreground="{ThemeResource KfrMutedBrush}"
                         TextWrapping="Wrap"
                         TextAlignment="Center" />
-                    <Button
-                        Content="重试连接"
-                        IsTabStop="False"
-                        AllowFocusOnInteraction="False"
-                        Click="OnRetryCaptureClick"
-                        HorizontalAlignment="Center"
-                        Background="{ThemeResource KfrAccentBrush}"
-                        Foreground="{ThemeResource KfrOnAccentBrush}"
+                    <Border
+                        x:Name="ErrorVerboseBox"
+                        Visibility="Collapsed"
+                        MaxHeight="170"
                         CornerRadius="8"
-                        Padding="18,8" />
+                        Background="{ThemeResource KfrHoverBrush}"
+                        BorderBrush="{ThemeResource KfrBorderBrush}"
+                        BorderThickness="1"
+                        Padding="10">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                            <TextBlock
+                                x:Name="ErrorVerboseText"
+                                FontSize="11"
+                                FontFamily="Cascadia Mono, Consolas"
+                                Foreground="{ThemeResource KfrMutedBrush}"
+                                IsTextSelectionEnabled="True"
+                                TextWrapping="Wrap" />
+                        </ScrollViewer>
+                    </Border>
+                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+                        <Button
+                            x:Name="CopyDiagnosticButton"
+                            Content="复制诊断信息"
+                            Visibility="Collapsed"
+                            IsTabStop="False"
+                            AllowFocusOnInteraction="False"
+                            Click="OnCopyDiagnosticClick"
+                            CornerRadius="8"
+                            Padding="14,8" />
+                        <Button
+                            Content="重试连接"
+                            IsTabStop="False"
+                            AllowFocusOnInteraction="False"
+                            Click="OnRetryCaptureClick"
+                            Background="{ThemeResource KfrAccentBrush}"
+                            Foreground="{ThemeResource KfrOnAccentBrush}"
+                            CornerRadius="8"
+                            Padding="18,8" />
+                    </StackPanel>
                 </StackPanel>
             </Border>
         <Grid

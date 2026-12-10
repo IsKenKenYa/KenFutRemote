@@ -383,7 +383,13 @@ public sealed partial class StreamSessionWindow : Window
                         prompt.Hide();
                     }
                     ClearTool();
-                    ShowConnectionError("远端会话已断开，请检查对方设备状态后重试。", "已断开");
+                    ShowConnectionError(
+                        message.ErrorMessage ?? "远端会话已断开，请检查对方设备状态后重试。",
+                        "已断开",
+                        message.ErrorCode,
+                        message.ErrorDetail,
+                        message.DiagnosticReport,
+                        message.VerboseMode);
                     break;
                 case "route_changed" when message.RouteTag is { } route:
                     SetLiveRoute(route);
@@ -443,12 +449,76 @@ public sealed partial class StreamSessionWindow : Window
         _toolStatus.Visibility = Visibility.Visible;
     }
 
-    private void ShowConnectionError(string message, string status = "连接异常")
+    private string? _lastErrorCode;
+    private string? _lastDiagnosticReport;
+
+    private void ShowConnectionError(
+        string message,
+        string status = "连接异常",
+        string? errorCode = null,
+        string? errorDetail = null,
+        string? diagnosticReport = null,
+        bool? verboseMode = null)
     {
         if (IsTool) _toolStatus.Text = "";
         _qualityPanel?.Reset(status);
+        bool incomingSpecific = !string.IsNullOrEmpty(errorCode) && errorCode != "KFR-CONN-1000";
+        if (ErrorOverlay.Visibility == Visibility.Visible && !string.IsNullOrEmpty(_lastErrorCode) && _lastErrorCode != "KFR-CONN-1000" && !incomingSpecific)
+        {
+            return;
+        }
+        _lastErrorCode = errorCode;
         ErrorDetailText.Text = message;
+        if (!string.IsNullOrWhiteSpace(errorCode))
+        {
+            ErrorCodeText.Text = $"错误码：{errorCode}";
+            ErrorCodeBadge.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ErrorCodeBadge.Visibility = Visibility.Collapsed;
+        }
+        string? payload = !string.IsNullOrWhiteSpace(diagnosticReport)
+            ? diagnosticReport
+            : (!string.IsNullOrWhiteSpace(errorDetail)
+                ? $"Error Code: {errorCode ?? "KFR-CONN-1000"}\nSummary: {message}\nDetail: {errorDetail}"
+                : null);
+        _lastDiagnosticReport = payload;
+        CopyDiagnosticButton.Content = "复制诊断信息";
+        CopyDiagnosticButton.Visibility = string.IsNullOrWhiteSpace(payload) ? Visibility.Collapsed : Visibility.Visible;
+#if DEBUG
+        bool showVerbose = verboseMode ?? true;
+#else
+        bool showVerbose = verboseMode ?? false;
+#endif
+        if (showVerbose && !string.IsNullOrWhiteSpace(payload))
+        {
+            ErrorVerboseText.Text = payload;
+            ErrorVerboseBox.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ErrorVerboseBox.Visibility = Visibility.Collapsed;
+        }
         ErrorOverlay.Visibility = Visibility.Visible;
+    }
+
+    private async void OnCopyDiagnosticClick(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(_lastDiagnosticReport)) return;
+        try
+        {
+            var data = new Windows.ApplicationModel.DataTransfer.DataPackage();
+            data.SetText(_lastDiagnosticReport);
+            Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data);
+            CopyDiagnosticButton.Content = "已复制诊断信息";
+            await Task.Delay(2000);
+            CopyDiagnosticButton.Content = "复制诊断信息";
+        }
+        catch (COMException)
+        {
+            _capsuleBar.SetNotice("无法写入剪贴板，请检查系统剪贴板状态。");
+        }
     }
 
     private async Task PromptForAuthenticationAsync(bool twoFactor, bool isRetry, bool closeOnCancel = true)
@@ -906,6 +976,9 @@ public sealed partial class StreamSessionWindow : Window
     private async void OnRetryCaptureClick(object sender, RoutedEventArgs e)
     {
         if (_startingStream || _authDialog is not null || _disconnectNotified) return;
+        _lastErrorCode = null;
+        _lastDiagnosticReport = null;
+        ErrorOverlay.Visibility = Visibility.Collapsed;
         if (IsLocalPreview) StartStream();
         else await PromptForAuthenticationAsync(twoFactor: false, isRetry: false, closeOnCancel: false);
     }

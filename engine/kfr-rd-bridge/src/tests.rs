@@ -554,7 +554,7 @@ fn authentication_prompt_events_preserve_legacy_password_state() {
     use librustdesk::InvokeUiSession;
 
     let (events, mut receiver) = config::Events::channel();
-    let ui = session_ui::SessionUi::new(37, events);
+    let ui = session_ui::SessionUi::new(37, "123456789".to_owned(), events);
     ui.msgbox("input-2fa", "Code required", "Enter the code", "", false);
     assert_eq!(
         receiver.try_recv().unwrap(),
@@ -585,7 +585,7 @@ fn callback_events_keep_transfer_sizes_and_binary_terminal_output() {
     use librustdesk::InvokeUiSession;
 
     let (events, mut receiver) = config::Events::channel();
-    let ui = session_ui::SessionUi::new(37, events);
+    let ui = session_ui::SessionUi::new(37, "123456789".to_owned(), events);
     let job = ui.next_transfer();
     let total = 9_007_199_254_740_993u64;
     ui.job_progress(job, 7, 3.5, 5.0);
@@ -642,7 +642,7 @@ fn windows_drive_listing_returns_an_absolute_drive_root() {
     use librustdesk::InvokeUiSession;
 
     let (events, mut receiver) = config::Events::channel();
-    let ui = session_ui::SessionUi::new(37, events);
+    let ui = session_ui::SessionUi::new(37, "123456789".to_owned(), events);
     ui.set_peer_info(&PeerInfo {
         platform: "Windows".into(),
         ..Default::default()
@@ -839,4 +839,32 @@ fn take_json(pointer: *mut c_char) -> Value {
         kfr_rd_free_string(pointer);
         result.unwrap()
     }
+}
+
+#[test]
+fn diagnostics_classify_and_redact_secrets() {
+    let redacted = diagnostics::sanitize_log_line(
+        "login password=mySecret123 token=abc999 Authorization: Bearer eyJhbGciOi",
+    );
+    assert!(!redacted.contains("mySecret123"));
+    assert!(!redacted.contains("abc999"));
+    assert!(!redacted.contains("eyJhbGciOi"));
+    assert!(redacted.contains("[REDACTED]"));
+
+    let offline = diagnostics::classify_connection_error("123456789", "Error", "Remote desktop is offline");
+    assert_eq!(offline.error_code, "KFR-CONN-1001");
+    assert!(offline.diagnostic_report.contains("KFR-CONN-1001"));
+    assert!(offline.diagnostic_report.contains("123456789"));
+
+    let auth = diagnostics::classify_connection_error("123456789", "Connection Error", "Wrong password");
+    assert_eq!(auth.error_code, "KFR-CONN-1002");
+
+    let timeout = diagnostics::classify_connection_error("123456789", "Connection Error", "Timeout");
+    assert_eq!(timeout.error_code, "KFR-CONN-1003");
+
+    let relay = diagnostics::classify_connection_error("123456789", "Error", "Failed to connect via relay server");
+    assert_eq!(relay.error_code, "KFR-CONN-1004");
+
+    let reset = diagnostics::classify_connection_error("123456789", "Connection Error", "Reset by the peer");
+    assert_eq!(reset.error_code, "KFR-CONN-1005");
 }

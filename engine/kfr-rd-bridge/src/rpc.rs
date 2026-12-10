@@ -190,6 +190,7 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
         }
         "api_login" => api::login(parse(parameters)?),
         "api_logout" => api::logout(),
+        "get_diagnostic_logs" => Ok(crate::diagnostics::snapshot_json()),
         _ => Err("Unknown RPC method"),
     };
     if response.is_ok()

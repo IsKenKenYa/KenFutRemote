@@ -134,6 +134,12 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
     if state.is_some() {
         return Ok(());
     }
+    crate::diagnostics::init(std::path::Path::new(path));
+    crate::diagnostics::record_event(
+        hbb_common::log::Level::Info,
+        "kfr_rd_bridge::config",
+        format!("bridge initialized config_dir={path}"),
+    );
     *APP_NAME.write().unwrap() = "KenFutRemote".to_owned();
     if Config::get_id().is_empty() {
         return Err(UNAVAILABLE);

@@ -150,6 +150,11 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("total_size")] ulong? TotalSize = null,
     [property: JsonPropertyName("done")] bool? Done = null,
     [property: JsonPropertyName("error")] string? Error = null,
+    [property: JsonPropertyName("error_code")] string? ErrorCode = null,
+    [property: JsonPropertyName("error_message")] string? ErrorMessage = null,
+    [property: JsonPropertyName("error_detail")] string? ErrorDetail = null,
+    [property: JsonPropertyName("verbose_mode")] bool? VerboseMode = null,
+    [property: JsonPropertyName("diagnostic_report")] string? DiagnosticReport = null,
     [property: JsonPropertyName("terminal_id")] int? TerminalId = null,
     [property: JsonPropertyName("data_base64")] string? DataBase64 = null,
     [property: JsonPropertyName("closed")] bool? Closed = null)
