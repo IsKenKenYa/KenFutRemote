@@ -144,3 +144,39 @@ jobs:
         with:
           dotnet-version: "10.0.x"
       - run: dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Debug -r win-x64
+
+  prune-artifacts:
+    needs: [rustdesk-engine]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Keep latest 10 untagged CI artifact runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tagged_shas="$(gh api --paginate "repos/$REPO/tags" --jq '.[].commit.sha' | sort -u)"
+          # 按 run_id 倒序保留最近 10 次未打 tag 的 CI 构建产物，清理更早的产物以节省空间。
+          gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired == false) | "\(.workflow_run.id)\t\(.workflow_run.head_sha)\t\(.id)\t\(.name)"' \
+            | sort -rn -k1,1 > /tmp/artifacts.tsv
+          kept_runs=0
+          last_run=""
+          while IFS=$'\t' read -r run_id head_sha art_id art_name; do
+            [[ -n "$art_id" ]] || continue
+            if grep -qxF "$head_sha" <<< "$tagged_shas"; then
+              continue
+            fi
+            if [[ "$run_id" != "$last_run" ]]; then
+              kept_runs=$((kept_runs + 1))
+              last_run="$run_id"
+            fi
+            if (( kept_runs > 10 )); then
+              echo "Deleting old untagged artifact $art_id ($art_name, run $run_id)"
+              gh api -X DELETE "repos/$REPO/actions/artifacts/$art_id" >/dev/null || true
+            fi
+          done < /tmp/artifacts.tsv
