@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicI32, AtomicU8, Ordering},
+        atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering},
     },
 };
 
@@ -33,6 +33,7 @@ pub(crate) struct SessionUi {
     peer_id: String,
     events: Events,
     phase: Arc<AtomicU8>,
+    active_display: Arc<AtomicUsize>,
     video: Arc<Callback<VideoCallback>>,
     telemetry: Arc<RwLock<Telemetry>>,
     jobs: Arc<AtomicI32>,
@@ -217,7 +218,7 @@ impl SessionUi {
                 }
             }
             VideoEgressFrame::D3d11(frame) => {
-                if display != self.telemetry.read().unwrap().active {
+                if display != self.active_display.load(Ordering::Relaxed) {
                     return false;
                 }
                 unsafe {
@@ -283,6 +284,7 @@ impl InvokeUiSession for SessionUi {
         {
             let mut data = self.telemetry.write().unwrap();
             data.active = usize::try_from(peer_info.current_display).unwrap_or_default();
+            self.active_display.store(data.active, Ordering::Relaxed);
             data.displays.clone_from(&peer_info.displays);
             data.windows_peer = peer_info.platform == "Windows";
         }
@@ -301,6 +303,7 @@ impl InvokeUiSession for SessionUi {
 
     fn set_current_display(&self, index: i32) {
         if let Ok(index) = usize::try_from(index) {
+            self.active_display.store(index, Ordering::Relaxed);
             self.telemetry.write().unwrap().active = index;
             self.emit_displays();
         }
@@ -315,6 +318,7 @@ impl InvokeUiSession for SessionUi {
                 current.width = display.width;
                 current.height = display.height;
                 data.active = index;
+                self.active_display.store(index, Ordering::Relaxed);
                 drop(data);
                 self.emit_displays();
             }
@@ -585,7 +589,7 @@ impl InvokeUiSession for SessionUi {
         crate::ffi::boundary((), || {
             let callback = self.video.read().unwrap();
             if let Some((callback, context)) = *callback {
-                if _display == self.telemetry.read().unwrap().active {
+                if _display == self.active_display.load(Ordering::Relaxed) {
                     if let Some(buffer) = crate::mac_video::PixelBuffer::from_rgb(_rgb) {
                         unsafe {
                             callback(

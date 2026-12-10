@@ -364,7 +364,19 @@ public sealed partial class StreamSessionWindow : Window
                     break;
                 case "session_state" when message.State == "connected":
                     if (IsTool) ShowConnectedTool(handle);
-                    else if (!_mediaReady) _capsuleBar.SetStatusText("已连接，正在等待远端画面…");
+                    else
+                    {
+                        if (!_mediaReady) _capsuleBar.SetStatusText("已连接，正在等待远端画面…");
+                        int targetFps = _activeTargetFps;
+                        if (targetFps > 0)
+                        {
+                            _ = Task.Run(() =>
+                            {
+                                try { _shell.RustDesk.SetFps(handle, (uint)targetFps); }
+                                catch (KfrRdBridgeException) { /* 初始帧率同步失败不阻断已建成的会话 */ }
+                            });
+                        }
+                    }
                     break;
                 case "session_state" when message.State is "closed" or "disconnected" or "error" or "failed":
                     _mediaAttempt++;

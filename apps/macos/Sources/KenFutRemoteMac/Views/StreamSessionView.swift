@@ -468,6 +468,12 @@ struct StreamSessionView: View {
                 rdReady = true
                 statusText = "已连接，正在等待远端画面…"
                 input.grantInput(session.effectivePermission != .viewOnly)
+                if let handle = rdLink?.handle, activeTargetFps > 0 {
+                    let target = UInt32(activeTargetFps)
+                    Task {
+                        try? await rdService.perform { try $0.setFps(handle, target) }
+                    }
+                }
             case "error" where authentication != nil:
                 break
             case "closed", "disconnected", "failed", "error":
