@@ -188,6 +188,7 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
                 hbb_common::log::debug!("Initial LAN discovery failed: {err}");
             }
         });
+    crate::api::sync_same_account_secret();
     runtime.spawn_blocking(crate::api::sync_self_device_if_logged_in);
     *state = Some(Bridge {
         runtime,

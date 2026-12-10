@@ -186,8 +186,16 @@ struct SettingsSheetView: View {
 
                     hairlineDivider
 
-                    Toggle(
-                        isOn: Binding(
+                    HStack(spacing: CcSpace.s3) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("本地隐私屏遮罩与静音测试（Ctrl+Option+Shift+P 退出）")
+                                .font(CcType.bodyMedium)
+                            Text("被控时黑屏遮罩物理显示器并静音本机扬声器，断连或锁屏后自动恢复。")
+                                .font(CcType.footnote)
+                                .foregroundStyle(CcPalette.textSecondary)
+                        }
+                        Spacer(minLength: 0)
+                        Toggle("本地隐私屏遮罩与静音测试", isOn: Binding(
                             get: { store.privacyScreen.isActive },
                             set: { enabled in
                                 if enabled {
@@ -196,17 +204,10 @@ struct SettingsSheetView: View {
                                     store.privacyScreen.deactivate()
                                 }
                             }
-                        )
-                    ) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("本地隐私屏遮罩与静音测试（Ctrl+Option+Shift+P 退出）")
-                                .font(CcType.bodyMedium)
-                            Text("被控时黑屏遮罩物理显示器并静音本机扬声器，断连或锁屏后自动恢复。")
-                                .font(CcType.footnote)
-                                .foregroundStyle(CcPalette.textSecondary)
-                        }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
                     }
-                    .toggleStyle(.switch)
                 }
             }
         }

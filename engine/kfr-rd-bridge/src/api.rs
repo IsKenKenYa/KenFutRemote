@@ -16,6 +16,8 @@ const TOKEN: &str = "access_token";
 const ACCOUNT_SERVER: &str = "kfr-account-server";
 const ACCOUNT_ID_SERVER: &str = "kfr-account-id-server";
 const ACCOUNT_USERNAME: &str = "kfr-account-username";
+const ACCOUNT_AB_GUID: &str = "kfr-account-ab-guid";
+const ALLOW_SAME_ACCOUNT: &str = "kfr-allow-same-account";
 const USER_INFO: &str = "user_info";
 const REQUEST_ERROR: &str = "RustDesk API request failed";
 const RESPONSE_ERROR: &str = "Invalid RustDesk API response";
@@ -163,25 +165,77 @@ fn register_self_device(client: &Client, server: &Url, token: &str) {
     let Ok(profile) = decode(profile_resp) else {
         return;
     };
-    let Some(guid) = profile["guid"].as_str().filter(|value| !value.is_empty()) else {
-        return;
-    };
-    let peer_payload = json!({
-        "id": id,
-        "hostname": hostname,
-        "username": username,
-        "platform": platform,
-        "alias": hostname,
-    });
-    let add_path = format!("/api/ab/peer/add/{guid}");
-    if let Err(err) = client
-        .post(endpoint(server, &add_path))
-        .bearer_auth(token)
-        .json(&peer_payload)
-        .send()
-    {
-        hbb_common::log::debug!("RustDesk API {add_path} failed: {err}");
+    if let Some(guid) = profile["guid"].as_str().filter(|value| !value.is_empty()) {
+        let _ = LocalConfig::update_options(|options, _| {
+            options.insert(ACCOUNT_AB_GUID.to_owned(), guid.to_owned());
+        });
+        sync_same_account_secret();
+        let peer_payload = json!({
+            "id": id,
+            "hostname": hostname,
+            "username": username,
+            "platform": platform,
+            "alias": hostname,
+        });
+        let add_path = format!("/api/ab/peer/add/{guid}");
+        if let Err(err) = client
+            .post(endpoint(server, &add_path))
+            .bearer_auth(token)
+            .json(&peer_payload)
+            .send()
+        {
+            hbb_common::log::debug!("RustDesk API {add_path} failed: {err}");
+        }
     }
+}
+
+pub(crate) fn allow_same_account() -> bool {
+    Config::get_option(ALLOW_SAME_ACCOUNT) != "N"
+}
+
+pub(crate) fn set_allow_same_account(enabled: bool) -> Result<bool, &'static str> {
+    let value = if enabled { "Y" } else { "N" };
+    Config::update_options(&[(ALLOW_SAME_ACCOUNT, value)])
+        .map_err(|_| "Could not save same-account setting")?;
+    sync_same_account_secret();
+    Ok(allow_same_account())
+}
+
+pub(crate) fn same_account_secret() -> Option<String> {
+    let token = LocalConfig::get_option(TOKEN);
+    if token.is_empty() {
+        return None;
+    }
+    let server = LocalConfig::get_option(ACCOUNT_SERVER);
+    let username = current_account()?;
+    let guid = LocalConfig::get_option(ACCOUNT_AB_GUID);
+    if server.is_empty() || guid.is_empty() {
+        return None;
+    }
+    use hbb_common::sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"kfr-same-account-v1|");
+    hasher.update(server.as_bytes());
+    hasher.update(b"|");
+    hasher.update(username.as_bytes());
+    hasher.update(b"|");
+    hasher.update(guid.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(format!("kfr-sa:{hex}"))
+}
+
+pub(crate) fn sync_same_account_secret() {
+    let secret = if allow_same_account() {
+        same_account_secret()
+    } else {
+        None
+    };
+    librustdesk::embedded_cm::set_same_account_secret(secret);
 }
 
 pub(crate) fn logout() -> Result<Value, &'static str> {
@@ -205,6 +259,7 @@ pub(crate) fn logout() -> Result<Value, &'static str> {
             ACCOUNT_SERVER,
             ACCOUNT_ID_SERVER,
             ACCOUNT_USERNAME,
+            ACCOUNT_AB_GUID,
             USER_INFO,
         ] {
             options.remove(key);
@@ -212,6 +267,7 @@ pub(crate) fn logout() -> Result<Value, &'static str> {
     })
     .map_err(|_| "Could not clear RustDesk account")?;
     Ab::remove();
+    sync_same_account_secret();
     // 本地退出无需等服务器恢复。远端退出请求失败时也要清除本地凭据。
     if remote.is_err() {
         hbb_common::log::warn!("RustDesk API logout request failed");

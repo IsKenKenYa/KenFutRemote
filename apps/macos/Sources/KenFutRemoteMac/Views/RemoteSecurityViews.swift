@@ -62,8 +62,25 @@ struct PermanentPasswordSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: CcSpace.s3) {
+            HStack(spacing: CcSpace.s3) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("允许同账号控制本设备").font(CcType.bodyMedium)
+                    Text("同一账号名下的个人设备无需输入密码，直接一键连接。")
+                        .font(CcType.footnote)
+                        .foregroundStyle(CcPalette.textSecondary)
+                }
+                Spacer(minLength: 0)
+                Toggle("允许同账号控制本设备", isOn: Binding(
+                    get: { status?.allowSameAccount ?? true },
+                    set: { enabled in Task { await updateSameAccount(enabled) } }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .disabled(status == nil || busy)
+            }
+            Divider()
             HStack {
-                Text("无人值守访问").font(CcType.bodySemibold)
+                Text("远程协助访问密码").font(CcType.bodySemibold)
                 Spacer()
                 if let status {
                     Text(status.hasPassword ? "已设置固定密码" : "未设置固定密码")
@@ -106,6 +123,21 @@ struct PermanentPasswordSettingsView: View {
                 try await service.setPermanentPassword(password, verificationMethod: method)
                 password = ""
             }
+            let current = try await service.permanentPasswordStatus()
+            status = current
+            method = KfrRdVerificationMethod(rawValue: current.verificationMethod)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func updateSameAccount(_ enabled: Bool) async {
+        guard !busy else { return }
+        busy = true
+        errorMessage = nil
+        defer { busy = false }
+        do {
+            try await service.setAllowSameAccount(enabled)
             let current = try await service.permanentPasswordStatus()
             status = current
             method = KfrRdVerificationMethod(rawValue: current.verificationMethod)

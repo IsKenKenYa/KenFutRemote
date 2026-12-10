@@ -92,8 +92,8 @@
                         <StackPanel x:Name="OwnedDevicesPanel" Spacing="2" />
                     </StackPanel>
 
-                    <!-- RustDesk 设备 -->
-                    <StackPanel Spacing="4">
+                    <!-- RustDesk 设备（已合并至「我的设备」，保留隐藏容器兼容） -->
+                    <StackPanel Spacing="4" Visibility="Collapsed">
                         <Button
                             Click="OnToggleSharedSection"
                             HorizontalAlignment="Stretch"

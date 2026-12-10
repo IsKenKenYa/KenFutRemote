@@ -100,18 +100,14 @@ public sealed partial class MainWindow : Window
             var local = _ctrl.LocalDeviceItem;
             OwnedDevicesPanel.Children.Add(SidebarRenderer.DeviceButton(local,
                 _route == RouteKind.DeviceDetail && _selectedDeviceId == local.Id, null, () => SelectDevice(local.Id)));
+            foreach (var peer in _ctrl.RustDeskPeers)
+                OwnedDevicesPanel.Children.Add(SidebarRenderer.DeviceButton(peer,
+                    _route == RouteKind.DeviceDetail && _selectedDeviceId == peer.Id, peer.IsOnline, () => SelectDevice(peer.Id)));
             OwnedDevicesPanel.Children.Add(SidebarRenderer.NavButton("全部设备", "\uF0E2", _route == RouteKind.AllDevices, null,
                 () => Navigate(RouteKind.AllDevices)));
         }
 
-
         SharedDevicesPanel.Children.Clear();
-        if (_sharedExpanded)
-        {
-            foreach (var peer in _ctrl.RustDeskPeers)
-                SharedDevicesPanel.Children.Add(SidebarRenderer.DeviceButton(peer,
-                    _route == RouteKind.DeviceDetail && _selectedDeviceId == peer.Id, peer.IsOnline, () => SelectDevice(peer.Id)));
-        }
 
         AssistPanel.Children.Clear();
         if (_assistExpanded)
@@ -180,6 +176,11 @@ public sealed partial class MainWindow : Window
         {
             live.SetViewOnly(mode == KfrRdSessionMode.ViewOnly);
             live.Activate();
+            return;
+        }
+        if (!string.IsNullOrWhiteSpace(_ctrl.RustDesk.AccountName))
+        {
+            OpenSession(_ctrl.CreateSession(device, "", mode));
             return;
         }
         var password = new PasswordBox { Header = "设备密码" };

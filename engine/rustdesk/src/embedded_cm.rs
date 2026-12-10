@@ -44,6 +44,15 @@ pub(crate) async fn serve_files(
 }
 
 static MANAGER: Mutex<Option<Arc<Manager>>> = Mutex::new(None);
+static SAME_ACCOUNT_SECRET: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_same_account_secret(secret: Option<String>) {
+    *SAME_ACCOUNT_SECRET.lock().unwrap() = secret.filter(|s| !s.is_empty());
+}
+
+pub fn same_account_secret() -> Option<String> {
+    SAME_ACCOUNT_SECRET.lock().unwrap().clone()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IncomingControl {

@@ -81,7 +81,7 @@ struct MainSidebarView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     sidebarSection(title: "我的设备", isExpanded: $ownedExpanded) {
-                        ForEach(store.ownedDevices) { device in
+                        ForEach(store.ownedDevices + store.rustDeskDevices) { device in
                             KfrSidebarDeviceRow(
                                 device: device,
                                 selected: store.selectedDestination == .device(device.id),
@@ -105,20 +105,6 @@ struct MainSidebarView: View {
                             selected: store.selectedDestination == .allDevices
                         ) {
                             store.selectedDestination = .allDevices
-                        }
-                    }
-
-                    if !store.rustDeskDevices.isEmpty {
-                        sidebarSection(title: "RustDesk 设备", isExpanded: $sharedExpanded) {
-                            ForEach(store.rustDeskDevices) { device in
-                                KfrSidebarDeviceRow(
-                                    device: device,
-                                    selected: store.selectedDestination == .device(device.id),
-                                    activeSessionCount: store.activeSession?.device.id == device.id ? 1 : 0
-                                ) {
-                                    store.selectedDestination = .device(device.id)
-                                }
-                            }
                         }
                     }
 
@@ -511,6 +497,14 @@ struct MainSidebarView: View {
     private func launchSession(device: DeviceItem, viewOnly: Bool) {
         if device.id == "local-this-mac" {
             let session = store.openLocalPreview()
+            openWindow(id: "stream-session", value: session.id)
+        } else if store.rustDeskAccount != nil {
+            let session = store.openRustDeskSession(
+                peerId: device.id,
+                password: "",
+                platform: device.platform,
+                viewOnly: viewOnly
+            )
             openWindow(id: "stream-session", value: session.id)
         } else {
             rustDeskPassword = ""

@@ -110,7 +110,16 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
         "get_permanent_password_status" => Ok(json!({
             "has_password": Config::has_permanent_password(),
             "verification_method": VerificationMethod::configured().as_str(),
+            "allow_same_account": api::allow_same_account(),
         })),
+        "set_allow_same_account" => {
+            let enabled = parameters
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or("enabled boolean is required")?;
+            let saved = api::set_allow_same_account(enabled)?;
+            Ok(json!({"ok": true, "allow_same_account": saved}))
+        }
         "set_permanent_password" => {
             if parameters
                 .get("verification_method")

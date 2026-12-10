@@ -272,6 +272,13 @@ final class KfrRdBridge: @unchecked Sendable {
         guard result.ok else { throw KfrRdBridgeError.rejected("保存固定密码") }
     }
 
+    func setAllowSameAccount(_ enabled: Bool) throws {
+        struct Parameters: Encodable { let enabled: Bool }
+        let json = try Self.json(Parameters(enabled: enabled))
+        let result: KfrRdAcknowledgment = try call("set_allow_same_account", json: json)
+        guard result.ok else { throw KfrRdBridgeError.rejected("保存同账号免密设置") }
+    }
+
     func call<T: Decodable>(_ method: String, json: String = "{}") throws -> T {
         guard !method.utf8.contains(0), !json.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
         let operation = switch method {
@@ -456,6 +463,10 @@ actor KfrRdService {
 
     func setPermanentPassword(_ password: String, verificationMethod: KfrRdVerificationMethod) throws {
         try connection().setPermanentPassword(password, verificationMethod: verificationMethod)
+    }
+
+    func setAllowSameAccount(_ enabled: Bool) throws {
+        try connection().setAllowSameAccount(enabled)
     }
 
     func perform<T: Sendable>(_ command: @Sendable (KfrRdBridge) throws -> T) throws -> T {

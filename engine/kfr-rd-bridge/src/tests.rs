@@ -668,7 +668,7 @@ fn windows_drive_listing_returns_an_absolute_drive_root() {
 fn verify_permanent_password() {
     assert_eq!(
         rpc("get_permanent_password_status", json!({})),
-        json!({"has_password": false, "verification_method": "use-both-passwords"})
+        json!({"has_password": false, "verification_method": "use-both-passwords", "allow_same_account": true})
     );
     for invalid in [json!("invalid"), Value::Null, json!(1)] {
         assert_eq!(
@@ -692,7 +692,7 @@ fn verify_permanent_password() {
     );
     assert_eq!(
         rpc("get_permanent_password_status", json!({})),
-        json!({"has_password": true, "verification_method": "use-permanent-password"})
+        json!({"has_password": true, "verification_method": "use-permanent-password", "allow_same_account": true})
     );
     assert!(Config::file().is_file());
     assert!(
@@ -706,7 +706,19 @@ fn verify_permanent_password() {
     );
     assert_eq!(
         rpc("get_permanent_password_status", json!({})),
-        json!({"has_password": false, "verification_method": "use-permanent-password"})
+        json!({"has_password": false, "verification_method": "use-permanent-password", "allow_same_account": true})
+    );
+    assert_eq!(
+        rpc("set_allow_same_account", json!({"enabled": false})),
+        json!({"ok": true, "allow_same_account": false})
+    );
+    assert_eq!(
+        rpc("get_permanent_password_status", json!({}))["allow_same_account"],
+        false
+    );
+    assert_eq!(
+        rpc("set_allow_same_account", json!({"enabled": true})),
+        json!({"ok": true, "allow_same_account": true})
     );
 
     for (path, params) in [
@@ -722,7 +734,7 @@ fn verify_permanent_password() {
         assert_eq!(rpc("set_permanent_password", params)["ok"], false);
         assert_eq!(
             rpc("get_permanent_password_status", json!({})),
-            json!({"has_password": false, "verification_method": "use-permanent-password"})
+            json!({"has_password": false, "verification_method": "use-permanent-password", "allow_same_account": true})
         );
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(original, path).unwrap();

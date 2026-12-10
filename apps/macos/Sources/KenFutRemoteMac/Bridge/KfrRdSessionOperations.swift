@@ -7,6 +7,7 @@ struct KfrRdAcknowledgment: Decodable, Sendable {
 struct KfrRdPermanentPasswordStatus: Decodable, Sendable {
     let hasPassword: Bool
     let verificationMethod: String
+    let allowSameAccount: Bool?
 }
 
 enum KfrRdVerificationMethod: String, CaseIterable, Identifiable, Encodable, Sendable {

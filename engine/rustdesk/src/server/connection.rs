@@ -2771,6 +2771,13 @@ impl Connection {
                 }
             }
         }
+        #[cfg(feature = "kfr-embedded")]
+        if let Some(secret) = crate::embedded_cm::same_account_secret() {
+            if self.validate_password_plain(&secret) {
+                self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
+                return true;
+            }
+        }
         false
     }
 

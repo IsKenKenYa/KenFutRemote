@@ -73,9 +73,14 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     let ui = SessionUi::new(handle, bridge.events.clone());
     let (sender, receiver) = mpsc::unbounded_channel();
+    let effective_password = if password.is_empty() {
+        crate::api::same_account_secret().unwrap_or_default()
+    } else {
+        password.to_owned()
+    };
     let session = Session {
         ui_handler: ui.clone(),
-        password: password.to_owned(),
+        password: effective_password,
         sender: Arc::new(std::sync::RwLock::new(Some(sender.clone()))),
         server_keyboard_enabled: Arc::new(std::sync::RwLock::new(true)),
         server_file_transfer_enabled: Arc::new(std::sync::RwLock::new(true)),

@@ -224,6 +224,12 @@ public sealed class KfrRdBridgeClient : IDisposable
         if (!result.Ok) throw new KfrRdBridgeException("固定密码未保存，请检查验证方式后重试。");
     }
 
+    internal void SetAllowSameAccount(bool enabled)
+    {
+        var result = Call<CommandResponse>("set_allow_same_account", "保存同账号免密设置", new { enabled });
+        if (!result.Ok) throw new KfrRdBridgeException("同账号免密设置未保存，请重试。");
+    }
+
     internal void AcceptIncoming(uint id) => IncomingCommand(() => KfrRdBridgeNative.AcceptIncoming(id), "接受连接");
     internal void RejectIncoming(uint id) => IncomingCommand(() => KfrRdBridgeNative.RejectIncoming(id), "拒绝连接");
     internal void DisconnectIncoming(uint id) => IncomingCommand(() => KfrRdBridgeNative.DisconnectIncoming(id), "断开主控连接");
