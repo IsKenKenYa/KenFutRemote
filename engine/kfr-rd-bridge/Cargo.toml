@@ -9,6 +9,10 @@ license = "AGPL-3.0-only"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "kfr-service"
+path = "src/service_main.rs"
+
 [dependencies]
 rustdesk = { path = "../rustdesk", features = ["kfr-embedded"] }
 hbb_common = { path = "../rustdesk/libs/hbb_common" }

@@ -36,7 +36,11 @@ struct StreamConnectionQualityPanel: View {
 
     private var codecLabel: String {
         if let stats = rdStats, !stats.codec.isEmpty {
-            return "\(stats.codec) · VideoToolbox"
+            let upper = stats.codec.uppercased()
+            if upper.contains("H264") || upper.contains("H265") || upper.contains("HEVC") {
+                return "\(stats.codec) · VideoToolbox"
+            }
+            return "\(stats.codec) · 软解"
         }
         return isLocalMacLoopback ? "NV12 · ScreenCaptureKit" : "\(pixelFormatLabel) · VideoToolbox"
     }

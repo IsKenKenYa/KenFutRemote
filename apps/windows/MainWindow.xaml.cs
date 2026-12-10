@@ -22,8 +22,10 @@ public sealed partial class MainWindow : Window
     private readonly HashSet<StreamSessionWindow> _sessions = [];
 
     private readonly AppShellController _ctrl;
+    private readonly WindowsSystemTray _tray;
     private bool _closed;
     private bool _allowClose;
+    private bool _exitRequested;
     private RouteKind _route = RouteKind.DeviceDetail;
     private string _selectedDeviceId = AppShellController.LocalSelfId;
     private int _settingsTab;
@@ -36,6 +38,17 @@ public sealed partial class MainWindow : Window
         _ctrl = controller;
         InitializeComponent();
         ConfigureWindowChrome();
+        _tray = new WindowsSystemTray(
+            onShow: () => DispatcherQueue.TryEnqueue(() =>
+            {
+                AppWindow.Show();
+                Activate();
+            }),
+            onExit: () => DispatcherQueue.TryEnqueue(() =>
+            {
+                _exitRequested = true;
+                Close();
+            }));
         RefreshAll();
         _ctrl.RustDesk.EventReceived += OnRustDeskEvent;
         _ctrl.ThemeChanged += ApplyRequestedTheme;
@@ -48,9 +61,16 @@ public sealed partial class MainWindow : Window
         AppWindow.Closing += async (_, args) =>
         {
             if (_allowClose) return;
+            if (!_exitRequested)
+            {
+                args.Cancel = true;
+                AppWindow.Hide();
+                return;
+            }
             args.Cancel = true;
             if (_closed) return;
             _closed = true;
+            _tray.Dispose();
             _ctrl.RustDesk.EventReceived -= OnRustDeskEvent;
             _ctrl.ThemeChanged -= ApplyRequestedTheme;
             _streamWindow = null;

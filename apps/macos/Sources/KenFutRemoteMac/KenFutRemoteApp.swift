@@ -4,21 +4,34 @@ import AppKit
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let serviceHost = MacSystemServiceHost()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
+        serviceHost.beginPreventSleep()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+        }
+        return true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        serviceHost.endPreventSleep()
         onWillTerminate?()
         return .terminateNow
     }
 
     var onWillTerminate: (@MainActor () -> Void)?
+    var systemServiceHost: MacSystemServiceHost { serviceHost }
 }
 
 @main
@@ -36,7 +49,7 @@ struct KenFutRemoteApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("KenFutRemote") {
+        WindowGroup("KenFutRemote", id: "main") {
             MainSidebarView(store: store)
                 .frame(minWidth: 880, minHeight: 560)
                 .background(WindowChromeConfigurator())
@@ -81,6 +94,53 @@ struct KenFutRemoteApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 760)
+
+        MenuBarExtra("KenFutRemote", systemImage: "display") {
+            MenuBarStatusContent(store: store, serviceHost: appDelegate.systemServiceHost)
+        }
+    }
+}
+
+private struct MenuBarStatusContent: View {
+    let store: AppStore
+    let serviceHost: MacSystemServiceHost
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        let localId = store.rdIdentity?.deviceId.isEmpty == false ? (store.rdIdentity?.deviceId ?? "") : "正在初始化…"
+        Text("本机 ID：\(localId)")
+        Text(store.incomingControllers.isEmpty ? "状态：后台在线待命" : "状态：正在被 \(store.incomingControllers.count) 台设备控制")
+        Divider()
+        Button("打开主界面") {
+            if let mainWindow = NSApp.windows.first(where: { $0.canBecomeMain && $0.title != "设置" }) {
+                mainWindow.makeKeyAndOrderFront(nil)
+            } else {
+                openWindow(id: "main")
+            }
+            NSApp.activate()
+        }
+        Button("设置…") {
+            store.openSettings(tab: .general)
+            openWindow(id: "settings")
+            NSApp.activate()
+        }
+        if serviceHost.bundledServicePath != nil {
+            Divider()
+            if serviceHost.isBackgroundDaemonInstalled {
+                Button("卸载后台系统服务") {
+                    serviceHost.runServiceAction(install: false)
+                }
+            } else {
+                Button("安装后台系统服务（支持锁屏/登录界面）") {
+                    serviceHost.runServiceAction(install: true)
+                }
+            }
+        }
+        Divider()
+        Button("退出 KenFutRemote") {
+            NSApp.terminate(nil)
+        }
+        .keyboardShortcut("q")
     }
 }
 

@@ -14,7 +14,7 @@ if [[ ! -d "$VCPKG_ROOT" || -z "$(ls -A "$VCPKG_ROOT")" ]]; then
 fi
 export LIBCLANG_PATH="${LIBCLANG_PATH:-$(brew --prefix llvm)/lib}"
 export KFR_BUILD_CHANNEL="${KFR_BUILD_CHANNEL:-dev}"
-cargo --config "$bridge_dir/.cargo/config.toml" build --release --manifest-path "$bridge_dir/Cargo.toml"
+cargo --config "$bridge_dir/.cargo/config.toml" build --release --manifest-path "$bridge_dir/Cargo.toml" --lib --bin kfr-service
 
 build_config="${KFR_BUILD_CONFIG:-release}"
 swift build -c "$build_config" --package-path "$package_dir" --product KenFutRemoteMac
@@ -29,6 +29,9 @@ frameworks="$contents/Frameworks"
 icon_plist="$staging_dir/icons.plist"
 mkdir -p "$contents/MacOS" "$resources" "$frameworks"
 cp "$bin_dir/KenFutRemoteMac" "$contents/MacOS/"
+if [[ -f "$bridge_dir/target/release/kfr-service" ]]; then
+    cp "$bridge_dir/target/release/kfr-service" "$contents/MacOS/"
+fi
 cp "$info_plist" "$contents/Info.plist"
 mkdir -p "$resources/Brands"
 cp "$repo_dir"/assets/icons/brands/*.svg "$resources/Brands/"
@@ -69,6 +72,9 @@ fi
 
 echo "Signing KenFutRemote.app with identity: $codesign_identity" >&2
 codesign --force --sign "$codesign_identity" "$frameworks/libkfr_rd_bridge.dylib"
+if [[ -f "$contents/MacOS/kfr-service" ]]; then
+    codesign --force --sign "$codesign_identity" "$contents/MacOS/kfr-service"
+fi
 codesign --force --sign "$codesign_identity" "$staged_app"
 rm -rf "$app_path"
 ditto "$staged_app" "$app_path"

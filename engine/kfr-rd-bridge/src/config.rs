@@ -196,6 +196,31 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
         });
     crate::api::sync_same_account_secret();
     runtime.spawn_blocking(crate::api::sync_self_device_if_logged_in);
+    #[cfg(windows)]
+    {
+        static HWCODEC_PROBE: std::sync::Once = std::sync::Once::new();
+        HWCODEC_PROBE.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("kfr-hwcodec-probe".to_owned())
+                .spawn(|| {
+                    if !scrap::hwcodec::HwCodecConfig::already_set() {
+                        crate::diagnostics::record_event(
+                            hbb_common::log::Level::Info,
+                            "kfr_rd_bridge::hwcodec",
+                            "probing Windows GPU hardware encoders/decoders (NVENC/AMF/QSV/MF)",
+                        );
+                        let cfg = scrap::hwcodec::check_available_hwcodec();
+                        scrap::hwcodec::HwCodecConfig::set(cfg);
+                        scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Check);
+                        crate::diagnostics::record_event(
+                            hbb_common::log::Level::Info,
+                            "kfr_rd_bridge::hwcodec",
+                            "Windows GPU hardware codec probe complete",
+                        );
+                    }
+                });
+        });
+    }
     *state = Some(Bridge {
         runtime,
         events,

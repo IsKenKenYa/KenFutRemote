@@ -87,10 +87,10 @@ jobs:
         run: cargo --config engine/rustdesk/.cargo/config.toml test --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-embedded kfr_
       - name: Test RustDesk bridge
         run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml test --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
-      - name: Build RustDesk bridge
+      - name: Build RustDesk bridge and service
         env:
           KFR_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'dev' }}
-        run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml build --release --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
+        run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml build --release --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml --lib --bin kfr-service
       - name: Verify RustDesk bridge library
         shell: bash
         run: test -s "engine/kfr-rd-bridge/target/release/${{ matrix.bridge }}"
@@ -98,38 +98,57 @@ jobs:
         if: runner.os == 'Windows'
         with:
           dotnet-version: '10.0.x'
-      - name: Publish Windows release
+      - name: Publish Windows release and installer
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $output = 'dist/KenFutRemote-Windows-x64'
           dotnet publish apps/windows/KenFutRemote.WinUI.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($file in 'KenFutRemote.WinUI.exe', 'kfr_rd_bridge.dll') {
+          Copy-Item -LiteralPath 'engine/kfr-rd-bridge/target/release/kfr-service.exe' -Destination "$output/kfr-service.exe" -Force
+          foreach ($file in 'KenFutRemote.WinUI.exe', 'kfr_rd_bridge.dll', 'kfr-service.exe') {
             if ((Get-Item -LiteralPath "$output/$file").Length -eq 0) {
               throw "Published file is empty: $output/$file"
             }
+          }
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc -and (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            $iscc = Get-Item 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          if ($iscc) {
+            $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $Matches[1] } else { '0.1.0' }
+            $pubAbs = (Resolve-Path $output).Path
+            $outAbs = (Resolve-Path 'dist').Path
+            & $iscc.FullName "/DAppVersion=$ver" "/DPublishDir=$pubAbs" "/DOutputDir=$outAbs" 'deploy/installers/windows/KenFutRemote.iss'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
           name: KenFutRemote-Windows-x64
-          path: dist/KenFutRemote-Windows-x64/
+          path: |
+            dist/KenFutRemote-Windows-x64/
+            dist/KenFutRemote-*-Windows-x64-Setup.exe
           retention-days: 7
           if-no-files-found: error
-      - name: Package macOS release
+      - name: Package macOS release and DMG
         if: runner.os == 'macOS'
+        env:
+          KFR_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'dev' }}
         run: |
           KFR_CODESIGN_IDENTITY="-" ./scripts/build-macos.sh
           app=apps/macos/.build/KenFutRemote.app
           test -d "$app"
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "$app" dist/KenFutRemote-macOS-arm64.zip
+          ./scripts/package-macos-dmg.sh "$app" dist/KenFutRemote-macOS-arm64.dmg
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
         with:
           name: KenFutRemote-macOS-arm64
-          path: dist/KenFutRemote-macOS-arm64.zip
+          path: |
+            dist/KenFutRemote-macOS-arm64.zip
+            dist/KenFutRemote-macOS-arm64.dmg
           retention-days: 7
           if-no-files-found: error
 
@@ -173,8 +192,16 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
           (cd release-stage && zip -rq "../release-assets/KenFutRemote-${TAG}-Windows-x64.zip" KenFutRemote-Windows-x64)
+          for setup_exe in release-stage/KenFutRemote-Windows-x64/KenFutRemote-*-Windows-x64-Setup.exe; do
+            if [[ -f "$setup_exe" ]]; then
+              cp "$setup_exe" "release-assets/KenFutRemote-${TAG}-Windows-x64-Setup.exe"
+            fi
+          done
           cp release-stage/macos/KenFutRemote-macOS-arm64.zip "release-assets/KenFutRemote-${TAG}-macOS-arm64.zip"
-          (cd release-assets && sha256sum KenFutRemote-*.zip > SHA256SUMS.txt)
+          if [[ -f release-stage/macos/KenFutRemote-macOS-arm64.dmg ]]; then
+            cp release-stage/macos/KenFutRemote-macOS-arm64.dmg "release-assets/KenFutRemote-${TAG}-macOS-arm64.dmg"
+          fi
+          (cd release-assets && sha256sum KenFutRemote-* > SHA256SUMS.txt)
           flags=(--generate-notes)
           if [[ "$TAG" == *-* ]]; then
             flags+=(--prerelease)

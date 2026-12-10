@@ -15,6 +15,7 @@ public enum MacPermissionKind: String, CaseIterable, Identifiable, Sendable {
     case accessibility
     case inputMonitoring
     case fullDiskAccess
+    case localNetwork
 
     public var id: String { rawValue }
 
@@ -24,6 +25,7 @@ public enum MacPermissionKind: String, CaseIterable, Identifiable, Sendable {
         case .accessibility: "辅助功能（键鼠控制）"
         case .inputMonitoring: "输入监控（系统快捷键）"
         case .fullDiskAccess: "完全磁盘访问（文件传输）"
+        case .localNetwork: "本地网络（局域网发现与直连）"
         }
     }
 
@@ -34,6 +36,7 @@ public enum MacPermissionKind: String, CaseIterable, Identifiable, Sendable {
             "被控端注入鼠标移动、点击与键盘事件必需。macOS 的辅助功能弹窗不能自定义文案，本应用的说明以此处为准：未授权时对方只能看到画面，鼠标与键盘操作不会生效。"
         case .inputMonitoring: "主控端捕获全局快捷键并透传到远端时使用；macOS 授予「辅助功能」后会自动放行事件监听，此时系统「输入监控」列表为空属正常现象。"
         case .fullDiskAccess: "文件传输与剪贴板同步免逐目录弹窗授权时使用（可选）。"
+        case .localNetwork: "局域网自动发现与免中转直连时使用；未授权时日志会出现 HostUnreachable (code 65)。"
         }
     }
 
@@ -47,6 +50,7 @@ public enum MacPermissionKind: String, CaseIterable, Identifiable, Sendable {
         case .accessibility: "Privacy_Accessibility"
         case .inputMonitoring: "Privacy_ListenEvent"
         case .fullDiskAccess: "Privacy_AllFiles"
+        case .localNetwork: "Privacy_LocalNetwork"
         }
         return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")
     }
@@ -96,6 +100,7 @@ public final class MacPermissionsManager {
         .accessibility: .unknown,
         .inputMonitoring: .unknown,
         .fullDiskAccess: .unknown,
+        .localNetwork: .unknown,
     ]
 
     /// True when launched as a `.app` bundle instead of a bare CLI binary (which inherits parent terminal TCC).
@@ -218,7 +223,7 @@ public final class MacPermissionsManager {
             _ = AXIsProcessTrustedWithOptions(options)
         case .inputMonitoring:
             _ = CGRequestListenEventAccess()
-        case .fullDiskAccess:
+        case .fullDiskAccess, .localNetwork:
             break
         }
 
