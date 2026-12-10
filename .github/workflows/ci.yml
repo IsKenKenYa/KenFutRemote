@@ -28,6 +28,7 @@ jobs:
       VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.scratch/vcpkg-binary-cache,readwrite"
       VCPKG_BINARY_CACHE_DIR: ${{ github.workspace }}/.scratch/vcpkg-binary-cache
       VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
+      VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.triplet }}
     steps:
       - name: Enable Git long paths on Windows
         if: runner.os == 'Windows'
@@ -43,18 +44,29 @@ jobs:
             libpulse-dev libunwind-dev libva-dev libvdpau-dev libx11-dev \
             libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxdo-dev libxfixes-dev nasm pkg-config yasm
+          # libwebm 的 mkvparser 在 GCC 13 及以上版本需要显式包含 cstdint。
+          echo 'CXXFLAGS=-include cstdint' >> "$GITHUB_ENV"
       - name: Install macOS build tools
         if: runner.os == 'macOS'
         run: |
           HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm nasm pkgconf
           echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+      - name: Configure libclang on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvmBin = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin 'libclang.dll') -PathType Leaf)) {
+            throw "libclang.dll was not found in $llvmBin"
+          }
+          "LIBCLANG_PATH=$llvmBin" >> $env:GITHUB_ENV
       # 指定版本的 vcpkg 已停止使用 x-gha，使用 Actions 缓存保存二进制包目录。
       - name: Restore vcpkg binary packages
         uses: actions/cache@v4
         with:
           path: ${{ env.VCPKG_BINARY_CACHE_DIR }}
-          key: vcpkg-9e593bb-${{ matrix.triplet }}-${{ hashFiles('engine/rustdesk/vcpkg.json', 'engine/rustdesk/res/vcpkg/**', 'engine/rustdesk/res/vcpkg-triplets/**') }}
-          restore-keys: vcpkg-9e593bb-${{ matrix.triplet }}-
+          key: vcpkg-9e593bb-v2-${{ matrix.triplet }}-${{ env.VCPKG_DEFAULT_HOST_TRIPLET }}-${{ hashFiles('engine/rustdesk/vcpkg.json', 'engine/rustdesk/res/vcpkg/**', 'engine/rustdesk/res/vcpkg-triplets/**') }}
+          restore-keys: vcpkg-9e593bb-v2-${{ matrix.triplet }}-${{ env.VCPKG_DEFAULT_HOST_TRIPLET }}-
       - uses: lukka/run-vcpkg@v11
         env:
           VCPKG_INSTALLED_DIR: ${{ runner.temp }}/vcpkg/installed
@@ -63,7 +75,7 @@ jobs:
           vcpkgGitCommitId: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
           vcpkgJsonGlob: '**/engine/rustdesk/vcpkg.json'
           runVcpkgInstall: true
-          runVcpkgFormatString: '[`install`, `--x-install-root`, `$[env.VCPKG_INSTALLED_DIR]`, `--triplet`, `$[env.VCPKG_DEFAULT_TRIPLET]`, `--clean-after-build`]'
+          runVcpkgFormatString: '[`install`, `--x-install-root`, `$[env.VCPKG_INSTALLED_DIR]`, `--triplet`, `$[env.VCPKG_DEFAULT_TRIPLET]`, `--host-triplet`, `$[env.VCPKG_DEFAULT_HOST_TRIPLET]`, `--clean-after-build`]'
       - name: Install vcpkg manifest dependencies
         shell: bash
         run: |
@@ -75,10 +87,46 @@ jobs:
       - name: Test RustDesk bridge
         run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml test --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
       - name: Build RustDesk bridge
-        run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml build --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
+        run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml build --release --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
       - name: Verify RustDesk bridge library
         shell: bash
-        run: test -s "engine/kfr-rd-bridge/target/debug/${{ matrix.bridge }}"
+        run: test -s "engine/kfr-rd-bridge/target/release/${{ matrix.bridge }}"
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish Windows release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $output = 'dist/KenFutRemote-Windows-x64'
+          dotnet publish apps/windows/KenFutRemote.WinUI.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($file in 'KenFutRemote.WinUI.exe', 'kfr_rd_bridge.dll') {
+            if ((Get-Item -LiteralPath "$output/$file").Length -eq 0) {
+              throw "Published file is empty: $output/$file"
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: KenFutRemote-Windows-x64
+          path: dist/KenFutRemote-Windows-x64/
+          if-no-files-found: error
+      - name: Package macOS release
+        if: runner.os == 'macOS'
+        run: |
+          KFR_CODESIGN_IDENTITY="-" ./scripts/build-macos.sh
+          app=apps/macos/.build/KenFutRemote.app
+          test -d "$app"
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "$app" dist/KenFutRemote-macOS-arm64.zip
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: KenFutRemote-macOS-arm64
+          path: dist/KenFutRemote-macOS-arm64.zip
+          if-no-files-found: error
 
   macos-swift:
     runs-on: macos-latest
