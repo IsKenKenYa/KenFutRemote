@@ -27,6 +27,9 @@ use crate::{
     session_ui::SessionUi,
 };
 
+#[path = "session_commands.rs"]
+mod commands;
+
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 type Command = Result<(), i32>;
@@ -277,13 +280,7 @@ impl Connection {
             return Err(INVALID);
         }
         self.command(|| {
-            if !self.session.ui_handler.connected()
-                || !matches!(self.mode, Mode::Control | Mode::Files)
-                || (self.mode == Mode::Control
-                    && !*self.session.server_file_transfer_enabled.read().unwrap())
-            {
-                return Err(UNAVAILABLE);
-            }
+            self.require_files()?;
             let directory = self.session.get_option("remote_dir".to_owned());
             let separator = self.session.get_path_sep(true);
             let jobs = paths
@@ -312,29 +309,47 @@ impl Connection {
                 })
                 .collect::<Result<Vec<_>, i32>>()?;
             for (path, dest) in jobs {
-                let id = self.session.ui_handler.next_job();
-                self.sender
-                    .send(Data::SendFiles((
-                        id,
-                        JobType::Generic,
-                        path,
-                        dest,
-                        0,
-                        false,
-                        false,
-                    )))
-                    .map_err(|_| UNAVAILABLE)?;
+                self.send_transfer(path, dest, false, false)?;
             }
             Ok(())
         })
     }
 
-    fn command(&self, work: impl FnOnce() -> Command) -> Command {
+    fn command<T>(&self, work: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
         let _commands = self.commands.lock().unwrap();
         if self.sender.is_closed() || self.session.ui_handler.ended() {
             return Err(UNAVAILABLE);
         }
         work()
+    }
+
+    fn require_files(&self) -> Command {
+        if self.session.ui_handler.connected()
+            && matches!(self.mode, Mode::Control | Mode::Files)
+            && (self.mode == Mode::Files
+                || *self.session.server_file_transfer_enabled.read().unwrap())
+        {
+            Ok(())
+        } else {
+            Err(UNAVAILABLE)
+        }
+    }
+
+    fn send_transfer(
+        &self,
+        path: String,
+        to: String,
+        include_hidden: bool,
+        is_remote: bool,
+    ) -> Result<i32, i32> {
+        let id = self.session.ui_handler.next_transfer();
+        let command =
+            Data::SendFiles((id, JobType::Generic, path, to, 0, include_hidden, is_remote));
+        if self.sender.send(command).is_err() {
+            self.session.ui_handler.forget_transfer(id);
+            return Err(UNAVAILABLE);
+        }
+        Ok(id)
     }
 
     fn require_video(&self) -> Command {

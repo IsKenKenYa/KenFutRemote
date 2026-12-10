@@ -350,7 +350,11 @@ impl RendezvousMediator {
     #[cfg(feature = "kfr-zero-copy")]
     pub async fn start_embedded() {
         if !config::is_outgoing_only() {
-            Self::register_all(new_server()).await;
+            let server = new_server();
+            #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
+            tokio::join!(direct_server(server.clone()), Self::register_all(server));
+            #[cfg(any(not(feature = "kfr-embedded"), target_os = "android"))]
+            Self::register_all(server).await;
         }
     }
 

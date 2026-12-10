@@ -3,6 +3,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
+use librustdesk::embedded_cm::{self, IncomingControl, IncomingControlError};
 use serde_json::{Value, json};
 
 use crate::{config, rpc, session};
@@ -143,8 +144,73 @@ pub unsafe extern "C" fn kfr_rd_session_send_files_json(handle: u64, paths: *con
     status(|| session::get(handle)?.send_files(text(paths)?))
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn kfr_rd_incoming_accept(conn_id: u32) -> i32 {
+    status(|| incoming_control(conn_id, IncomingControl::Accept))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kfr_rd_incoming_reject(conn_id: u32) -> i32 {
+    status(|| incoming_control(conn_id, IncomingControl::Reject))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kfr_rd_incoming_disconnect(conn_id: u32) -> i32 {
+    status(|| incoming_control(conn_id, IncomingControl::Disconnect))
+}
+
+/// # Safety
+/// `code_utf8` must be null or point to a valid, NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_rd_session_submit_2fa(
+    handle: u64,
+    code_utf8: *const c_char,
+    trust_device: i32,
+) -> i32 {
+    status(|| session::get(handle)?.submit_2fa(text(code_utf8)?, boolean(trust_device)?))
+}
+
+/// # Safety
+/// Each non-null pointer must point to a valid, NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_rd_session_fs_call(
+    handle: u64,
+    op_utf8: *const c_char,
+    params_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_result(|| {
+        let op = text(op_utf8).map_err(|_| "Invalid file operation")?;
+        let parameters = text(params_json_utf8).map_err(|_| "Invalid file parameters")?;
+        session::get(handle)
+            .map_err(|_| "Unknown session")?
+            .fs_call(op, parameters)
+            .map_err(|code| match code {
+                INVALID => "Invalid file operation or parameters",
+                _ => "File operations are unavailable for this session",
+            })
+    })
+}
+
+/// # Safety
+/// Each non-null pointer must point to a valid, NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_rd_session_terminal_call(
+    handle: u64,
+    op_utf8: *const c_char,
+    params_json_utf8: *const c_char,
+) -> i32 {
+    status(|| session::get(handle)?.terminal_call(text(op_utf8)?, text(params_json_utf8)?))
+}
+
 pub(crate) fn boundary<T>(fallback: T, work: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or(fallback)
+}
+
+fn incoming_control(conn_id: u32, command: IncomingControl) -> Result<(), i32> {
+    embedded_cm::control(conn_id, command).map_err(|error| match error {
+        IncomingControlError::InvalidConnection => INVALID,
+        IncomingControlError::Unavailable => UNAVAILABLE,
+    })
 }
 
 fn status(work: impl FnOnce() -> Result<(), i32>) -> i32 {

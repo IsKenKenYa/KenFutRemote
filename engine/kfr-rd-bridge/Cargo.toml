@@ -29,6 +29,7 @@ windows = { version = "0.61", features = ["Win32_Graphics_Dxgi", "Win32_Graphics
 
 [dev-dependencies]
 tempfile = "3"
+totp-rs = { version = "5.4", default-features = false, features = ["otpauth"] }
 
 [patch.crates-io]
 libxdo-sys = { path = "../rustdesk/libs/libxdo-sys-stub" }

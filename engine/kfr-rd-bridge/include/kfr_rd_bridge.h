@@ -53,6 +53,26 @@ int32_t kfr_rd_session_send_sas(uint64_t handle);
 int32_t kfr_rd_session_send_input_json(uint64_t handle, const char *input_json);
 int32_t kfr_rd_session_send_files_json(uint64_t handle, const char *paths_json);
 
+/* accept/reject 用于等待确认的请求。disconnect 用于已连接的会话。 */
+int32_t kfr_rd_incoming_accept(uint32_t conn_id);
+int32_t kfr_rd_incoming_reject(uint32_t conn_id);
+int32_t kfr_rd_incoming_disconnect(uint32_t conn_id);
+int32_t kfr_rd_session_submit_2fa(uint64_t handle, const char *code_utf8, int32_t trust_device);
+
+/* 返回 JSON，调用方使用 kfr_rd_free_string 释放。成功排队后通过回调发送结果。
+ * read_dir: path, is_remote=true, include_hidden=false
+ * upload/download: path（来源）, to（目标）, include_hidden=false
+ * create_dir: path, is_remote=true
+ * remove: path, is_remote=true, is_dir=false（目录删除只移除空目录）
+ * cancel: job_id
+ * confirm_override: job_id, file_num, need_override, is_upload, remember=false */
+char *kfr_rd_session_fs_call(uint64_t handle, const char *op_utf8, const char *params_json_utf8);
+
+/* open/resize: terminal_id, rows, cols
+ * input: terminal_id, data（UTF-8 文本）
+ * close: terminal_id */
+int32_t kfr_rd_session_terminal_call(uint64_t handle, const char *op_utf8, const char *params_json_utf8);
+
 #ifdef __cplusplus
 }
 #endif

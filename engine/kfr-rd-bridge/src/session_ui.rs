@@ -1,13 +1,20 @@
-use std::sync::{
-    Arc, RwLock,
-    atomic::{AtomicI32, AtomicU8, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicI32, AtomicU8, Ordering},
+    },
 };
 
 use base::message_proto::{
-    CursorData, CursorPosition, DisplayInfo, FileEntry, PeerInfo, SwitchDisplay, TerminalResponse,
-    WindowsSession,
+    CursorData, CursorPosition, DisplayInfo, FileEntry, FileType, PeerInfo, SwitchDisplay,
+    TerminalResponse, WindowsSession, terminal_response,
 };
-use hbb_common::rendezvous_proto::ConnType;
+use hbb_common::{
+    base64::{Engine, engine::general_purpose::STANDARD},
+    compress::decompress,
+    rendezvous_proto::ConnType,
+};
 use librustdesk::{InvokeUiSession, QualityStatus, VideoEgressCodec, VideoEgressFrame};
 use serde_json::{Value, json};
 
@@ -28,6 +35,7 @@ pub(crate) struct SessionUi {
     video: Arc<Callback<VideoCallback>>,
     telemetry: Arc<RwLock<Telemetry>>,
     jobs: Arc<AtomicI32>,
+    transfers: Arc<Mutex<HashMap<i32, FileProgress>>>,
 }
 
 #[derive(Default)]
@@ -39,6 +47,15 @@ struct Telemetry {
     rtt_ms: i32,
     fps: i32,
     bitrate_kbps: f64,
+    windows_peer: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FileProgress {
+    file_num: i32,
+    speed: f64,
+    finished: u64,
+    total: u64,
 }
 
 impl SessionUi {
@@ -108,6 +125,19 @@ impl SessionUi {
 
     pub(crate) fn next_job(&self) -> i32 {
         self.jobs.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    pub(crate) fn next_transfer(&self) -> i32 {
+        let id = self.next_job();
+        self.transfers
+            .lock()
+            .unwrap()
+            .insert(id, FileProgress::default());
+        id
+    }
+
+    pub(crate) fn forget_transfer(&self, id: i32) {
+        self.transfers.lock().unwrap().remove(&id);
     }
 
     pub(crate) fn set_video(&self, callback: Option<VideoCallback>, data: usize) {
@@ -208,6 +238,15 @@ impl SessionUi {
             json!({"type": "file_progress", "session_handle": self.handle, "percent": percent}),
         );
     }
+
+    fn file_progress(&self, id: i32, progress: FileProgress, done: bool, error: &str) {
+        self.events.emit(json!({
+            "type": "fs_job_progress", "handle": self.handle, "job_id": id,
+            "file_num": progress.file_num, "speed": progress.speed,
+            "finished_size": progress.finished, "total_size": progress.total,
+            "done": done, "error": error,
+        }));
+    }
 }
 
 impl InvokeUiSession for SessionUi {
@@ -216,6 +255,7 @@ impl InvokeUiSession for SessionUi {
             let mut data = self.telemetry.write().unwrap();
             data.active = usize::try_from(peer_info.current_display).unwrap_or_default();
             data.displays.clone_from(&peer_info.displays);
+            data.windows_peer = peer_info.platform == "Windows";
         }
         self.emit_displays();
         self.events.emit(json!({"type": "peers_changed"}));
@@ -311,7 +351,19 @@ impl InvokeUiSession for SessionUi {
             .emit(json!({"type": "clipboard", "session_handle": self.handle, "text": text}));
     }
 
-    fn transfer_progress(&self, _: i32, finished: u64, total: u64) {
+    fn transfer_progress(&self, id: i32, finished: u64, total: u64) {
+        let progress = {
+            let mut transfers = self.transfers.lock().unwrap();
+            let progress = transfers.get_mut(&id);
+            progress.map(|progress| {
+                progress.finished = finished;
+                progress.total = progress.total.max(total);
+                *progress
+            })
+        };
+        if let Some(progress) = progress {
+            self.file_progress(id, progress, false, "");
+        }
         if total != 0 {
             self.progress(
                 finished
@@ -323,17 +375,51 @@ impl InvokeUiSession for SessionUi {
         }
     }
 
-    fn job_done(&self, _: i32, _: i32) {
+    fn job_done(&self, id: i32, file_num: i32) {
+        let mut progress = self
+            .transfers
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .unwrap_or_default();
+        progress.file_num = file_num;
+        progress.speed = 0.0;
+        progress.finished = progress.total.max(progress.finished);
+        self.file_progress(id, progress, true, "");
         self.progress(100);
     }
 
-    fn job_error(&self, _: i32, _: String, _: i32) {
+    fn job_error(&self, id: i32, error: String, file_num: i32) {
+        let mut progress = self
+            .transfers
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .unwrap_or_default();
+        progress.file_num = file_num;
+        progress.speed = 0.0;
+        self.file_progress(id, progress, true, &error);
         self.events.emit(
             json!({"type": "file_progress", "session_handle": self.handle, "state": "error"}),
         );
     }
 
-    fn msgbox(&self, kind: &str, _: &str, _: &str, _: &str, _: bool) {
+    fn msgbox(&self, kind: &str, title: &str, text: &str, _: &str, retry: bool) {
+        match kind {
+            "input-2fa" => self.events.emit(json!({
+                "type": "session_2fa_required", "handle": self.handle, "title": title, "text": text,
+            })),
+            "password"
+            | "re-input-password"
+            | "input-password"
+            | "terminal-admin-login-password" => {
+                self.events.emit(json!({
+                    "type": "session_password_required", "handle": self.handle, "title": title,
+                    "text": text, "is_retry": retry || kind == "re-input-password",
+                }));
+            }
+            _ => {}
+        }
         if matches!(
             kind,
             "error" | "password" | "re-input-password" | "input-password"
@@ -342,7 +428,82 @@ impl InvokeUiSession for SessionUi {
         }
     }
 
-    // ABI 1 没有这些 RustDesk 界面操作的入口。
+    fn update_folder_files(
+        &self,
+        id: i32,
+        files: &Vec<FileEntry>,
+        path: String,
+        is_local: bool,
+        only_count: bool,
+    ) {
+        if let Some(job) = self.transfers.lock().unwrap().get_mut(&id) {
+            job.total = files
+                .iter()
+                .fold(0u64, |total, file| total.saturating_add(file.size));
+            return;
+        }
+        if only_count {
+            return;
+        }
+        let windows = if is_local {
+            cfg!(windows)
+        } else {
+            self.telemetry.read().unwrap().windows_peer
+        };
+        let separator = if windows { '\\' } else { '/' };
+        let entries: Vec<_> = files
+            .iter()
+            .map(|file| {
+                let entry_type = file.entry_type.enum_value();
+                let is_dir = matches!(
+                    entry_type,
+                    Ok(FileType::Dir | FileType::DirLink | FileType::DirDrive)
+                );
+                let entry_path = if windows && entry_type == Ok(FileType::DirDrive) {
+                    format!("{}\\", file.name)
+                } else if path.is_empty() {
+                    file.name.clone()
+                } else if path.ends_with(separator) || (windows && path.ends_with('/')) {
+                    format!("{path}{}", file.name)
+                } else {
+                    format!("{path}{separator}{}", file.name)
+                };
+                json!({
+                    "name": file.name, "path": entry_path, "is_dir": is_dir,
+                    "size": file.size, "modified": file.modified_time,
+                })
+            })
+            .collect();
+        self.events.emit(json!({
+            "type": "fs_dir_list", "handle": self.handle, "path": path, "entries": entries,
+            "is_local": is_local,
+        }));
+    }
+
+    fn override_file_confirm(
+        &self,
+        id: i32,
+        file_num: i32,
+        path: String,
+        is_upload: bool,
+        is_identical: bool,
+    ) {
+        self.events.emit(json!({
+            "type": "fs_override_confirm", "handle": self.handle, "job_id": id,
+            "path": path, "file_num": file_num, "is_upload": is_upload, "is_identical": is_identical,
+        }));
+    }
+
+    fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished: f64) {
+        // RustDesk 接着发送整数大小，并通过 transfer_progress 补齐总量。
+        if let Some(progress) = self.transfers.lock().unwrap().get_mut(&id) {
+            progress.file_num = file_num;
+            progress.speed = speed;
+            progress.finished = finished as u64;
+        }
+    }
+
+    // C ABI 没有其余界面操作的入口。
     fn set_cursor_position(&self, _: CursorPosition) {}
     fn set_display(&self, _: i32, _: i32, _: i32, _: i32, _: bool, _: f64) {}
     fn set_platform_additions(&self, _: &str) {}
@@ -350,15 +511,14 @@ impl InvokeUiSession for SessionUi {
     fn set_permission(&self, _: &str, _: bool) {}
     fn close_success(&self) {}
     fn set_fingerprint(&self, _: String) {}
-    fn clear_all_jobs(&self) {}
+    fn clear_all_jobs(&self) {
+        self.transfers.lock().unwrap().clear();
+    }
     fn new_message(&self, _: String) {}
     fn update_transfer_list(&self) {}
     fn load_last_job(&self, _: i32, _: &str, _: bool) {}
-    fn update_folder_files(&self, _: i32, _: &Vec<FileEntry>, _: String, _: bool, _: bool) {}
     fn confirm_delete_files(&self, _: i32, _: i32, _: String) {}
-    fn override_file_confirm(&self, _: i32, _: i32, _: String, _: bool, _: bool) {}
     fn update_block_input_state(&self, _: bool) {}
-    fn job_progress(&self, _: i32, _: i32, _: f64, _: f64) {}
     fn adapt_size(&self) {}
     fn on_rgba(&self, _display: usize, _rgb: &mut scrap::ImageRgb) {
         #[cfg(target_os = "macos")]
@@ -400,7 +560,35 @@ impl InvokeUiSession for SessionUi {
     fn update_record_status(&self, _: bool) {}
     fn printer_request(&self, _: i32, _: String) {}
     fn handle_screenshot_resp(&self, _: String, _: String) {}
-    fn handle_terminal_response(&self, _: TerminalResponse) {}
+    fn handle_terminal_response(&self, response: TerminalResponse) {
+        use terminal_response::Union;
+
+        let (id, data, closed) = match response.union {
+            Some(Union::Data(data)) => {
+                let encoded = if data.compressed {
+                    STANDARD.encode(decompress(&data.data))
+                } else {
+                    STANDARD.encode(&data.data)
+                };
+                (data.terminal_id, encoded, false)
+            }
+            Some(Union::Closed(closed)) => (closed.terminal_id, String::new(), true),
+            Some(Union::Opened(opened)) => (opened.terminal_id, String::new(), !opened.success),
+            Some(Union::Error(error)) => {
+                self.events.emit(json!({
+                    "type": "terminal_output", "handle": self.handle,
+                    "terminal_id": error.terminal_id, "data_base64": "", "closed": false,
+                    "error": error.message,
+                }));
+                return;
+            }
+            _ => return,
+        };
+        self.events.emit(json!({
+            "type": "terminal_output", "handle": self.handle, "terminal_id": id,
+            "data_base64": data, "closed": closed,
+        }));
+    }
 }
 
 fn dimensions(display: &DisplayInfo) -> (u32, u32) {

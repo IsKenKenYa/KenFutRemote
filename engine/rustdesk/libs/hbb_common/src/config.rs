@@ -867,6 +867,12 @@ impl Config {
     }
 
     fn store(&self) {
+        if let Err(err) = self.try_store() {
+            log::error!("Failed to store config: {err}");
+        }
+    }
+
+    fn try_store(&self) -> crate::ResultType<()> {
         let mut config = self.clone();
         Self::prepare_config_for_store(&mut config);
         if !config.password.is_empty()
@@ -883,7 +889,7 @@ impl Config {
                 encrypt_str_or_original(&config.id, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
         }
         config.id = "".to_owned();
-        Config::store_(&config, "");
+        store_path(Self::file(), &config)
     }
 
     pub fn file() -> PathBuf {
@@ -1475,7 +1481,7 @@ impl Config {
     ///
     /// Returns `true` when the password is accepted or already matches the effective
     /// preset password. Returns `false` when changing the password is disabled or
-    /// the new password cannot be prepared for storage.
+    /// the new password cannot be saved.
     pub fn set_permanent_password(password: &str) -> bool {
         if Self::is_disable_change_permanent_password() {
             return false;
@@ -1490,10 +1496,11 @@ impl Config {
 
         let mut config = CONFIG.write().unwrap();
 
+        let mut next = config.clone();
         let stored = if password.is_empty() {
             Some(String::new())
         } else {
-            Self::compute_permanent_password_storage_for_update(&mut config, password)
+            Self::compute_permanent_password_storage_for_update(&mut next, password)
         };
         let Some(stored) = stored else {
             log::error!("Failed to compute permanent password storage; refusing update");
@@ -1502,8 +1509,12 @@ impl Config {
         if stored == config.password {
             return true;
         }
-        config.password = stored;
-        config.store();
+        next.password = stored;
+        if let Err(err) = next.try_store() {
+            log::error!("Failed to store permanent password: {err}");
+            return false;
+        }
+        *config = next;
         true
     }
 

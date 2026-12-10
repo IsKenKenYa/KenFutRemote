@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use hbb_common::{
-    config::{Config, LocalConfig, PeerConfig},
+    config::{Config, LocalConfig, OVERWRITE_SETTINGS, PeerConfig},
     password_security,
 };
 use librustdesk::peer_online;
@@ -14,6 +14,40 @@ use crate::{
 };
 
 type Response = Result<Value, &'static str>;
+
+const VERIFICATION_METHOD: &str = "verification-method";
+
+#[derive(Deserialize)]
+struct PermanentPassword {
+    password: String,
+    verification_method: Option<VerificationMethod>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum VerificationMethod {
+    UseBothPasswords,
+    UsePermanentPassword,
+    UseTemporaryPassword,
+}
+
+impl VerificationMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UseBothPasswords => "use-both-passwords",
+            Self::UsePermanentPassword => "use-permanent-password",
+            Self::UseTemporaryPassword => "use-temporary-password",
+        }
+    }
+
+    fn configured() -> Self {
+        match Config::get_option(VERIFICATION_METHOD).as_str() {
+            "use-permanent-password" => Self::UsePermanentPassword,
+            "use-temporary-password" => Self::UseTemporaryPassword,
+            _ => Self::UseBothPasswords,
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct PeerId {
@@ -71,6 +105,45 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
                 password_security::update_temporary_password();
             }
             Ok(json!({"one_time_password": password_security::temporary_password()}))
+        }
+        "get_permanent_password_status" => Ok(json!({
+            "has_password": Config::has_permanent_password(),
+            "verification_method": VerificationMethod::configured().as_str(),
+        })),
+        "set_permanent_password" => {
+            if parameters
+                .get("verification_method")
+                .is_some_and(Value::is_null)
+            {
+                return Err("Invalid verification method");
+            }
+            let PermanentPassword {
+                password,
+                verification_method,
+            } = parse(parameters)?;
+            if password.len() > 1024 || password.contains('\0') {
+                return Err("Invalid permanent password");
+            }
+            if let Some(method) = verification_method {
+                let locked = OVERWRITE_SETTINGS
+                    .read()
+                    .unwrap()
+                    .contains_key(VERIFICATION_METHOD);
+                if locked && VerificationMethod::configured().as_str() != method.as_str() {
+                    return Err("Verification method is locked");
+                }
+            }
+            if !Config::set_permanent_password(&password) {
+                return Err("Could not save permanent password");
+            }
+            if let Some(method) = verification_method {
+                Config::update_options(&[(VERIFICATION_METHOD, method.as_str())])
+                    .map_err(|_| "Password saved, but could not save verification method")?;
+                if VerificationMethod::configured().as_str() != method.as_str() {
+                    return Err("Password saved, but could not save verification method");
+                }
+            }
+            Ok(json!({"ok": true}))
         }
         "list_peers" => list_peers(),
         "set_peer_alias" => {
