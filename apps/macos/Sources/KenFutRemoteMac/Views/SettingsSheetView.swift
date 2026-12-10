@@ -88,17 +88,14 @@ struct SettingsSheetView: View {
             Text("设置")
                 .font(CcType.title2)
                 .foregroundStyle(CcPalette.textPrimary)
-            HStack {
-                Spacer()
-                KfrIconButton(icon: .close, label: "关闭设置") {
-                    dismissWindow(id: "settings")
-                }
-                .keyboardShortcut(.cancelAction)
-            }
         }
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, CcSpace.s5)
         .padding(.top, CcSpace.s4)
         .padding(.bottom, CcSpace.s2)
+        .onExitCommand {
+            dismissWindow(id: "settings")
+        }
     }
 
     private var tabStrip: some View {

@@ -95,11 +95,6 @@ struct DeviceGridView: View {
             }
 
             Spacer()
-
-            Button(action: onRefresh) {
-                Label("刷新状态", systemImage: KfrIcon.refresh.rawValue)
-            }
-            .buttonStyle(KfrActionButtonStyle(variant: .secondary))
         }
     }
 

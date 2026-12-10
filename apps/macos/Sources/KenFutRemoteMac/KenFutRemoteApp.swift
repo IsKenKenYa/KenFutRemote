@@ -56,7 +56,6 @@ struct KenFutRemoteApp: App {
         // (kAEQuitApplication / Cmd+Q) is never blocked by a window-modal sheet.
         Window("设置", id: "settings") {
             SettingsSheetView(store: store)
-                .background(WindowChromeConfigurator(hidesWindowButtons: true))
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)

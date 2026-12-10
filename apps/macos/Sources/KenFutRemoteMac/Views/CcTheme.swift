@@ -377,6 +377,7 @@ struct KfrIconButton: View {
                 .contentShape(.rect(cornerRadius: CcRadius.control))
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { hovering = $0 }
         .help(label)
         .accessibilityLabel(label)

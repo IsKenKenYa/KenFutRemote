@@ -360,10 +360,6 @@ struct MainSidebarView: View {
                 KfrIconButton(icon: .diagnostics, label: "诊断与日志") {
                     store.openSettings(tab: .diagnostics)
                 }
-
-                KfrIconButton(icon: .allDevices, label: "全部设备") {
-                    store.selectedDestination = .allDevices
-                }
             }
         }
         .padding(.leading, CcSpace.s6)
