@@ -154,9 +154,7 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 .hover-keys { display: flex; gap: 6px; padding: 0 12px 12px; justify-content: center; }
 .hover-keys .k { height: 36px; min-width: 52px; padding: 0 10px; border-radius: 10px; display: grid; place-items: center; background: rgba(255, 255, 255, .10); color: #f4f4f5; font-size: 12px; }
 
-.code6 { display: flex; gap: 8px; justify-content: center; }
-.code6 span { width: 42px; height: 54px; border-radius: 12px; background: var(--bg-subtle); border: 1px solid var(--border-hairline); display: grid; place-items: center; font: 600 28px var(--font-mono); }
-.code6 .gap { width: 8px; background: none; border: 0; }
+.idnum { font: 700 28px var(--font-mono); font-variant-numeric: tabular-nums; }
 .perm { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: var(--m-r-card); background: var(--bg-elevated); border: 1px solid var(--border-hairline); margin-bottom: 8px; font-size: 15px; }
 .perm iconify-icon.lead-ic { font-size: 22px; color: var(--accent-text); }
 .perm .tx { flex: 1; } .perm .tx small { display: block; font-size: 12px; color: var(--text-secondary); }
@@ -234,7 +232,7 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 <table>
   <tr><th>令牌</th><th>取值</th><th>用途</th></tr>
   <tr><td><code>m-fs-display</code></td><td>34 / 700</td><td>页面大标题（iOS）</td></tr>
-  <tr><td><code>m-fs-title1</code></td><td>28 / 700</td><td>6 位连接码、页面标题</td></tr>
+  <tr><td><code>m-fs-title1</code></td><td>28 / 700</td><td>设备 ID、页面标题</td></tr>
   <tr><td><code>m-fs-title2</code></td><td>22 / 600</td><td>标题栏标题（Android / 鸿蒙）</td></tr>
   <tr><td><code>m-fs-headline</code></td><td>17 / 600</td><td>二级页面标题</td></tr>
   <tr><td><code>m-fs-body</code></td><td>16 / 400</td><td>设备名、列表正文、按钮</td></tr>
@@ -446,7 +444,7 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 
 <!-- ================= 被控 ================= -->
 <h2 id="assist">协助页 · 作为被控端</h2>
-<p class="lead">「协助」页签展示本机连接码与授权状态。切换右上角平台查看三端差异：Android 列出两项授权；iOS 与鸿蒙只提供屏幕共享，并明确写出「对方只能观看」。</p>
+<p class="lead">「协助」页签展示本机设备 ID、密码与授权状态。切换右上角平台查看三端差异：Android 列出两项授权；iOS 与鸿蒙只提供屏幕共享，并明确写出「对方只能观看」。</p>
 <div class="stage-row">
   <div>
     <div class="dev phone">
@@ -454,8 +452,10 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
       <div class="nav"><span class="t">协助</span></div>
       <div class="scroll">
         <div class="mhero" style="padding:20px 16px;text-align:center">
-          <div class="small" style="margin-bottom:12px">本机连接码 · 10 分钟后刷新</div>
-          <div class="code6"><span>4</span><span>8</span><span>2</span><span class="gap"></span><span>9</span><span>1</span><span>3</span></div>
+          <div class="small" style="margin-bottom:6px">本机设备 ID</div>
+          <div class="idnum">318 905 264</div>
+          <div class="small" style="margin:12px 0 4px">密码 · 每次远控结束后刷新</div>
+          <div class="idnum" style="font-size:22px;letter-spacing:.14em">•••••••• <iconify-icon icon="lucide:eye" style="font-size:18px;color:var(--text-secondary);letter-spacing:0"></iconify-icon></div>
           <div style="display:flex;gap:8px;justify-content:center;margin-top:14px"><button class="mbtn s" style="height:40px"><iconify-icon data-ic="copy"></iconify-icon>复制</button><button class="mbtn s" style="height:40px"><iconify-icon data-ic="refresh"></iconify-icon>换一个</button></div>
         </div>
         <div class="group-t">授权</div>
@@ -472,7 +472,7 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
           <button class="mbtn p w">开始共享屏幕</button>
         </div>
         <div class="group-t" style="margin-top:16px">连接到对方</div>
-        <div class="search" style="margin:0"><iconify-icon data-ic="search"></iconify-icon>输入对方 6 位连接码</div>
+        <div class="search" style="margin:0"><iconify-icon data-ic="search"></iconify-icon>输入对方设备 ID 或 IP 地址</div>
       </div>
       <div class="tabs">
         <div class="tab"><span class="ind"><iconify-icon data-ic="devices"></iconify-icon></span>设备</div>
