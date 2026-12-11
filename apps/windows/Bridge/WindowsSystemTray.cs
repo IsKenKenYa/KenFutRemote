@@ -35,7 +35,8 @@ internal sealed class WindowsSystemTray : IDisposable
 
     private const uint CmdShowWindow = 1001;
     private const uint CmdInstallService = 1002;
-    private const uint CmdExitApp = 1003;
+    private const uint CmdExitUiOnly = 1003;
+    private const uint CmdExitAndStopService = 1004;
 
     private readonly Action _onShow;
     private readonly Action _onExit;
@@ -153,7 +154,15 @@ internal sealed class WindowsSystemTray : IDisposable
                 AppendMenu(menu, MfString, (UIntPtr)CmdInstallService, "安装系统服务（支持锁屏/UAC 控制）");
             }
             AppendMenu(menu, MfSeparator, UIntPtr.Zero, null);
-            AppendMenu(menu, MfString, (UIntPtr)CmdExitApp, "退出 KenFutRemote");
+            if (IsServiceBinaryPresent())
+            {
+                AppendMenu(menu, MfString, (UIntPtr)CmdExitUiOnly, "仅关闭托盘界面（保留后台服务）");
+                AppendMenu(menu, MfString, (UIntPtr)CmdExitAndStopService, "彻底退出（并停止后台服务）");
+            }
+            else
+            {
+                AppendMenu(menu, MfString, (UIntPtr)CmdExitUiOnly, "退出 KenFutRemote");
+            }
 
             GetCursorPos(out var pt);
             SetForegroundWindow(_hwnd);
@@ -176,9 +185,33 @@ internal sealed class WindowsSystemTray : IDisposable
             case CmdInstallService:
                 LaunchServiceAction("--install-service");
                 break;
-            case CmdExitApp:
+            case CmdExitUiOnly:
                 _onExit();
                 break;
+            case CmdExitAndStopService:
+                StopBackgroundService();
+                _onExit();
+                break;
+        }
+    }
+
+    private static void StopBackgroundService()
+    {
+        try
+        {
+            var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "sc.exe",
+                Arguments = "stop KenFutRemote",
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden,
+            });
+            proc?.WaitForExit(3000);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[KFR] StopBackgroundService failed: {ex.Message}");
         }
     }
 

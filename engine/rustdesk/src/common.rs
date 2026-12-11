@@ -954,6 +954,27 @@ pub fn whoami_hostname() -> String {
 pub fn hostname() -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        #[cfg(target_os = "macos")]
+        {
+            static MACOS_COMPUTER_NAME: std::sync::OnceLock<Option<String>> =
+                std::sync::OnceLock::new();
+            let computer_name = MACOS_COMPUTER_NAME.get_or_init(|| {
+                std::process::Command::new("/usr/sbin/scutil")
+                    .args(["--get", "ComputerName"])
+                    .output()
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .and_then(|out| String::from_utf8(out.stdout).ok())
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| {
+                        let lower = value.to_ascii_lowercase();
+                        !lower.is_empty() && lower != "bogon" && lower != "localhost"
+                    })
+            });
+            if let Some(computer_name) = computer_name {
+                return computer_name.clone();
+            }
+        }
         #[allow(unused_mut)]
         let mut name = whoami_hostname();
         // some time, there is .local, some time not, so remove it for osx

@@ -495,6 +495,12 @@ impl InvokeUiSession for SessionUi {
                 *guard = Some((title.to_owned(), text.to_owned()));
             }
             self.emit_error_state("error", title, text);
+        } else if kind.starts_with("insecure-connection") {
+            let detail = "服务端公钥不匹配或无法建立端到端加密，请在「设置 → 网络」重新点击「同步配置」后重试。";
+            if let Ok(mut guard) = self.last_error.lock() {
+                *guard = Some(("服务端公钥校验失败".to_owned(), detail.to_owned()));
+            }
+            self.emit_error_state("error", "服务端公钥校验失败", detail);
         } else if matches!(kind, "password" | "re-input-password" | "input-password") {
             self.state("error");
         }

@@ -71,3 +71,17 @@ Filename: "{app}\KenFutRemote.WinUI.exe"; Description: "立即启动 KenFutRemot
 Filename: "{app}\kfr-service.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallKfrService"; Check: FileExists(ExpandConstant('{app}\kfr-service.exe'))
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""KenFutRemote Client"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveClientFw"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""KenFutRemote Service"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveServiceFw"
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  // 覆盖安装或升级前，自动停止 Session 0 服务并结束常驻托盘与后台进程，避免文件占用报错。
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop KenFutRemote', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(600);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM KenFutRemote.WinUI.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM kfr-service.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+  Result := '';
+end;
