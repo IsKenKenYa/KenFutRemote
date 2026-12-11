@@ -137,6 +137,9 @@ internal static class SettingsView
         panel.Children.Add(UiFactory.SettingsCard(
             "\uE7E8", "开机自动启动", "登录系统后在后台启动，可随时被已配对设备连接", autoStart));
 
+        panel.Children.Add(UiFactory.SettingsGroupTitle("系统服务"));
+        panel.Children.Add(BuildSystemServiceCard(shell.RustDesk));
+
         panel.Children.Add(UiFactory.SettingsGroupTitle("外观"));
         int themeIndex = shell.AppTheme switch
         {
@@ -164,6 +167,81 @@ internal static class SettingsView
             "物理显示器显示黑屏、扬声器静音；断开或锁屏后自动恢复", privacyToggle));
 
         return panel;
+    }
+
+    private static FrameworkElement BuildSystemServiceCard(KfrRdBridgeClient bridge)
+    {
+        var status = UiFactory.Caption("正在读取服务状态…");
+        var feedback = UiFactory.Caption("");
+        feedback.TextWrapping = TextWrapping.Wrap;
+        var install = new Button { Content = "安装", IsEnabled = false };
+        var start = new Button { Content = "启动", IsEnabled = false };
+        var stop = new Button { Content = "停止", IsEnabled = false };
+        var refresh = new Button { Content = "刷新", IsEnabled = false };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        actions.Children.Add(install);
+        actions.Children.Add(start);
+        actions.Children.Add(stop);
+        actions.Children.Add(refresh);
+        var controls = new StackPanel { Spacing = 6 };
+        controls.Children.Add(status);
+        controls.Children.Add(actions);
+        controls.Children.Add(feedback);
+        var card = UiFactory.SettingsCard("\uE713", "后台服务", "支持锁屏和 UAC 控制", controls);
+
+        bool busy = false;
+        async Task UpdateAsync(string? action = null)
+        {
+            if (busy) return;
+            busy = true;
+            install.IsEnabled = start.IsEnabled = stop.IsEnabled = refresh.IsEnabled = false;
+            feedback.Text = "";
+            status.Text = action is null ? "正在读取服务状态…" : "正在等待系统服务…";
+            try
+            {
+                if (action is not null) await WindowsSystemTray.RunServiceActionAsync(action);
+            }
+            catch (Exception ex) { feedback.Text = ex.Message; }
+            finally
+            {
+                var (service, installerPresent) = await Task.Run(() =>
+                {
+                    bool hasInstaller = WindowsSystemTray.IsServiceBinaryPresent();
+                    try
+                    {
+                        var reported = bridge.GetServiceStatus();
+                        if (reported is { Backend: "windows_scm", State: not "unknown" })
+                            return (reported, hasInstaller);
+                    }
+                    catch (KfrRdBridgeException)
+                    {
+                        // 当前连接组件可能尚未提供系统服务 RPC。
+                    }
+                    return (WindowsSystemTray.QueryScmServiceStatus(), hasInstaller);
+                });
+                status.Text = service.State switch
+                {
+                    "not_installed" => "未安装",
+                    "stopped" => "已停止",
+                    "starting" => "正在启动",
+                    "running" => "运行中",
+                    "stopping" => "正在停止",
+                    _ => "无法读取服务状态",
+                };
+                install.IsEnabled = service.State == "not_installed" && installerPresent;
+                start.IsEnabled = service.State == "stopped";
+                stop.IsEnabled = service.Running;
+                refresh.IsEnabled = true;
+                busy = false;
+            }
+        }
+
+        card.Loaded += async (_, _) => await UpdateAsync();
+        install.Click += async (_, _) => await UpdateAsync("install");
+        start.Click += async (_, _) => await UpdateAsync("start");
+        stop.Click += async (_, _) => await UpdateAsync("stop");
+        refresh.Click += async (_, _) => await UpdateAsync();
+        return card;
     }
 
     private static FrameworkElement BuildSecurityTab(KfrRdBridgeClient bridge)

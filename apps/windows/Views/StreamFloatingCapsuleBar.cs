@@ -35,6 +35,8 @@ internal sealed class StreamFloatingCapsuleBar
     private string? _collapsedMetrics;
     private readonly TextBlock _expandedTelemetry;
     private readonly TextBlock _notice;
+    private readonly TextBlock _keyboardCaptureNotice;
+    private readonly TextBlock _keyboardCaptureBadge;
     private readonly Button? _displayButton;
     private readonly MenuFlyout? _displayMenu;
     private readonly Button? _fpsPresetBtn;
@@ -109,6 +111,12 @@ internal sealed class StreamFloatingCapsuleBar
             MaxWidth = 140, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center,
         });
         pillStack.Children.Add(_collapsedText);
+        _keyboardCaptureBadge = new TextBlock
+        {
+            Text = "本机键盘", FontSize = 12, Foreground = OrangeDot,
+            VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed,
+        };
+        pillStack.Children.Add(_keyboardCaptureBadge);
         pillStack.Children.Add(UiFactory.Icon("\uE70D", 10, UiFactory.OverlayMuted));
 
         var pillBtn = new Button
@@ -224,6 +232,7 @@ internal sealed class StreamFloatingCapsuleBar
 
             var keyboardMenu = SettingsView.BuildKeyboardMenu(readMapping, onMappingChanged, isTabStop: false);
             _mappingButton = MakeFlyoutButton("键盘映射", keyboardMenu);
+            ToolTipService.SetToolTip(_mappingButton, "双击右 Ctrl 或按 Ctrl+Alt+Pause 切换键盘控制");
             dockStack.Children.Add(_mappingButton);
 
             _privacyBtn = MakePillButton("隐私屏", () => { onTogglePrivacy(); _onReturnFocus(); });
@@ -257,7 +266,7 @@ internal sealed class StreamFloatingCapsuleBar
             dockStack.Children.Add(_excludeSelfBtn);
         }
 
-        dockStack.Children.Add(MakePillButton(isLocalPreview ? "独立显示窗口" : "独立观看窗口",
+        dockStack.Children.Add(MakePillButton("独立低延迟窗口",
             () => { onOpenDirectFlip(); _onReturnFocus(); }, ActiveBlueBg));
         dockStack.Children.Add(MakePillButton("全屏", () => { onToggleFullscreen(); _onReturnFocus(); }));
         var disconnect = MakePillButton("断开", onDisconnect, UiFactory.OverlayDanger, FontWeights.SemiBold);
@@ -265,6 +274,12 @@ internal sealed class StreamFloatingCapsuleBar
         _notice = new TextBlock
         {
             Foreground = WhiteBrush, FontSize = 12, TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(6, 2, 6, 1), Visibility = Visibility.Collapsed,
+        };
+        _keyboardCaptureNotice = new TextBlock
+        {
+            Text = "键盘已释放至本机（双击右 Ctrl 或 Ctrl+Alt+Pause 恢复远控）",
+            Foreground = OrangeDot, FontSize = 12, TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(6, 2, 6, 1), Visibility = Visibility.Collapsed,
         };
         var controls = new Grid { ColumnSpacing = 4 };
@@ -290,7 +305,7 @@ internal sealed class StreamFloatingCapsuleBar
             Padding = new Thickness(5),
             HorizontalAlignment = HorizontalAlignment.Center,
             Visibility = Visibility.Collapsed,
-            Child = new StackPanel { Spacing = 4, Children = { controls, _notice } },
+            Child = new StackPanel { Spacing = 4, Children = { controls, _notice, _keyboardCaptureNotice } },
         };
 
         _root.Children.Add(_collapsedPill);
@@ -337,6 +352,12 @@ internal sealed class StreamFloatingCapsuleBar
     {
         if (_mappingButton is not null)
             ToolTipService.SetToolTip(_mappingButton, "系统快捷键透传不可用。重新打开串流窗口可重试。");
+    }
+
+    public void SetKeyboardCapturePaused(bool paused)
+    {
+        var visibility = paused ? Visibility.Visible : Visibility.Collapsed;
+        _keyboardCaptureBadge.Visibility = _keyboardCaptureNotice.Visibility = visibility;
     }
 
     public void SetControlAvailable(bool enabled)

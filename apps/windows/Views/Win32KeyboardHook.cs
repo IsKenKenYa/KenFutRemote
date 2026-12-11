@@ -23,6 +23,17 @@ internal sealed class Win32KeyboardHook : IDisposable
     private const uint LLKHF_EXTENDED = 0x01;
     private const uint LLKHF_INJECTED = 0x10;
     private const uint MAPVK_VK_TO_VSC_EX = 4;
+    internal const uint VkPause = 0x13;
+    private const uint VkCancel = 0x03;
+    internal const int VkProcessKey = 0xE5;
+    private const int VkCapital = 0x14;
+    private const int VkControl = 0x11;
+    private const int VkMenu = 0x12;
+    private const uint VkLControl = 0xA2;
+    private const uint VkRControl = 0xA3;
+    private const uint VkLMenu = 0xA4;
+    private const uint VkRMenu = 0xA5;
+    private const uint DoubleTapMilliseconds = 400;
 
     private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -51,26 +62,84 @@ internal sealed class Win32KeyboardHook : IDisposable
     [DllImport("user32.dll")]
     private static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
 
+    [DllImport("user32.dll")]
+    private static extern short GetKeyState(int virtualKey);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandleW(string? lpModuleName);
 
     private readonly IntPtr _targetHwnd;
     private readonly Action<ushort, bool> _onKeyEvent;
+    private readonly Action _onReleaseKeys;
     private readonly LowLevelKeyboardProc _proc;
+    private readonly HashSet<uint> _physicalKeys = [];
+    private readonly HashSet<uint> _localKeys = [];
+    private uint? _rightCtrlTap;
+    private uint? _toggleKey;
     private IntPtr _hookHandle;
     private bool _disposed;
+    private bool _inputActive;
     public bool IsViewOnly { get; set; }
     public bool CaptureSystemShortcuts { get; set; }
-    public bool InputActive { get; set; }
+    public bool CapturePaused { get; private set; }
+    public bool IsCapturing => InputActive && !IsViewOnly && CaptureSystemShortcuts && !CapturePaused;
+    public static bool CapsLockOn => (GetKeyState(VkCapital) & 1) != 0;
+    public event Action<bool>? CapturePausedChanged;
+
+    public bool InputActive
+    {
+        get => _inputActive;
+        set
+        {
+            if (_inputActive == value) return;
+            _inputActive = value;
+            _physicalKeys.Clear();
+            _localKeys.Clear();
+            _rightCtrlTap = _toggleKey = null;
+            if (value)
+            {
+                SyncHeldModifier(VkLControl);
+                SyncHeldModifier(VkRControl);
+                SyncHeldModifier(VkLMenu);
+                SyncHeldModifier(VkRMenu);
+            }
+            else _onReleaseKeys();
+        }
+    }
+
+    private void SyncHeldModifier(uint key)
+    {
+        if (GetAsyncKeyState((int)key) >= 0) return;
+        _physicalKeys.Add(key);
+        _localKeys.Add(key);
+    }
 
     public Win32KeyboardHook(
         IntPtr targetHwnd,
-        Action<ushort, bool> onKeyEvent)
+        Action<ushort, bool> onKeyEvent,
+        Action onReleaseKeys)
     {
         _targetHwnd = targetHwnd;
         _onKeyEvent = onKeyEvent;
+        _onReleaseKeys = onReleaseKeys;
         _proc = HookCallback;
     }
+
+    public void SetCapturePaused(bool paused)
+    {
+        if (CapturePaused == paused) return;
+        CapturePaused = paused;
+        if (paused) _onReleaseKeys();
+        CapturePausedChanged?.Invoke(paused);
+    }
+
+    internal static bool IsCtrlAltDown() =>
+        GetKeyState(VkControl) < 0 && GetKeyState(VkMenu) < 0;
+
+    internal static bool IsPauseKey(uint key) => key is VkPause or VkCancel;
 
     public void Install()
     {
@@ -83,7 +152,7 @@ internal sealed class Win32KeyboardHook : IDisposable
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode >= 0 && !_disposed && !IsViewOnly && InputActive &&
-            CaptureSystemShortcuts && GetForegroundWindow() == _targetHwnd)
+            GetForegroundWindow() == _targetHwnd)
         {
             int msg = wParam.ToInt32();
             bool isDown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -91,18 +160,57 @@ internal sealed class Win32KeyboardHook : IDisposable
             if (isDown || isUp)
             {
                 var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
-                if ((info.flags & LLKHF_INJECTED) == 0)
-                {
-                    ushort sc = ResolveSet1Scancode(info.vkCode, info.scanCode, (info.flags & LLKHF_EXTENDED) != 0);
-                    if (sc != 0)
-                    {
-                        _onKeyEvent(sc, isDown);
-                        return (IntPtr)1;
-                    }
-                }
+                if ((info.flags & LLKHF_INJECTED) == 0 && HandleKey(info, isDown))
+                    return (IntPtr)1;
             }
         }
         return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+    }
+
+    private bool HandleKey(KBDLLHOOKSTRUCT info, bool down)
+    {
+        uint key = info.vkCode;
+        bool pauseKey = IsPauseKey(key);
+        bool firstDown = down && (pauseKey || _physicalKeys.Add(key));
+        if (!down) _physicalKeys.Remove(key);
+
+        if (_toggleKey == key)
+        {
+            if (!down)
+            {
+                _toggleKey = null;
+                return true;
+            }
+            // Pause 可能没有对应的 key-up。下一次按下仍然可以切换捕获。
+            if (!pauseKey) return true;
+            _toggleKey = null;
+        }
+
+        bool doubleTap = firstDown && key == VkRControl && _rightCtrlTap is { } tap &&
+            unchecked(info.time - tap) <= DoubleTapMilliseconds;
+        if (key != VkRControl) _rightCtrlTap = null;
+        else if (firstDown) _rightCtrlTap = info.time;
+        bool ctrlAltPause = firstDown && pauseKey &&
+            (_physicalKeys.Contains(VkLControl) || _physicalKeys.Contains(VkRControl)) &&
+            (_physicalKeys.Contains(VkLMenu) || _physicalKeys.Contains(VkRMenu));
+        if (doubleTap || ctrlAltPause)
+        {
+            _rightCtrlTap = null;
+            _toggleKey = key;
+            SetCapturePaused(!CapturePaused);
+            return true;
+        }
+
+        if (!down && _localKeys.Remove(key)) return false;
+        if (!IsCapturing || _localKeys.Contains(key))
+        {
+            if (down) _localKeys.Add(key);
+            return false;
+        }
+        ushort scancode = ResolveSet1Scancode(key, info.scanCode, (info.flags & LLKHF_EXTENDED) != 0);
+        if (scancode == 0) return false;
+        _onKeyEvent(scancode, down);
+        return true;
     }
 
     internal static ushort ResolveSet1Scancode(uint vkCode, uint rawScanCode, bool isExtended)
@@ -122,6 +230,7 @@ internal sealed class Win32KeyboardHook : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
+        InputActive = false;
         _disposed = true;
         if (_hookHandle != IntPtr.Zero)
         {
