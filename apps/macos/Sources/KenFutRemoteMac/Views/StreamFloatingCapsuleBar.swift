@@ -71,7 +71,7 @@ struct StreamFloatingCapsuleBar: View {
 
     private var compactBitrateText: String {
         guard let rustDeskBitrateKbps, rustDeskBitrateKbps > 0 else { return "— Mbps" }
-        return String(format: "%.0f Mbps", rustDeskBitrateKbps / 1000.0)
+        return String(format: "%.1f Mbps", rustDeskBitrateKbps / 1000.0)
     }
 
     private var collapsedSummaryText: String {

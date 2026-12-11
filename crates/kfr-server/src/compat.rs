@@ -39,7 +39,7 @@ async fn login(
         "type": if result.requires_totp { "tfa_check" } else { "access_token" },
         "tfa_type": if result.requires_totp { "totp" } else { "" },
         "access_token": result.token.unwrap_or_default(),
-        "user": { "name": user.username, "display_name": user.username, "status": 1, "info": {}, "is_admin": user.role == "admin" },
+        "user": { "id": user.id, "name": user.username, "display_name": user.username, "status": 1, "info": {}, "is_admin": user.role == "admin" },
     })))
 }
 

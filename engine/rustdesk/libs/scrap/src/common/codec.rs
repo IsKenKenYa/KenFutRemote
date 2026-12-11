@@ -1159,8 +1159,14 @@ pub fn allow_d3d_render() -> bool {
     option2bool(OPTION, &hbb_common::config::LocalConfig::get_option(OPTION))
 }
 
+#[cfg(not(feature = "kfr-high-fps"))]
 pub const BR_BEST: f32 = 1.5;
+#[cfg(feature = "kfr-high-fps")]
+pub const BR_BEST: f32 = 3.5;
+#[cfg(not(feature = "kfr-high-fps"))]
 pub const BR_BALANCED: f32 = 0.67;
+#[cfg(feature = "kfr-high-fps")]
+pub const BR_BALANCED: f32 = 1.8;
 pub const BR_SPEED: f32 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
