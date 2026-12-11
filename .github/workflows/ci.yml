@@ -115,20 +115,26 @@ jobs:
           if (-not $isccPath -and (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
             $isccPath = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
           }
-          if ($isccPath) {
-            $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $Matches[1] } else { '0.1.0' }
-            $pubAbs = (Resolve-Path $output).Path
-            $outAbs = (Resolve-Path 'dist').Path
-            & $isccPath "/DAppVersion=$ver" "/DPublishDir=$pubAbs" "/DOutputDir=$outAbs" 'deploy/installers/windows/KenFutRemote.iss'
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not $isccPath) {
+            throw "Inno Setup (ISCC.exe) not found on Windows runner"
           }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $Matches[1] } else { '0.1.0' }
+          $pubAbs = (Resolve-Path $output).Path
+          $outAbs = (Resolve-Path 'dist').Path
+          & $isccPath "/DAppVersion=$ver" "/DPublishDir=$pubAbs" "/DOutputDir=$outAbs" 'deploy/installers/windows/KenFutRemote.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
           name: KenFutRemote-Windows-x64
-          path: |
-            dist/KenFutRemote-Windows-x64/
-            dist/KenFutRemote-*-Windows-x64-Setup.exe
+          path: dist/KenFutRemote-Windows-x64/
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: KenFutRemote-Windows-x64-Setup
+          path: dist/KenFutRemote-*-Windows-x64-Setup.exe
           retention-days: 7
           if-no-files-found: error
       - name: Package macOS release and DMG
@@ -183,6 +189,10 @@ jobs:
           path: release-stage/KenFutRemote-Windows-x64
       - uses: actions/download-artifact@v4
         with:
+          name: KenFutRemote-Windows-x64-Setup
+          path: release-stage/windows-setup
+      - uses: actions/download-artifact@v4
+        with:
           name: KenFutRemote-macOS-arm64
           path: release-stage/macos
       - name: Publish GitHub Release assets
@@ -193,7 +203,7 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
           (cd release-stage && zip -rq "../release-assets/KenFutRemote-${TAG}-Windows-x64.zip" KenFutRemote-Windows-x64)
-          for setup_exe in release-stage/KenFutRemote-Windows-x64/KenFutRemote-*-Windows-x64-Setup.exe; do
+          for setup_exe in release-stage/windows-setup/KenFutRemote-*-Windows-x64-Setup.exe; do
             if [[ -f "$setup_exe" ]]; then
               cp "$setup_exe" "release-assets/KenFutRemote-${TAG}-Windows-x64-Setup.exe"
             fi

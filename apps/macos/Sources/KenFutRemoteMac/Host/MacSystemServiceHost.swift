@@ -51,9 +51,13 @@ final class MacSystemServiceHost {
     func runServiceAction(install: Bool) {
         guard let binary = bundledServicePath else { return }
         let flag = install ? "--install-service" : "--uninstall-service"
-        let escapedBinary = binary.replacingOccurrences(of: "\\", with: "\\\\")
+        // 使用 POSIX 单引号转义，彻底隔绝 $()、反引号等 shell 元字符解析，再转义为 AppleScript 字符串。
+        let shellQuoted = "'" + binary.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let shellCmd = "\(shellQuoted) \(flag)"
+        let appleScriptEscaped = shellCmd
+            .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\\\"\(escapedBinary)\\\" \(flag)\" with administrator privileges"
+        let script = "do shell script \"\(appleScriptEscaped)\" with administrator privileges"
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         task.arguments = ["-e", script]

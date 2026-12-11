@@ -36,6 +36,7 @@ struct LogStore {
     entries: VecDeque<LogEntry>,
     file_path: Option<PathBuf>,
     file: Option<File>,
+    written_bytes: u64,
 }
 
 impl LogStore {
@@ -44,14 +45,18 @@ impl LogStore {
             entries: VecDeque::with_capacity(MAX_RING_ENTRIES),
             file_path: None,
             file: None,
+            written_bytes: 0,
         }
     }
 
     fn attach_file(&mut self, dir: &Path) {
         let path = dir.join("kfr-bridge.log");
+        let mut initial_len = 0u64;
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.len() > MAX_LOG_FILE_BYTES {
                 let _ = std::fs::write(&path, b"");
+            } else {
+                initial_len = meta.len();
             }
         }
         let file = OpenOptions::new()
@@ -61,15 +66,29 @@ impl LogStore {
             .ok();
         self.file_path = Some(path);
         self.file = file;
+        self.written_bytes = initial_len;
     }
 
     fn push(&mut self, entry: LogEntry) {
+        let line = format!(
+            "{} [{}] {}: {}\n",
+            entry.ts_ms, entry.level, entry.target, entry.message
+        );
+        if self.written_bytes.saturating_add(line.len() as u64) > MAX_LOG_FILE_BYTES {
+            if let Some(path) = self.file_path.as_ref() {
+                self.file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(path)
+                    .ok();
+                self.written_bytes = 0;
+            }
+        }
         if let Some(file) = self.file.as_mut() {
-            let _ = writeln!(
-                file,
-                "{} [{}] {}: {}",
-                entry.ts_ms, entry.level, entry.target, entry.message
-            );
+            if file.write_all(line.as_bytes()).is_ok() {
+                self.written_bytes = self.written_bytes.saturating_add(line.len() as u64);
+            }
         }
         if self.entries.len() >= MAX_RING_ENTRIES {
             self.entries.pop_front();

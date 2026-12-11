@@ -482,7 +482,7 @@ impl InvokeUiSession for SessionUi {
             }
             _ => {}
         }
-        if kind == "error" || kind.contains("error") || kind.starts_with("custom-") {
+        if kind == "error" {
             if let Ok(mut guard) = self.last_error.lock() {
                 *guard = Some((title.to_owned(), text.to_owned()));
             }

@@ -61,7 +61,7 @@ public sealed partial class MainWindow : Window
         AppWindow.Closing += async (_, args) =>
         {
             if (_allowClose) return;
-            if (!_exitRequested)
+            if (!_exitRequested && _tray.IsIconAdded)
             {
                 args.Cancel = true;
                 AppWindow.Hide();

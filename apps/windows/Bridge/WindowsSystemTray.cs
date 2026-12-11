@@ -45,6 +45,8 @@ internal sealed class WindowsSystemTray : IDisposable
     private bool _iconAdded;
     private bool _disposed;
 
+    internal bool IsIconAdded => _iconAdded;
+
     internal WindowsSystemTray(Action onShow, Action onExit)
     {
         _onShow = onShow;

@@ -988,11 +988,17 @@ public sealed partial class StreamSessionWindow : Window
     private async void OnRetryCaptureClick(object sender, RoutedEventArgs e)
     {
         if (_startingStream || _authDialog is not null || _disconnectNotified) return;
-        _lastErrorCode = null;
-        _lastDiagnosticReport = null;
-        ErrorOverlay.Visibility = Visibility.Collapsed;
-        if (IsLocalPreview) StartStream();
-        else await PromptForAuthenticationAsync(twoFactor: false, isRetry: false, closeOnCancel: false);
+        if (IsLocalPreview)
+        {
+            _lastErrorCode = null;
+            _lastDiagnosticReport = null;
+            ErrorOverlay.Visibility = Visibility.Collapsed;
+            StartStream();
+        }
+        else
+        {
+            await PromptForAuthenticationAsync(twoFactor: false, isRetry: false, closeOnCancel: false);
+        }
     }
 
     internal Task RequestCloseAsync() => _closing ??= CloseStreamAsync();
