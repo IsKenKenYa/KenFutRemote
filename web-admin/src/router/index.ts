@@ -1,68 +1,23 @@
+import type { App } from 'vue'
 import { createRouter, createWebHashHistory } from 'vue-router'
-import { getAuthToken, setUnauthorizedHandler } from '@/api/client'
-import AdminLayout from '@/layouts/AdminLayout.vue'
-import AuditSettingsView from '@/views/AuditSettingsView.vue'
-import DevicesSessionsView from '@/views/DevicesSessionsView.vue'
-import LoginView from '@/views/LoginView.vue'
-import OverviewView from '@/views/OverviewView.vue'
-import UsersInvitesView from '@/views/UsersInvitesView.vue'
+import { staticRoutes } from './routes/staticRoutes'
+import { configureNProgress } from '@/utils/router'
+import { setupBeforeEachGuard } from './guards/beforeEach'
+import { setupAfterEachGuard } from './guards/afterEach'
 
+// 创建路由实例
 export const router = createRouter({
   history: createWebHashHistory(),
-  routes: [
-    {
-      path: '/login',
-      name: 'login',
-      component: LoginView,
-      meta: { public: true },
-    },
-    {
-      path: '/',
-      component: AdminLayout,
-      redirect: '/overview',
-      children: [
-        {
-          path: 'overview',
-          name: 'overview',
-          component: OverviewView,
-        },
-        {
-          path: 'devices',
-          name: 'devices',
-          component: DevicesSessionsView,
-        },
-        {
-          path: 'users',
-          name: 'users',
-          component: UsersInvitesView,
-        },
-        {
-          path: 'audit',
-          name: 'audit',
-          component: AuditSettingsView,
-        },
-      ],
-    },
-    {
-      path: '/:pathMatch(.*)*',
-      redirect: '/overview',
-    },
-  ],
+  routes: staticRoutes // 静态路由
 })
 
-router.beforeEach((to) => {
-  const hasToken = Boolean(getAuthToken())
-  if (!to.meta.public && !hasToken) {
-    return { name: 'login', query: to.fullPath !== '/overview' ? { redirect: to.fullPath } : undefined }
-  }
-  if (to.name === 'login' && hasToken) {
-    return { name: 'overview' }
-  }
-  return true
-})
+// 初始化路由
+export function initRouter(app: App<Element>): void {
+  configureNProgress() // 顶部进度条
+  setupBeforeEachGuard(router) // 路由前置守卫
+  setupAfterEachGuard(router) // 路由后置守卫
+  app.use(router)
+}
 
-setUnauthorizedHandler(() => {
-  if (router.currentRoute.value.name !== 'login') {
-    router.replace({ name: 'login' })
-  }
-})
+// 主页路径，默认使用菜单第一个有效路径，配置后使用此路径
+export const HOME_PAGE_PATH = ''
