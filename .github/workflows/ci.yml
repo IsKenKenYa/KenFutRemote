@@ -265,6 +265,7 @@ jobs:
           tar -xzf docker-stage/x86_64/kfrs-linux-x86_64.tar.gz -C docker-ctx/bin/amd64 kfrs
           tar -xzf docker-stage/aarch64/kfrs-linux-aarch64.tar.gz -C docker-ctx/bin/arm64 kfrs
           cp -a web-admin/dist docker-ctx/web-admin/dist
+          cp deploy/Dockerfile docker-ctx/Dockerfile
           chmod +x docker-ctx/bin/amd64/kfrs docker-ctx/bin/arm64/kfrs
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -318,7 +319,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: docker-ctx
-          file: deploy/Dockerfile
+          file: docker-ctx/Dockerfile
           target: ci-multiarch
           platforms: linux/amd64,linux/arm64
           push: true
