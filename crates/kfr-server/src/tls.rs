@@ -7,7 +7,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
@@ -36,7 +36,7 @@ pub fn load(dir: &Path, host: &str) -> Result<Arc<ServerConfig>> {
             names.push("localhost".to_owned());
         }
         let params = CertificateParams::new(names)?;
-        let key = KeyPair::generate_for(&PKCS_ED25519)?;
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let pem = params.self_signed(&key)?.pem() + &key.serialize_pem();
         publish_once(&bundle, pem.as_bytes())?;
     }
