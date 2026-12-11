@@ -289,7 +289,6 @@ fn verify_bootstrap_rpc() {
         "example.test",
         "https:example.test",
         "ftp://example.test",
-        "http://example.test",
         "https://example.test?x=1",
     ] {
         assert_eq!(

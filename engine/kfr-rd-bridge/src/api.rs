@@ -1,4 +1,4 @@
-use std::{net::IpAddr, time::Duration};
+use std::time::Duration;
 
 use hbb_common::config::{Ab, AbEntry, AbPeer, Config, LocalConfig};
 use librustdesk::embedded_cm::{self, ALLOW_SAME_ACCOUNT_OPTION, SessionCredential, TrustTicket};
@@ -87,22 +87,11 @@ fn bootstrap_url(server: &str) -> Result<Url, &'static str> {
     if !server.starts_with("https://") && !server.starts_with("http://") {
         return Err("Server URL must start with https:// or http://");
     }
-    let server = parse_server(server)?;
-    if !allows_trust_ticket_api(&server) {
-        return Err("Use HTTPS for a server outside loopback");
-    }
-    Ok(server)
+    parse_server(server)
 }
 
 fn allows_trust_ticket_api(server: &Url) -> bool {
-    server.scheme() == "https"
-        || server.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|address| address.is_loopback())
-        })
+    matches!(server.scheme(), "https" | "http")
 }
 
 #[derive(Deserialize)]

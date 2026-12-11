@@ -38,6 +38,7 @@ The unified `kfrs` server implements the rendezvous protobuf subset, TCP frame f
 | **SDL3** | `https://github.com/libsdl-org/SDL` | crate `sdl3` | Zlib | Cross-platform windowing, raw relative mouse and gamepad input in native prototypes |
 | **Font Awesome Free 6 (Brands)** | `https://github.com/FortAwesome/Font-Awesome` | v6 (`fa6-brands` via Iconify) | CC BY 4.0 | Brand logos (`assets/icons/brands/{apple,windows,linux,android}.svg`) |
 | **Simple Icons** | `https://github.com/simple-icons/simple-icons` | `harmonyos` | CC0-1.0 | HarmonyOS brand logo (`assets/icons/brands/harmonyos.svg`) |
+| **Art Design Pro** | `https://github.com/Daymychen/art-design-pro` | `main` | MIT | Web admin dashboard scaffold and layout (`web-admin/`) |
 
 ## Verification before release
 
