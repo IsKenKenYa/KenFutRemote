@@ -228,6 +228,101 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  kfrs-docker:
+    needs: [kfrs-server]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: web-admin/pnpm-lock.yaml
+      - name: Build web-admin assets
+        working-directory: web-admin
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - uses: actions/download-artifact@v4
+        with:
+          name: kfrs-linux-x86_64
+          path: docker-stage/x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: kfrs-linux-aarch64
+          path: docker-stage/aarch64
+      - name: Prepare multi-arch Docker context
+        run: |
+          set -euo pipefail
+          mkdir -p docker-ctx/bin/amd64 docker-ctx/bin/arm64 docker-ctx/web-admin
+          tar -xzf docker-stage/x86_64/kfrs-linux-x86_64.tar.gz -C docker-ctx/bin/amd64 kfrs
+          tar -xzf docker-stage/aarch64/kfrs-linux-aarch64.tar.gz -C docker-ctx/bin/arm64 kfrs
+          cp -a web-admin/dist docker-ctx/web-admin/dist
+          chmod +x docker-ctx/bin/amd64/kfrs docker-ctx/bin/arm64/kfrs
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Resolve image tags
+        id: meta
+        env:
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
+          GH_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          owner="${GH_OWNER,,}"
+          hub_user="${DOCKERHUB_USER,,}"
+          has_hub="false"
+          if [[ -n "$hub_user" && -n "$DOCKERHUB_PASS" ]]; then
+            has_hub="true"
+          fi
+          tags=()
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME}"
+            tags+=("ghcr.io/${owner}/kfrs:${ver}" "ghcr.io/${owner}/kfrs:latest")
+            if [[ "$has_hub" == "true" ]]; then
+              tags+=("${hub_user}/kfrs:${ver}" "${hub_user}/kfrs:latest")
+            fi
+          else
+            # 非 Tag 开发提交仅覆盖单一浮动标签 :dev，避免占用仓库存储配额。
+            tags+=("ghcr.io/${owner}/kfrs:dev")
+            if [[ "$has_hub" == "true" ]]; then
+              tags+=("${hub_user}/kfrs:dev")
+            fi
+          fi
+          echo "has_dockerhub=${has_hub}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${tags[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Login to Docker Hub
+        if: steps.meta.outputs.has_dockerhub == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and push multi-arch kfrs image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-ctx
+          file: deploy/Dockerfile
+          target: ci-multiarch
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          provenance: false
+
   release:
     needs: [rustdesk-engine, kfrs-server]
     if: startsWith(github.ref, 'refs/tags/v')

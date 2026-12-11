@@ -1,14 +1,17 @@
+FROM node:22-slim AS web-builder
+WORKDIR /web-admin
+RUN corepack enable
+COPY web-admin/package.json web-admin/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY web-admin/ ./
+RUN pnpm build
+
 FROM rust:bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY migrations/ migrations/
 RUN cargo build --locked --release -p kfr-server --bin kfrs
-RUN --mount=type=bind,source=.,target=/context \
-    mkdir -p /out/web-admin/dist && \
-    if [ -f /context/web-admin/dist/index.html ]; then \
-        cp -a /context/web-admin/dist/. /out/web-admin/dist/; \
-    fi
 
 FROM debian:bookworm-slim AS base
 RUN apt-get update && \
@@ -27,6 +30,11 @@ ENTRYPOINT ["kfrs", "serve", "--data-dir", "/var/lib/kfrs"]
 FROM base AS release-runtime
 COPY kfrs /usr/local/bin/kfrs
 
+FROM base AS ci-multiarch
+ARG TARGETARCH
+COPY bin/${TARGETARCH}/kfrs /usr/local/bin/kfrs
+COPY web-admin/dist ./web-admin/dist
+
 FROM base AS runtime
 COPY --from=builder /src/target/release/kfrs /usr/local/bin/kfrs
-COPY --from=builder /out/web-admin/dist ./web-admin/dist
+COPY --from=web-builder /web-admin/dist ./web-admin/dist
