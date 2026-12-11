@@ -63,16 +63,56 @@ public struct RemoteDisplayDescriptor: Codable, Sendable, Equatable, Identifiabl
     }
 }
 
-@MainActor
-final class MacClipboardSyncController {
-    private var lastSyncedText = ""
+actor MacClipboardSyncController {
+    private static let generalPasteboard = ClipboardPasteboard(name: .general)
+    private let pasteboard: ClipboardPasteboard
+    private var lastChangeCount: Int?
 
-    func applyRemoteText(_ text: String) {
-        guard !text.isEmpty, text != lastSyncedText else { return }
-        lastSyncedText = text
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+    init(pasteboardName: NSPasteboard.Name = .general) {
+        pasteboard = pasteboardName == .general ? Self.generalPasteboard : ClipboardPasteboard(name: pasteboardName)
+    }
+
+    func beginPolling() async {
+        lastChangeCount = await pasteboard.changeCount()
+    }
+
+    func applyRemoteText(_ text: String) async {
+        await pasteboard.applyRemoteText(text)
+    }
+
+    func pollLocalText() async -> String? {
+        let change = await pasteboard.localChange(since: lastChangeCount)
+        lastChangeCount = change.count
+        return change.text
+    }
+
+    // 共用写入记录，避免把一个会话收到的内容发送给另一个会话。
+    private actor ClipboardPasteboard {
+        let name: NSPasteboard.Name
+        private var remoteChangeCount: Int?
+        private var board: NSPasteboard { name == .general ? .general : NSPasteboard(name: name) }
+
+        init(name: NSPasteboard.Name) { self.name = name }
+
+        func changeCount() -> Int { board.changeCount }
+
+        func applyRemoteText(_ text: String) {
+            guard !Task.isCancelled, !text.isEmpty else { return }
+            let pasteboard = board
+            let count = pasteboard.clearContents()
+            if pasteboard.setString(text, forType: .string) { remoteChangeCount = count }
+        }
+
+        func localChange(since previous: Int?) -> (count: Int?, text: String?) {
+            let pasteboard = board
+            let count = pasteboard.changeCount
+            guard let previous, previous != count, remoteChangeCount != count else {
+                return (count, nil)
+            }
+            let text = pasteboard.string(forType: .string)
+            guard pasteboard.changeCount == count else { return (previous, nil) }
+            return (count, text.flatMap { $0.isEmpty ? nil : $0 })
+        }
     }
 }
 

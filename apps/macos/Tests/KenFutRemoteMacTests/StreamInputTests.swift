@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Testing
 @testable import KenFutRemoteMac
 
@@ -60,10 +61,35 @@ struct StreamInputTests {
     @Test
     func testMacSystemShortcutCanBePassedThroughToRemote() {
         var settings = StreamKeyboardSettings()
-        #expect(settings.keepsShortcutLocal(keyCode: 13, flags: .command))
-        #expect(!settings.keepsShortcutLocal(keyCode: 13, flags: [.command, .control]))
+        #expect(settings.keepsShortcutLocal(keyCode: UInt16(kVK_ANSI_W), flags: .command) == false)
+        #expect(settings.keepsShortcutLocal(keyCode: UInt16(kVK_ANSI_T), flags: .command) == false)
+        #expect(settings.keepsShortcutLocal(keyCode: UInt16(kVK_ANSI_H), flags: .command))
+        settings.smartMatch = false
+        #expect(settings.keepsShortcutLocal(keyCode: UInt16(kVK_ANSI_W), flags: .command))
+        #expect(!settings.keepsShortcutLocal(keyCode: UInt16(kVK_ANSI_W), flags: [.command, .control]))
         settings.systemShortcutPassthrough = true
-        #expect(!settings.keepsShortcutLocal(keyCode: 13, flags: .command))
+        #expect(!settings.keepsShortcutLocal(keyCode: UInt16(kVK_ANSI_W), flags: .command))
+        #expect(!settings.keepsShortcutLocal(keyCode: UInt16(kVK_ANSI_T), flags: .command))
+    }
+
+    @Test(arguments: [(kVK_ANSI_W, UInt16(0x0011)), (kVK_ANSI_T, UInt16(0x0014))])
+    func testWindowsSmartMatchMapsCommandToControl(keyCode: Int, expectedScanCode: UInt16) throws {
+        let scanCode = try #require(MacKeycodeMapper.macKeyCodeToSet1Scancode(UInt16(keyCode)))
+        #expect(StreamKeyboardSettings().map(scanCode, flags: .command, target: .windows)
+                == MappedStreamKey(scanCode: expectedScanCode, modifiers: 0x02))
+    }
+
+    @Test
+    func testCommandQRequiresConfirmationWithEitherShortcutMode() {
+        var settings = StreamKeyboardSettings()
+        let q = UInt16(kVK_ANSI_Q)
+        #expect(settings.requiresQuitConfirmation(keyCode: q, flags: .command))
+        #expect(!settings.requiresQuitConfirmation(keyCode: q, flags: .control))
+        settings.smartMatch = false
+        #expect(!settings.requiresQuitConfirmation(keyCode: q, flags: .command))
+        settings.systemShortcutPassthrough = true
+        #expect(settings.requiresQuitConfirmation(keyCode: q, flags: .command))
+        #expect(!settings.requiresQuitConfirmation(keyCode: UInt16(kVK_ANSI_W), flags: .command))
     }
 
     @Test @MainActor

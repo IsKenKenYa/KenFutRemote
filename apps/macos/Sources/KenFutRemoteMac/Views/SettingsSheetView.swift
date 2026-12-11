@@ -31,10 +31,8 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
 struct SettingsSheetView: View {
     @Bindable var store: AppStore
-    @Environment(\.dismissWindow) private var dismissWindow
     @AppStorage("kfr.appearance") private var appearanceRaw: String = KfrAppearanceMode.system.rawValue
 
-    @State private var selectedTab: SettingsTab
     @State private var launchStatus: String?
     @State private var launchAtLogin = false
     @State private var changingLaunchAtLogin = false
@@ -48,11 +46,6 @@ struct SettingsSheetView: View {
     @State private var copiedVersion = false
     @State private var showThirdPartyNotices = false
 
-    init(store: AppStore) {
-        self.store = store
-        _selectedTab = State(initialValue: store.settingsInitialTab)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             settingsHeader
@@ -60,7 +53,7 @@ struct SettingsSheetView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: CcSpace.s4) {
-                    switch selectedTab {
+                    switch store.settingsTab {
                     case .general:
                         generalTab
                     case .security:
@@ -86,16 +79,12 @@ struct SettingsSheetView: View {
         .frame(width: 680, height: 560)
         .background(CcPalette.bgContent)
         .onAppear {
-            selectedTab = store.settingsInitialTab
             launchAtLogin = SMAppService.mainApp.status == .enabled
             store.permissions.refreshAllNoPrompt()
             store.diagnostics.refreshHardwareProfile(engineAbiVersion: store.engineAbiVersion)
         }
-        .onChange(of: store.settingsInitialTab) { _, nextTab in
-            selectedTab = nextTab
-        }
         .onExitCommand {
-            dismissWindow(id: "settings")
+            NSApp.keyWindow?.performClose(nil)
         }
         .sheet(isPresented: $showThirdPartyNotices) {
             thirdPartyNoticesSheet
@@ -107,7 +96,7 @@ struct SettingsSheetView: View {
     private var settingsHeader: some View {
         VStack(spacing: 4) {
             ZStack {
-                Text(selectedTab.rawValue)
+                Text(store.settingsTab.rawValue)
                     .font(CcType.bodySemibold)
                     .foregroundStyle(CcPalette.textPrimary)
             }
@@ -116,9 +105,9 @@ struct SettingsSheetView: View {
 
             HStack(spacing: 2) {
                 ForEach(SettingsTab.allCases) { tab in
-                    let isSelected = selectedTab == tab
+                    let isSelected = store.settingsTab == tab
                     Button {
-                        selectedTab = tab
+                        store.settingsTab = tab
                     } label: {
                         VStack(spacing: 3) {
                             ZStack(alignment: .topTrailing) {
@@ -226,16 +215,7 @@ struct SettingsSheetView: View {
                     title: "被控时遮挡本机屏幕并静音",
                     subtitle: "物理显示器显示黑屏、扬声器静音；断开或锁屏后自动恢复（Ctrl+Option+Shift+P 退出）"
                 ) {
-                    Toggle("被控时遮挡本机屏幕并静音", isOn: Binding(
-                        get: { store.privacyScreen.isActive },
-                        set: { enabled in
-                            if enabled {
-                                store.privacyScreen.activate(muteLocalSpeaker: true)
-                            } else {
-                                store.privacyScreen.deactivate()
-                            }
-                        }
-                    ))
+                    Toggle("被控时遮挡本机屏幕并静音", isOn: $store.autoPrivacyScreenOnIncoming)
                     .labelsHidden()
                     .toggleStyle(.switch)
                 }

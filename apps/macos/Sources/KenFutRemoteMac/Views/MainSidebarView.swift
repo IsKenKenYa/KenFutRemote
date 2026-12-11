@@ -7,7 +7,9 @@ import SwiftUI
 
 struct MainSidebarView: View {
     @Bindable var store: AppStore
+    let registerOpenWindow: (OpenWindowAction) -> Void
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var ownedExpanded = true
@@ -34,19 +36,9 @@ struct MainSidebarView: View {
         }
         .background(CcPalette.bgContent)
         .ignoresSafeArea(.container, edges: .top)
-        .task {
-            await store.bootstrap()
-        }
-        .onChange(of: store.settingsOpenRequestToken) { _, _ in
-            openWindow(id: "settings")
-        }
-        .sheet(
-            item: Binding(
-                get: { store.incomingRequests.first },
-                set: { _ in }
-            )
-        ) { peer in
-            IncomingRequestDialogView(store: store, peer: peer)
+        .onAppear {
+            registerOpenWindow(openWindow)
+            store.showSettings = { [openSettings] in openSettings() }
         }
         .sheet(item: $rustDeskConnection) { device in
             rustDeskConnectSheet(device)

@@ -11,7 +11,6 @@ final class StreamWindowRef {
 }
 
 struct RemotePointerInputCaptureView: NSViewRepresentable {
-    let windowRef: StreamWindowRef
     let videoWidth: Int
     let videoHeight: Int
     let cursorShape: String
@@ -20,7 +19,6 @@ struct RemotePointerInputCaptureView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> PointerCaptureNSView {
         let v = PointerCaptureNSView()
-        v.windowRef = windowRef
         v.videoWidth = videoWidth
         v.videoHeight = videoHeight
         v.updateCursor(shape: cursorShape, hardwareCursor: hardwareCursor)
@@ -29,7 +27,6 @@ struct RemotePointerInputCaptureView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: PointerCaptureNSView, context: Context) {
-        nsView.windowRef = windowRef
         nsView.videoWidth = videoWidth
         nsView.videoHeight = videoHeight
         nsView.updateCursor(shape: cursorShape, hardwareCursor: hardwareCursor)
@@ -38,7 +35,6 @@ struct RemotePointerInputCaptureView: NSViewRepresentable {
 }
 
 final class PointerCaptureNSView: NSView {
-    weak var windowRef: StreamWindowRef?
     var videoWidth: Int = 0
     var videoHeight: Int = 0
     weak var input: StreamInputRouter?
@@ -51,6 +47,7 @@ final class PointerCaptureNSView: NSView {
     private var focusObservers: [NSObjectProtocol] = []
 
     override var acceptsFirstResponder: Bool { input?.acceptsInput == true }
+    override var mouseDownCanMoveWindow: Bool { false }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         input?.acceptsInput == true ? super.hitTest(point) : nil
@@ -86,9 +83,6 @@ final class PointerCaptureNSView: NSView {
         if newWindow == nil {
             releaseHeldButtons()
             removeFocusObservers()
-            if windowRef?.window === window {
-                windowRef?.window = nil
-            }
         }
         super.viewWillMove(toWindow: newWindow)
     }
@@ -96,8 +90,8 @@ final class PointerCaptureNSView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         removeFocusObservers()
-        windowRef?.window = window
         guard let win = window else { return }
+        win.isMovableByWindowBackground = false
         let nc = NotificationCenter.default
         focusObservers.append(
             nc.addObserver(forName: NSWindow.didResignKeyNotification, object: win, queue: .main) { [weak self] _ in
@@ -250,7 +244,8 @@ final class PointerCaptureNSView: NSView {
 
 @MainActor
 func monitorStreamKeyboard(windowRef: StreamWindowRef, input: StreamInputRouter,
-                           target: DevicePlatform, settings: @escaping () -> StreamKeyboardSettings) -> Any? {
+                           target: DevicePlatform, settings: @escaping () -> StreamKeyboardSettings,
+                           onQuit: @escaping () -> Void) -> Any? {
     NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { event in
         guard let window = windowRef.window, event.window === window,
               window.isKeyWindow, window.attachedSheet == nil, input.acceptsInput else { return event }
@@ -259,6 +254,10 @@ func monitorStreamKeyboard(windowRef: StreamWindowRef, input: StreamInputRouter,
         let flags = event.modifierFlags
         let keyCode = event.keyCode
         let isHeld = input.isHoldingPhysicalKey(keyCode)
+        if !isHeld, settings.requiresQuitConfirmation(keyCode: keyCode, flags: flags) {
+            if event.type == .keyDown, !event.isARepeat { onQuit() }
+            return nil
+        }
         if event.type != .flagsChanged,
            !isHeld, settings.keepsShortcutLocal(keyCode: keyCode, flags: flags) {
             return event

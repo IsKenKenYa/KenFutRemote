@@ -48,6 +48,9 @@ struct StreamSessionView: View {
     @State private var captureHeight: Int = 0
     @State private var presentedFrames: Int = 0
     @State private var captureError: String?
+    @State private var commandToast: String?
+    @State private var commandToastTask: Task<Void, Never>?
+    @State private var lastInputErrorAt: ContinuousClock.Instant?
     @State private var captureErrorCode: String?
     @State private var captureErrorDetail: String?
     @State private var captureDiagnosticReport: String?
@@ -57,6 +60,8 @@ struct StreamSessionView: View {
     @State private var isStartingCapture = false
     @State private var localKeyMonitor: Any?
     @State private var streamWindowRef = StreamWindowRef()
+    @State private var isFullScreen = false
+    @State private var isConfirmingQuit = false
     @State private var didNotifyDisconnect = false
     @State private var liveRouteTag: String?
     @State private var inputEvents: AsyncStream<StreamInputEvent>.Continuation?
@@ -119,6 +124,72 @@ struct StreamSessionView: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            if !isFullScreen { streamControls }
+            remoteCanvas
+        }
+        .ignoresSafeArea(.container, edges: isFullScreen ? .all : .top)
+        .background {
+            WindowChromeConfigurator { window in
+                streamWindowRef.window = window
+                Task { @MainActor in
+                    guard streamWindowRef.window === window else { return }
+                    isFullScreen = window.styleMask.contains(.fullScreen)
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { notification in
+            if notification.object as? NSWindow === streamWindowRef.window { isFullScreen = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { notification in
+            if notification.object as? NSWindow === streamWindowRef.window { isFullScreen = false }
+        }
+        .alert("结束远控会话？", isPresented: $isConfirmingQuit) {
+            Button("仅断开当前会话", action: triggerDisconnect)
+            Button("退出 KenFutRemote", role: .destructive) { NSApp.terminate(nil) }
+            Button("取消", role: .cancel) {}
+        }
+        .sheet(item: $activeSheet) { sheet in
+            if let handle = rdLink?.handle, rdReady {
+                switch sheet {
+                case .fileTransfer:
+                    FileTransferSplitView(service: rdService, handle: handle, peerName: session.device.displayName)
+                case .terminal:
+                    TerminalSessionView(service: rdService, peerId: session.device.id, peerName: session.device.displayName)
+                }
+            }
+        }
+        .sheet(item: $authentication) { challenge in
+            SessionAuthenticationSheet(challenge: challenge, submit: { code, trusted in
+                try await authenticate(challenge, code: code, trusted: trusted)
+            }, cancel: triggerDisconnect)
+            .id(challenge.id)
+        }
+        .task(id: attempt) {
+            if isLocalMacLoopback {
+                await startLocalLoopbackIfApplicable(bypassPreflight: false)
+            } else if let target = session.rdTarget {
+                let password = nextPassword ?? target.password
+                nextPassword = nil
+                await startRustDesk(mode: target.mode, password: password, attempt: attempt)
+            }
+        }
+        .task(id: clipboardPollingHandle) {
+            if let handle = clipboardPollingHandle { await pollClipboard(handle: handle) }
+        }
+        .onChange(of: activeResolution) { _, newPreset in
+            Task { await captureSource?.update(targetFps: activeTargetFps, resolutionPreset: newPreset) }
+        }
+        .onChange(of: activeTargetFps) { _, newFps in
+            Task { await captureSource?.update(targetFps: newFps, resolutionPreset: activeResolution) }
+        }
+        .onChange(of: filterMode) { _, newMode in
+            Task { await captureSource?.updateFilterMode(newMode) }
+        }
+        .onDisappear { triggerDisconnect() }
+    }
+
+    private var remoteCanvas: some View {
         ZStack(alignment: .top) {
             MetalStreamView(
                 configuration: MetalRenderConfiguration(
@@ -157,18 +228,15 @@ struct StreamSessionView: View {
                     }
                 }
             )
-            .ignoresSafeArea()
 
             if !isLocalMacLoopback {
                 RemotePointerInputCaptureView(
-                    windowRef: streamWindowRef,
                     videoWidth: captureWidth,
                     videoHeight: captureHeight,
                     cursorShape: input.acceptsInput && syncRemoteCursorShape ? remoteCursorShape : "arrow",
                     hardwareCursor: input.acceptsInput && syncRemoteCursorShape ? remoteHardwareCursor : nil,
                     input: input
                 )
-                .ignoresSafeArea()
             }
 
             if let captureError {
@@ -215,8 +283,8 @@ struct StreamSessionView: View {
                 )
             }
 
-            // 右侧连接质量面板（默认收起只留 22×72pt 边缘把手，不遮挡画面）
-            StreamConnectionQualityPanel(
+            if isFullScreen || showTelemetryOsd {
+                StreamConnectionQualityPanel(
                 isExpanded: $showTelemetryOsd,
                 isLocalMacLoopback: isLocalMacLoopback,
                 routeLabel: qualityRouteLabel,
@@ -231,11 +299,45 @@ struct StreamSessionView: View {
                 captureWidth: captureWidth,
                 captureHeight: captureHeight,
                 pixelFormatLabel: pixelFormatLabel
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+            }
 
-            // 顶部居中悬浮毛玻璃胶囊控制栏
-            StreamFloatingCapsuleBar(
+            if isFullScreen { streamControls }
+
+            if let warning = activeHighLoadWarning, warning != dismissedLoadWarning {
+                highLoadWarningBanner(warning)
+                    .padding(.top, isFullScreen ? 56 : 8)
+                    .padding(.horizontal, CcSpace.s4)
+                    .transition(.opacity)
+            }
+        }
+        .modifier(StreamDragDropOverlay(sendRustDeskFiles: rdFileSender))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .bottomTrailing) {
+            if let commandToast {
+                HStack(spacing: CcSpace.s2) {
+                    Text(commandToast)
+                        .font(CcType.footnote)
+                        .lineLimit(3)
+                    Button(action: dismissCommandToast) {
+                        Image(systemName: "xmark")
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭提示")
+                }
+                .padding(8)
+                .frame(maxWidth: 320)
+                .background(.regularMaterial, in: .rect(cornerRadius: 10))
+                .padding(12)
+            }
+        }
+    }
+
+    private var streamControls: some View {
+        StreamFloatingCapsuleBar(
+                isFullScreen: isFullScreen,
                 deviceName: session.device.displayName,
                 isLocalMacLoopback: isLocalMacLoopback,
                 routeLabel: qualityRouteLabel,
@@ -289,54 +391,9 @@ struct StreamSessionView: View {
                 onSendKeyChord: { chord in sendSystemKeyChord(chord) },
                 onOpenFileTransfer: { activeSheet = .fileTransfer },
                 onOpenTerminal: { activeSheet = .terminal },
-                onToggleFullscreen: { (streamWindowRef.window ?? NSApp.keyWindow)?.toggleFullScreen(nil) },
+                onToggleFullscreen: { streamWindowRef.window?.toggleFullScreen(nil) },
                 onDisconnect: { triggerDisconnect() }
-            )
-
-            if let warning = activeHighLoadWarning, warning != dismissedLoadWarning {
-                highLoadWarningBanner(warning)
-                    .padding(.top, 56)
-                    .padding(.horizontal, CcSpace.s4)
-                    .transition(.opacity)
-            }
-        }
-        .modifier(StreamDragDropOverlay(sendRustDeskFiles: rdFileSender))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .sheet(item: $activeSheet) { sheet in
-            if let handle = rdLink?.handle, rdReady {
-                switch sheet {
-                case .fileTransfer:
-                    FileTransferSplitView(service: rdService, handle: handle, peerName: session.device.displayName)
-                case .terminal:
-                    TerminalSessionView(service: rdService, peerId: session.device.id, peerName: session.device.displayName)
-                }
-            }
-        }
-        .sheet(item: $authentication) { challenge in
-            SessionAuthenticationSheet(challenge: challenge, submit: { code, trusted in
-                try await authenticate(challenge, code: code, trusted: trusted)
-            }, cancel: triggerDisconnect)
-            .id(challenge.id)
-        }
-        .task(id: attempt) {
-            if isLocalMacLoopback {
-                await startLocalLoopbackIfApplicable(bypassPreflight: false)
-            } else if let target = session.rdTarget {
-                let password = nextPassword ?? target.password
-                nextPassword = nil
-                await startRustDesk(mode: target.mode, password: password, attempt: attempt)
-            }
-        }
-        .onChange(of: activeResolution) { _, newPreset in
-            Task { await captureSource?.update(targetFps: activeTargetFps, resolutionPreset: newPreset) }
-        }
-        .onChange(of: activeTargetFps) { _, newFps in
-            Task { await captureSource?.update(targetFps: newFps, resolutionPreset: activeResolution) }
-        }
-        .onChange(of: filterMode) { _, newMode in
-            Task { await captureSource?.updateFilterMode(newMode) }
-        }
-        .onDisappear { triggerDisconnect() }
+        )
     }
 
     private func triggerDisconnect() {
@@ -472,11 +529,16 @@ struct StreamSessionView: View {
                 statsTask = pollStats(handle: connected.handle, attempt: current)
                 for await event in connected.events where event.sessionHandle == connected.handle {
                     guard attempt == current, !didNotifyDisconnect, !Task.isCancelled else { break }
-                    if !applyRustDeskEvent(event) { break }
+                    if !(await applyRustDeskEvent(event)) { break }
+                }
+                if attempt == current, !Task.isCancelled, !didNotifyDisconnect, captureError == nil {
+                    captureError = "远端会话已断开，请检查对方设备状态后重试。"
                 }
             }
         } catch {
-            if current == attempt { captureError = error.localizedDescription }
+            if current == attempt, !Task.isCancelled, !didNotifyDisconnect {
+                captureError = error.localizedDescription
+            }
         }
         statsTask?.cancel()
         if current == attempt { pauseRemoteSession() }
@@ -488,9 +550,11 @@ struct StreamSessionView: View {
         let (events, continuation) = AsyncStream<StreamInputEvent>.makeStream()
         inputEvents = continuation
         input.attach { event in continuation.yield(event) }
-        localKeyMonitor = monitorStreamKeyboard(windowRef: streamWindowRef, input: input, target: session.device.platform) {
-            keyboardSettings
-        }
+        localKeyMonitor = monitorStreamKeyboard(
+            windowRef: streamWindowRef, input: input, target: session.device.platform,
+            settings: { keyboardSettings },
+            onQuit: { isConfirmingQuit = true }
+        )
         return Task {
             for await event in events {
                 do {
@@ -499,9 +563,12 @@ struct StreamSessionView: View {
                         else { try bridge.sendInput(handle, event.rustDeskJSON()) }
                     }
                 } catch {
-                    if current == attempt && rdReady {
-                        input.grantInput(false)
-                        captureError = error.localizedDescription
+                    let now = ContinuousClock.now
+                    if current == attempt, rdReady,
+                       lastInputErrorAt.map({ $0.duration(to: now) >= .seconds(3) }) ?? true {
+                        lastInputErrorAt = now
+                        diagnostics.log(level: "WARN", category: "input", error.localizedDescription)
+                        showCommandToast("远端未收到此输入，请重试。")
                     }
                 }
             }
@@ -529,7 +596,7 @@ struct StreamSessionView: View {
         }
     }
 
-    private func applyRustDeskEvent(_ event: KfrRdEvent) -> Bool {
+    private func applyRustDeskEvent(_ event: KfrRdEvent) async -> Bool {
         if case .authentication(let challenge) = event.payload {
             rdReady = false
             input.grantInput(false)
@@ -541,6 +608,11 @@ struct StreamSessionView: View {
         case .sessionState:
             switch event.state {
             case "connecting": statusText = "正在连接远端设备…"
+            case "reconnecting":
+                rdReady = false
+                input.grantInput(false)
+                activeSheet = nil
+                statusText = "正在重新连接远端设备…"
             case "connected":
                 authentication = nil
                 rdReady = true
@@ -608,7 +680,9 @@ struct StreamSessionView: View {
                 remoteHardwareCursor = cursor
             }
         case .clipboard:
-            if rdReady, clipboardSyncEnabled, let text = event.text { clipboardSync.applyRemoteText(text) }
+            if clipboardPollingHandle != nil, let text = event.text {
+                await clipboardSync.applyRemoteText(text)
+            }
         default:
             break
         }
@@ -659,6 +733,31 @@ struct StreamSessionView: View {
         return { paths in try await service.perform { try $0.sendFiles(handle, paths) } }
     }
 
+    private var clipboardPollingHandle: UInt64? {
+        guard rdReady, clipboardSyncEnabled, !isLocalMacLoopback else { return nil }
+        return rdLink?.handle
+    }
+
+    private func pollClipboard(handle: UInt64) async {
+        await clipboardSync.beginPolling()
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+                guard clipboardPollingHandle == handle else { return }
+                guard let text = await clipboardSync.pollLocalText() else { continue }
+                guard clipboardPollingHandle == handle, !Task.isCancelled else { return }
+                try await rdService.perform {
+                    try Task.checkCancellation()
+                    try $0.setClipboard(handle, text: text)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                diagnostics.log(level: "WARN", category: "clipboard", "同步本地剪贴板失败。")
+            }
+        }
+    }
+
     private func runRustDeskCommand(
         _ command: @escaping @Sendable (KfrRdBridge, UInt64) throws -> Void,
         onSuccess: @escaping () -> Void
@@ -669,9 +768,26 @@ struct StreamSessionView: View {
                 try await rdService.perform { try command($0, handle) }
                 if handle == rdLink?.handle { onSuccess() }
             } catch {
-                if handle == rdLink?.handle { captureError = error.localizedDescription }
+                diagnostics.log(level: "WARN", category: "session-command", error.localizedDescription)
+                if rdReady, handle == rdLink?.handle { showCommandToast("远端操作失败，请重试。") }
             }
         }
+    }
+
+    private func showCommandToast(_ message: String) {
+        commandToastTask?.cancel()
+        commandToast = message
+        commandToastTask = Task {
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            dismissCommandToast()
+        }
+    }
+
+    private func dismissCommandToast() {
+        commandToastTask?.cancel()
+        commandToastTask = nil
+        commandToast = nil
     }
 
     private func removeRemoteKeyboardMonitor() {
@@ -742,6 +858,8 @@ struct StreamSessionView: View {
     }
 
     private func pauseRemoteSession() {
+        dismissCommandToast()
+        lastInputErrorAt = nil
         rdReady = false
         rdLink = nil
         authentication = nil

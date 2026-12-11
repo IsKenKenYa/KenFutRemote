@@ -26,27 +26,22 @@ public final class MacPrivacyScreenController {
     @ObservationIgnored
     private var observers: [NSObjectProtocol] = []
     @ObservationIgnored
-    private nonisolated(unsafe) var mutedAudioDevice: AudioDeviceID = kAudioObjectUnknown
+    private let speaker = PrivacyScreenSpeaker()
+    @ObservationIgnored
+    private var speakerTask: Task<Void, Never>?
 
     public init() {}
 
     deinit {
-        // Safe teardown regardless of release thread: tear down AppKit panels on main thread,
-        // and always attempt direct CoreAudio unmute if we muted the output device.
-        let deviceToUnmute = mutedAudioDevice
         if Thread.isMainThread {
             MainActor.assumeIsolated {
                 deactivate()
             }
-        } else if deviceToUnmute != kAudioObjectUnknown {
-            var muteAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyMute,
-                mScope: kAudioObjectPropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var unmute: UInt32 = 0
-            let size = UInt32(MemoryLayout<UInt32>.size)
-            _ = AudioObjectSetPropertyData(deviceToUnmute, &muteAddr, 0, nil, size, &unmute)
+        } else if let speakerTask {
+            Task { [speaker] in
+                await speakerTask.value
+                await speaker.restoreMute()
+            }
         }
     }
 
@@ -103,7 +98,7 @@ public final class MacPrivacyScreenController {
         onOverlayWindowIDsChanged?(ids)
 
         if muteLocalSpeaker {
-            muteDefaultSpeakerIfUnmuted()
+            setSpeakerMuted(true)
         }
 
         installSafetyEscapeMonitors()
@@ -113,9 +108,7 @@ public final class MacPrivacyScreenController {
     public func deactivate() {
         removeSafetyEscapeMonitors()
 
-        if isSpeakerMutedBySession {
-            restoreSpeakerMute()
-        }
+        if speakerTask != nil { setSpeakerMuted(false) }
 
         for panel in panels {
             panel.orderOut(nil)
@@ -124,6 +117,24 @@ public final class MacPrivacyScreenController {
         activeOverlayWindowIDs.removeAll()
         isActive = false
         onOverlayWindowIDsChanged?([])
+    }
+
+    func waitForAudioRestore() async {
+        await speakerTask?.value
+    }
+
+    private func setSpeakerMuted(_ muted: Bool) {
+        let previous = speakerTask
+        speakerTask = Task { [weak self, speaker] in
+            // 按请求顺序操作，快速连接和断开时也能恢复原静音状态。
+            await previous?.value
+            if muted {
+                await speaker.muteIfUnmuted()
+            } else {
+                await speaker.restoreMute()
+            }
+            self?.isSpeakerMutedBySession = await speaker.isMutedBySession
+        }
     }
 
     // MARK: - Emergency Exit & Lifecycle Observers
@@ -177,55 +188,58 @@ public final class MacPrivacyScreenController {
         observers.removeAll()
     }
 
-    // MARK: - CoreAudio Default Output Mute / Restore
+}
 
-    private static var defaultOutputAddress = AudioObjectPropertyAddress(
+private actor PrivacyScreenSpeaker {
+    private var mutedAudioDevice: AudioDeviceID = kAudioObjectUnknown
+    var isMutedBySession: Bool { mutedAudioDevice != kAudioObjectUnknown }
+
+    private static let defaultOutputAddress = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDefaultOutputDevice,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain
     )
 
-    private static var muteAddress = AudioObjectPropertyAddress(
+    private static let muteAddress = AudioObjectPropertyAddress(
         mSelector: kAudioDevicePropertyMute,
         mScope: kAudioObjectPropertyScopeOutput,
         mElement: kAudioObjectPropertyElementMain
     )
 
-    private func muteDefaultSpeakerIfUnmuted() {
+    func muteIfUnmuted() {
+        guard !isMutedBySession else { return }
+        var outputAddress = Self.defaultOutputAddress
+        var muteAddress = Self.muteAddress
         var device = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         guard AudioObjectGetPropertyData(
             AudioObjectID(kAudioObjectSystemObject),
-            &Self.defaultOutputAddress,
+            &outputAddress,
             0, nil, &size, &device
         ) == noErr, device != kAudioObjectUnknown else { return }
 
         var settable: DarwinBoolean = false
-        guard AudioObjectIsPropertySettable(device, &Self.muteAddress, &settable) == noErr,
+        guard AudioObjectIsPropertySettable(device, &muteAddress, &settable) == noErr,
               settable.boolValue else { return }
 
         var currentMute: UInt32 = 0
         var muteSize = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(device, &Self.muteAddress, 0, nil, &muteSize, &currentMute) == noErr,
+        guard AudioObjectGetPropertyData(device, &muteAddress, 0, nil, &muteSize, &currentMute) == noErr,
               currentMute == 0 else { return }
 
         var enableMute: UInt32 = 1
-        if AudioObjectSetPropertyData(device, &Self.muteAddress, 0, nil, muteSize, &enableMute) == noErr {
+        if AudioObjectSetPropertyData(device, &muteAddress, 0, nil, muteSize, &enableMute) == noErr {
             mutedAudioDevice = device
-            isSpeakerMutedBySession = true
         }
     }
 
-    private func restoreSpeakerMute() {
-        guard mutedAudioDevice != kAudioObjectUnknown else {
-            isSpeakerMutedBySession = false
-            return
-        }
+    func restoreMute() {
+        guard isMutedBySession else { return }
+        var muteAddress = Self.muteAddress
         var unmute: UInt32 = 0
         let size = UInt32(MemoryLayout<UInt32>.size)
-        if AudioObjectSetPropertyData(mutedAudioDevice, &Self.muteAddress, 0, nil, size, &unmute) == noErr {
+        if AudioObjectSetPropertyData(mutedAudioDevice, &muteAddress, 0, nil, size, &unmute) == noErr {
             mutedAudioDevice = kAudioObjectUnknown
-            isSpeakerMutedBySession = false
         }
     }
 }

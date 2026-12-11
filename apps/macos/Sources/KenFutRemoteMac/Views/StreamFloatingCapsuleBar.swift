@@ -12,6 +12,7 @@ enum StreamKeyChord: String, CaseIterable {
 
 
 struct StreamFloatingCapsuleBar: View {
+    let isFullScreen: Bool
     let deviceName: String
     let isLocalMacLoopback: Bool
     let routeLabel: String
@@ -80,6 +81,21 @@ struct StreamFloatingCapsuleBar: View {
 
 
     var body: some View {
+        if isFullScreen {
+            floatingBar
+        } else {
+            StreamSessionTopBar(deviceName: deviceName, routeLabel: routeLabel, healthColor: healthColor) {
+                if isLocalMacLoopback {
+                    localLoopbackControls
+                } else {
+                    remoteControls
+                }
+                disconnectButton
+            }
+        }
+    }
+
+    private var floatingBar: some View {
         capsuleContainer
             .padding(.top, 14)
             .padding(.horizontal, CcSpace.s3)
@@ -215,20 +231,7 @@ struct StreamFloatingCapsuleBar: View {
 
             capsuleDivider
 
-            Button(action: onDisconnect) {
-                HStack(spacing: 5) {
-                    Image(systemName: KfrIcon.disconnect.rawValue)
-                        .font(.system(size: 13))
-                    Text("断开")
-                        .font(CcType.footnoteMedium)
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .frame(height: 28)
-                .background(CcPalette.overlayDanger, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("断开远控连接")
+            disconnectButton
         }
         .padding(5)
         .modifier(CcGlassSurface(
@@ -238,9 +241,33 @@ struct StreamFloatingCapsuleBar: View {
         ))
     }
 
+    private var disconnectButton: some View {
+        Button(action: onDisconnect) {
+            Label("断开", systemImage: KfrIcon.disconnect.rawValue)
+                .font(CcType.footnoteMedium)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(CcPalette.overlayDanger, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("断开远控连接")
+    }
+
     @ViewBuilder
     private var remoteControls: some View {
-        // 显示器切换
+        if isFullScreen {
+            floatingDisplaySelector
+        } else if remoteDisplays.count > 1 {
+            displayTabs
+        }
+
+        streamPresetMenu
+        remoteSessionControls
+    }
+
+    @ViewBuilder
+    private var floatingDisplaySelector: some View {
         if remoteDisplays.count <= 1 {
             capsuleButton(
                 title: "屏 1",
@@ -275,7 +302,34 @@ struct StreamFloatingCapsuleBar: View {
             .help("切换远端显示器")
         }
 
-        // 三档帧率与画质预设
+    }
+
+    private var displayTabs: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 2) {
+                ForEach(remoteDisplays) { display in
+                    let selected = display.index == activeDisplayIndex
+                    Button {
+                        onSelectDisplay(display.index)
+                    } label: {
+                        Text("屏 \(Int(display.index) + 1)")
+                            .font(CcType.footnoteMedium)
+                            .foregroundStyle(CcPalette.overlayText)
+                            .frame(width: 42, height: 24)
+                            .background(selected ? CcPalette.accent : CcPalette.overlayBtn, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(display.label)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
+        .frame(width: min(174, CGFloat(remoteDisplays.count) * 44 - 2), height: 24)
+        .accessibilityLabel("切换远端显示器")
+    }
+
+    private var streamPresetMenu: some View {
         Menu {
             ForEach(StreamPreset.allCases) { preset in
                 Button {
@@ -295,7 +349,10 @@ struct StreamFloatingCapsuleBar: View {
         .fixedSize()
         .disabled(!rustDeskReady)
         .help("切换帧率与画质档位")
+    }
 
+    @ViewBuilder
+    private var remoteSessionControls: some View {
         // 控制 / 仅观看模式
         let viewing = input.isViewOnly || !input.canControl
         capsuleIconButton(
@@ -531,6 +588,44 @@ struct StreamFloatingCapsuleBar: View {
             .frame(width: 28, height: 28)
             .background(active ? CcPalette.accent : Color.clear, in: Capsule())
             .contentShape(Capsule())
+    }
+}
+
+struct StreamSessionTopBar<Controls: View>: View {
+    let deviceName: String
+    let routeLabel: String
+    let healthColor: Color
+    @ViewBuilder let controls: Controls
+
+    var body: some View {
+        HStack(spacing: 8) {
+            CcStatusDot(color: healthColor)
+                .accessibilityHidden(true)
+            Text(deviceName)
+                .font(CcType.footnoteMedium)
+                .foregroundStyle(CcPalette.overlayText)
+                .lineLimit(1)
+                .help(deviceName)
+            Text(routeLabel)
+                .font(CcType.footnote)
+                .foregroundStyle(CcPalette.overlayMuted)
+                .lineLimit(1)
+            if #available(macOS 15.0, *) {
+                Rectangle()
+                    .fill(.clear)
+                    .contentShape(Rectangle())
+                    .gesture(WindowDragGesture())
+                    .accessibilityHidden(true)
+            } else {
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: CcSpace.s1) { controls }
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.leading, 76)
+        .padding(.trailing, 8)
+        .frame(height: 34)
+        .background(Color(srgbHex: 0x141418))
     }
 }
 

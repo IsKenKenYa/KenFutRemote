@@ -18,11 +18,15 @@ final class AppStore {
     let privacyScreen = MacPrivacyScreenController()
     let rdService = KfrRdService()
     let ownedDevices: [DeviceItem]
+    private let defaults: UserDefaults
+    private static let autoPrivacyScreenKey = "kfr.autoPrivacyScreenOnIncoming"
     var rdIdentity: KfrRdLocalIdentity?
     var rdIdentityError: String?
     var rustDeskAccount: String?
     private(set) var rustDeskPeers: [KfrRdPeer] = []
-    private(set) var incomingRequests: [KfrRdIncomingPeer] = []
+    private(set) var incomingRequests: [KfrRdIncomingPeer] = [] {
+        didSet { onIncomingRequestsChanged?(oldValue) }
+    }
     private(set) var incomingControllers: [KfrRdIncomingPeer] = []
     private(set) var pendingIncomingActions: Set<UInt32> = []
 
@@ -32,14 +36,20 @@ final class AppStore {
     var activeSessionsById: [String: ActiveStreamSession] = [:]
     private(set) var streamInputs: [String: StreamInputRouter] = [:]
     var streamKeyboardSettings = StreamKeyboardSettings()
-    var settingsInitialTab: SettingsTab = .general
-    var settingsOpenRequestToken = 0
+    var settingsTab: SettingsTab = .general
+    var autoPrivacyScreenOnIncoming: Bool {
+        didSet { defaults.set(autoPrivacyScreenOnIncoming, forKey: Self.autoPrivacyScreenKey) }
+    }
     var alertMessage: String?
     private var hostBridge: KfrRdBridge?
     var engineAbiVersion: UInt32? { hostBridge?.abiVersion }
     @ObservationIgnored private var eventTask: Task<Void, Never>?
+    @ObservationIgnored var onIncomingRequestsChanged: (([KfrRdIncomingPeer]) -> Void)?
+    @ObservationIgnored var showSettings: (() -> Void)?
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        autoPrivacyScreenOnIncoming = defaults.bool(forKey: Self.autoPrivacyScreenKey)
         let screen = NSScreen.main
         let width = Int((screen?.frame.width ?? 0) * (screen?.backingScaleFactor ?? 1))
         let height = Int((screen?.frame.height ?? 0) * (screen?.backingScaleFactor ?? 1))
@@ -124,7 +134,7 @@ final class AppStore {
         }
     }
 
-    private func applyRustDeskEvent(_ event: KfrRdEvent) {
+    func applyRustDeskEvent(_ event: KfrRdEvent) {
         switch event.payload {
         case .incomingRequest(let peer):
             if peer.authorized == false, !incomingRequests.contains(where: { $0.id == peer.id }),
@@ -135,9 +145,11 @@ final class AppStore {
             incomingRequests.removeAll { $0.id == peer.id }
             incomingControllers.removeAll { $0.id == peer.id }
             incomingControllers.append(peer)
+            if autoPrivacyScreenOnIncoming { privacyScreen.activate(muteLocalSpeaker: true) }
         case .incomingClosed(let peer):
             incomingRequests.removeAll { $0.id == peer.connectionId }
             incomingControllers.removeAll { $0.id == peer.connectionId }
+            if incomingControllers.isEmpty { privacyScreen.deactivate() }
         default:
             break
         }
@@ -228,9 +240,14 @@ final class AppStore {
         return session
     }
 
-    func openSettings(tab: SettingsTab = .general) {
-        settingsInitialTab = tab
-        settingsOpenRequestToken += 1
+    func openSettings(tab: SettingsTab = .general, using action: (() -> Void)? = nil) {
+        settingsTab = tab
+        NSApp.activate()
+        if let show = action ?? showSettings {
+            show()
+        } else if !NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) {
+            diagnostics.log(level: "WARN", category: "settings", "无法打开设置窗口。")
+        }
     }
 
     func disconnect(sessionId: String) {

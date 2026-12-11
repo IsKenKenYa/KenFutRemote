@@ -290,12 +290,20 @@ struct StreamKeyboardSettings: Equatable {
         return MappedStreamKey(scanCode: outputCode, modifiers: outputFlags)
     }
 
+    func requiresQuitConfirmation(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
+        (smartMatch || systemShortcutPassthrough)
+            && Int(keyCode) == kVK_ANSI_Q
+            && flags.intersection([.command, .control, .option, .shift]) == .command
+    }
+
     func keepsShortcutLocal(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
         guard !systemShortcutPassthrough, flags.contains(.command), !flags.contains(.control) else {
             return false
         }
         switch Int(keyCode) {
-        case kVK_ANSI_Grave, kVK_ANSI_H, kVK_ANSI_M, kVK_ANSI_W, kVK_ANSI_Q, kVK_ANSI_Comma, kVK_Tab:
+        case kVK_ANSI_W:
+            return !smartMatch
+        case kVK_ANSI_Grave, kVK_ANSI_H, kVK_ANSI_M, kVK_ANSI_Q, kVK_ANSI_Comma, kVK_Tab:
             return true
         default:
             return false

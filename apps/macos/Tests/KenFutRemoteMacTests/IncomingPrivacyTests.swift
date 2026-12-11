@@ -1,0 +1,63 @@
+import AppKit
+import Testing
+@testable import KenFutRemoteMac
+
+@MainActor
+struct IncomingPrivacyTests {
+    @Test
+    func preferenceDefaultsOffAndPersistsWithoutActivatingPrivacy() throws {
+        let suite = "kfr.tests.incoming-privacy.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AppStore(defaults: defaults)
+        #expect(!store.autoPrivacyScreenOnIncoming)
+        store.autoPrivacyScreenOnIncoming = true
+        #expect(!store.privacyScreen.isActive)
+        #expect(AppStore(defaults: defaults).autoPrivacyScreenOnIncoming)
+        store.autoPrivacyScreenOnIncoming = false
+        #expect(!AppStore(defaults: defaults).autoPrivacyScreenOnIncoming)
+    }
+
+    @Test
+    func privacyStartsOnConnectAndEndsWhenTheLastControllerCloses() throws {
+        _ = NSApplication.shared
+        let suite = "kfr.tests.incoming-privacy.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let store = AppStore(defaults: defaults)
+        defer {
+            store.shutdownForExit()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let first = try peerEvent("incoming_connected", id: 1, authorized: true)
+        let second = try peerEvent("incoming_connected", id: 2, authorized: true)
+        let firstClosed = try peerEvent("incoming_closed", id: 1, authorized: true)
+        let secondClosed = try peerEvent("incoming_closed", id: 2, authorized: true)
+
+        store.applyRustDeskEvent(first)
+        #expect(!store.privacyScreen.isActive)
+        store.applyRustDeskEvent(firstClosed)
+
+        store.autoPrivacyScreenOnIncoming = true
+        store.applyRustDeskEvent(try peerEvent("incoming_request", id: 1, authorized: false))
+        #expect(store.incomingRequests.count == 1)
+        #expect(!store.privacyScreen.isActive)
+
+        store.applyRustDeskEvent(first)
+        #expect(store.incomingRequests.isEmpty)
+        #expect(store.privacyScreen.isActive)
+        store.applyRustDeskEvent(second)
+        store.applyRustDeskEvent(firstClosed)
+        #expect(store.privacyScreen.isActive)
+        store.applyRustDeskEvent(secondClosed)
+        #expect(!store.privacyScreen.isActive)
+    }
+
+    private func peerEvent(_ type: String, id: UInt32, authorized: Bool) throws -> KfrRdEvent {
+        let json = """
+        {"type":"\(type)","conn_id":\(id),"peer_id":"123456789","name":"Test Mac","ip":"127.0.0.1","authorized":\(authorized)}
+        """
+        return try JSONDecoder().decode(KfrRdEvent.self, from: Data(json.utf8))
+    }
+}

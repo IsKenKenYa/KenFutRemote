@@ -3,13 +3,24 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    static let mainWindowIdentifier = NSUserInterfaceItemIdentifier("KenFutRemote.main")
+    let store = AppStore()
     private let serviceHost = MacSystemServiceHost()
+    private let incomingApproval = IncomingRequestPresenter()
+    var openMainWindow: OpenWindowAction?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
         serviceHost.beginPreventSleep()
+        incomingApproval.configureNotifications()
+        store.onIncomingRequestsChanged = { [weak self] previous in
+            guard let self else { return }
+            incomingApproval.update(store: store, previous: previous)
+        }
+        Task { await store.bootstrap() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -17,69 +28,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
-            NSApp.activate()
+        guard let openMainWindow else { return true }
+        showMainWindow(using: openMainWindow)
+        return false
+    }
+
+    func showMainWindow(using openWindow: OpenWindowAction) {
+        if let window = NSApp.windows.first(where: {
+            $0.identifier == Self.mainWindowIdentifier && ($0.isVisible || $0.isMiniaturized)
+        }) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow(id: "main")
         }
-        return true
+        NSApp.activate()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         serviceHost.endPreventSleep()
-        onWillTerminate?()
-        return .terminateNow
+        store.shutdownForExit()
+        Task {
+            await store.privacyScreen.waitForAudioRestore()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
-    var onWillTerminate: (@MainActor () -> Void)?
     var systemServiceHost: MacSystemServiceHost { serviceHost }
 }
 
 @main
 struct KenFutRemoteApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var store: AppStore
     @AppStorage("kfr.appearance") private var appearanceRaw: String = KfrAppearanceMode.system.rawValue
 
-    init() {
-        _store = State(initialValue: AppStore())
-    }
+    private var store: AppStore { appDelegate.store }
 
     private var preferredScheme: ColorScheme? {
         KfrAppearanceMode(rawValue: appearanceRaw)?.colorScheme
     }
 
     var body: some Scene {
-        WindowGroup("KenFutRemote", id: "main") {
-            MainSidebarView(store: store)
+        Window("KenFutRemote", id: "main") {
+            MainSidebarView(store: store) { appDelegate.openMainWindow = $0 }
                 .frame(minWidth: 880, minHeight: 560)
-                .background(WindowChromeConfigurator())
+                .background(WindowChromeConfigurator(identifier: AppDelegate.mainWindowIdentifier))
                 .preferredColorScheme(preferredScheme)
-                .onAppear {
-                    appDelegate.onWillTerminate = { [store] in
-                        store.shutdownForExit()
-                    }
-                }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1020, height: 660)
-        .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button("设置…") {
-                    store.openSettings(tab: .general)
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
-        }
 
-        // Non-modal Preferences window so macOS System Settings' "Quit & Reopen"
-        // (kAEQuitApplication / Cmd+Q) is never blocked by a window-modal sheet.
-        Window("设置", id: "settings") {
+        Settings {
             SettingsSheetView(store: store)
                 .background(WindowChromeConfigurator())
                 .preferredColorScheme(preferredScheme)
         }
-        .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
 
         // Independent streaming window backed by a dedicated off-main-thread CAMetalLayer.
         WindowGroup("远控画面", id: "stream-session", for: String.self) { $sessionId in
@@ -96,33 +100,28 @@ struct KenFutRemoteApp: App {
         .defaultSize(width: 1280, height: 760)
 
         MenuBarExtra("KenFutRemote", systemImage: "display") {
-            MenuBarStatusContent(store: store, serviceHost: appDelegate.systemServiceHost)
+            MenuBarStatusContent(appDelegate: appDelegate)
         }
     }
 }
 
 private struct MenuBarStatusContent: View {
-    let store: AppStore
-    let serviceHost: MacSystemServiceHost
+    let appDelegate: AppDelegate
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
+        let store = appDelegate.store
+        let serviceHost = appDelegate.systemServiceHost
         let localId = store.rdIdentity?.deviceId.isEmpty == false ? (store.rdIdentity?.deviceId ?? "") : "正在初始化…"
         Text("本机 ID：\(localId)")
         Text(store.incomingControllers.isEmpty ? "状态：后台在线待命" : "状态：正在被 \(store.incomingControllers.count) 台设备控制")
         Divider()
         Button("打开主界面") {
-            if let mainWindow = NSApp.windows.first(where: { $0.canBecomeMain && $0.title != "设置" }) {
-                mainWindow.makeKeyAndOrderFront(nil)
-            } else {
-                openWindow(id: "main")
-            }
-            NSApp.activate()
+            appDelegate.showMainWindow(using: openWindow)
         }
         Button("设置…") {
-            store.openSettings(tab: .general)
-            openWindow(id: "settings")
-            NSApp.activate()
+            store.openSettings(tab: .general) { openSettings() }
         }
         if serviceHost.bundledServicePath != nil {
             Divider()
@@ -180,21 +179,28 @@ private struct StreamSessionWindowHost: View {
 
 /// Narrow AppKit window configurator ensuring solid opaque rendering, standard `.normal` window
 /// level, clean transparent titlebar integration, and zero unintended background-drag/click-through.
-private struct WindowChromeConfigurator: NSViewRepresentable {
-    var hidesWindowButtons = false
+struct WindowChromeConfigurator: NSViewRepresentable {
+    var identifier: NSUserInterfaceItemIdentifier?
+    var onAttach: ((NSWindow) -> Void)?
 
     func makeNSView(context: Context) -> ChromeHostView {
-        let view = ChromeHostView()
-        view.hidesWindowButtons = hidesWindowButtons
-        return view
+        ChromeHostView(identifier: identifier, onAttach: onAttach)
     }
 
-    func updateNSView(_ nsView: ChromeHostView, context: Context) {
-        nsView.applyWindowChrome()
-    }
+    func updateNSView(_ nsView: ChromeHostView, context: Context) {}
 
     final class ChromeHostView: NSView {
-        var hidesWindowButtons = false
+        let windowIdentifier: NSUserInterfaceItemIdentifier?
+        let onAttach: ((NSWindow) -> Void)?
+
+        init(identifier: NSUserInterfaceItemIdentifier?, onAttach: ((NSWindow) -> Void)?) {
+            windowIdentifier = identifier
+            self.onAttach = onAttach
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { nil }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -203,6 +209,7 @@ private struct WindowChromeConfigurator: NSViewRepresentable {
 
         func applyWindowChrome() {
             guard let window else { return }
+            if let windowIdentifier { window.identifier = windowIdentifier }
             if !window.styleMask.contains(.fullSizeContentView) {
                 window.styleMask.insert(.fullSizeContentView)
             }
@@ -215,11 +222,7 @@ private struct WindowChromeConfigurator: NSViewRepresentable {
             window.ignoresMouseEvents = false
             window.level = .normal
             window.sharingType = .readOnly
-            if hidesWindowButtons {
-                window.standardWindowButton(.closeButton)?.isHidden = true
-                window.standardWindowButton(.miniaturizeButton)?.isHidden = true
-                window.standardWindowButton(.zoomButton)?.isHidden = true
-            }
+            onAttach?(window)
         }
     }
 }

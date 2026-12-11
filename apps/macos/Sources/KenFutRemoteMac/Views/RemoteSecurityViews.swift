@@ -2,6 +2,7 @@
 // 被控状态侧栏卡片、入站连接请求确认弹窗、安全密码设置分组与会话认证弹窗。
 
 import SwiftUI
+import UserNotifications
 
 /// 左侧栏顶部的「本机被控中」紧凑蓝玻璃提示卡，遵循 docs/design/kfr-design-pages.html #main .ctrl-banner。
 struct IncomingSecurityView: View {
@@ -146,6 +147,92 @@ struct IncomingRequestDialogView: View {
         .padding(CcSpace.s5)
         .frame(width: 400)
         .interactiveDismissDisabled()
+    }
+}
+
+@MainActor
+final class IncomingRequestPresenter: NSObject, UNUserNotificationCenterDelegate {
+    private var panel: NSPanel?
+    private var displayedPeerId: UInt32?
+    private var notificationCenter: UNUserNotificationCenter?
+
+    func configureNotifications() {
+        guard Bundle.main.bundleIdentifier != nil, Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        notificationCenter = center
+    }
+
+    func update(store: AppStore, previous: [KfrRdIncomingPeer]) {
+        let requests = store.incomingRequests
+        if let peer = requests.first {
+            if displayedPeerId != peer.id {
+                let approvalPanel = panel ?? makePanel()
+                approvalPanel.contentView = NSHostingView(rootView: IncomingRequestDialogView(store: store, peer: peer))
+                approvalPanel.orderFrontRegardless()
+                panel = approvalPanel
+                displayedPeerId = peer.id
+            }
+        } else {
+            panel?.close()
+            panel = nil
+            displayedPeerId = nil
+        }
+
+        guard let center = notificationCenter else { return }
+        let requestIds = Set(requests.map(\.id))
+        let previousIds = Set(previous.map(\.id))
+        let removed = previousIds.subtracting(requestIds).map(notificationId)
+        if !removed.isEmpty {
+            center.removePendingNotificationRequests(withIdentifiers: removed)
+            center.removeDeliveredNotifications(withIdentifiers: removed)
+        }
+        for id in requestIds.subtracting(previousIds) {
+            notifyIncoming(id, center: center, store: store)
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list]
+    }
+
+    private func makePanel() -> NSPanel {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 260),
+            styleMask: [.titled, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "远程控制请求"
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.center()
+        return panel
+    }
+
+    private func notificationId(_ id: UInt32) -> String { "kfr.incoming.\(id)" }
+
+    private func notifyIncoming(_ id: UInt32, center: UNUserNotificationCenter, store: AppStore) {
+        let identifier = notificationId(id)
+        Task { [weak store] in
+            do {
+                guard try await center.requestAuthorization(options: [.alert]),
+                      let store, store.incomingRequests.contains(where: { $0.id == id }) else { return }
+                let content = UNMutableNotificationContent()
+                content.title = "远程控制请求"
+                content.body = "请在 KenFutRemote 中允许或拒绝此请求。"
+                try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+                if !store.incomingRequests.contains(where: { $0.id == id }) {
+                    center.removeDeliveredNotifications(withIdentifiers: [identifier])
+                }
+            } catch {
+                store?.diagnostics.log(level: "WARN", category: "incoming", error.localizedDescription)
+            }
+        }
     }
 }
 

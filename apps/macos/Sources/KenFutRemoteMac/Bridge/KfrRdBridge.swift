@@ -320,6 +320,16 @@ final class KfrRdBridge: @unchecked Sendable {
         guard result.ok else { throw KfrRdBridgeError.rejected("保存同账号免密设置") }
     }
 
+    func setClipboard(_ sessionHandle: UInt64, text: String) throws {
+        struct Parameters: Encodable {
+            let session_handle: UInt64
+            let text: String
+        }
+        let json = try Self.json(Parameters(session_handle: sessionHandle, text: text))
+        let result: KfrRdAcknowledgment = try call("set_clipboard", json: json)
+        guard result.ok else { throw KfrRdBridgeError.rejected("同步剪贴板") }
+    }
+
     func call<T: Decodable>(_ method: String, json: String = "{}") throws -> T {
         guard !method.utf8.contains(0), !json.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
         let operation = switch method {
@@ -328,6 +338,7 @@ final class KfrRdBridge: @unchecked Sendable {
         case "bootstrap_server": "同步服务器配置"
         case "set_stream_preset": "切换串流档位"
         case "set_preferred_codec": "设置优先编码器"
+        case "set_clipboard": "同步剪贴板"
         case "get_local_identity": "读取本机 ID"
         case "refresh_one_time_password": "刷新一次性密码"
         case "get_permanent_password_status": "读取固定密码设置"
