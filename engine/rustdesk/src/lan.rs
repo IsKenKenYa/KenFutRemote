@@ -25,11 +25,15 @@ type Message = RendezvousMessage;
 
 #[cfg(not(target_os = "ios"))]
 pub fn start_listening() -> ResultType<()> {
+    start_listening_until(|| false)
+}
+
+pub fn start_listening_until(should_stop: impl Fn() -> bool) -> ResultType<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], get_broadcast_port()));
     let socket = std::net::UdpSocket::bind(addr)?;
     socket.set_read_timeout(Some(std::time::Duration::from_millis(1000)))?;
     log::info!("lan discovery listener started");
-    loop {
+    while !should_stop() {
         let mut buf = [0; 2048];
         if let Ok((len, addr)) = socket.recv_from(&mut buf) {
             if let Ok(msg_in) = Message::parse_from_bytes(&buf[0..len]) {
@@ -71,6 +75,7 @@ pub fn start_listening() -> ResultType<()> {
             }
         }
     }
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]

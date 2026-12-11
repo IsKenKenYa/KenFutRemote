@@ -4421,6 +4421,36 @@ pub fn is_installed_daemon() -> bool {
     }
 }
 
+#[cfg(feature = "kfr-embedded")]
+pub fn kfr_shared_app_dir(create: bool) -> ResultType<std::path::PathBuf> {
+    use std::path::PathBuf;
+    use windows::Win32::UI::Shell::FOLDERID_ProgramData;
+
+    let parent = installer_shell::get_known_folder(&FOLDERID_ProgramData)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"));
+    let directory = parent.join("KenFutRemote");
+    if create {
+        std::fs::create_dir_all(&directory)?;
+        // 允许 SYSTEM 服务、管理员与本机桌面用户读写同一份共享配置目录，避免设备 ID 与服务器配置分裂。
+        let status = std::process::Command::new("icacls.exe")
+            .arg(&directory)
+            .args([
+                "/grant",
+                "*S-1-5-18:(OI)(CI)F",
+                "/grant",
+                "*S-1-5-32-544:(OI)(CI)F",
+                "/grant",
+                "*S-1-5-32-545:(OI)(CI)M",
+                "/Q",
+            ])
+            .status()?;
+        if !status.success() {
+            bail!("icacls failed for {}: {status}", directory.display());
+        }
+    }
+    Ok(directory)
+}
+
 pub fn is_x64() -> bool {
     const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 

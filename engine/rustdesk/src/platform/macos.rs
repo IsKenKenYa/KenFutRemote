@@ -755,7 +755,7 @@ pub fn get_active_userid() -> String {
 /// Return every UID with a login-window/session entry. Fast user switching
 /// can leave several GUI bootstrap domains alive at once, so updating only
 /// the console user can leave another user's agent on the old bundle.
-pub(crate) fn get_logged_in_uids() -> Vec<u32> {
+pub fn get_logged_in_uids() -> Vec<u32> {
     let mut uids = std::collections::BTreeSet::new();
     if let Ok(output) = std::process::Command::new("/usr/bin/who").output() {
         for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -948,6 +948,9 @@ pub fn start_os_service() {
         log::info!("Exit");
     */
 }
+
+#[cfg(feature = "kfr-embedded")]
+pub const KFR_BUNDLED_SERVER_ENV: &str = "KFR_BUNDLED_SERVER";
 
 pub fn toggle_blank_screen(_v: bool) {
     // https://unix.stackexchange.com/questions/17115/disable-keyboard-mouse-temporarily

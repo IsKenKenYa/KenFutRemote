@@ -1,4 +1,5 @@
 pub use self::capturer::Capturer;
+pub(crate) use self::capturer::{ScreenCaptureKit, ScreenCaptureKitFrame};
 pub use self::config::Config;
 pub use self::display::Display;
 pub use self::ffi::{CGError, PixelFormat};

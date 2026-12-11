@@ -123,14 +123,19 @@ fn supports_acls(path: &Path) -> ResultType<bool> {
 }
 
 pub(super) fn create(path: &Path) -> ResultType<()> {
+    // OWNER RIGHTS removes the ordinary creator's implicit WRITE_DAC permission.
+    create_with_security(path, w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)"))
+}
+
+pub(in crate::platform::windows) fn create_with_security(
+    path: &Path,
+    sddl: PCWSTR,
+) -> ResultType<()> {
     let wide_path = wide_string(path_for_cmd_environment(path)?);
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // OWNER RIGHTS removes the ordinary creator's implicit WRITE_DAC permission.
-    // The owner can inspect the ACL, but only Administrators/SYSTEM can modify contents.
-    // https://learn.microsoft.com/windows-server/identity/ad-ds/manage/understand-special-identities-groups#owner-rights
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)"),
+            sddl,
             SDDL_REVISION_1,
             &mut descriptor,
             None,

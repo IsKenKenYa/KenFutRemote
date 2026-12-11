@@ -80,6 +80,11 @@ fn macos_service_ipc_allows_gui_and_service_binaries(
     if postfix != crate::POSTFIX_SERVICE {
         return false;
     }
+    #[cfg(feature = "kfr-embedded")]
+    if current_exe == Path::new("/Library/PrivilegedHelperTools/com.iskenkenya.kfremote.service") {
+        return std::env::var_os(crate::platform::KFR_BUNDLED_SERVER_ENV)
+            .is_some_and(|path| executable_paths_match(peer_exe, Path::new(&path)));
+    }
     let Some(peer_dir) = peer_exe.parent() else {
         return false;
     };

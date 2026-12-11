@@ -1,10 +1,39 @@
 use hbb_common::config::APP_NAME;
 
+#[cfg(target_os = "macos")]
+use std::path::Path;
+
+#[cfg(target_os = "macos")]
+use librustdesk::platform::KFR_BUNDLED_SERVER_ENV;
+
+#[cfg(target_os = "macos")]
+const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/com.iskenkenya.kfremote.service";
+#[cfg(target_os = "macos")]
+const DAEMON_LABEL: &str = "com.iskenkenya.kfremote.service";
+#[cfg(target_os = "macos")]
+const DAEMON_PLIST: &str = "/Library/LaunchDaemons/com.iskenkenya.kfremote.service.plist";
+#[cfg(target_os = "macos")]
+const AGENT_LABEL: &str = "com.iskenkenya.kfremote.server";
+#[cfg(target_os = "macos")]
+const AGENT_PLIST: &str = "/Library/LaunchAgents/com.iskenkenya.kfremote.server.plist";
+
 fn main() {
-    *APP_NAME.write().unwrap() = "KenFutRemote".to_owned();
+    if let Ok(mut name) = APP_NAME.write() {
+        *name = "KenFutRemote".to_owned();
+    } else {
+        eprintln!("failed to initialize KenFutRemote service name");
+        std::process::exit(1);
+    }
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("--service");
 
+    #[cfg(windows)]
+    if matches!(mode, "--service" | "--server") {
+        if let Err(err) = configure_windows_shared_app_dir() {
+            eprintln!("failed to initialize KenFutRemote service directory: {err}");
+            std::process::exit(1);
+        }
+    }
     match mode {
         "--service" => {
             hbb_common::init_log(false, "service");
@@ -12,8 +41,16 @@ fn main() {
         }
         "--server" => {
             #[cfg(target_os = "macos")]
-            configure_macos_app_dir();
+            if let Err(err) = configure_macos_app_dir() {
+                eprintln!("failed to initialize KenFutRemote config directory: {err}");
+                std::process::exit(1);
+            }
             hbb_common::init_log(false, "server");
+            #[cfg(windows)]
+            if let Err(err) = kfr_rd_bridge::load_windows_service_account() {
+                eprintln!("failed to load KenFutRemote service account: {err}");
+                std::process::exit(1);
+            }
             librustdesk::start_server(true, false);
         }
         "--check-hwcodec-config" => {
@@ -46,10 +83,24 @@ fn main() {
 }
 
 #[cfg(windows)]
+fn configure_windows_shared_app_dir() -> Result<(), String> {
+    let path = librustdesk::platform::kfr_shared_app_dir(false).map_err(|e| e.to_string())?;
+    let path = path
+        .to_str()
+        .ok_or("Invalid KenFutRemote service directory")?;
+    *hbb_common::config::APP_DIR
+        .write()
+        .map_err(|e| e.to_string())? = path.to_owned();
+    Ok(())
+}
+
+#[cfg(windows)]
 fn install_os_service() -> Result<(), String> {
     use std::{path::PathBuf, process::Command};
 
     const SERVICE_NAME: &str = "KenFutRemote";
+
+    librustdesk::platform::kfr_shared_app_dir(true).map_err(|e| e.to_string())?;
 
     // 将服务二进制固定到仅管理员可写的 Program Files 目录，避免从下载目录直接注册 LocalSystem 服务。
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -61,7 +112,9 @@ fn install_os_service() -> Result<(), String> {
     std::fs::create_dir_all(&install_dir).map_err(|e| e.to_string())?;
 
     let _ = Command::new("sc.exe").args(["stop", SERVICE_NAME]).status();
-    let _ = Command::new("sc.exe").args(["delete", SERVICE_NAME]).status();
+    let _ = Command::new("sc.exe")
+        .args(["delete", SERVICE_NAME])
+        .status();
 
     let same_file = std::fs::canonicalize(&current)
         .ok()
@@ -116,79 +169,37 @@ fn uninstall_os_service() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn install_os_service() -> Result<(), String> {
-    use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
+    use std::{os::unix::fs::PermissionsExt, process::Command};
 
-    const HELPER_DIR: &str = "/Library/PrivilegedHelperTools";
-    const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/com.iskenkenya.kfremote.service";
-    const DAEMON_LABEL: &str = "com.iskenkenya.kfremote.service";
-    const DAEMON_PLIST: &str = "/Library/LaunchDaemons/com.iskenkenya.kfremote.service.plist";
-    const AGENT_LABEL: &str = "com.iskenkenya.kfremote.server";
-    const AGENT_PLIST: &str = "/Library/LaunchAgents/com.iskenkenya.kfremote.server.plist";
+    let current = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| e.to_string())?;
+    let agent_path = launch_agent_program(&current);
+    let agent_bin = agent_path.to_str().ok_or("Invalid LaunchAgent path")?;
+    let mut daemon = launch_job(DAEMON_LABEL, HELPER_BIN, "--service");
+    if agent_path == current {
+        let mut environment = plist::Dictionary::new();
+        environment.insert(KFR_BUNDLED_SERVER_ENV.into(), agent_bin.into());
+        daemon.insert("EnvironmentVariables".into(), environment.into());
+    }
+    let agent = launch_agent_job(agent_bin, agent_path == current);
 
-    // 复制到仅 root 可写的 PrivilegedHelperTools，既消除用户目录提权风险也消除路径 XML 转义问题。
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(HELPER_DIR).map_err(|e| e.to_string())?;
-    let _ = Command::new("launchctl")
-        .args(["bootout", "system", DAEMON_PLIST])
-        .status();
-    std::fs::copy(&current, HELPER_BIN).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all("/Library/PrivilegedHelperTools").map_err(|e| e.to_string())?;
+    bootout_job(&format!("system/{DAEMON_LABEL}"))?;
+    if current != Path::new(HELPER_BIN) {
+        std::fs::copy(&current, HELPER_BIN).map_err(|e| e.to_string())?;
+    }
     std::fs::set_permissions(HELPER_BIN, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| e.to_string())?;
 
-    let daemon_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{DAEMON_LABEL}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{HELPER_BIN}</string>
-        <string>--service</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-</dict>
-</plist>
-"#
-    );
-    let agent_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{AGENT_LABEL}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{HELPER_BIN}</string>
-        <string>--server</string>
-    </array>
-    <key>LimitLoadToSessionType</key>
-    <array>
-        <string>Aqua</string>
-        <string>LoginWindow</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-</dict>
-</plist>
-"#
-    );
-
-    std::fs::write(DAEMON_PLIST, daemon_xml).map_err(|e| e.to_string())?;
+    plist::to_file_xml(DAEMON_PLIST, &daemon).map_err(|e| e.to_string())?;
     std::fs::set_permissions(DAEMON_PLIST, std::fs::Permissions::from_mode(0o644))
         .map_err(|e| e.to_string())?;
-    std::fs::write(AGENT_PLIST, agent_xml).map_err(|e| e.to_string())?;
+    plist::to_file_xml(AGENT_PLIST, &agent).map_err(|e| e.to_string())?;
     std::fs::set_permissions(AGENT_PLIST, std::fs::Permissions::from_mode(0o644))
         .map_err(|e| e.to_string())?;
 
-    let status = Command::new("launchctl")
+    let status = Command::new("/bin/launchctl")
         .args(["bootstrap", "system", DAEMON_PLIST])
         .status()
         .map_err(|e| e.to_string())?;
@@ -200,23 +211,118 @@ fn install_os_service() -> Result<(), String> {
         }
         return Err(format!("launchctl bootstrap exited with {status}"));
     }
+    for domain in launch_agent_domains()? {
+        bootout_job(&format!("{domain}/{AGENT_LABEL}"))?;
+        let status = Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain, AGENT_PLIST])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("launchctl bootstrap {domain} exited with {status}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_program(current: &Path) -> &Path {
+    let bundle_path = current.parent().is_some_and(|macos| {
+        macos.ends_with("Contents/MacOS")
+            && macos
+                .ancestors()
+                .nth(2)
+                .and_then(Path::extension)
+                .is_some_and(|ext| ext == "app")
+    });
+    if bundle_path {
+        current
+    } else {
+        Path::new(HELPER_BIN)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launch_job(label: &str, binary: &str, mode: &str) -> plist::Dictionary {
+    let mut job = plist::Dictionary::new();
+    job.insert("Label".into(), label.into());
+    job.insert(
+        "ProgramArguments".into(),
+        plist::Value::Array(vec![binary.into(), mode.into()]),
+    );
+    job.insert("RunAtLoad".into(), true.into());
+    job.insert("KeepAlive".into(), true.into());
+    job
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_job(binary: &str, bundled: bool) -> plist::Dictionary {
+    let mut job = launch_job(AGENT_LABEL, binary, "--server");
+    job.insert(
+        "LimitLoadToSessionType".into(),
+        plist::Value::Array(vec!["Aqua".into(), "LoginWindow".into()]),
+    );
+    if bundled {
+        job.insert(
+            "AssociatedBundleIdentifiers".into(),
+            "com.iskenkenya.kfremote".into(),
+        );
+    }
+    job
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_domains() -> Result<Vec<String>, String> {
+    use std::process::Command;
+
+    let mut domains = Vec::new();
+    for uid in librustdesk::platform::get_logged_in_uids() {
+        if uid != 0 {
+            domains.push(format!("gui/{uid}"));
+            continue;
+        }
+        // LoginWindow 的 bootstrap domain 使用 audit session ID。
+        let root = Command::new("/bin/launchctl")
+            .args(["print", "user/0"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if root.status.success()
+            && let Some(asid) = String::from_utf8_lossy(&root.stdout)
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("asid = ")?.parse::<u32>().ok())
+        {
+            domains.push(format!("login/{asid}"));
+        }
+    }
+    Ok(domains)
+}
+
+#[cfg(target_os = "macos")]
+fn bootout_job(target: &str) -> Result<(), String> {
+    use std::process::Command;
+
+    let status = Command::new("/bin/launchctl")
+        .args(["print", target])
+        .output()
+        .map_err(|e| e.to_string())?
+        .status;
+    if status.success() {
+        let status = Command::new("/bin/launchctl")
+            .args(["bootout", target])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("launchctl bootout {target} exited with {status}"));
+        }
+    }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn uninstall_os_service() -> Result<(), String> {
-    use std::{path::Path, process::Command};
-
-    const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/com.iskenkenya.kfremote.service";
-    const DAEMON_PLIST: &str = "/Library/LaunchDaemons/com.iskenkenya.kfremote.service.plist";
-    const AGENT_PLIST: &str = "/Library/LaunchAgents/com.iskenkenya.kfremote.server.plist";
-
-    let _ = Command::new("launchctl")
-        .args(["bootout", "system", DAEMON_PLIST])
-        .status();
-    let _ = Command::new("pkill")
-        .args(["-f", "com.iskenkenya.kfremote.service --server"])
-        .status();
+    for domain in launch_agent_domains()? {
+        bootout_job(&format!("{domain}/{AGENT_LABEL}"))?;
+    }
+    bootout_job(&format!("system/{DAEMON_LABEL}"))?;
     for path in [DAEMON_PLIST, AGENT_PLIST, HELPER_BIN] {
         if Path::new(path).exists() {
             std::fs::remove_file(path).map_err(|e| e.to_string())?;
@@ -226,14 +332,18 @@ fn uninstall_os_service() -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn configure_macos_app_dir() {
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() && home != "/var/root" {
-            let dir = format!("{home}/Library/Application Support/KenFutRemote");
-            let _ = std::fs::create_dir_all(&dir);
-            *hbb_common::config::APP_DIR.write().unwrap() = dir;
-        }
+fn configure_macos_app_dir() -> Result<(), String> {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && home != "/var/root"
+    {
+        let dir = format!("{home}/Library/Application Support/KenFutRemote");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        *hbb_common::config::APP_DIR
+            .write()
+            .map_err(|e| e.to_string())? = dir;
     }
+    Ok(())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -244,4 +354,54 @@ fn install_os_service() -> Result<(), String> {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn uninstall_os_service() -> Result<(), String> {
     Err("service uninstallation is only supported on Windows and macOS".to_owned())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_agent_preserves_the_bundled_executable_in_its_plist() {
+        let executable = "/Applications/Remote & Control.app/Contents/MacOS/kfr-service";
+        let agent = launch_agent_program(Path::new(executable))
+            .to_str()
+            .unwrap();
+        let mut xml = Vec::new();
+        plist::to_writer_xml(&mut xml, &launch_agent_job(agent, true)).unwrap();
+        let job: plist::Dictionary = plist::from_bytes(&xml).unwrap();
+        assert_eq!(
+            job["ProgramArguments"],
+            plist::Value::Array(vec![executable.into(), "--server".into()])
+        );
+        assert_eq!(
+            job["LimitLoadToSessionType"],
+            plist::Value::Array(vec!["Aqua".into(), "LoginWindow".into()])
+        );
+        assert_eq!(
+            launch_job(DAEMON_LABEL, HELPER_BIN, "--service")["ProgramArguments"],
+            plist::Value::Array(vec![HELPER_BIN.into(), "--service".into()])
+        );
+    }
+
+    #[test]
+    fn screen_capture_kit_rejects_empty_frame_dimensions() {
+        use std::{ffi::c_void, ptr};
+
+        unsafe extern "C" {
+            fn scrap_sck_start(
+                display_id: u32,
+                width: usize,
+                height: usize,
+                cursor: bool,
+                letterbox: bool,
+                throttle: f64,
+                queue_depth: i8,
+                handle: *mut *mut c_void,
+            ) -> i32;
+        }
+        let mut handle = ptr::null_mut();
+        let status = unsafe { scrap_sck_start(0, 0, 1080, false, true, 0.0, 3, &mut handle) };
+        assert_eq!(status, 4);
+        assert!(handle.is_null());
+    }
 }

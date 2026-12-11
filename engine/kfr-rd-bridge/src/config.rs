@@ -98,17 +98,32 @@ impl ServerConfig {
         Config::update_options(&options).map_err(|_| "Could not save server configuration")?;
         crate::api::sync_same_account_secret()?;
         Config::reset_online();
+        // Windows 服务进程在启动时读取 Config2，共享目录中的新设置在重启服务后生效。
         RendezvousMediator::restart();
         Ok(Self::get())
     }
 }
 
 pub(crate) fn init(path: &str) -> Result<(), i32> {
-    let _lifecycle = LIFECYCLE.lock().unwrap();
+    let _lifecycle = LIFECYCLE.lock().map_err(|_| UNAVAILABLE)?;
     let path = PathBuf::from(path);
     if !path.is_absolute() {
         return Err(INVALID);
     }
+    *APP_NAME.write().map_err(|_| UNAVAILABLE)? = "KenFutRemote".to_owned();
+    #[cfg(windows)]
+    let (path, service_running) = {
+        use librustdesk::platform;
+
+        let running = platform::is_service_running("KenFutRemote");
+        let installed = running || platform::is_installed_daemon();
+        let path = if installed {
+            platform::kfr_shared_app_dir(false).map_err(|_| UNAVAILABLE)?
+        } else {
+            path
+        };
+        (path, running)
+    };
     std::fs::create_dir_all(&path).map_err(|_| UNAVAILABLE)?;
     let path = std::fs::canonicalize(path).map_err(|_| UNAVAILABLE)?;
     #[cfg(windows)]
@@ -125,13 +140,13 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
     let path = path.to_str().ok_or(INVALID)?;
     {
         // RustDesk 在进程中缓存身份和配置，目录必须在第一次访问前固定。
-        let mut directory = APP_DIR.write().unwrap();
+        let mut directory = APP_DIR.write().map_err(|_| UNAVAILABLE)?;
         if !directory.is_empty() && directory.as_str() != path {
             return Err(UNAVAILABLE);
         }
         *directory = path.to_owned();
     }
-    let mut state = STATE.lock().unwrap();
+    let mut state = STATE.lock().map_err(|_| UNAVAILABLE)?;
     if state.is_some() {
         return Ok(());
     }
@@ -141,7 +156,6 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
         "kfr_rd_bridge::config",
         format!("bridge initialized config_dir={path}"),
     );
-    *APP_NAME.write().unwrap() = "KenFutRemote".to_owned();
     if Config::get_id().is_empty() {
         return Err(UNAVAILABLE);
     }
@@ -156,10 +170,13 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
     let callback = events.callback.clone();
     runtime.spawn(async move {
         while let Some(event) = receiver.recv().await {
-            if let Some((callback, context)) = *callback.read().unwrap() {
-                if let Ok(json) = CString::new(event.to_string()) {
-                    unsafe { callback(json.as_ptr(), context as *mut _) };
-                }
+            let Ok(callback) = callback.read() else {
+                break;
+            };
+            if let Some((callback, context)) = *callback
+                && let Ok(json) = CString::new(event.to_string())
+            {
+                unsafe { callback(json.as_ptr(), context as *mut _) };
             }
         }
     });
@@ -178,17 +195,40 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
     });
     let incoming_events = events.clone();
     embedded_cm::set_hook(move |event| incoming_events.emit(incoming_json(event)));
+    #[cfg(not(windows))]
     runtime.spawn(RendezvousMediator::start_embedded());
-    static LAN_LISTENER: std::sync::Once = std::sync::Once::new();
-    LAN_LISTENER.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("kfr-lan-listen".to_owned())
-            .spawn(|| {
-                if let Err(err) = librustdesk::lan::start_listening() {
-                    hbb_common::log::warn!("LAN discovery listener failed to start: {err}");
-                }
+    #[cfg(windows)]
+    let stop_lan_listener = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(not(windows))]
+    let service_running = false;
+    if !service_running {
+        #[cfg(windows)]
+        {
+            let host = runtime.spawn(RendezvousMediator::start_embedded());
+            let stop_lan_listener = Arc::clone(&stop_lan_listener);
+            runtime.spawn(async move {
+                wait_for_windows_service().await;
+                host.abort();
+                stop_lan_listener.store(true, std::sync::atomic::Ordering::Relaxed);
             });
-    });
+        }
+        static LAN_LISTENER: std::sync::Once = std::sync::Once::new();
+        LAN_LISTENER.call_once(move || {
+            let _ = std::thread::Builder::new()
+                .name("kfr-lan-listen".to_owned())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    let result = librustdesk::lan::start_listening_until(|| {
+                        stop_lan_listener.load(std::sync::atomic::Ordering::Relaxed)
+                    });
+                    #[cfg(not(windows))]
+                    let result = librustdesk::lan::start_listening();
+                    if let Err(err) = result {
+                        hbb_common::log::warn!("LAN discovery listener failed to start: {err}");
+                    }
+                });
+        });
+    }
     let _ = std::thread::Builder::new()
         .name("kfr-lan-discover".to_owned())
         .spawn(|| {
@@ -229,6 +269,17 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
         online_peers: Arc::default(),
     });
     Ok(())
+}
+
+#[cfg(windows)]
+async fn wait_for_windows_service() {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        interval.tick().await;
+        if librustdesk::platform::is_service_running("KenFutRemote") {
+            return;
+        }
+    }
 }
 
 pub(crate) fn shutdown() {

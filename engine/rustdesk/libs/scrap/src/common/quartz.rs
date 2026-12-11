@@ -3,20 +3,40 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::{io, mem};
 
 pub struct Capturer {
-    inner: quartz::Capturer,
-    frame: Arc<Mutex<Option<quartz::Frame>>>,
-    saved_raw_data: Vec<u8>, // for faster compare and copy
+    source: CaptureSource,
+    width: usize,
+    height: usize,
+}
+
+enum CaptureSource {
+    ScreenCaptureKit(quartz::ScreenCaptureKit),
+    DisplayStream {
+        _stream: quartz::Capturer,
+        latest: Arc<Mutex<Option<quartz::Frame>>>,
+        saved_raw_data: Vec<u8>,
+    },
 }
 
 impl Capturer {
     pub fn new(display: Display) -> io::Result<Capturer> {
+        let width = display.width();
+        let height = display.height();
+        if let Some(source) =
+            quartz::ScreenCaptureKit::new(display.0, width, height, Default::default())?
+        {
+            return Ok(Capturer {
+                source: CaptureSource::ScreenCaptureKit(source),
+                width,
+                height,
+            });
+        }
         let frame = Arc::new(Mutex::new(None));
 
         let f = frame.clone();
         let inner = quartz::Capturer::new(
             display.0,
-            display.width(),
-            display.height(),
+            width,
+            height,
             quartz::PixelFormat::Argb8888,
             Default::default(),
             move |inner| {
@@ -28,36 +48,54 @@ impl Capturer {
         .map_err(|_| io::Error::from(io::ErrorKind::Other))?;
 
         Ok(Capturer {
-            inner,
-            frame,
-            saved_raw_data: Vec::new(),
+            source: CaptureSource::DisplayStream {
+                _stream: inner,
+                latest: frame,
+                saved_raw_data: Vec::new(),
+            },
+            width,
+            height,
         })
     }
 
     pub fn width(&self) -> usize {
-        self.inner.width()
+        self.width
     }
 
     pub fn height(&self) -> usize {
-        self.inner.height()
+        self.height
     }
 }
 
 impl crate::TraitCapturer for Capturer {
     fn frame<'a>(&'a mut self, _timeout_ms: std::time::Duration) -> io::Result<Frame<'a>> {
-        match self.frame.try_lock() {
+        let (latest, saved_raw_data) = match &mut self.source {
+            CaptureSource::ScreenCaptureKit(capture) => {
+                return Ok(Frame::PixelBuffer(PixelBuffer {
+                    source: PixelSource::ScreenCaptureKit(capture.frame()?),
+                    width: self.width,
+                    height: self.height,
+                }));
+            }
+            CaptureSource::DisplayStream {
+                latest,
+                saved_raw_data,
+                ..
+            } => (latest, saved_raw_data),
+        };
+        match latest.try_lock() {
             Ok(mut handle) => {
                 let mut frame = None;
                 mem::swap(&mut frame, &mut handle);
 
                 match frame {
                     Some(mut frame) => {
-                        crate::would_block_if_equal(&mut self.saved_raw_data, frame.inner())?;
-                        frame.surface_to_bgra(self.height());
+                        crate::would_block_if_equal(saved_raw_data, frame.inner())?;
+                        frame.surface_to_bgra(self.height);
                         Ok(Frame::PixelBuffer(PixelBuffer {
                             source: PixelSource::Screen(frame),
-                            width: self.width(),
-                            height: self.height(),
+                            width: self.width,
+                            height: self.height,
                         }))
                     }
 
@@ -74,6 +112,7 @@ impl crate::TraitCapturer for Capturer {
 
 enum PixelSource<'a> {
     Screen(quartz::Frame),
+    ScreenCaptureKit(quartz::ScreenCaptureKitFrame),
     Bytes {
         data: &'a [u8],
         pixfmt: Pixfmt,
@@ -107,6 +146,7 @@ impl<'a> crate::TraitPixelBuffer for PixelBuffer<'a> {
     fn data(&self) -> &[u8] {
         match &self.source {
             PixelSource::Screen(frame) => &**frame,
+            PixelSource::ScreenCaptureKit(frame) => frame.data(),
             PixelSource::Bytes { data, .. } => data,
         }
     }
@@ -122,13 +162,14 @@ impl<'a> crate::TraitPixelBuffer for PixelBuffer<'a> {
     fn stride(&self) -> Vec<usize> {
         match &self.source {
             PixelSource::Screen(frame) => vec![frame.stride()],
+            PixelSource::ScreenCaptureKit(frame) => vec![frame.stride],
             PixelSource::Bytes { stride, .. } => vec![*stride],
         }
     }
 
     fn pixfmt(&self) -> Pixfmt {
         match &self.source {
-            PixelSource::Screen(_) => Pixfmt::BGRA,
+            PixelSource::Screen(_) | PixelSource::ScreenCaptureKit(_) => Pixfmt::BGRA,
             PixelSource::Bytes { pixfmt, .. } => *pixfmt,
         }
     }

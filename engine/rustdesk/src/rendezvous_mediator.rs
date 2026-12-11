@@ -15,7 +15,6 @@ use hbb_common::{
     allow_err,
     anyhow::{self, bail},
     config::{self, option2bool, use_ws, Config, CONNECT_TIMEOUT, REG_INTERVAL, RENDEZVOUS_PORT},
-    futures::future::join_all,
     log,
     protobuf::Message as _,
     rendezvous_proto::*,
@@ -338,9 +337,24 @@ impl RendezvousMediator {
         let start_lan_listening = true;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let start_lan_listening = crate::platform::is_installed();
+        #[cfg(all(windows, feature = "kfr-embedded"))]
+        let system_host = crate::is_server()
+            && crate::platform::is_root()
+            && crate::platform::is_self_service_running();
+        #[cfg(all(windows, feature = "kfr-embedded"))]
+        let start_lan_listening = start_lan_listening || system_host;
         if start_lan_listening {
             std::thread::spawn(move || {
-                allow_err!(super::lan::start_listening());
+                let result = super::lan::start_listening();
+                #[cfg(all(windows, feature = "kfr-embedded"))]
+                let result = if system_host && result.as_ref().is_err_and(|err| address_in_use(err)) {
+                    // GUI 的服务状态检查和 UDP 读取各有一秒等待时间。
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    super::lan::start_listening()
+                } else {
+                    result
+                };
+                allow_err!(result);
             });
         }
         scrap::codec::test_av1();
@@ -367,14 +381,14 @@ impl RendezvousMediator {
             if !config::option2bool("stop-service", &Config::get_option("stop-service"))
                 && !crate::platform::installing_service()
             {
-                let mut futs = Vec::new();
+                let mut workers = tokio::task::JoinSet::new();
                 let servers = Config::get_rendezvous_servers();
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
                 for host in servers.clone() {
                     let server = server.clone();
                     let timeout = timeout.clone();
-                    futs.push(tokio::spawn(async move {
+                    workers.spawn(async move {
                         if let Err(err) = Self::start(server, host).await {
                             #[cfg(target_os = "macos")]
                             if crate::platform::is_host_unreachable_error(&err) {
@@ -393,9 +407,13 @@ impl RendezvousMediator {
                         }
                         // SHOULD_EXIT here is to ensure once one exits, the others also exit.
                         SHOULD_EXIT.store(true, Ordering::SeqCst);
-                    }));
+                    });
                 }
-                join_all(futs).await;
+                while let Some(result) = workers.join_next().await {
+                    if let Err(err) = result {
+                        log::error!("Rendezvous worker failed: {err}");
+                    }
+                }
             } else {
                 server.write().unwrap().close_connections();
             }
@@ -1448,6 +1466,21 @@ async fn direct_server(server: ServerPtr) {
                     );
                 }
                 Err(err) => {
+                    #[cfg(all(windows, feature = "kfr-embedded"))]
+                    if address_in_use(&err)
+                        && crate::is_server()
+                        && crate::platform::is_root()
+                        && crate::platform::is_self_service_running()
+                    {
+                        // GUI 检测到服务启动后会释放监听端口。
+                        hbb_common::throttled_log!(
+                            std::time::Duration::from_secs(30),
+                            warn,
+                            "Windows service is waiting for direct access port {port}: {err}"
+                        );
+                        sleep(1.).await;
+                        continue;
+                    }
                     // to-do: pass to ui
                     log::error!(
                         "Failed to start direct server on port: {}, error: {}",
@@ -1495,6 +1528,12 @@ async fn direct_server(server: ServerPtr) {
             sleep(1.).await;
         }
     }
+}
+
+#[cfg(all(windows, feature = "kfr-embedded"))]
+fn address_in_use(error: &hbb_common::anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>()
+        .is_some_and(|err| err.kind() == std::io::ErrorKind::AddrInUse)
 }
 
 enum Sink<'a> {

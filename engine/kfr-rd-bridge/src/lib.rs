@@ -13,3 +13,8 @@ pub use ffi::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(windows)]
+pub fn load_windows_service_account() -> Result<(), &'static str> {
+    api::sync_same_account_secret()
+}
