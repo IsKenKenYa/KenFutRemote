@@ -14,6 +14,9 @@ struct RemoteAssistView: View {
     @State private var rustDeskPassword = ""
     @State private var rustDeskPlatform: DevicePlatform = .windows
     @State private var peerInputError: String?
+    @State private var remoteAssistEnabled: Bool?
+    @State private var updatingRemoteAssist = false
+    @State private var remoteAssistError: String?
 
     var body: some View {
         ScrollView {
@@ -28,6 +31,7 @@ struct RemoteAssistView: View {
         }
         .task {
             await store.refreshRustDeskIdentity()
+            await updateRemoteAssist()
         }
     }
 
@@ -52,6 +56,19 @@ struct RemoteAssistView: View {
                 .frame(height: 1)
 
             VStack(alignment: .leading, spacing: CcSpace.s4) {
+                Toggle("允许他人远程协助", isOn: Binding(
+                    get: { remoteAssistEnabled ?? false },
+                    set: { enabled in Task { await updateRemoteAssist(enabled) } }
+                ))
+                .toggleStyle(.switch)
+                .disabled(remoteAssistEnabled == nil || updatingRemoteAssist)
+
+                if let remoteAssistError {
+                    Text(remoteAssistError)
+                        .font(CcType.footnote)
+                        .foregroundStyle(CcPalette.danger)
+                }
+
                 HStack(alignment: .bottom, spacing: CcSpace.s8) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("设备 ID")
@@ -208,6 +225,21 @@ struct RemoteAssistView: View {
     }
 
     // MARK: - Helpers
+
+    private func updateRemoteAssist(_ enabled: Bool? = nil) async {
+        guard !updatingRemoteAssist else { return }
+        updatingRemoteAssist = true
+        remoteAssistError = nil
+        defer { updatingRemoteAssist = false }
+        do {
+            remoteAssistEnabled = try await store.rdService.perform { bridge in
+                if let enabled { return try bridge.setRemoteAssistEnabled(enabled) }
+                return try bridge.getRemoteAssistEnabled()
+            }
+        } catch {
+            remoteAssistError = error.localizedDescription
+        }
+    }
 
     private var formattedDeviceId: String {
         kfrFormatDeviceId(store.rdIdentity?.deviceId ?? "")

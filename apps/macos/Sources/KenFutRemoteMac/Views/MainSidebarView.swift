@@ -16,10 +16,8 @@ struct MainSidebarView: View {
     @State private var assistExpanded = true
     @State private var showAccountPopover = false
     @State private var showQuickParamsPopover = false
-    @State private var rustDeskConnection: DeviceItem?
-    @State private var rustDeskViewOnly = false
-    @State private var rustDeskPassword = ""
     @State private var editingRustDeskPeer: DeviceItem?
+    @State private var peerToRemove: DeviceItem?
     @State private var rustDeskAlias = ""
 
     var body: some View {
@@ -40,11 +38,24 @@ struct MainSidebarView: View {
             registerOpenWindow(openWindow)
             store.showSettings = { [openSettings] in openSettings() }
         }
-        .sheet(item: $rustDeskConnection) { device in
-            rustDeskConnectSheet(device)
-        }
         .sheet(item: $editingRustDeskPeer) { device in
             rustDeskAliasSheet(device)
+        }
+        .confirmationDialog(
+            "移除设备？",
+            isPresented: Binding(
+                get: { peerToRemove != nil },
+                set: { if !$0 { peerToRemove = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: peerToRemove
+        ) { device in
+            Button("移除", role: .destructive) {
+                Task { await store.changeRustDeskPeer("remove_peer", id: device.id) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { device in
+            Text("将从设备列表中移除 \(device.displayName)。")
         }
         .alert(
             "提示",
@@ -86,7 +97,7 @@ struct MainSidebarView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     sidebarSection(title: "我的设备", isExpanded: $ownedExpanded) {
-                        ForEach(store.ownedDevices + store.rustDeskDevices) { device in
+                        ForEach(store.rustDeskDevices) { device in
                             KfrSidebarDeviceRow(
                                 device: device,
                                 selected: store.selectedDestination == .device(device.id),
@@ -126,6 +137,13 @@ struct MainSidebarView: View {
                 .padding(.horizontal, CcSpace.s2)
                 .padding(.bottom, CcSpace.s4)
             }
+
+            KfrSidebarActionRow(label: "本机预览", icon: .monitor, selected: false) {
+                let session = store.openLocalPreview()
+                openWindow(id: "stream-session", value: session.id)
+            }
+            .padding(.horizontal, CcSpace.s2)
+            .padding(.bottom, CcSpace.s3)
         }
     }
 
@@ -245,18 +263,23 @@ struct MainSidebarView: View {
                     emptyStage
                 }
             case .directDevices:
-                DirectDevicesView(store: store)
+                DirectDevicesView(
+                    store: store,
+                    onConnect: { launchSession(device: $0, viewOnly: false) },
+                    onRemove: { peerToRemove = $0 }
+                )
             case .allDevices:
                 DeviceGridView(
-                    devices: store.allKnownDevices,
-                    rustDeskPeerIDs: Set(store.rustDeskPeers.map(\.id)),
-                    onRefresh: { refreshDevices() },
+                    devices: store.rustDeskDevices,
                     onSelect: { device in store.selectedDestination = .device(device.id) },
                     onConnect: { device in launchSession(device: device, viewOnly: false) },
                     onWatch: { device in launchSession(device: device, viewOnly: true) },
                     onToggleFavorite: { device in toggleFavorite(device) },
                     onEditAddressBook: { device in beginEditAddressBook(device) },
-                    onRevokeOrRemove: { device in revokeOrRemove(device) }
+                    onRevokeOrRemove: { peerToRemove = $0 },
+                    onAddDevice: { store.selectedDestination = .directDevices },
+                    onConnectByID: { store.selectedDestination = .remoteAssist },
+                    onSignIn: store.rustDeskAccount == nil ? { showAccountPopover = true } : nil
                 )
             case .remoteAssist:
                 RemoteAssistView(store: store)
@@ -286,8 +309,8 @@ struct MainSidebarView: View {
                     .foregroundStyle(CcPalette.textPrimary)
 
                 if store.selectedDestination == .allDevices {
-                    let count = store.allKnownDevices.count
-                    let onlineCount = store.allKnownDevices.count(where: \.isOnline)
+                    let count = store.rustDeskDevices.count
+                    let onlineCount = store.rustDeskDevices.count(where: \.isOnline)
                     KfrTagBadge(text: "\(count) 台 · \(onlineCount) 台在线")
                 }
             }
@@ -364,7 +387,7 @@ struct MainSidebarView: View {
                 Button("编辑别名…", systemImage: KfrIcon.edit.rawValue) { beginEditAddressBook(device) }
                 Divider()
                 Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive) {
-                    revokeOrRemove(device)
+                    peerToRemove = device
                 }
             }
         } label: {
@@ -423,36 +446,6 @@ struct MainSidebarView: View {
 
     // MARK: - Sheets
 
-    private func rustDeskConnectSheet(_ device: DeviceItem) -> some View {
-        VStack(alignment: .leading, spacing: CcSpace.s3) {
-            Text("连接 \(device.displayName)")
-                .font(CcType.title3)
-                .foregroundStyle(CcPalette.textPrimary)
-            SecureField("设备密码（已保存信任可留空）", text: $rustDeskPassword)
-                .textFieldStyle(.roundedBorder)
-            HStack {
-                Button("取消") { rustDeskConnection = nil }
-                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
-                Spacer()
-                Button("连接") {
-                    let session = store.openRustDeskSession(
-                        peerId: device.id,
-                        password: rustDeskPassword,
-                        platform: device.platform,
-                        viewOnly: rustDeskViewOnly
-                    )
-                    rustDeskConnection = nil
-                    rustDeskPassword = ""
-                    openWindow(id: "stream-session", value: session.id)
-                }
-                .buttonStyle(KfrActionButtonStyle(variant: .primary))
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(CcSpace.s5)
-        .frame(width: 340)
-    }
-
     private func rustDeskAliasSheet(_ device: DeviceItem) -> some View {
         VStack(alignment: .leading, spacing: CcSpace.s3) {
             Text("编辑设备别名")
@@ -487,22 +480,10 @@ struct MainSidebarView: View {
     }
 
     private func launchSession(device: DeviceItem, viewOnly: Bool) {
-        if device.id == "local-this-mac" {
-            let session = store.openLocalPreview()
-            openWindow(id: "stream-session", value: session.id)
-        } else if store.rustDeskAccount != nil {
-            let session = store.openRustDeskSession(
-                peerId: device.id,
-                password: "",
-                platform: device.platform,
-                viewOnly: viewOnly
-            )
-            openWindow(id: "stream-session", value: session.id)
-        } else {
-            rustDeskPassword = ""
-            rustDeskViewOnly = viewOnly
-            rustDeskConnection = device
-        }
+        let session = device.id == "local-this-mac"
+            ? store.openLocalPreview()
+            : store.openRustDeskSession(peerId: device.id, password: "", platform: device.platform, viewOnly: viewOnly)
+        openWindow(id: "stream-session", value: session.id)
     }
 
     private func toggleFavorite(_ device: DeviceItem) {
@@ -514,10 +495,6 @@ struct MainSidebarView: View {
         guard let peer = store.rustDeskPeers.first(where: { $0.id == device.id }) else { return }
         rustDeskAlias = peer.alias ?? ""
         editingRustDeskPeer = device
-    }
-
-    private func revokeOrRemove(_ device: DeviceItem) {
-        _ = Task { await store.changeRustDeskPeer("remove_peer", id: device.id) }
     }
 }
 

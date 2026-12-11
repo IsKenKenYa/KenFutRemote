@@ -20,15 +20,18 @@ struct StreamSessionView: View {
     let permissions: MacPermissionsManager
     let diagnostics: MacDiagnosticsManager
     let rdService: KfrRdService
+    let onRemoteResolution: (Int, Int) -> Void
     let onDisconnect: () -> Void
 
     @State private var renderController = StreamRenderController()
     @State private var captureSource: LocalScreenCaptureSource?
     @State private var rdLink: KfrRdSessionLink?
     @State private var rdReady = false
+    @State private var isReconnecting = false
     @State private var authentication: KfrRdAuthenticationChallenge?
     @State private var attempt = UUID()
     @State private var nextPassword: String?
+    @State private var terminalPassword: String?
     @State private var rdStats: KfrRdSessionStats?
     @State private var activeResolution: CaptureResolutionPreset
     @State private var activeTargetFps: Int
@@ -71,6 +74,7 @@ struct StreamSessionView: View {
     @State private var localAudioMuted: Bool = false
     @State private var syncRemoteCursorShape: Bool = true
     @State private var remoteCursorShape: String = "arrow"
+    @State private var remoteCursorVisible = true
     @State private var remoteHardwareCursor: NSCursor?
     @State private var cursorCache = MacHardwareCursorCache()
     @State private var remoteDisplays: [RemoteDisplayDescriptor] = []
@@ -85,6 +89,7 @@ struct StreamSessionView: View {
         permissions: MacPermissionsManager,
         diagnostics: MacDiagnosticsManager,
         rdService: KfrRdService,
+        onRemoteResolution: @escaping (Int, Int) -> Void,
         onDisconnect: @escaping () -> Void
     ) {
         self.session = session
@@ -93,6 +98,7 @@ struct StreamSessionView: View {
         self.permissions = permissions
         self.diagnostics = diagnostics
         self.rdService = rdService
+        self.onRemoteResolution = onRemoteResolution
         self.onDisconnect = onDisconnect
         _activeResolution = State(initialValue: session.settings.captureResolution)
         _activeTargetFps = State(initialValue: session.settings.targetFps)
@@ -155,7 +161,9 @@ struct StreamSessionView: View {
                 case .fileTransfer:
                     FileTransferSplitView(service: rdService, handle: handle, peerName: session.device.displayName)
                 case .terminal:
-                    TerminalSessionView(service: rdService, peerId: session.device.id, peerName: session.device.displayName)
+                    TerminalSessionView(service: rdService, peerId: session.device.id,
+                        peerName: session.device.displayName, cachedPassword: terminalPassword,
+                        onAuthenticated: { terminalPassword = $0 })
                 }
             }
         }
@@ -204,8 +212,13 @@ struct StreamSessionView: View {
                         measuredGpuMs = stats.gpuMs
                         coalescedDrops = stats.coalescedDrops
                         pixelFormatLabel = stats.pixelFormatLabel
-                        captureWidth = stats.width
-                        captureHeight = stats.height
+                        if stats.width != captureWidth || stats.height != captureHeight {
+                            captureWidth = stats.width
+                            captureHeight = stats.height
+                            if !isLocalMacLoopback, remoteDisplays.isEmpty {
+                                onRemoteResolution(stats.width, stats.height)
+                            }
+                        }
                         presentedFrames = stats.totalPresentedFrames
                         showNoFrameTimeoutHint = false
                         let cause = stats.coalescedDrops > 4 ? "frame_loss" : (stats.gpuMs > 6.5 ? "render" : "healthy")
@@ -235,11 +248,14 @@ struct StreamSessionView: View {
                     videoHeight: captureHeight,
                     cursorShape: input.acceptsInput && syncRemoteCursorShape ? remoteCursorShape : "arrow",
                     hardwareCursor: input.acceptsInput && syncRemoteCursorShape ? remoteHardwareCursor : nil,
+                    remoteCursorVisible: remoteCursorVisible,
+                    naturalScroll: keyboardSettings.naturalScroll,
+                    acceptsInput: input.acceptsInput,
                     input: input
                 )
             }
 
-            if let captureError {
+            if let captureError, authentication == nil, !isReconnecting {
                 StreamDiagnosticOverlay(
                     isLocalMacLoopback: isLocalMacLoopback,
                     title: isLocalMacLoopback ? "本地画面采集或渲染失败" : "远端媒体连接异常",
@@ -271,7 +287,7 @@ struct StreamSessionView: View {
                         Task { await retryStreamingSession() }
                     }
                 )
-            } else if presentedFrames == 0 {
+            } else if presentedFrames == 0 || isReconnecting {
                 StreamWaitingOverlay(
                     isLocalMacLoopback: isLocalMacLoopback,
                     deviceName: session.device.displayName,
@@ -312,7 +328,7 @@ struct StreamSessionView: View {
                     .transition(.opacity)
             }
         }
-        .modifier(StreamDragDropOverlay(sendRustDeskFiles: rdFileSender))
+        .modifier(StreamDragDropOverlay(service: rdService, handle: fileTransferHandle, canUpload: input.acceptsInput))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .bottomTrailing) {
             if let commandToast {
@@ -346,7 +362,7 @@ struct StreamSessionView: View {
                 rustDeskRttMs: rdStats?.rttMs,
                 rustDeskBitrateKbps: rdStats?.bitrateKbps,
                 rustDeskReady: isLocalMacLoopback || rdReady,
-                canSendRustDeskFiles: rdReady && rdLink?.supportsFileTransfer == true && input.acceptsInput,
+                canSendRustDeskFiles: fileTransferHandle != nil && input.acceptsInput,
                 canOpenTerminal: rdReady && rdLink?.supportsTerminal == true && input.acceptsInput,
                 remoteDisplays: remoteDisplays,
                 activeDisplayIndex: activeDisplayIndex,
@@ -514,7 +530,7 @@ struct StreamSessionView: View {
         statusText = "正在连接远端设备…"
         let video = KfrRdMacVideo(renderer: renderController) { error in
             Task { @MainActor in
-                if attempt == current { captureError = error }
+                if attempt == current, rdReady { captureError = error }
             }
         }
         var link: KfrRdSessionLink?
@@ -529,6 +545,9 @@ struct StreamSessionView: View {
                 statsTask = pollStats(handle: connected.handle, attempt: current)
                 for await event in connected.events where event.sessionHandle == connected.handle {
                     guard attempt == current, !didNotifyDisconnect, !Task.isCancelled else { break }
+                    if event.type == .sessionState, event.state == "connected", terminalPassword == nil {
+                        terminalPassword = password
+                    }
                     if !(await applyRustDeskEvent(event)) { break }
                 }
                 if attempt == current, !Task.isCancelled, !didNotifyDisconnect, captureError == nil {
@@ -598,23 +617,36 @@ struct StreamSessionView: View {
 
     private func applyRustDeskEvent(_ event: KfrRdEvent) async -> Bool {
         if case .authentication(let challenge) = event.payload {
+            clearCaptureError()
             rdReady = false
+            isReconnecting = false
             input.grantInput(false)
             activeSheet = nil
-            authentication = challenge
+            statusText = challenge.isTwoFactor ? "等待两步验证…" : "等待设备密码…"
+            if authentication?.isTwoFactor != challenge.isTwoFactor || authentication?.isRetry != challenge.isRetry {
+                authentication = challenge
+            }
             return true
         }
         switch event.type {
         case .sessionState:
             switch event.state {
-            case "connecting": statusText = "正在连接远端设备…"
+            case "connecting" where !isReconnecting: statusText = "正在连接远端设备…"
             case "reconnecting":
+                clearCaptureError()
                 rdReady = false
+                isReconnecting = true
+                authentication = nil
                 input.grantInput(false)
                 activeSheet = nil
-                statusText = "正在重新连接远端设备…"
+                if let attempt = event.reconnectAttempt, let maxAttempts = event.reconnectMaxAttempts {
+                    statusText = "正在重新连接远端设备…（\(attempt)/\(maxAttempts)）"
+                } else {
+                    statusText = "正在重新连接远端设备…"
+                }
             case "connected":
                 authentication = nil
+                isReconnecting = false
                 rdReady = true
                 statusText = "已连接，正在等待远端画面…"
                 input.grantInput(session.effectivePermission != .viewOnly)
@@ -634,7 +666,8 @@ struct StreamSessionView: View {
             case "error" where authentication != nil:
                 break
             case "closed", "disconnected", "failed", "error":
-                if authentication != nil { return true }
+                authentication = nil
+                isReconnecting = false
                 let incomingMessage = event.errorMessage ?? "远端会话已断开，请检查对方设备状态后重试。"
                 let incomingHasSpecificCode = event.errorCode != nil && event.errorCode != "KFR-CONN-1000"
                 if captureError == nil || incomingHasSpecificCode {
@@ -662,8 +695,14 @@ struct StreamSessionView: View {
             if let displays = event.displays, let index = event.activeIndex {
                 remoteDisplays = displays
                 activeDisplayIndex = index
+                if let display = displays.first(where: { $0.index == index }) {
+                    onRemoteResolution(Int(display.width), Int(display.height))
+                }
             }
+        case .cursorVisibility:
+            if let visible = event.visible { remoteCursorVisible = visible }
         case .cursor:
+            if let visible = event.visible { remoteCursorVisible = visible }
             if let shape = event.shape {
                 if let cursorId = UInt64(shape) {
                     if let cached = cursorCache.cachedCursor(id: cursorId) {
@@ -727,10 +766,9 @@ struct StreamSessionView: View {
         }
     }
 
-    private var rdFileSender: (@Sendable ([String]) async throws -> Void)? {
-        guard let handle = rdLink?.handle, rdReady, input.acceptsInput else { return nil }
-        let service = rdService
-        return { paths in try await service.perform { try $0.sendFiles(handle, paths) } }
+    private var fileTransferHandle: UInt64? {
+        guard rdReady, let rdLink, rdLink.supportsFileTransfer else { return nil }
+        return rdLink.handle
     }
 
     private var clipboardPollingHandle: UInt64? {
@@ -861,7 +899,9 @@ struct StreamSessionView: View {
         dismissCommandToast()
         lastInputErrorAt = nil
         rdReady = false
+        isReconnecting = false
         rdLink = nil
+        terminalPassword = nil
         authentication = nil
         activeSheet = nil
         input.detach()
@@ -871,6 +911,10 @@ struct StreamSessionView: View {
         rdStats = nil
         liveRouteTag = nil
         remoteDisplays = []
+        captureWidth = 0
+        captureHeight = 0
+        remoteCursorVisible = true
+        remoteCursorShape = "arrow"
         remoteHardwareCursor = nil
         cursorCache.clear()
         presentedFrames = 0

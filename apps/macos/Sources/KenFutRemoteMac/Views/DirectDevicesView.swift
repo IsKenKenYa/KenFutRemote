@@ -5,6 +5,8 @@ import SwiftUI
 
 struct DirectDevicesView: View {
     @Bindable var store: AppStore
+    let onConnect: (DeviceItem) -> Void
+    let onRemove: (DeviceItem) -> Void
     @Environment(\.openWindow) private var openWindow
 
     @State private var rdAddress = ""
@@ -142,12 +144,12 @@ struct DirectDevicesView: View {
                             CcStatusPill(online: device.isOnline)
 
                             Button("连接") {
-                                store.selectedDestination = .device(device.id)
+                                onConnect(device)
                             }
                             .buttonStyle(KfrActionButtonStyle(variant: .secondary))
 
                             Button("移除") {
-                                Task { await store.changeRustDeskPeer("remove_peer", id: device.id) }
+                                onRemove(device)
                             }
                             .buttonStyle(KfrActionButtonStyle(variant: .danger))
                         }

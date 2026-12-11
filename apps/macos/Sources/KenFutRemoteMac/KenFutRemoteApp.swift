@@ -14,13 +14,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
-        serviceHost.beginPreventSleep()
+        store.onSleepPreventionChanged = { [weak self] shouldPreventSleep in
+            self?.updateSleepPrevention(shouldPreventSleep)
+        }
+        updateSleepPrevention(store.shouldPreventSleep)
         incomingApproval.configureNotifications()
         store.onIncomingRequestsChanged = { [weak self] previous in
             guard let self else { return }
             incomingApproval.update(store: store, previous: previous)
         }
         Task { await store.bootstrap() }
+        Task { await serviceHost.refreshServiceStatus() }
+    }
+
+    private func updateSleepPrevention(_ enabled: Bool) {
+        if enabled {
+            serviceHost.beginPreventSleep()
+        } else {
+            serviceHost.endPreventSleep()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -46,9 +58,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        store.onSleepPreventionChanged = nil
         serviceHost.endPreventSleep()
         store.shutdownForExit()
         Task {
+            await serviceHost.waitForPowerUpdates()
             await store.privacyScreen.waitForAudioRestore()
             sender.reply(toApplicationShouldTerminate: true)
         }
@@ -125,15 +139,16 @@ private struct MenuBarStatusContent: View {
         }
         if serviceHost.bundledServicePath != nil {
             Divider()
-            if serviceHost.isBackgroundDaemonInstalled {
-                Button("卸载后台系统服务") {
-                    serviceHost.runServiceAction(install: false)
-                }
-            } else {
-                Button("安装后台系统服务（支持锁屏/登录界面）") {
-                    serviceHost.runServiceAction(install: true)
+            let install = !serviceHost.isBackgroundDaemonInstalled
+            Button(install ? "安装后台系统服务（支持锁屏/登录界面）" : "卸载后台系统服务") {
+                Task {
+                    if let message = await serviceHost.runServiceAction(install: install) {
+                        appDelegate.showMainWindow(using: openWindow)
+                        store.alertMessage = message
+                    }
                 }
             }
+            .disabled(serviceHost.isServiceActionRunning)
         }
         Divider()
         Button("退出 KenFutRemote") {
@@ -169,7 +184,11 @@ private struct StreamSessionWindowHost: View {
             keyboardSettings: $store.streamKeyboardSettings,
             permissions: store.permissions,
             diagnostics: store.diagnostics,
-            rdService: store.rdService
+            rdService: store.rdService,
+            onRemoteResolution: { width, height in
+                guard store.activeSessionsById[session.id] != nil else { return }
+                store.updateRemoteResolution(peerId: session.device.id, width: width, height: height)
+            }
         ) {
             store.disconnect(sessionId: session.id)
             dismiss()

@@ -233,7 +233,7 @@ public enum MacKeycodeMapper {
     }
 }
 
-enum StreamModifier: String, CaseIterable, Identifiable {
+enum StreamModifier: String, CaseIterable, Codable, Identifiable, Sendable {
     case control = "Ctrl"
     case command = "Cmd / Win"
     case alt = "Alt / Opt"
@@ -270,12 +270,13 @@ struct MappedStreamKey: Equatable {
     let modifiers: UInt8
 }
 
-struct StreamKeyboardSettings: Equatable {
+struct StreamKeyboardSettings: Codable, Equatable, Sendable {
     var smartMatch = true
     var control: StreamModifier = .control
     var command: StreamModifier = .command
     var alt: StreamModifier = .alt
     var systemShortcutPassthrough = false
+    var naturalScroll = false
 
     func map(_ scanCode: UInt16, flags: NSEvent.ModifierFlags,
              source: DevicePlatform = .macos, target: DevicePlatform) -> MappedStreamKey {

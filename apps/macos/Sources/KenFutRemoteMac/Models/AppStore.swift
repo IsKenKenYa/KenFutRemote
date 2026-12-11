@@ -14,12 +14,15 @@ enum MainNavDestination: Hashable {
 @Observable
 final class AppStore {
     let permissions = MacPermissionsManager()
-    let diagnostics = MacDiagnosticsManager()
+    let diagnostics: MacDiagnosticsManager
     let privacyScreen = MacPrivacyScreenController()
     let rdService = KfrRdService()
     let ownedDevices: [DeviceItem]
     private let defaults: UserDefaults
     private static let autoPrivacyScreenKey = "kfr.autoPrivacyScreenOnIncoming"
+    private static let keepAwakeKey = "kfr.keepAwakeAlways"
+    private static let streamSettingsKey = "kfr.streamSettings"
+    private static let keyboardSettingsKey = "kfr.streamKeyboardSettings"
     var rdIdentity: KfrRdLocalIdentity?
     var rdIdentityError: String?
     var rustDeskAccount: String?
@@ -27,29 +30,63 @@ final class AppStore {
     private(set) var incomingRequests: [KfrRdIncomingPeer] = [] {
         didSet { onIncomingRequestsChanged?(oldValue) }
     }
-    private(set) var incomingControllers: [KfrRdIncomingPeer] = []
+    private(set) var incomingControllers: [KfrRdIncomingPeer] = [] {
+        didSet {
+            if oldValue.isEmpty != incomingControllers.isEmpty {
+                onSleepPreventionChanged?(shouldPreventSleep)
+            }
+        }
+    }
     private(set) var pendingIncomingActions: Set<UInt32> = []
 
-    var settings: StreamSettings = .default
+    var settings: StreamSettings {
+        didSet { savePreference(settings, key: Self.streamSettingsKey) }
+    }
     var selectedDestination: MainNavDestination? = .allDevices
     var activeSession: ActiveStreamSession?
-    var activeSessionsById: [String: ActiveStreamSession] = [:]
+    private(set) var activeSessionsById: [String: ActiveStreamSession] = [:] {
+        didSet {
+            if oldValue.isEmpty != activeSessionsById.isEmpty {
+                onSleepPreventionChanged?(shouldPreventSleep)
+            }
+        }
+    }
     private(set) var streamInputs: [String: StreamInputRouter] = [:]
-    var streamKeyboardSettings = StreamKeyboardSettings()
+    private var remoteResolutionHints: [String: String] = [:]
+    var streamKeyboardSettings: StreamKeyboardSettings {
+        didSet { savePreference(streamKeyboardSettings, key: Self.keyboardSettingsKey) }
+    }
     var settingsTab: SettingsTab = .general
     var autoPrivacyScreenOnIncoming: Bool {
         didSet { defaults.set(autoPrivacyScreenOnIncoming, forKey: Self.autoPrivacyScreenKey) }
+    }
+    var keepAwakeAlways: Bool {
+        didSet {
+            defaults.set(keepAwakeAlways, forKey: Self.keepAwakeKey)
+            onSleepPreventionChanged?(shouldPreventSleep)
+        }
+    }
+    var shouldPreventSleep: Bool {
+        keepAwakeAlways || !activeSessionsById.isEmpty || !incomingControllers.isEmpty
     }
     var alertMessage: String?
     private var hostBridge: KfrRdBridge?
     var engineAbiVersion: UInt32? { hostBridge?.abiVersion }
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored var onIncomingRequestsChanged: (([KfrRdIncomingPeer]) -> Void)?
+    @ObservationIgnored var onSleepPreventionChanged: ((Bool) -> Void)?
     @ObservationIgnored var showSettings: (() -> Void)?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        let diagnostics = MacDiagnosticsManager(defaults: defaults)
+        self.diagnostics = diagnostics
+        settings = Self.loadPreference(StreamSettings.default, defaults: defaults,
+                                       key: Self.streamSettingsKey, diagnostics: diagnostics)
+        streamKeyboardSettings = Self.loadPreference(StreamKeyboardSettings(), defaults: defaults,
+                                                     key: Self.keyboardSettingsKey, diagnostics: diagnostics)
         autoPrivacyScreenOnIncoming = defaults.bool(forKey: Self.autoPrivacyScreenKey)
+        keepAwakeAlways = defaults.bool(forKey: Self.keepAwakeKey)
         let screen = NSScreen.main
         let width = Int((screen?.frame.width ?? 0) * (screen?.backingScaleFactor ?? 1))
         let height = Int((screen?.frame.height ?? 0) * (screen?.backingScaleFactor ?? 1))
@@ -68,9 +105,16 @@ final class AppStore {
             DeviceItem(
                 id: peer.id, displayName: peer.label,
                 platform: peer.platform.flatMap { DevicePlatform.from(raw: $0) } ?? .windows,
-                isOnline: peer.online == true, route: .l1DirectUdp
+                isOnline: peer.online == true, route: .l1DirectUdp,
+                resolutionHint: remoteResolutionHints[peer.id] ?? ""
             )
         }
+    }
+
+    func updateRemoteResolution(peerId: String, width: Int, height: Int) {
+        guard width > 0, height > 0 else { return }
+        let hint = "\(width)×\(height)"
+        if remoteResolutionHints[peerId] != hint { remoteResolutionHints[peerId] = hint }
     }
 
     var selectedDevice: DeviceItem? {
@@ -82,7 +126,6 @@ final class AppStore {
         do {
             let bridge = try await rdService.connection()
             hostBridge = bridge
-            diagnostics.refreshHardwareProfile(engineAbiVersion: engineAbiVersion)
             if eventTask == nil {
                 let events = rdService.hostEvents
                 eventTask = Task { [weak self] in
@@ -92,8 +135,10 @@ final class AppStore {
                     }
                 }
             }
+            async let hardwareProfile = diagnostics.refreshHardwareProfile(engineAbiVersion: bridge.abiVersion)
             await refreshRustDeskIdentity()
             try await refreshRustDeskPeers()
+            _ = await hardwareProfile
         } catch {
             rdIdentityError = error.localizedDescription
         }
@@ -114,6 +159,8 @@ final class AppStore {
 
     func refreshRustDeskPeers() async throws {
         rustDeskPeers = try await rdService.listPeers()
+        let peerIDs = Set(rustDeskPeers.map(\.id)).union(activeSessionsById.values.map { $0.device.id })
+        remoteResolutionHints = remoteResolutionHints.filter { peerIDs.contains($0.key) }
         if case .device(let id) = selectedDestination, !allKnownDevices.contains(where: { $0.id == id }) {
             selectedDestination = .allDevices
         }
@@ -143,8 +190,11 @@ final class AppStore {
             }
         case .incomingConnected(let peer):
             incomingRequests.removeAll { $0.id == peer.id }
-            incomingControllers.removeAll { $0.id == peer.id }
-            incomingControllers.append(peer)
+            if let index = incomingControllers.firstIndex(where: { $0.id == peer.id }) {
+                incomingControllers[index] = peer
+            } else {
+                incomingControllers.append(peer)
+            }
             if autoPrivacyScreenOnIncoming { privacyScreen.activate(muteLocalSpeaker: true) }
         case .incomingClosed(let peer):
             incomingRequests.removeAll { $0.id == peer.connectionId }
@@ -193,8 +243,10 @@ final class AppStore {
     }
 
     func applyStreamPreset(_ preset: StreamPreset) async throws -> KfrRdStreamPresetReply {
-        settings.streamPreset = preset
-        settings.targetFps = preset.targetFps
+        var updated = settings
+        updated.streamPreset = preset
+        updated.targetFps = preset.targetFps
+        settings = updated
         return try await rdService.setStreamPreset(preset)
     }
 
@@ -261,13 +313,36 @@ final class AppStore {
         eventTask = nil
         privacyScreen.deactivate()
     }
+
+    private static func loadPreference<Value: Decodable>(
+        _ defaultValue: Value, defaults: UserDefaults, key: String, diagnostics: MacDiagnosticsManager
+    ) -> Value {
+        guard let data = defaults.data(forKey: key) else { return defaultValue }
+        do {
+            return try JSONDecoder().decode(Value.self, from: data)
+        } catch {
+            diagnostics.log(level: "WARN", category: "settings", "无法读取 \(key)，已使用默认值。")
+            return defaultValue
+        }
+    }
+
+    private func savePreference<Value: Encodable>(_ value: Value, key: String) {
+        do {
+            defaults.set(try JSONEncoder().encode(value), forKey: key)
+        } catch {
+            alertMessage = "无法保存设置，请重试。"
+        }
+    }
 }
 
-enum StreamInputEvent: Equatable {
+enum StreamInputEvent: Equatable, Sendable {
+    static let maxTextBytes = 1024
+
     case move(Double, Double)
     case button(Int32, Bool)
     case wheel(Int32, Int32)
     case key(UInt16, Bool, UInt8)
+    case text(String)
     case sas
 }
 
@@ -281,6 +356,8 @@ final class StreamInputRouter {
     @ObservationIgnored private var heldButtons: Set<Int32> = []
     @ObservationIgnored private var heldKeys: Set<UInt16> = []
     @ObservationIgnored private var physicalKeys: [UInt16: UInt16] = [:]
+    @ObservationIgnored private var deferredCommands: [UInt16: MappedStreamKey] = [:]
+    @ObservationIgnored private var suppressedCommandTaps: Set<UInt16> = []
 
     init(isViewOnly: Bool, mayControl: Bool) {
         self.isViewOnly = isViewOnly || !mayControl
@@ -326,6 +403,8 @@ final class StreamInputRouter {
             } else if heldKeys.remove(code) == nil {
                 return
             }
+        case .text(let text):
+            guard !text.isEmpty, text.utf8.count <= StreamInputEvent.maxTextBytes else { return }
         default:
             break
         }
@@ -334,6 +413,35 @@ final class StreamInputRouter {
 
     func isHoldingPhysicalKey(_ keyCode: UInt16) -> Bool {
         physicalKeys[keyCode] != nil
+    }
+
+    func isTrackingCommandKey(_ keyCode: UInt16) -> Bool {
+        deferredCommands[keyCode] != nil || isHoldingPhysicalKey(keyCode)
+    }
+
+    func deferCommandKey(_ keyCode: UInt16, mapped: MappedStreamKey) {
+        guard acceptsInput else { return }
+        deferredCommands[keyCode] = mapped
+    }
+
+    func suppressDeferredCommandTaps() {
+        suppressedCommandTaps.formUnion(deferredCommands.keys)
+    }
+
+    func forwardDeferredCommands() {
+        for (keyCode, mapped) in deferredCommands {
+            sendPhysicalKey(keyCode, pressed: true, mapped: mapped)
+        }
+        deferredCommands.removeAll()
+        suppressedCommandTaps.removeAll()
+    }
+
+    func releaseCommandKey(_ keyCode: UInt16, mapped: MappedStreamKey) {
+        let suppressed = suppressedCommandTaps.remove(keyCode) != nil
+        if let pending = deferredCommands.removeValue(forKey: keyCode), !suppressed {
+            sendPhysicalKey(keyCode, pressed: true, mapped: pending)
+        }
+        sendPhysicalKey(keyCode, pressed: false, mapped: mapped)
     }
 
     func sendPhysicalKey(_ keyCode: UInt16, pressed: Bool, mapped: MappedStreamKey) {
@@ -354,5 +462,7 @@ final class StreamInputRouter {
         heldButtons.removeAll()
         heldKeys.removeAll()
         physicalKeys.removeAll()
+        deferredCommands.removeAll()
+        suppressedCommandTaps.removeAll()
     }
 }

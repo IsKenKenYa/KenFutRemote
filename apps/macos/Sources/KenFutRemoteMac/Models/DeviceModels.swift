@@ -133,7 +133,7 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
         isOnline: Bool,
         route: ConnectionRoute,
         observedAddress: String? = nil,
-        resolutionHint: String = "2560x1440",
+        resolutionHint: String = "",
         ownerUsername: String? = nil,
         sharePermission: SharePermission? = nil,
         maxRelayBitrateKbps: UInt32? = nil

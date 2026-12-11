@@ -240,10 +240,14 @@ final class IncomingRequestPresenter: NSObject, UNUserNotificationCenterDelegate
 struct PermanentPasswordSettingsView: View {
     let service: KfrRdService
     @State private var status: KfrRdPermanentPasswordStatus?
-    @State private var method: KfrRdVerificationMethod?
     @State private var password = ""
     @State private var busy = false
+    @State private var confirmingPasswordClear = false
     @State private var feedback: (isError: Bool, text: String)?
+
+    private var method: KfrRdVerificationMethod? {
+        status.flatMap { KfrRdVerificationMethod(rawValue: $0.verificationMethod) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: CcSpace.s4) {
@@ -254,7 +258,14 @@ struct PermanentPasswordSettingsView: View {
                 ) {
                     Toggle("允许同账号设备控制本机", isOn: Binding(
                         get: { status?.allowSameAccount ?? true },
-                        set: { enabled in Task { await updateSameAccount(enabled) } }
+                        set: { enabled in
+                            Task {
+                                await update {
+                                    try await service.setAllowSameAccount(enabled)
+                                    status?.allowSameAccount = enabled
+                                }
+                            }
+                        }
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
@@ -264,7 +275,18 @@ struct PermanentPasswordSettingsView: View {
 
             MacSettingsGroup(title: "密码") {
                 MacSettingsRow(title: "密码验证方式") {
-                    Picker("密码验证方式", selection: $method) {
+                    Picker("密码验证方式", selection: Binding(
+                        get: { method },
+                        set: { selection in
+                            guard let selection, selection != method else { return }
+                            Task {
+                                await update {
+                                    try await service.perform { try $0.setApproveMode(selection) }
+                                    status?.verificationMethod = selection.rawValue
+                                }
+                            }
+                        }
+                    )) {
                         if method == nil {
                             Text(status?.verificationMethod ?? "请选择").tag(nil as KfrRdVerificationMethod?)
                         }
@@ -288,13 +310,24 @@ struct PermanentPasswordSettingsView: View {
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 168)
                             .disabled(status == nil || busy)
-                            .onSubmit { Task { await update(save: true) } }
+                            .onSubmit { Task { await savePassword() } }
 
                         Button("保存") {
-                            Task { await update(save: true) }
+                            Task { await savePassword() }
                         }
                         .buttonStyle(KfrActionButtonStyle(variant: .primary))
                         .disabled(status == nil || method == nil || password.isEmpty || busy)
+                    }
+                }
+
+                if status?.hasPassword == true {
+                    MacFormDivider()
+                    MacSettingsRow(title: "清除固定密码") {
+                        Button("清除固定密码", role: .destructive) {
+                            confirmingPasswordClear = true
+                        }
+                        .buttonStyle(KfrActionButtonStyle(variant: .danger))
+                        .disabled(busy)
                     }
                 }
 
@@ -311,7 +344,23 @@ struct PermanentPasswordSettingsView: View {
                 }
             }
         }
-        .task { await update(save: false) }
+        .task {
+            await update { status = try await service.permanentPasswordStatus() }
+        }
+        .alert("清除固定密码？", isPresented: $confirmingPasswordClear) {
+            Button("取消", role: .cancel) {}
+            Button("清除", role: .destructive) {
+                Task {
+                    await update {
+                        try await service.perform { try $0.clearPermanentPassword() }
+                        status?.hasPassword = false
+                        password = ""
+                    }
+                }
+            }
+        } message: {
+            Text("清除后，使用该密码的设备将无法通过固定密码连接。")
+        }
     }
 
     private var passwordSubtitle: String {
@@ -319,35 +368,23 @@ struct PermanentPasswordSettingsView: View {
         return status.hasPassword ? "已设置 · 用于无人值守连接" : "未设置固定密码"
     }
 
-    private func update(save: Bool) async {
-        guard !busy else { return }
-        busy = true
-        feedback = nil
-        defer { busy = false }
-        do {
-            if save, let method {
-                try await service.setPermanentPassword(password, verificationMethod: method)
-                password = ""
-                feedback = (false, "已更新固定密码与验证方式。")
-            }
-            let current = try await service.permanentPasswordStatus()
-            status = current
-            method = KfrRdVerificationMethod(rawValue: current.verificationMethod)
-        } catch {
-            feedback = (true, error.localizedDescription)
+    private func savePassword() async {
+        guard let method, !password.isEmpty else { return }
+        await update {
+            try await service.setPermanentPassword(password, verificationMethod: method)
+            password = ""
+            status?.hasPassword = true
+            feedback = (false, "已更新固定密码。")
         }
     }
 
-    private func updateSameAccount(_ enabled: Bool) async {
+    private func update(_ action: @MainActor () async throws -> Void) async {
         guard !busy else { return }
         busy = true
         feedback = nil
         defer { busy = false }
         do {
-            try await service.setAllowSameAccount(enabled)
-            let current = try await service.permanentPasswordStatus()
-            status = current
-            method = KfrRdVerificationMethod(rawValue: current.verificationMethod)
+            try await action()
         } catch {
             feedback = (true, error.localizedDescription)
         }
@@ -373,10 +410,21 @@ struct SessionAuthenticationSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(challenge.isTwoFactor ? "两步验证" : (challenge.isRetry ? "请重新输入设备密码" : "输入设备密码"))
                 .font(.headline)
-            SecureField(challenge.isTwoFactor ? "6 位验证码" : "设备密码", text: $code)
-                .textFieldStyle(.roundedBorder)
-                .disabled(submitting)
-                .onSubmit(submitCode)
+            if !challenge.text.isEmpty {
+                Text(challenge.text)
+                    .foregroundStyle(CcPalette.textSecondary)
+            }
+            Group {
+                if challenge.isTwoFactor {
+                    TextField("6 位验证码", text: $code)
+                        .monospacedDigit()
+                } else {
+                    SecureField("设备密码", text: $code)
+                }
+            }
+            .textFieldStyle(.roundedBorder)
+            .disabled(submitting)
+            .onSubmit(submitCode)
             if challenge.isTwoFactor {
                 Toggle("信任此设备", isOn: $trustDevice)
                     .disabled(submitting)

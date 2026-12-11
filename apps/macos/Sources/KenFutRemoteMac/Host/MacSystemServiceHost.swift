@@ -1,55 +1,109 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
 // 防休眠电源断言（IOPMAssertion）与后台系统守护服务（kfr-service）启停管理。
 
-import AppKit
 import Foundation
 import IOKit.pwr_mgt
+import Observation
+import os
 
 @MainActor
+@Observable
 final class MacSystemServiceHost {
-    private var sleepAssertionId: IOPMAssertionID = 0
-    private var hasSleepAssertion = false
+    @ObservationIgnored
+    private let powerQueue = DispatchQueue(label: "com.iskenkenya.kfremote.power", qos: .userInitiated)
+    @ObservationIgnored
+    private let sleepAssertion = OSAllocatedUnfairLock(initialState: Optional<IOPMAssertionID>.none)
+    @ObservationIgnored
+    private let serviceQueue = DispatchQueue(label: "com.iskenkenya.kfremote.service", qos: .userInitiated)
+    private(set) var bundledServicePath: String?
+    private(set) var isBackgroundDaemonInstalled = false
+    private(set) var isServiceActionRunning = false
 
     func beginPreventSleep() {
-        guard !hasSleepAssertion else { return }
-        let reason = "KenFutRemote 远程控制待命中" as CFString
-        var assertionId: IOPMAssertionID = 0
-        let status = IOPMAssertionCreateWithName(
-            kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
-            IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            reason,
-            &assertionId
-        )
-        if status == kIOReturnSuccess {
-            sleepAssertionId = assertionId
-            hasSleepAssertion = true
+        powerQueue.async { [sleepAssertion] in
+            sleepAssertion.withLock { current in
+                guard current == nil else { return }
+                var assertionId: IOPMAssertionID = 0
+                let status = IOPMAssertionCreateWithName(
+                    kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                    "KenFutRemote 远程控制" as CFString,
+                    &assertionId
+                )
+                if status == kIOReturnSuccess {
+                    current = assertionId
+                } else {
+                    Logger(subsystem: "com.iskenkenya.kfremote", category: "power")
+                        .error("无法防止系统休眠（\(status)）")
+                }
+            }
         }
     }
 
     func endPreventSleep() {
-        guard hasSleepAssertion else { return }
-        IOPMAssertionRelease(sleepAssertionId)
-        sleepAssertionId = 0
-        hasSleepAssertion = false
+        powerQueue.async { [sleepAssertion] in
+            sleepAssertion.withLock { current in
+                guard let assertionId = current else { return }
+                let status = IOPMAssertionRelease(assertionId)
+                if status == kIOReturnSuccess {
+                    current = nil
+                } else {
+                    Logger(subsystem: "com.iskenkenya.kfremote", category: "power")
+                        .error("无法释放休眠限制（\(status)）")
+                }
+            }
+        }
     }
 
-    var bundledServicePath: String? {
+    func waitForPowerUpdates() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            powerQueue.async { continuation.resume() }
+        }
+    }
+
+    func refreshServiceStatus() async {
+        let status: (binary: String?, installed: Bool) = await withCheckedContinuation { continuation in
+            serviceQueue.async {
+                continuation.resume(returning: Self.readServiceStatus())
+            }
+        }
+        bundledServicePath = status.binary
+        isBackgroundDaemonInstalled = status.installed
+    }
+
+    func runServiceAction(install: Bool) async -> String? {
+        guard !isServiceActionRunning else { return nil }
+        isServiceActionRunning = true
+        defer { isServiceActionRunning = false }
+
+        let result: (status: (binary: String?, installed: Bool), error: String?) = await withCheckedContinuation { continuation in
+            serviceQueue.async {
+                let error = Self.performServiceAction(install: install)
+                let status = Self.readServiceStatus()
+                continuation.resume(returning: (status: status, error: error))
+            }
+        }
+        bundledServicePath = result.status.binary
+        isBackgroundDaemonInstalled = result.status.installed
+        return result.error
+    }
+
+    private nonisolated static func readServiceStatus() -> (binary: String?, installed: Bool) {
         let candidate = Bundle.main.bundleURL
             .appendingPathComponent("Contents/MacOS/kfr-service")
             .path
-        return FileManager.default.isExecutableFile(atPath: candidate) ? candidate : nil
+        let daemonPlist = "/Library/LaunchDaemons/com.iskenkenya.kfremote.service.plist"
+        return (
+            FileManager.default.isExecutableFile(atPath: candidate) ? candidate : nil,
+            FileManager.default.fileExists(atPath: daemonPlist)
+        )
     }
 
-    var isBackgroundDaemonInstalled: Bool {
-        let paths = [
-            "/Library/LaunchDaemons/com.iskenkenya.kfremote.service.plist",
-            "/Library/LaunchDaemons/com.carriez.RustDesk_service.plist",
-        ]
-        return paths.contains { FileManager.default.fileExists(atPath: $0) }
-    }
-
-    func runServiceAction(install: Bool) {
-        guard let binary = bundledServicePath else { return }
+    private nonisolated static func performServiceAction(install: Bool) -> String? {
+        let action = install ? "安装" : "卸载"
+        guard let binary = readServiceStatus().binary else {
+            return "无法\(action)后台系统服务，请重新安装 KenFutRemote。"
+        }
         let flag = install ? "--install-service" : "--uninstall-service"
         // 使用 POSIX 单引号转义，彻底隔绝 $()、反引号等 shell 元字符解析，再转义为 AppleScript 字符串。
         let shellQuoted = "'" + binary.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -61,6 +115,21 @@ final class MacSystemServiceHost {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         task.arguments = ["-e", script]
-        try? task.run()
+        let errors = Pipe()
+        task.standardError = errors
+        task.standardOutput = FileHandle.nullDevice
+        do {
+            try task.run()
+            let output = errors.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard task.terminationStatus != 0 else { return nil }
+            if String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                .hasSuffix("(-128)") {
+                return "已取消\(action)后台系统服务。"
+            }
+            return "\(action)后台系统服务失败（\(task.terminationStatus)），请检查系统权限后重试。"
+        } catch {
+            return "无法启动后台系统服务\(action)程序。\(error.localizedDescription)"
+        }
     }
 }

@@ -118,6 +118,10 @@ actor MacClipboardSyncController {
 
 @MainActor
 public enum MacCursorShapeHelper {
+    public static let hiddenCursor = NSCursor(
+        image: NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }, hotSpot: .zero
+    )
+
     public static func nsCursor(for shape: String) -> NSCursor? {
         switch shape {
         case "i_beam": return .iBeam
@@ -128,7 +132,7 @@ public enum MacCursorShapeHelper {
         case "open_hand": return .openHand
         case "closed_hand": return .closedHand
         case "not_allowed": return .operationNotAllowed
-        case "hidden": return nil
+        case "hidden": return hiddenCursor
         default: return .arrow
         }
     }
@@ -139,7 +143,8 @@ public enum MacCursorShapeHelper {
         width: Int,
         height: Int,
         hotX: Int,
-        hotY: Int
+        hotY: Int,
+        scale: CGFloat = 1
     ) -> NSCursor? {
         guard width > 0, height > 0, width <= 512, height <= 512 else { return nil }
         let bytesPerRow = width * 4
@@ -162,10 +167,23 @@ public enum MacCursorShapeHelper {
                   shouldInterpolate: false,
                   intent: .defaultIntent
               ) else { return nil }
-        let image = NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
+        let scale = clampedScale(scale)
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: CGFloat(width) * scale, height: CGFloat(height) * scale))
         let clampedX = max(0, min(width - 1, hotX))
         let clampedY = max(0, min(height - 1, hotY))
-        return NSCursor(image: image, hotSpot: NSPoint(x: clampedX, y: clampedY))
+        return NSCursor(image: image, hotSpot: NSPoint(x: CGFloat(clampedX) * scale, y: CGFloat(clampedY) * scale))
+    }
+
+    static func clampedScale(_ scale: CGFloat) -> CGFloat {
+        min(2.5, max(0.5, scale))
+    }
+
+    static func scaled(_ cursor: NSCursor, by requestedScale: CGFloat) -> NSCursor {
+        let scale = clampedScale(requestedScale)
+        guard scale != 1, let image = cursor.image.copy() as? NSImage else { return cursor }
+        image.size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
+        let hotSpot = NSPoint(x: cursor.hotSpot.x * scale, y: cursor.hotSpot.y * scale)
+        return NSCursor(image: image, hotSpot: hotSpot)
     }
 }
 
@@ -180,12 +198,12 @@ public final class MacHardwareCursorCache {
         self.maxEntries = max(1, maxEntries)
     }
 
-    public func cachedCursor(id: UInt64) -> NSCursor? {
-        entries[id]
+    public func cachedCursor(id: UInt64, scale: CGFloat = 1) -> NSCursor? {
+        entries[id].map { MacCursorShapeHelper.scaled($0, by: scale) }
     }
 
-    public func cursor(for shape: KfrRdCursorShape) -> NSCursor? {
-        if let cached = entries[shape.cursorId] {
+    public func cursor(for shape: KfrRdCursorShape, scale: CGFloat = 1) -> NSCursor? {
+        if let cached = cachedCursor(id: shape.cursorId, scale: scale) {
             return cached
         }
         guard let rgbaData = Data(base64Encoded: shape.colorsBase64),
@@ -204,7 +222,7 @@ public final class MacHardwareCursorCache {
             let evicted = order.removeFirst()
             entries.removeValue(forKey: evicted)
         }
-        return cursor
+        return MacCursorShapeHelper.scaled(cursor, by: scale)
     }
 
     public func clear() {

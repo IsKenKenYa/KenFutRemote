@@ -86,7 +86,7 @@ struct AccountPopoverView: View {
                 kvRow(
                     icon: KfrIcon.device.rawValue,
                     label: "本账号设备",
-                    value: "\(store.allKnownDevices.count) 台 · \(store.allKnownDevices.count(where: \.isOnline)) 台在线",
+                    value: "\(store.rustDeskDevices.count) 台 · \(store.rustDeskDevices.count(where: \.isOnline)) 台在线",
                     valueColor: CcPalette.textSecondary
                 )
                 MacFormDivider()
@@ -174,6 +174,7 @@ struct AccountPopoverView: View {
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { Task { await signIn() } }
                 TextField("动态验证码（可选）", text: $totpCode)
+                    .monospacedDigit()
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { Task { await signIn() } }
             }
