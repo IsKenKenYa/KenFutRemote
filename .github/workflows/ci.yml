@@ -111,15 +111,15 @@ jobs:
               throw "Published file is empty: $output/$file"
             }
           }
-          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-          if (-not $iscc -and (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
-            $iscc = Get-Item 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          $isccPath = (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $isccPath -and (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            $isccPath = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
           }
-          if ($iscc) {
+          if ($isccPath) {
             $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $Matches[1] } else { '0.1.0' }
             $pubAbs = (Resolve-Path $output).Path
             $outAbs = (Resolve-Path 'dist').Path
-            & $iscc.FullName "/DAppVersion=$ver" "/DPublishDir=$pubAbs" "/DOutputDir=$outAbs" 'deploy/installers/windows/KenFutRemote.iss'
+            & $isccPath "/DAppVersion=$ver" "/DPublishDir=$pubAbs" "/DOutputDir=$outAbs" 'deploy/installers/windows/KenFutRemote.iss'
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - uses: actions/upload-artifact@v4
