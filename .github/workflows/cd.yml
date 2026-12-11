@@ -1,0 +1,93 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to deploy (default: dev)"
+        required: false
+        default: "dev"
+        type: string
+
+concurrency:
+  group: cd-server-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check deployment secrets
+        id: check
+        env:
+          SSH_HOST: ${{ secrets.CD_SSH_HOST }}
+          SSH_USER: ${{ secrets.CD_SSH_USER }}
+          SSH_KEY: ${{ secrets.CD_SSH_KEY }}
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          GH_OWNER: ${{ github.repository_owner }}
+          IMAGE_PREFIX: ${{ secrets.CD_IMAGE_PREFIX }}
+          INPUT_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SSH_HOST" || -z "$SSH_USER" || -z "$SSH_KEY" ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "CD secrets not configured; skipping deployment."
+            exit 0
+          fi
+          tag="${INPUT_TAG:-dev}"
+          if [[ -n "$DOCKERHUB_USER" ]]; then
+            repo="${DOCKERHUB_USER,,}/kenfutremote-server"
+          else
+            repo="ghcr.io/${GH_OWNER,,}/kenfutremote-server"
+          fi
+          image="${IMAGE_PREFIX}${repo}:${tag}"
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.enabled == 'true'
+
+      - name: Deploy via SSH
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          SSH_HOST: ${{ secrets.CD_SSH_HOST }}
+          SSH_PORT: ${{ secrets.CD_SSH_PORT }}
+          SSH_USER: ${{ secrets.CD_SSH_USER }}
+          SSH_KEY: ${{ secrets.CD_SSH_KEY }}
+          DEPLOY_DIR: ${{ secrets.CD_DEPLOY_DIR }}
+          TARGET_IMAGE: ${{ steps.check.outputs.image }}
+        run: |
+          set -euo pipefail
+          port="${SSH_PORT:-22}"
+          dir="${DEPLOY_DIR:-/opt/kfrs}"
+          key_file="$(mktemp)"
+          trap 'rm -f "$key_file"' EXIT
+          chmod 600 "$key_file"
+          printf '%s\n' "$SSH_KEY" > "$key_file"
+
+          ssh_opts=(
+            -i "$key_file"
+            -p "$port"
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=accept-new
+            -o ConnectTimeout=15
+          )
+
+          # 仅同步 compose 与更新脚本，不触碰目标机 .env 与 data 目录。
+          ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" \
+            "mkdir -p $(printf '%q' "$dir")"
+          scp -i "$key_file" -P "$port" \
+            -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 \
+            deploy/docker-compose.yml deploy/cd-update.sh \
+            "${SSH_USER}@${SSH_HOST}:${dir}/"
+
+          ssh "${ssh_opts[@]}" "${SSH_USER}@${SSH_HOST}" \
+            "chmod +x $(printf '%q' "$dir/cd-update.sh") && CD_DEPLOY_DIR=$(printf '%q' "$dir") $(printf '%q' "$dir/cd-update.sh") $(printf '%q' "$TARGET_IMAGE")"

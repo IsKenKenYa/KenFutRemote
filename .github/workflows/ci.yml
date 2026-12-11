@@ -283,15 +283,15 @@ jobs:
           tags=()
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             ver="${GITHUB_REF_NAME}"
-            tags+=("ghcr.io/${owner}/kfrs:${ver}" "ghcr.io/${owner}/kfrs:latest")
+            tags+=("ghcr.io/${owner}/kenfutremote-server:${ver}" "ghcr.io/${owner}/kenfutremote-server:latest")
             if [[ "$has_hub" == "true" ]]; then
-              tags+=("${hub_user}/kfrs:${ver}" "${hub_user}/kfrs:latest")
+              tags+=("${hub_user}/kenfutremote-server:${ver}" "${hub_user}/kenfutremote-server:latest")
             fi
           else
             # 非 Tag 开发提交仅覆盖单一浮动标签 :dev，避免占用仓库存储配额。
-            tags+=("ghcr.io/${owner}/kfrs:dev")
+            tags+=("ghcr.io/${owner}/kenfutremote-server:dev")
             if [[ "$has_hub" == "true" ]]; then
-              tags+=("${hub_user}/kfrs:dev")
+              tags+=("${hub_user}/kenfutremote-server:dev")
             fi
           fi
           echo "has_dockerhub=${has_hub}" >> "$GITHUB_OUTPUT"

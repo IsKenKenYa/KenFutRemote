@@ -1,7 +1,7 @@
 name: kenfutremote
 services:
   kfrs:
-    image: ${KFR_IMAGE:-iskenkenya/kfrs:dev}
+    image: ${KFR_IMAGE:-iskenkenya/kenfutremote-server:dev}
     build:
       context: ${KFR_BUILD_CONTEXT:-..}
       dockerfile: ${KFR_DOCKERFILE:-deploy/Dockerfile}

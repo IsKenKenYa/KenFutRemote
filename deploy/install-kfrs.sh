@@ -12,7 +12,7 @@ usage() {
     printf '%s\n' \
         'Usage: install-kfrs.sh [install|status|logs|info|reset-password|uninstall] [options]' \
         '  --mode systemd|docker   Default: systemd on a new host' \
-        '  --image IMAGE          Docker image to pull in docker mode (default: iskenkenya/kfrs:dev)' \
+        '  --image IMAGE          Docker image to pull in docker mode (default: iskenkenya/kenfutremote-server:dev)' \
         '  --bin PATH             Install a local kfrs binary' \
         '  --url HTTPS_URL        Install a kfrs binary or release tar.gz from this URL' \
         '  --public-host HOST     Publish this IP address or domain' \
@@ -214,7 +214,7 @@ uninstall_server() {
 
 main() {
     local command=install mode='' bin='' url='' public_host=${PUBLIC_HOST:-}
-    local image=${KFR_IMAGE:-iskenkenya/kfrs:dev}
+    local image=${KFR_IMAGE:-iskenkenya/kenfutremote-server:dev}
     local arch config_dir data_dir env_file stage bundled=false downloaded_archive=false
     local -a admin_args=()
     case ${1:-} in
