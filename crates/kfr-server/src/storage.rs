@@ -119,6 +119,7 @@ pub struct Audit {
     pub actor_username: Option<String>,
     pub action: String,
     pub target: String,
+    pub target_name: Option<String>,
     pub created_at: i64,
 }
 

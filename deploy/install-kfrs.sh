@@ -7,6 +7,7 @@ docker_dir=/opt/kfrs
 service_unit=/etc/systemd/system/kfrs.service
 server_bin=/usr/local/bin/kfrs
 container_data=/var/lib/kfrs
+web_admin_dir=/usr/share/kfrs/web-admin/dist
 
 usage() {
     printf '%s\n' \
@@ -63,22 +64,58 @@ stage_binary() {
     else
         download -o "$stage/download" "$url"
     fi
-    if [[ $bundled == true ]] || tar -tzf "$stage/download" >/dev/null 2>&1; then
-        downloaded_archive=true
-        tar -xOzf "$stage/download" kfrs > "$stage/kfrs"
-        chmod 0755 "$stage/kfrs"
-    else
+    if [[ $bundled == true ]]; then
+        archive_entries=$(tar -tzf "$stage/download")
+    elif ! archive_entries=$(tar -tzf "$stage/download" 2>/dev/null); then
         install -m 0755 "$stage/download" "$stage/kfrs"
+        return
     fi
+
+    local binary_member
+    binary_member=$(archive_member kfrs)
+    [[ -n $binary_member ]] || die 'Release archive is missing kfrs.'
+    tar -xOzf "$stage/download" "$binary_member" > "$stage/kfrs"
+    chmod 0755 "$stage/kfrs"
+}
+
+archive_member() {
+    local name=$1
+    case $'\n'"$archive_entries"$'\n' in
+        *$'\n'"$name"$'\n'*) printf '%s\n' "$name" ;;
+        *$'\n'"./$name"$'\n'*) printf './%s\n' "$name" ;;
+    esac
+}
+
+stage_web_admin() {
+    local script_source=${BASH_SOURCE[0]:-} script_dir archive_index
+    local dist=$stage/web-admin/dist
+    archive_index=$(archive_member web-admin/dist/index.html)
+    if [[ -n $archive_index ]]; then
+        awk -v prefix="${archive_index%index.html}" 'index($0, prefix) == 1' \
+            <<< "$archive_entries" > "$stage/web-admin-members"
+        tar -xzf "$stage/download" -C "$stage" --no-same-owner --no-same-permissions \
+            -T "$stage/web-admin-members"
+    elif [[ -f $script_source ]] && script_dir=$(dirname -- "$script_source") &&
+        [[ -f $script_dir/../web-admin/dist/index.html ]]; then
+        mkdir -p "$dist"
+        cp -R "$script_dir/../web-admin/dist/." "$dist/"
+    else
+        printf '%s\n' 'No web admin assets in the release or local checkout.' >&2
+        return
+    fi
+    [[ -f $dist/index.html ]] || die 'Web admin assets are missing index.html.'
+    find "$dist" -type d -exec chmod 0755 {} +
+    find "$dist" -type f -exec chmod 0644 {} +
 }
 
 stage_template() {
     local name=$1
-    local script_source=${BASH_SOURCE[0]:-} script_dir
-    if [[ $bundled == true ]] || {
-        [[ $downloaded_archive == true ]] && tar -tzf "$stage/download" "$name" >/dev/null 2>&1
-    }; then
-        tar -xOzf "$stage/download" "$name" > "$stage/$name"
+    local script_source=${BASH_SOURCE[0]:-} script_dir member
+    member=$(archive_member "$name")
+    if [[ -n $member ]]; then
+        tar -xOzf "$stage/download" "$member" > "$stage/$name"
+    elif [[ $bundled == true ]]; then
+        die "Release archive is missing $name."
     elif [[ -f $script_source ]] && script_dir=$(dirname -- "$script_source") &&
         [[ -f $script_dir/$name ]]; then
         install -m 0644 "$script_dir/$name" "$stage/$name"
@@ -101,7 +138,7 @@ configure() {
         local saved_host
         saved_host=$(awk '/^PUBLIC_HOST=/ {sub(/^PUBLIC_HOST=/, ""); print}' "$env_file")
         [[ $saved_host == "$public_host" ]] ||
-            die "Changing the host requires updating $data_dir/kfrs-tls.pem and $env_file together."
+            printf '%s\n' 'kfrs will automatically reissue its self-signed TLS certificate for the new PUBLIC_HOST on restart.' >&2
     fi
     {
         if [[ -f $env_file ]]; then
@@ -122,6 +159,7 @@ configure() {
 }
 
 install_systemd() {
+    local web_admin_args=''
     if ! id kfrs >/dev/null 2>&1; then
         useradd --system --user-group --home-dir "$data_dir" --no-create-home \
             --shell /usr/sbin/nologin kfrs
@@ -129,13 +167,18 @@ install_systemd() {
     mkdir -p "$(dirname "$server_bin")"
     install -m 0755 "$stage/kfrs" "$server_bin.install"
     mv -f "$server_bin.install" "$server_bin"
+    if [[ -f $stage/web-admin/dist/index.html ]]; then
+        install -d -m 0755 "$web_admin_dir"
+        cp -Rp "$stage/web-admin/dist/." "$web_admin_dir/"
+        web_admin_args=" --web-admin-dir $web_admin_dir"
+    fi
     printf '%s\n' \
         '[Unit]' 'Description=KenFutRemote server' \
         'After=network-online.target' 'Wants=network-online.target' '' \
         '[Service]' 'Type=exec' 'User=kfrs' 'Group=kfrs' \
         'Environment=KFR_HIDE_INITIAL_PASSWORD=true' "EnvironmentFile=$env_file" \
         'StateDirectory=kfrs' 'StateDirectoryMode=0700' \
-        'WorkingDirectory=/var/lib/kfrs' "ExecStart=$server_bin serve --data-dir $data_dir" \
+        'WorkingDirectory=/var/lib/kfrs' "ExecStart=$server_bin serve --data-dir $data_dir$web_admin_args" \
         'Restart=on-failure' 'RestartSec=2s' 'NoNewPrivileges=true' '' \
         '[Install]' 'WantedBy=multi-user.target' > "$stage/kfrs.service"
     install -m 0644 "$stage/kfrs.service" "$service_unit.install"
@@ -149,10 +192,16 @@ install_docker() {
     install -d -m 0700 -o 10001 -g 10001 "$data_dir"
     install -m 0644 "$stage/docker-compose.yml" "$docker_dir/docker-compose.yml"
     if [[ -n ${bin}${url} ]]; then
+        local dist=$docker_dir/image/web-admin/dist
         install -d -m 0700 "$docker_dir/image"
+        install -d -m 0755 "$dist"
+        if [[ -f $stage/web-admin/dist/index.html ]]; then
+            cp -Rp "$stage/web-admin/dist/." "$dist/"
+        fi
         install -m 0755 "$stage/kfrs" "$docker_dir/image/kfrs"
         install -m 0644 "$stage/Dockerfile" "$docker_dir/image/Dockerfile"
-        compose up -d --build
+        KFR_BUILD_CONTEXT=./image KFR_DOCKERFILE=Dockerfile KFR_BUILD_TARGET=release-runtime \
+            compose up -d --build
     else
         compose pull
         compose up -d --no-build
@@ -174,6 +223,8 @@ wait_for_server() {
 }
 
 install_server() (
+    local first_install=false summary initial_password
+    [[ -f $data_dir/kfrs.sqlite3 ]] || first_install=true
     install -d -m 0700 "$config_dir"
     stage=$(mktemp -d "$config_dir/.install.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
@@ -181,6 +232,7 @@ install_server() (
         stage_template docker-compose.yml
     else
         stage_binary
+        stage_web_admin
         "$stage/kfrs" --version
         if [[ $mode == docker ]]; then
             stage_template Dockerfile
@@ -194,10 +246,16 @@ install_server() (
         install_systemd
     fi
     wait_for_server
-    local summary
     summary=$(admin info)
+    if [[ $first_install == true ]] &&
+        ! grep -qE '^[[:space:]]*(export[[:space:]]+)?KFR_ADMIN_PASSWORD[[:space:]]*=' "$env_file"; then
+        initial_password=$(admin reset-password)
+    fi
     printf '\n%s\n\nMode: %s\nData: %s\nAllow inbound 21114–21117/tcp and 21116/udp in your firewall.\n' \
         "$summary" "$mode" "$data_dir"
+    if [[ -n ${initial_password:-} ]]; then
+        printf '\nFirst install: %s\n' "$initial_password"
+    fi
 )
 
 uninstall_server() {
@@ -215,7 +273,7 @@ uninstall_server() {
 main() {
     local command=install mode='' bin='' url='' public_host=${PUBLIC_HOST:-}
     local image=${KFR_IMAGE:-iskenkenya/kenfutremote-server:dev}
-    local arch config_dir data_dir env_file stage bundled=false downloaded_archive=false
+    local arch config_dir data_dir env_file stage bundled=false archive_entries=''
     local -a admin_args=()
     case ${1:-} in
         install|status|logs|info|reset-password|uninstall) command=$1; shift ;;

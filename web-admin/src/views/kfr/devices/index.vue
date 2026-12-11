@@ -1,6 +1,6 @@
 <!-- 设备与活跃中继会话管理 -->
 <template>
-  <div class="art-card p-5">
+  <div class="art-card min-w-0 p-5">
     <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
       <ElTabs v-model="activeTab" class="!mb-0">
         <ElTabPane :label="`设备管理（${onlineCount}/${devices.length}）`" name="devices" />
@@ -12,7 +12,7 @@
           v-model="searchQuery"
           clearable
           :placeholder="activeTab === 'devices' ? '搜索设备名、ID、所属用户或 IP' : '搜索会话 ID 或对端 ID'"
-          style="width: 240px"
+          style="width: min(240px, 100%)"
         >
           <template #prefix>
             <ArtSvgIcon icon="ri:search-line" class="text-g-500" />
@@ -33,7 +33,7 @@
     </div>
 
     <!-- 设备列表 -->
-    <ElTable v-if="activeTab === 'devices'" v-loading="loading" :data="filteredDevices" stripe>
+    <ElTable v-if="activeTab === 'devices'" v-loading="loading" :data="pagedDevices" class="w-full" stripe>
       <ElTableColumn label="设备" min-width="230">
         <template #default="{ row }">
           <div class="flex items-center gap-3">
@@ -93,7 +93,7 @@
     </ElTable>
 
     <!-- 活跃中继会话列表 -->
-    <ElTable v-else v-loading="loading" :data="filteredSessions" stripe>
+    <ElTable v-else v-loading="loading" :data="pagedSessions" class="w-full" stripe>
       <ElTableColumn prop="id" label="会话 ID" min-width="180">
         <template #default="{ row }">
           <span class="font-mono-kfr text-xs text-g-900">{{ row.id }}</span>
@@ -144,6 +144,28 @@
         </template>
       </ElTableColumn>
     </ElTable>
+    <ElPagination
+      v-if="activeTab === 'devices'"
+      v-model:current-page="devicesPage"
+      v-model:page-size="devicesPageSize"
+      :page-sizes="tablePageSizes"
+      :total="filteredDevices.length"
+      :pager-count="5"
+      layout="total, sizes, prev, pager, next"
+      size="small"
+      class="mt-4 flex-wrap"
+    />
+    <ElPagination
+      v-else
+      v-model:current-page="sessionsPage"
+      v-model:page-size="sessionsPageSize"
+      :page-sizes="tablePageSizes"
+      :total="filteredSessions.length"
+      :pager-count="5"
+      layout="total, sizes, prev, pager, next"
+      size="small"
+      class="mt-4 flex-wrap"
+    />
   </div>
 </template>
 
@@ -151,6 +173,7 @@
   import { ElMessage, ElMessageBox } from 'element-plus'
   import { ApiError, api as kfrApi } from '@/api/kfr-client'
   import type { AdminDevice, AdminRelaySession } from '@/api/kfr-types'
+  import { tablePageSizes, useTablePagination } from '@/hooks/core/useTablePagination'
   import { formatBytes, formatDateTime, formatRelativeTime, formatUptime } from '@/utils/kfr-format'
 
   defineOptions({ name: 'KfrDevices' })
@@ -180,7 +203,7 @@
   }
 
   function deviceIp(item: AdminDevice): string {
-    return item.ip || item.last_ip || '—'
+    return item.ip || item.remote_ip || '—'
   }
 
   function deviceLastSeen(item: AdminDevice): number | string | undefined {
@@ -234,6 +257,13 @@
       [item.id, sessionPeerA(item), sessionPeerB(item)].join(' ').toLowerCase().includes(q)
     )
   })
+
+  const { currentPage: devicesPage, pageSize: devicesPageSize, pageRows: pagedDevices } =
+    useTablePagination(filteredDevices)
+  const { currentPage: sessionsPage, pageSize: sessionsPageSize, pageRows: pagedSessions } =
+    useTablePagination(filteredSessions)
+  watch([searchQuery, statusFilter], () => { devicesPage.value = 1 })
+  watch(searchQuery, () => { sessionsPage.value = 1 })
 
   async function loadData(): Promise<void> {
     loading.value = true

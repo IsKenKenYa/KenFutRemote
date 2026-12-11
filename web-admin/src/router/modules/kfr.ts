@@ -66,5 +66,16 @@ export const kfrRoutes: AppRouteRecord[] = [
         }
       }
     ]
+  },
+  {
+    name: 'KfrSettings',
+    path: '/kfr/settings',
+    component: '/kfr/audit',
+    meta: {
+      title: '系统设置',
+      isHide: true,
+      keepAlive: false,
+      roles: ['R_SUPER', 'R_ADMIN']
+    }
   }
 ]

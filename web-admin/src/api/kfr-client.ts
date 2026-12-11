@@ -16,6 +16,26 @@ import type {
 const TOKEN_STORAGE_KEY = 'kfr_admin_token'
 const USER_STORAGE_KEY = 'kfr_admin_user'
 
+const serverErrorMessages = new Map([
+  ['Record already exists', '记录已存在，请检查输入'],
+  ['Authentication required or credentials invalid', '登录信息无效，请核对账号和密码或重新登录'],
+  ['Administrator access required', '仅管理员可以执行此操作'],
+  ['User not found', '用户不存在，请刷新列表'],
+  ['Device not found', '设备不存在，请刷新列表'],
+  ['Invite not found', '邀请码不存在，请刷新列表'],
+  ['Relay session not found', '中继会话不存在，请刷新列表'],
+  ['Role must be admin or member', '请选择管理员或普通用户角色'],
+  ['Keep at least one enabled administrator', '至少保留一个已启用的管理员账号'],
+  ['Use a password of 8–1024 bytes', '密码长度须为 8 至 1024 字节'],
+  ['Uses and TTL hours must be positive', '使用次数和有效小时数必须大于 0'],
+  ['Relay rate must be 1–100000 Mbps', '中继限速必须在 1 至 100000 Mbps 之间'],
+  ['Server operation failed', '服务端操作失败，请检查服务端日志']
+])
+
+function translateServerError(message: string): string {
+  return serverErrorMessages.get(message) ?? message
+}
+
 export interface StoredAdminSession {
   username: string
   role: string
@@ -105,6 +125,7 @@ async function request<T>(path: string, init: RequestInit = {}, auth = true): Pr
 
     const totpRequired =
       Boolean(obj?.totp_required) ||
+      Boolean(obj?.requires_totp) ||
       obj?.code === 'totp_required' ||
       /totp|2fa|二步验证|两步验证/i.test(message)
 
@@ -113,7 +134,7 @@ async function request<T>(path: string, init: RequestInit = {}, auth = true): Pr
       unauthorizedHandler?.()
     }
 
-    throw new ApiError(message, response.status, {
+    throw new ApiError(translateServerError(message), response.status, {
       code: typeof obj?.code === 'string' ? obj.code : undefined,
       totpRequired,
     })
@@ -156,7 +177,7 @@ export const api = {
       false,
     )
 
-    if (res.totp_required) {
+    if (res.totp_required || res.requires_totp) {
       throw new ApiError('该账号已启用两步验证，请输入 6 位动态验证码', 401, {
         code: 'totp_required',
         totpRequired: true,
@@ -168,20 +189,44 @@ export const api = {
       throw new ApiError('服务端未返回访问令牌，请检查服务端版本', 500)
     }
 
-    const role = res.role === 'admin' || res.is_admin ? '管理员' : res.role || '管理员'
+    const rawRole = res.user?.role ?? res.role
+    const isAdmin = rawRole === 'admin' || res.is_admin === true
+    if (!isAdmin) {
+      try {
+        await request<void>(
+          '/api/v1/auth/logout',
+          { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+          false,
+        )
+      } catch {
+        // 撤销失败时仍拒绝管理后台登录。
+      }
+      throw new ApiError('仅管理员账号可登录管理后台', 403, { code: 'admin_required' })
+    }
     const user: StoredAdminSession = {
-      username: res.username || body.username,
-      role,
+      username: res.user?.username || res.username || body.username,
+      role: '管理员',
     }
     setAuthSession(token, user)
     return { token, user }
   },
 
   async logout(): Promise<void> {
-    try {
-      await request<unknown>('/api/v1/auth/logout', { method: 'POST' }, true)
-    } finally {
+    const token = getAuthToken()
+    if (!token) {
       clearAuthSession()
+      return
+    }
+
+    try {
+      await request<unknown>(
+        '/api/v1/auth/logout',
+        { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+        false,
+      )
+    } finally {
+      // 退出请求返回时，用户可能已经重新登录。
+      if (getAuthToken() === token) clearAuthSession()
     }
   },
 
@@ -230,6 +275,20 @@ export const api = {
     })
   },
 
+  resetUserPassword(id: string, password: string): Promise<AdminUser> {
+    return request<AdminUser>(`/api/v1/admin/users/${encodeURIComponent(id)}/password`, {
+      method: 'PUT',
+      body: JSON.stringify({ password }),
+    })
+  },
+
+  updateUserRole(id: string, role: 'admin' | 'member'): Promise<AdminUser> {
+    return request<AdminUser>(`/api/v1/admin/users/${encodeURIComponent(id)}/role`, {
+      method: 'PUT',
+      body: JSON.stringify({ role }),
+    })
+  },
+
   async getInvites(): Promise<AdminInvite[]> {
     const data = await request<unknown>('/api/v1/admin/invites')
     return unwrapList<AdminInvite>(data, ['invites', 'items', 'data'])
@@ -249,7 +308,7 @@ export const api = {
   },
 
   async getAuditLogs(): Promise<AdminAuditLog[]> {
-    const data = await request<unknown>('/api/v1/admin/audit-logs')
+    const data = await request<unknown>('/api/v1/admin/audit-logs?limit=1000')
     return unwrapList<AdminAuditLog>(data, ['logs', 'audit_logs', 'items', 'data'])
   },
 

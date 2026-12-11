@@ -94,6 +94,16 @@ impl Peers {
         ids
     }
 
+    pub fn online_addrs(&self) -> HashMap<String, std::net::IpAddr> {
+        self.live
+            .lock()
+            .expect("peer lock poisoned")
+            .iter()
+            .filter(|(_, peer)| peer.online())
+            .map(|(id, peer)| (id.clone(), peer.address.ip().to_canonical()))
+            .collect()
+    }
+
     pub fn remove(&self, id: &str) -> bool {
         let live = self
             .live

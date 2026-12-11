@@ -160,6 +160,24 @@ async fn first_run_tls_admin_info_reset_and_invite() {
         );
     }
     let port = info["ports"]["http"].as_u64().unwrap() as u16;
+    let reply = timeout(Duration::from_secs(5), async {
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tcp.write_all(b"GET /admin HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        tcp.read_to_string(&mut reply).await.unwrap();
+        reply
+    })
+    .await
+    .unwrap();
+    assert!(reply.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    assert!(
+        reply
+            .to_ascii_lowercase()
+            .contains("content-type: text/html; charset=utf-8")
+    );
+    assert!(reply.contains("https://"));
     let login_route = "/api/v1/auth/login";
     let old = json!({"username":"admin","password":PASSWORD});
     let (status, session) = timeout(

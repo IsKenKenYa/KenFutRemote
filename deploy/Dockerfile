@@ -29,6 +29,7 @@ ENTRYPOINT ["kfrs", "serve", "--data-dir", "/var/lib/kfrs"]
 
 FROM base AS release-runtime
 COPY kfrs /usr/local/bin/kfrs
+COPY web-admin/dist ./web-admin/dist
 
 FROM base AS ci-multiarch
 ARG TARGETARCH
