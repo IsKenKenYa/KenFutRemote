@@ -407,6 +407,18 @@ fn run_cursor(sp: MouseCursorService, state: &mut StateCursor) -> ResultType<()>
                 super::log::trace!("Cursor data cached, hcursor: {}", hcursor);
                 msg = cached.clone();
             } else {
+                #[cfg(any(windows, target_os = "macos", feature = "kfr-embedded"))]
+                let data = if hcursor == u64::MAX {
+                    CursorData {
+                        width: 1,
+                        height: 1,
+                        colors: vec![0; 4].into(),
+                        ..Default::default()
+                    }
+                } else {
+                    crate::get_cursor_data(hcursor)?
+                };
+                #[cfg(not(any(windows, target_os = "macos", feature = "kfr-embedded")))]
                 let data = crate::get_cursor_data(hcursor)?;
                 // File the shape under the id ACTUALLY served, not the one requested. Deliberately a
                 // NEW name rather than shadowing `hcursor`: the insert below reads as the requested

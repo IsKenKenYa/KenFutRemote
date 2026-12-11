@@ -18,10 +18,24 @@ use hbb_common::{
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
-    time::Instant,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 type Message = RendezvousMessage;
+
+const LAN_PEER_TTL: Duration = Duration::from_secs(30);
+static LAST_SEEN: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
+
+pub fn online_peer_ids() -> HashSet<String> {
+    let mut seen = LAST_SEEN.lock().unwrap();
+    expire_peers(&mut seen, Instant::now());
+    seen.keys().cloned().collect()
+}
+
+fn expire_peers(seen: &mut HashMap<String, Instant>, now: Instant) {
+    seen.retain(|_, last_seen| now.duration_since(*last_seen) < LAN_PEER_TTL);
+}
 
 #[cfg(not(target_os = "ios"))]
 pub fn start_listening() -> ResultType<()> {
@@ -407,6 +421,12 @@ async fn handle_received_peers(mut rx: UnboundedReceiver<config::DiscoveryPeer>)
         tokio::select! {
             data = rx.recv() => match data {
                 Some(mut peer) => {
+                    let now = Instant::now();
+                    {
+                        let mut seen = LAST_SEEN.lock().unwrap();
+                        expire_peers(&mut seen, now);
+                        seen.insert(peer.id.clone(), now);
+                    }
                     let in_response_set = !response_set.insert(peer.id.clone());
                     if let Some(pos) = peers.iter().position(|x| x.is_same_peer(&peer) ) {
                         let peer1 = peers.remove(pos);
@@ -434,4 +454,20 @@ async fn handle_received_peers(mut rx: UnboundedReceiver<config::DiscoveryPeer>)
     #[cfg(feature = "flutter")]
     crate::flutter_ffi::main_load_lan_peers();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_online_status_expires_from_the_last_response() {
+        let start = Instant::now();
+        let mut seen = HashMap::from([
+            ("offline".to_owned(), start),
+            ("refreshed".to_owned(), start + Duration::from_secs(1)),
+        ]);
+        expire_peers(&mut seen, start + LAN_PEER_TTL);
+        assert_eq!(seen.into_keys().collect::<Vec<_>>(), ["refreshed"]);
+    }
 }

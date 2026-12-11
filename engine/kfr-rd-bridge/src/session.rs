@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use base::{
@@ -21,7 +22,7 @@ use base::{
 use hbb_common::{
     config::{Config, PeerConfig},
     rendezvous_proto::ConnType,
-    tokio::sync::mpsc,
+    tokio::{self, sync::mpsc},
     tokio_util::sync::CancellationToken,
 };
 use librustdesk::{
@@ -31,11 +32,12 @@ use librustdesk::{
 use serde_json::Value;
 
 use crate::{
+    api::{self, SessionCredentialError},
     config::{LIFECYCLE, STATE},
     ffi::{INVALID, UNAVAILABLE, VideoCallback, boundary},
     input::Input,
     rpc::validate_peer,
-    session_ui::SessionUi,
+    session_ui::{MAX_RECONNECT_ATTEMPTS, SessionUi},
 };
 
 #[path = "session_commands.rs"]
@@ -49,7 +51,6 @@ type Command = Result<(), i32>;
 pub(crate) struct Connection {
     session: Session<SessionUi>,
     mode: Mode,
-    sender: mpsc::UnboundedSender<Data>,
     task: Mutex<Option<JoinHandle<()>>>,
     video: Mutex<Option<VideoEgressRegistration>>,
     commands: Mutex<()>,
@@ -131,14 +132,10 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
             boundary(false, || ui.video_frame(context.display, frame))
         })
     });
-    let round = session.connection_round_state.lock().unwrap().new_round();
     let active = session.clone();
-    let tx = sender.clone();
     let pending_connect = CancellationToken::new();
     let stop_connect = pending_connect.clone();
-    // 开源 hbbs (rustdesk-server) 不实现 Pro 专属的 TCP KeyExchange，传入 HTTP API token 会触发
-    // client.rs 的 legacy_secure 等待 18 秒超时；此处置空，端到端仍由 signed_id_pk + key 加密。
-    let token = String::new();
+    let runtime = bridge.runtime.handle().clone();
     crate::diagnostics::record_event(
         hbb_common::log::Level::Info,
         "kfr_rd_bridge::session",
@@ -153,8 +150,9 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
         .name(format!("kfr-rd-session-{handle}"))
         .spawn(move || {
             boundary((), || {
-                let credential = crate::api::session_credential(&id, password);
-                run_embedded_session(active, round, tx, receiver, token, stop_connect, credential)
+                runtime.block_on(run_connection(
+                    active, id, password, sender, receiver, stop_connect,
+                ));
             });
             ui.finished();
         })
@@ -164,7 +162,6 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
         Arc::new(Connection {
             session,
             mode,
-            sender,
             task: Mutex::new(Some(task)),
             video: Mutex::new(video),
             commands: Mutex::new(()),
@@ -172,6 +169,73 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
         }),
     );
     Ok(handle)
+}
+
+async fn run_connection(
+    session: Session<SessionUi>,
+    id: String,
+    password: String,
+    mut sender: mpsc::UnboundedSender<Data>,
+    mut receiver: mpsc::UnboundedReceiver<Data>,
+    cancel: CancellationToken,
+) {
+    let ui = &session.ui_handler;
+    let mut attempt = 0;
+    loop {
+        let credential = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            result = api::session_credential(&id, password.clone()) => result,
+        };
+        let credential_error = match credential {
+            Ok(credential) => {
+                let round = session.connection_round_state.lock().unwrap().new_round();
+                // 开源 hbbs 不支持 HTTP API token 触发的 TCP KeyExchange。
+                run_embedded_session(
+                    session.clone(),
+                    round,
+                    sender,
+                    receiver,
+                    String::new(),
+                    cancel.clone(),
+                    credential,
+                )
+                .await;
+                None
+            }
+            Err(SessionCredentialError::Transient(error)) if attempt > 0 => Some(error),
+            Err(SessionCredentialError::Transient(error) | SessionCredentialError::Fatal(error)) => {
+                ui.connection_error("Connection Error", &error);
+                break;
+            }
+        };
+        session.sender.write().unwrap().take();
+        if ui.ended() || cancel.is_cancelled() {
+            break;
+        }
+        let Some(reason) = credential_error.or_else(|| ui.take_reconnect_reason()) else {
+            break;
+        };
+        if ui.connected() {
+            attempt = 0;
+        }
+        if attempt == MAX_RECONNECT_ATTEMPTS {
+            ui.reconnect_exhausted(&reason);
+            break;
+        }
+        attempt += 1;
+        if !ui.reconnecting(attempt, &reason) {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))) => {}
+        }
+        session.lc.write().unwrap().clear_restarting_remote_device();
+        (sender, receiver) = mpsc::unbounded_channel();
+        *session.sender.write().unwrap() = Some(sender.clone());
+    }
 }
 
 pub(crate) fn get(handle: u64) -> Result<Arc<Connection>, i32> {
@@ -221,10 +285,7 @@ pub(crate) fn set_stream_preset(
                 let message = login
                     .set_embedded_stream_profile(fps, quality)
                     .ok_or(INVALID)?;
-                session
-                    .sender
-                    .send(Data::Message(message))
-                    .map_err(|_| UNAVAILABLE)
+                session.send_command(Data::Message(message))
             })
             .map_err(|_| STREAM_UNAVAILABLE)?;
     }
@@ -260,10 +321,7 @@ pub(crate) fn set_preferred_codec(
                     .read()
                     .map_err(|_| UNAVAILABLE)?
                     .update_supported_decodings();
-                session
-                    .sender
-                    .send(Data::Message(message))
-                    .map_err(|_| UNAVAILABLE)
+                session.send_command(Data::Message(message))
             })
             .map_err(|_| STREAM_UNAVAILABLE)?;
     }
@@ -310,7 +368,7 @@ impl Connection {
             self.session.ui_handler.clear_video();
             drop(self.video.lock().unwrap().take());
             // 网络已经关闭时，接收方已经完成退出。
-            self.sender.send(Data::Close).ok();
+            self.send_command(Data::Close).ok();
         }
         if let Some(task) = self.task.lock().unwrap().take() {
             if task.join().is_err() {
@@ -404,7 +462,7 @@ impl Connection {
     fn apply_input(&self, input: Input) -> Command {
         self.command(|| {
             self.require_control()?;
-            input.send(&self.session, &self.sender)
+            input.send(&self.session, &self.sender()?)
         })
     }
 
@@ -454,10 +512,14 @@ impl Connection {
 
     fn command<T>(&self, work: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
         let _commands = self.commands.lock().unwrap();
-        if self.sender.is_closed() || self.session.ui_handler.ended() {
+        if self.session.ui_handler.ended() || self.sender()?.is_closed() {
             return Err(UNAVAILABLE);
         }
         work()
+    }
+
+    fn sender(&self) -> Result<mpsc::UnboundedSender<Data>, i32> {
+        self.session.sender.read().unwrap().clone().ok_or(UNAVAILABLE)
     }
 
     fn require_files(&self) -> Command {
@@ -482,7 +544,7 @@ impl Connection {
         let id = self.session.ui_handler.next_transfer();
         let command =
             Data::SendFiles((id, JobType::Generic, path, to, 0, include_hidden, is_remote));
-        if self.sender.send(command).is_err() {
+        if self.send_command(command).is_err() {
             self.session.ui_handler.forget_transfer(id);
             return Err(UNAVAILABLE);
         }

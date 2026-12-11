@@ -169,6 +169,7 @@ fn bridge_lifecycle_through_public_abi() {
     });
     assert_eq!(initial["id_server"], "127.0.0.1:1");
     verify_permanent_password();
+    verify_audio_devices();
     verify_bootstrap_rpc();
     assert_eq!(rpc("set_server_config", wanted.clone()), wanted);
     assert!(server_file.metadata().unwrap().len() > 0);
@@ -364,8 +365,8 @@ fn verify_stream_preferences() {
 
     let peer = "123456789";
     for (preset, fps, quality) in [
-        ("balanced_60", 60, "balanced"),
-        ("smooth_144", 144, "balanced"),
+        ("balanced_60", 60, "best"),
+        ("smooth_144", 144, "best"),
         ("ultra_240", 240, "best"),
     ] {
         assert_eq!(
@@ -634,6 +635,28 @@ fn verify_full_duplex(observed: &Mutex<Vec<Value>>, directory: &std::path::Path)
     kfr_rd_session_disconnect(rejected);
 
     Config::set_option("approve-mode".into(), "password".into());
+    let temporary = password_security::temporary_password();
+    assert_eq!(
+        rpc("set_remote_assist_enabled", json!({"enabled": false})),
+        json!({"ok": true, "enabled": false})
+    );
+    let blocked = loopback_session(&server, 2, &temporary);
+    wait_event(observed, |event| {
+        event["type"] == "session_state" && event["session_handle"] == blocked
+            && event["state"] == "auth_required"
+    });
+    kfr_rd_session_disconnect(blocked);
+    assert_eq!(rpc("set_permanent_password", json!({"password":"TEST_TOKEN"}))["ok"], true);
+    let unattended = loopback_session(&server, 2, "TEST_TOKEN");
+    wait_connected(observed, unattended);
+    kfr_rd_session_disconnect(unattended);
+    verify_reconnect(&server, observed);
+    assert_eq!(rpc("clear_permanent_password", json!({}))["has_password"], false);
+    assert_eq!(rpc("get_remote_assist_enabled", json!({})), json!({"enabled": false}));
+    assert_eq!(
+        rpc("set_remote_assist_enabled", json!({"enabled": true})),
+        json!({"ok": true, "enabled": true})
+    );
     let retry = loopback_session(&server, 2, "incorrect");
     let retry_event = wait_event(observed, |event| {
         event["type"] == "session_password_required" && event["handle"] == retry
@@ -658,6 +681,20 @@ fn verify_full_duplex(observed: &Mutex<Vec<Value>>, directory: &std::path::Path)
         "created_at": 0,
     });
     Config::set_option("2fa".to_owned(), two_factor.to_string());
+    let pending = loopback_session(&server, 2, &password_security::temporary_password());
+    wait_event(observed, |event| {
+        event["type"] == "session_state" && event["session_handle"] == pending
+            && event["state"] == "two_factor_required"
+    });
+    assert_eq!(rpc("set_remote_assist_enabled", json!({"enabled":false}))["ok"], true);
+    let code = CString::new(totp.generate_current().unwrap()).unwrap();
+    assert_eq!(unsafe { kfr_rd_session_submit_2fa(pending, code.as_ptr(), 0) }, 0);
+    wait_event(observed, |event| {
+        event["type"] == "session_state" && event["session_handle"] == pending
+            && event["state"] == "auth_required"
+    });
+    kfr_rd_session_disconnect(pending);
+    assert_eq!(rpc("set_remote_assist_enabled", json!({"enabled":true}))["ok"], true);
     let files = loopback_session(&server, 2, &password_security::temporary_password());
     wait_event(observed, |event| {
         event["type"] == "session_2fa_required" && event["handle"] == files
@@ -884,8 +921,7 @@ fn verify_file_commands(observed: &Mutex<Vec<Value>>, directory: &std::path::Pat
 }
 
 fn loopback_session(server: &librustdesk::ServerPtr, mode: i32, password: &str) -> u64 {
-    use hbb_common::{Stream, tcp::FramedStream, tokio::net::TcpListener as AsyncListener};
-    use librustdesk::{Connection, admit_unauthorized};
+    use hbb_common::tokio::net::TcpListener as AsyncListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = CString::new(listener.local_addr().unwrap().to_string()).unwrap();
@@ -900,22 +936,64 @@ fn loopback_session(server: &librustdesk::ServerPtr, mode: i32, password: &str) 
         .runtime
         .spawn(async move {
             let listener = AsyncListener::from_std(listener).unwrap();
-            let (socket, address) = listener.accept().await.unwrap();
-            let id = server.write().unwrap().get_new_id();
-            let unauthorized = admit_unauthorized(id, address.ip()).unwrap();
-            Connection::start(
-                address,
-                Stream::Tcp(FramedStream::from(socket, address)),
-                id,
-                std::sync::Arc::downgrade(&server),
-                Default::default(),
-                unauthorized,
-            )
-            .await;
+            serve_loopback_connection(&listener, &server).await;
         });
     let handle = unsafe { kfr_rd_session_connect(peer.as_ptr(), password.as_ptr(), mode) };
     assert_ne!(handle, 0);
     handle
+}
+
+async fn serve_loopback_connection(
+    listener: &hbb_common::tokio::net::TcpListener,
+    server: &librustdesk::ServerPtr,
+) {
+    use hbb_common::{Stream, tcp::FramedStream};
+    use librustdesk::{Connection, admit_unauthorized};
+
+    let (socket, address) = listener.accept().await.unwrap();
+    let id = server.write().unwrap().get_new_id();
+    let unauthorized = admit_unauthorized(id, address.ip()).unwrap();
+    Connection::start(
+        address,
+        Stream::Tcp(FramedStream::from(socket, address)),
+        id,
+        std::sync::Arc::downgrade(server),
+        Default::default(),
+        unauthorized,
+    ).await;
+}
+
+fn verify_reconnect(server: &librustdesk::ServerPtr, observed: &Mutex<Vec<Value>>) {
+    use hbb_common::tokio::{self, net::TcpListener as AsyncListener, sync::oneshot};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let peer = CString::new(listener.local_addr().unwrap().to_string()).unwrap();
+    let (end_first, first_ended) = oneshot::channel::<()>();
+    let server = server.clone();
+    config::STATE.lock().unwrap().as_ref().unwrap().runtime.spawn(async move {
+        let listener = AsyncListener::from_std(listener).unwrap();
+        tokio::select! {
+            _ = first_ended => {}
+            _ = serve_loopback_connection(&listener, &server) => {}
+        }
+        serve_loopback_connection(&listener, &server).await;
+    });
+    let handle = unsafe { kfr_rd_session_connect(peer.as_ptr(), c"TEST_TOKEN".as_ptr(), 2) };
+    wait_connected(observed, handle);
+    observed.lock().unwrap().retain(|event| {
+        !(event["type"] == "session_state" && event["session_handle"] == handle
+            && event["state"] == "connected")
+    });
+    end_first.send(()).unwrap();
+    let event = wait_event(observed, |event| {
+        event["type"] == "session_state" && event["session_handle"] == handle
+            && event["state"] == "reconnecting"
+    });
+    assert_eq!(event["attempt"], 1);
+    assert_eq!(event["max_attempts"], 5);
+    wait_connected(observed, handle);
+    kfr_rd_session_disconnect(handle);
 }
 
 fn wait_connected(observed: &Mutex<Vec<Value>>, handle: u64) {
@@ -963,6 +1041,10 @@ fn authentication_prompt_events_preserve_legacy_password_state() {
     ui.msgbox("input-2fa", "Code required", "Enter the code", "", false);
     assert_eq!(
         receiver.try_recv().unwrap(),
+        json!({"type":"session_state", "session_handle":37, "state":"two_factor_required"})
+    );
+    assert_eq!(
+        receiver.try_recv().unwrap(),
         json!({"type":"session_2fa_required", "handle":37, "title":"Code required",
                "text":"Enter the code"})
     );
@@ -975,13 +1057,15 @@ fn authentication_prompt_events_preserve_legacy_password_state() {
     );
     assert_eq!(
         receiver.try_recv().unwrap(),
-        json!({"type":"session_password_required", "handle":37, "title":"Wrong password",
-               "text":"Try again?", "is_retry":true})
+        json!({"type":"session_state", "session_handle":37, "state":"auth_required",
+               "prompt":"Try again?"})
     );
     assert_eq!(
         receiver.try_recv().unwrap(),
-        json!({"type":"session_state", "session_handle":37, "state":"error"})
+        json!({"type":"session_password_required", "handle":37, "title":"Wrong password",
+               "text":"Try again?", "is_retry":true})
     );
+    assert!(receiver.try_recv().is_err());
 }
 
 #[test]
@@ -1002,6 +1086,8 @@ fn display_and_cursor_events_carry_native_metadata() {
     assert_eq!(event["displays"][0]["refresh_rate_hz"], 144);
     assert_eq!(event["displays"][0]["refresh_hz"], 144);
     assert_eq!(event["displays"][0]["is_virtual"], true);
+    assert_eq!(event["displays"][0]["width"], 2560);
+    assert_eq!(event["displays"][0]["height"], 1440);
 
     ui.set_cursor_data(CursorData {
         id: 23,
@@ -1010,7 +1096,10 @@ fn display_and_cursor_events_carry_native_metadata() {
         colors: vec![255, 0, 0, 255].into(),
         ..Default::default()
     });
-    assert_eq!(receiver.try_recv().unwrap()["shape"], "23");
+    assert_eq!(
+        receiver.try_recv().unwrap(),
+        json!({"type":"cursor", "session_handle":37, "shape":"23", "visible":true})
+    );
     assert_eq!(
         receiver.try_recv().unwrap(),
         json!({"type":"cursor_shape", "session_handle":37, "cursor_id":23, "hotx":0,
@@ -1148,9 +1237,19 @@ fn verify_permanent_password() {
             .unwrap()
             .contains("TEST_TOKEN")
     );
+    for method in ["use-temporary-password", "use-both-passwords", "use-permanent-password"] {
+        assert_eq!(
+            rpc("set_approve_mode", json!({"verification_method":method})),
+            json!({"ok":true, "verification_method":method})
+        );
+        let status = rpc("get_permanent_password_status", json!({}));
+        assert_eq!(status["has_password"], true);
+        assert_eq!(status["verification_method"], method);
+    }
+    assert_eq!(rpc("set_approve_mode", json!({"verification_method":"click"}))["ok"], false);
     assert_eq!(
-        rpc("set_permanent_password", json!({"password": ""}))["ok"],
-        true
+        rpc("clear_permanent_password", json!({})),
+        json!({"ok":true, "has_password":false})
     );
     assert_eq!(
         rpc("get_permanent_password_status", json!({})),
@@ -1187,6 +1286,23 @@ fn verify_permanent_password() {
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(original, path).unwrap();
     }
+}
+
+fn verify_audio_devices() {
+    let response = rpc("list_audio_devices", json!({}));
+    let devices = response["devices"].as_array().unwrap();
+    assert_eq!(devices[0], json!({"id":"default", "name":"System Default", "is_default":true}));
+    assert_eq!(rpc("set_audio_device", json!({"device_id":"unknown"}))["ok"], false);
+    if let Some(device) = devices.get(1) {
+        let id = &device["id"];
+        assert_eq!(rpc("set_audio_device", json!({"device_id":id})), json!({"ok":true, "selected":id}));
+        assert_eq!(rpc("list_audio_devices", json!({}))["selected"], *id);
+    }
+    assert_eq!(
+        rpc("set_audio_device", json!({"device_id":"default"})),
+        json!({"ok":true, "selected":"default"})
+    );
+    assert_eq!(rpc("list_audio_devices", json!({}))["selected"], "default");
 }
 
 fn verify_session(observed: &Mutex<Vec<Value>>) {

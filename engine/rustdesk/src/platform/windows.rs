@@ -212,7 +212,7 @@ pub fn get_cursor() -> ResultType<Option<u64>> {
             return Err(io::Error::last_os_error().into());
         }
         if ci.flags & CURSOR_SHOWING == 0 {
-            Ok(None)
+            Ok(Some(u64::MAX))
         } else {
             Ok(Some(ci.hCursor as _))
         }

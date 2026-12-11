@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering},
     },
 };
 
@@ -26,6 +26,9 @@ use crate::{
 const CONNECTING: u8 = 0;
 const CONNECTED: u8 = 1;
 const ENDED: u8 = 2;
+const RECONNECTING: u8 = 3;
+const AWAITING_AUTH: u8 = 4;
+pub(crate) const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
 #[derive(Clone, Default)]
 pub(crate) struct SessionUi {
@@ -34,11 +37,14 @@ pub(crate) struct SessionUi {
     events: Events,
     phase: Arc<AtomicU8>,
     active_display: Arc<AtomicUsize>,
+    cursor_visible: Arc<AtomicBool>,
+    hidden_cursor: Arc<Mutex<Option<String>>>,
     video: Arc<Callback<VideoCallback>>,
     telemetry: Arc<RwLock<Telemetry>>,
     jobs: Arc<AtomicI32>,
     transfers: Arc<Mutex<HashMap<i32, FileProgress>>>,
     last_error: Arc<Mutex<Option<(String, String)>>>,
+    reconnect_reason: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Default)]
@@ -67,6 +73,7 @@ impl SessionUi {
             handle,
             peer_id,
             events,
+            cursor_visible: Arc::new(AtomicBool::new(true)),
             ..Self::default()
         }
     }
@@ -99,7 +106,41 @@ impl SessionUi {
     }
 
     pub(crate) fn begin_stop(&self) -> bool {
-        self.phase.swap(ENDED, Ordering::AcqRel) == CONNECTING
+        matches!(self.phase.swap(ENDED, Ordering::AcqRel), CONNECTING | RECONNECTING)
+    }
+
+    pub(crate) fn take_reconnect_reason(&self) -> Option<String> {
+        self.reconnect_reason.lock().unwrap().take()
+    }
+
+    pub(crate) fn reconnecting(&self, attempt: u32, reason: &str) -> bool {
+        if self.phase.fetch_update(Ordering::AcqRel, Ordering::Acquire, |phase| {
+            (!matches!(phase, ENDED | AWAITING_AUTH)).then_some(RECONNECTING)
+        }).is_err() {
+            return false;
+        }
+        self.transfers.lock().unwrap().clear();
+        self.events.emit(json!({
+            "type": "session_state", "session_handle": self.handle, "state": "reconnecting",
+            "attempt": attempt, "max_attempts": MAX_RECONNECT_ATTEMPTS, "reason": reason,
+        }));
+        true
+    }
+
+    pub(crate) fn reconnect_exhausted(&self, reason: &str) {
+        self.connection_error("Connection Error", reason);
+    }
+
+    pub(crate) fn connection_error(&self, title: &str, text: &str) {
+        *self.last_error.lock().unwrap() = Some((title.to_owned(), text.to_owned()));
+        self.emit_error_state("error", title, text);
+    }
+
+    fn awaiting_auth(&self) {
+        self.phase.fetch_update(Ordering::AcqRel, Ordering::Acquire, |phase| {
+            (phase != ENDED).then_some(AWAITING_AUTH)
+        }).ok();
+        self.take_reconnect_reason();
     }
 
     pub(crate) fn finished(&self) {
@@ -266,6 +307,11 @@ impl SessionUi {
         }));
     }
 
+    fn update_active(&self, data: &mut Telemetry, index: usize) {
+        data.active = index.min(data.displays.len().saturating_sub(1));
+        self.active_display.store(data.active, Ordering::Relaxed);
+    }
+
     fn progress(&self, percent: u64) {
         self.events.emit(
             json!({"type": "file_progress", "session_handle": self.handle, "percent": percent}),
@@ -286,9 +332,11 @@ impl InvokeUiSession for SessionUi {
     fn set_peer_info(&self, peer_info: &PeerInfo) {
         {
             let mut data = self.telemetry.write().unwrap();
-            data.active = usize::try_from(peer_info.current_display).unwrap_or_default();
-            self.active_display.store(data.active, Ordering::Relaxed);
             data.displays.clone_from(&peer_info.displays);
+            self.update_active(
+                &mut data,
+                usize::try_from(peer_info.current_display).unwrap_or_default(),
+            );
             data.windows_peer = peer_info.platform == "Windows";
         }
         self.emit_displays();
@@ -296,18 +344,25 @@ impl InvokeUiSession for SessionUi {
     }
 
     fn set_displays(&self, displays: &Vec<DisplayInfo>) {
-        self.telemetry
-            .write()
-            .unwrap()
-            .displays
-            .clone_from(displays);
+        self.sync_displays(displays);
+    }
+
+    fn sync_displays(&self, displays: &Vec<DisplayInfo>) -> Option<i32> {
+        let mut data = self.telemetry.write().unwrap();
+        let active = data.active;
+        let was_empty = data.displays.is_empty();
+        data.displays.clone_from(displays);
+        self.update_active(&mut data, active);
+        let fallback = (!displays.is_empty() && (data.active != active || was_empty))
+            .then_some(data.active as i32);
+        drop(data);
         self.emit_displays();
+        fallback
     }
 
     fn set_current_display(&self, index: i32) {
         if let Ok(index) = usize::try_from(index) {
-            self.active_display.store(index, Ordering::Relaxed);
-            self.telemetry.write().unwrap().active = index;
+            self.update_active(&mut self.telemetry.write().unwrap(), index);
             self.emit_displays();
         }
     }
@@ -316,12 +371,14 @@ impl InvokeUiSession for SessionUi {
         if let Ok(index) = usize::try_from(display.display) {
             let mut data = self.telemetry.write().unwrap();
             if let Some(current) = data.displays.get_mut(index) {
-                current.x = display.x;
-                current.y = display.y;
-                current.width = display.width;
-                current.height = display.height;
-                data.active = index;
-                self.active_display.store(index, Ordering::Relaxed);
+                if display.width > 0 && display.height > 0 {
+                    current.x = display.x;
+                    current.y = display.y;
+                    current.width = display.width;
+                    current.height = display.height;
+                    current.cursor_embedded = display.cursor_embedded;
+                }
+                self.update_active(&mut data, index);
                 drop(data);
                 self.emit_displays();
             }
@@ -339,7 +396,9 @@ impl InvokeUiSession for SessionUi {
         );
         if self
             .phase
-            .compare_exchange(CONNECTING, CONNECTED, Ordering::AcqRel, Ordering::Acquire)
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |phase| {
+                matches!(phase, CONNECTING | RECONNECTING | AWAITING_AUTH).then_some(CONNECTED)
+            })
             .is_ok()
         {
             self.state("connected");
@@ -390,6 +449,9 @@ impl InvokeUiSession for SessionUi {
     }
 
     fn set_cursor_data(&self, data: CursorData) {
+        if data.width == 1 && data.height == 1 && data.colors.as_ref() == [0, 0, 0, 0] {
+            *self.hidden_cursor.lock().unwrap() = Some(data.id.to_string());
+        }
         self.set_cursor_id(data.id.to_string());
         self.events.emit(json!({
             "type": "cursor_shape", "session_handle": self.handle, "cursor_id": data.id,
@@ -399,8 +461,15 @@ impl InvokeUiSession for SessionUi {
     }
 
     fn set_cursor_id(&self, shape: String) {
-        self.events
-            .emit(json!({"type": "cursor", "session_handle": self.handle, "shape": shape}));
+        let visible = self.hidden_cursor.lock().unwrap().as_deref() != Some(shape.as_str());
+        if self.cursor_visible.swap(visible, Ordering::Relaxed) != visible {
+            self.events.emit(json!({
+                "type": "cursor_visibility", "session_handle": self.handle, "visible": visible,
+            }));
+        }
+        self.events.emit(json!({
+            "type": "cursor", "session_handle": self.handle, "shape": shape, "visible": visible,
+        }));
     }
 
     fn text_clipboard_received(&self, text: &str) {
@@ -462,6 +531,9 @@ impl InvokeUiSession for SessionUi {
     }
 
     fn msgbox(&self, kind: &str, title: &str, text: &str, _: &str, retry: bool) {
+        if self.ended() {
+            return;
+        }
         let log_level = if kind == "error" || kind.contains("error") {
             hbb_common::log::Level::Warn
         } else {
@@ -476,33 +548,51 @@ impl InvokeUiSession for SessionUi {
             ),
         );
         match kind {
-            "input-2fa" => self.events.emit(json!({
-                "type": "session_2fa_required", "handle": self.handle, "title": title, "text": text,
-            })),
+            "input-2fa" => {
+                self.awaiting_auth();
+                self.state("two_factor_required");
+                self.events.emit(json!({
+                    "type": "session_2fa_required", "handle": self.handle, "title": title, "text": text,
+                }));
+            }
             "password"
             | "re-input-password"
             | "input-password"
             | "terminal-admin-login-password" => {
+                self.awaiting_auth();
+                self.events.emit(json!({
+                    "type": "session_state", "session_handle": self.handle,
+                    "state": "auth_required", "prompt": if text.is_empty() { title } else { text },
+                }));
                 self.events.emit(json!({
                     "type": "session_password_required", "handle": self.handle, "title": title,
                     "text": text, "is_retry": retry || kind == "re-input-password",
                 }));
             }
+            "restarting" | "restarting-show" => {
+                self.transport_lost(title);
+            }
+            "error" if title == "Connection Error"
+                && self.phase.load(Ordering::Acquire) == RECONNECTING
+                && (retry || is_transient_dial_error(text)) =>
+            {
+                self.transport_lost(text);
+            }
+            "error" => self.connection_error(title, text),
+            kind if kind.starts_with("insecure-connection") => self.connection_error(
+                "服务端公钥校验失败",
+                "服务端公钥不匹配或无法建立端到端加密，请在「设置 → 网络」重新点击「同步配置」后重试。",
+            ),
             _ => {}
         }
-        if kind == "error" {
-            if let Ok(mut guard) = self.last_error.lock() {
-                *guard = Some((title.to_owned(), text.to_owned()));
-            }
-            self.emit_error_state("error", title, text);
-        } else if kind.starts_with("insecure-connection") {
-            let detail = "服务端公钥不匹配或无法建立端到端加密，请在「设置 → 网络」重新点击「同步配置」后重试。";
-            if let Ok(mut guard) = self.last_error.lock() {
-                *guard = Some(("服务端公钥校验失败".to_owned(), detail.to_owned()));
-            }
-            self.emit_error_state("error", "服务端公钥校验失败", detail);
-        } else if matches!(kind, "password" | "re-input-password" | "input-password") {
-            self.state("error");
+    }
+
+    fn transport_lost(&self, reason: &str) -> bool {
+        if matches!(self.phase.load(Ordering::Acquire), CONNECTED | RECONNECTING) {
+            *self.reconnect_reason.lock().unwrap() = Some(reason.to_owned());
+            true
+        } else {
+            false
         }
     }
 
@@ -588,7 +678,29 @@ impl InvokeUiSession for SessionUi {
     }
 
     // C ABI 没有其余界面操作的入口。
-    fn set_display(&self, _: i32, _: i32, _: i32, _: i32, _: bool, _: f64) {}
+    fn set_display(&self, x: i32, y: i32, width: i32, height: i32, embedded: bool, scale: f64) {
+        if !self.connected() || width <= 0 || height <= 0 {
+            return;
+        }
+        let mut data = self.telemetry.write().unwrap();
+        let active = data.active;
+        let Some(display) = data.displays.get_mut(active) else {
+            return;
+        };
+        if (display.x, display.y, display.width, display.height, display.cursor_embedded, display.scale)
+            == (x, y, width, height, embedded, scale)
+        {
+            return;
+        }
+        display.x = x;
+        display.y = y;
+        display.width = width;
+        display.height = height;
+        display.cursor_embedded = embedded;
+        display.scale = scale;
+        drop(data);
+        self.emit_displays();
+    }
     fn set_platform_additions(&self, _: &str) {}
     fn update_privacy_mode(&self) {}
     fn set_permission(&self, _: &str, _: bool) {}
@@ -676,4 +788,80 @@ impl InvokeUiSession for SessionUi {
 
 fn dimensions(display: &DisplayInfo) -> (u32, u32) {
     (display.width.max(0) as u32, display.height.max(0) as u32)
+}
+
+fn is_transient_dial_error(text: &str) -> bool {
+    text == "Remote desktop is offline"
+        || text.starts_with("Failed to connect via rendezvous server")
+        || text.starts_with("Failed to connect via relay server")
+        || text.starts_with("Failed to connect to rendezvous server")
+        || text == "Failed to make direct connection to remote desktop"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_hotplug_clamps_capture_and_input_to_a_live_display() {
+        let (events, mut messages) = Events::channel();
+        let ui = SessionUi::new(7, "example".into(), events);
+        let first = DisplayInfo { width: 1920, height: 1080, ..Default::default() };
+        let second = DisplayInfo { x: 1920, width: 1200, height: 800, ..Default::default() };
+        ui.set_displays(&vec![first.clone(), second]);
+        ui.set_current_display(1);
+        assert_eq!(ui.mouse_position(0.0, 0.0), Ok((1920, 0)));
+        assert_eq!(ui.sync_displays(&vec![first]), Some(0));
+        assert_eq!(ui.mouse_position(0.0, 0.0), Ok((0, 0)));
+        assert!(ui.check_display(1).is_err());
+        ui.on_connected(ConnType::DEFAULT_CONN);
+        ui.set_display(-1280, 20, 1280, 720, false, 1.0);
+        assert_eq!(ui.mouse_position(1.0, 1.0), Ok((-1, 739)));
+        let last = std::iter::from_fn(|| messages.try_recv().ok()).last().unwrap();
+        assert_eq!(last["active_index"], 0);
+        assert_eq!(last["displays"][0]["width"], 1280);
+        assert_eq!(last["displays"][0]["height"], 720);
+        assert_eq!(ui.sync_displays(&vec![]), None);
+        assert!(ui.mouse_position(0.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn cursor_visibility_follows_transparent_shape_and_cached_ids() {
+        let (events, mut messages) = Events::channel();
+        let ui = SessionUi::new(7, "example".into(), events);
+        let hidden = CursorData { id: 42, width: 1, height: 1, colors: vec![0; 4].into(), ..Default::default() };
+        ui.set_cursor_data(hidden);
+        ui.set_cursor_id("43".into());
+        ui.set_cursor_id("42".into());
+        let all: Vec<_> = std::iter::from_fn(|| messages.try_recv().ok()).collect();
+        let visibility: Vec<_> = all.iter().filter(|event| event["type"] == "cursor_visibility").cloned().collect();
+        assert_eq!(visibility, [false, true, false].map(|visible| json!({
+            "type": "cursor_visibility", "session_handle": 7, "visible": visible,
+        })));
+        let cursor: Vec<_> = all.iter().filter(|event| event["type"] == "cursor").map(|event| event["visible"].clone()).collect();
+        assert_eq!(cursor, [json!(false), json!(true), json!(false)]);
+    }
+
+    #[test]
+    fn auth_prompts_stop_automatic_reconnect_without_emitting_error() {
+        let (events, mut messages) = Events::channel();
+        let ui = SessionUi::new(7, "example".into(), events);
+        ui.on_connected(ConnType::DEFAULT_CONN);
+        ui.msgbox("restarting", "Remote restarting", "", "", false);
+        assert_eq!(ui.take_reconnect_reason().as_deref(), Some("Remote restarting"));
+        assert!(ui.reconnecting(1, "Remote restarting"));
+        ui.msgbox("re-input-password", "Password required", "", "", true);
+        assert!(!ui.transport_lost("Timeout"));
+        assert!(!ui.reconnecting(2, "Timeout"));
+        ui.msgbox("input-2fa", "2FA", "", "", false);
+        let states: Vec<_> = std::iter::from_fn(|| messages.try_recv().ok())
+            .filter(|event| event["type"] == "session_state").collect();
+        assert_eq!(states[1], json!({
+            "type": "session_state", "session_handle": 7, "state": "reconnecting",
+            "attempt": 1, "max_attempts": 5, "reason": "Remote restarting",
+        }));
+        assert_eq!(states[2]["state"], "auth_required");
+        assert_eq!(states[3]["state"], "two_factor_required");
+        assert_eq!(states.len(), 4);
+    }
 }

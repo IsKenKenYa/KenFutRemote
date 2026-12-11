@@ -18,8 +18,9 @@ impl CaptureErrorHandler {
             // ScreenCaptureKit can stop capture while the remote session stays open.
             // The observed -3821 error does not identify its underlying trigger.
             // https://developer.apple.com/documentation/screencapturekit/scstreamdelegate/stream(_:didstopwitherror:)
-            hbb_common::log::error!("Audio capture stream interrupted: {error}");
-            self.interrupted.store(true, Ordering::Relaxed);
+            if !self.interrupted.swap(true, Ordering::Relaxed) {
+                hbb_common::log::error!("Audio capture stream interrupted: {error}");
+            }
         } else {
             // Keep frequent sample-buffer errors at the existing trace level.
             hbb_common::log::trace!("an error occurred on stream: {error}");

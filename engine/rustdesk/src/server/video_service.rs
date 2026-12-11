@@ -42,14 +42,12 @@ use hbb_common::{
 use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
 #[cfg(feature = "vram")]
 use scrap::vram::{VRamEncoder, VRamEncoderConfig};
-#[cfg(not(windows))]
-use scrap::Capturer;
 use scrap::{
     aom::AomEncoderConfig,
     codec::{Encoder, EncoderCfg},
     record::{Recorder, RecorderContext},
     vpxcodec::{VpxEncoderConfig, VpxVideoCodecId},
-    CodecFormat, Display, EncodeInput, TraitCapturer, TraitPixelBuffer,
+    Capturer, CodecFormat, Display, EncodeInput, TraitCapturer, TraitPixelBuffer,
 };
 #[cfg(windows)]
 use std::io::ErrorKind::ConnectionReset;
@@ -72,13 +70,15 @@ const DXGI_RECOVERY_LIMIT: usize = 3;
 const DXGI_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
 #[cfg(windows)]
 const DXGI_RECOVERY_FRAME_GRACE: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const DXGI_REPROBE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
 struct DxgiRecoveryState {
     attempts: usize,
     window_started: Option<Instant>,
     restart_pending: bool,
-    fallback_pending: bool,
+    fallback_since: Option<Instant>,
 }
 
 #[cfg(windows)]
@@ -88,7 +88,7 @@ impl DxgiRecoveryState {
             attempts: 0,
             window_started: None,
             restart_pending: false,
-            fallback_pending: false,
+            fallback_since: None,
         }
     }
 
@@ -102,7 +102,7 @@ impl DxgiRecoveryState {
             self.window_started = Some(Instant::now());
         }
         if self.attempts >= DXGI_RECOVERY_LIMIT {
-            self.fallback_pending = true;
+            self.begin_fallback();
             return None;
         }
         self.attempts += 1;
@@ -114,8 +114,44 @@ impl DxgiRecoveryState {
         std::mem::take(&mut self.restart_pending)
     }
 
-    fn take_fallback_pending(&mut self) -> bool {
-        std::mem::take(&mut self.fallback_pending)
+    fn begin_fallback(&mut self) {
+        self.fallback_since.get_or_insert_with(Instant::now);
+    }
+
+    fn in_cooldown(&self) -> bool {
+        self.fallback_since
+            .is_some_and(|start| start.elapsed() < DXGI_REPROBE_INTERVAL)
+    }
+
+    fn reprobe_due(&mut self) -> bool {
+        self.begin_fallback();
+        if self.in_cooldown() {
+            return false;
+        }
+        self.fallback_since = Some(Instant::now());
+        true
+    }
+
+    fn recovered(&mut self) {
+        *self = Self::new();
+        self.restart_pending = true;
+    }
+}
+
+#[cfg(windows)]
+fn probe_dxgi(display_idx: usize) -> ResultType<bool> {
+    let Some(display) = Display::all()?.into_iter().nth(display_idx) else {
+        return Ok(false);
+    };
+    let mut probe = Capturer::new(display)?;
+    if probe.is_gdi() {
+        return Ok(false);
+    }
+    match probe.probe_frame() {
+        Ok(()) => Ok(true),
+        // 静止桌面可能暂时没有新帧，DXGI 仍可正常访问。
+        Err(error) if error.kind() == WouldBlock => Ok(true),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -640,14 +676,17 @@ fn run(vs: VideoService) -> ResultType<()> {
         .take_restart_pending()
         .then(Instant::now);
     #[cfg(windows)]
-    if dxgi_recovery_state.lock().unwrap().take_fallback_pending() {
-        c.set_gdi();
-        log::info!("dxgi recovery exhausted, fall back to gdi");
+    if dxgi_recovery_state.lock().unwrap().in_cooldown() && !c.is_gdi() {
+        if !c.set_gdi() {
+            bail!("Could not start GDI capture during DXGI recovery");
+        }
     }
     #[cfg(windows)]
     if !scrap::codec::enable_directx_capture() && !c.is_gdi() {
         log::info!("disable dxgi with option, fall back to gdi");
-        c.set_gdi();
+        if !c.set_gdi() {
+            bail!("Could not start configured GDI capture");
+        }
     }
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
@@ -788,11 +827,29 @@ fn run(vs: VideoService) -> ResultType<()> {
             log::info!("switch due to i444 changed");
             bail!("SWITCH");
         }
-        #[cfg(all(windows, feature = "vram"))]
-        if c.is_gdi() && encoder.input_texture() {
-            log::info!("changed to gdi when using vram");
-            VRamEncoder::set_fallback_gdi(sp.name(), true);
-            bail!("SWITCH");
+        #[cfg(windows)]
+        if c.is_gdi() {
+            if vs.source.is_monitor()
+                && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+                && !last_portable_service_running
+                && scrap::codec::enable_directx_capture()
+                && dxgi_recovery_state.lock().unwrap().reprobe_due()
+            {
+                match probe_dxgi(display_idx) {
+                    Ok(true) => {
+                        dxgi_recovery_state.lock().unwrap().recovered();
+                        log::info!("DXGI capture recovered");
+                        bail!("SWITCH");
+                    }
+                    Ok(false) => {}
+                    Err(error) => log::trace!("DXGI still unavailable: {error}"),
+                }
+            }
+            #[cfg(feature = "vram")]
+            if encoder.input_texture() {
+                log::info!("Recreate texture encoder for GDI capture");
+                bail!("SWITCH");
+            }
         }
         if vs.source.is_monitor() {
             check_privacy_mode_changed(&sp, display_idx, &c)?;
@@ -889,10 +946,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
                 #[cfg(windows)]
                 {
-                    #[cfg(feature = "vram")]
-                    if try_gdi == 1 && !c.is_gdi() {
-                        VRamEncoder::set_fallback_gdi(sp.name(), false);
-                    }
                     try_gdi = 0;
                 }
                 Ok(())
@@ -909,7 +962,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                 {
                     if try_gdi > 0 && !c.is_gdi() {
                         if try_gdi > 3 {
-                            c.set_gdi();
+                            if !c.set_gdi() {
+                                bail!("Could not start GDI capture after DXGI produced no frame");
+                            }
                             try_gdi = 0;
                             log::info!("No image, fall back to gdi");
                         }
@@ -992,11 +1047,16 @@ fn run(vs: VideoService) -> ResultType<()> {
                             "dxgi access lost after {DXGI_RECOVERY_LIMIT} restarts in {} seconds, fall back to gdi: {err:?}",
                             DXGI_RECOVERY_WINDOW.as_secs()
                         );
-                        dxgi_recovery_state.lock().unwrap().take_fallback_pending();
                     }
-                    c.set_gdi();
+                    if !c.set_gdi() {
+                        return Err(err.into());
+                    }
                     log::info!("dxgi error, fall back to gdi: {:?}", err);
                     continue;
+                }
+                #[cfg(target_os = "macos")]
+                if err.kind() == std::io::ErrorKind::ConnectionReset {
+                    bail!("SWITCH");
                 }
                 return Err(err.into());
             }
@@ -1109,7 +1169,7 @@ fn get_encoder_config(
     #[cfg(all(windows, feature = "vram"))]
     if _portable_service || c.is_gdi() || _source == VideoSource::Camera {
         log::info!("gdi:{}, portable:{}", c.is_gdi(), _portable_service);
-        VRamEncoder::set_not_use(_name, true);
+        VRamEncoder::set_not_use(_name.clone(), true);
     }
     #[cfg(feature = "vram")]
     Encoder::update(scrap::codec::EncodingUpdate::Check);
@@ -1127,7 +1187,7 @@ fn get_encoder_config(
             #[cfg(all(feature = "kfr-high-fps", any(feature = "hwcodec", feature = "vram")))]
             let keyframe_interval = keyframe_interval.or(Some(fps as usize));
             #[cfg(feature = "vram")]
-            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
+            if let Some(feature) = VRamEncoder::try_get_for_service(&_name, &c.device(), negotiated_codec) {
                 return EncoderCfg::VRAM(VRamEncoderConfig {
                     device: c.device(),
                     width: c.width,

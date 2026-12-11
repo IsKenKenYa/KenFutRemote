@@ -67,7 +67,7 @@ const BR_MAX: f32 = 40.0;
 const BR_MAX: f32 = 200.0;
 const BR_MIN: f32 = 0.2;
 const BR_MIN_HIGH_RESOLUTION: f32 = 0.1; // For high resolution, BR_MIN is still too high, so we set a lower limit
-const MAX_BR_MULTIPLE: f32 = 1.0;
+const MAX_BR_MULTIPLE: f32 = 2.0;
 
 const HISTORY_DELAY_LEN: usize = 2;
 const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
@@ -1042,6 +1042,36 @@ mod tests {
             qos.update_display_data("screen", 30);
         }
         assert!(qos.ratio() >= baseline * 0.95);
+    }
+
+    #[test]
+    fn sixty_fps_abr_recovers_quickly_after_confirmed_congestion() {
+        let mut qos = bitrate_qos();
+        qos.user_custom_fps(1, 60);
+        qos.user_image_quality(1, ImageQuality::Best.value());
+        for _ in 0..30 {
+            qos.advance_ms(1_000);
+            qos.user_network_delay(1, 10);
+        }
+        assert_eq!(qos.fps(), 60);
+        let target = qos.ratio();
+        for delay in [800, 800, 800, 800] {
+            qos.advance_ms(1_000);
+            qos.user_network_delay(1, delay);
+            qos.update_display_data("screen", 60);
+        }
+        let reduced = qos.ratio();
+        assert!(reduced <= target * 0.85);
+        qos.advance_ms(1_000);
+        qos.user_network_delay(1, 10);
+        assert_eq!(qos.ratio(), reduced, "one good reply must not restore bitrate");
+        for _ in 0..2 {
+            qos.advance_ms(1_000);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("screen", 60);
+        }
+        assert!(qos.ratio() >= reduced + (target - reduced) * 0.75);
+        assert!(qos.ratio() <= target);
     }
 
     #[test]

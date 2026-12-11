@@ -193,6 +193,26 @@ pub(crate) struct ClientClipboardContext {
 /// Client of the remote desktop.
 pub struct Client;
 
+#[cfg(not(any(feature = "flutter", target_os = "android", target_os = "ios")))]
+struct ClientClipboardRegistration(UnboundedSender<Data>);
+
+#[cfg(not(any(feature = "flutter", target_os = "android", target_os = "ios")))]
+impl ClientClipboardRegistration {
+    fn new(context: ClientClipboardContext) -> Self {
+        let registration = Self(context.tx.clone());
+        CLIPBOARD_STATE.lock().unwrap().sessions.push(context);
+        registration
+    }
+}
+
+#[cfg(not(any(feature = "flutter", target_os = "android", target_os = "ios")))]
+impl Drop for ClientClipboardRegistration {
+    fn drop(&mut self) {
+        CLIPBOARD_STATE.lock().unwrap().remove_session(&self.0);
+        Client::try_stop_clipboard();
+    }
+}
+
 #[cfg(not(target_os = "ios"))]
 struct ClipboardState {
     #[cfg(feature = "flutter")]
@@ -200,6 +220,10 @@ struct ClipboardState {
     #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
     is_file_required: bool,
     running: bool,
+    #[cfg(not(target_os = "android"))]
+    generation: u64,
+    #[cfg(not(any(feature = "flutter", target_os = "android")))]
+    sessions: Vec<ClientClipboardContext>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2063,18 +2087,28 @@ impl Client {
         if crate::flutter::sessions::has_connected_sessions_running(ConnType::DEFAULT_CONN) {
             return;
         }
-        #[cfg(not(target_os = "android"))]
-        clipboard_listener::unsubscribe(Self::CLIENT_CLIPBOARD_NAME);
-        CLIPBOARD_STATE.lock().unwrap().running = false;
-        #[cfg(all(feature = "unix-file-copy-paste", target_os = "linux"))]
-        if let Err(e) = crate::clipboard::try_empty_clipboard_files_sync(
-            crate::clipboard::ClipboardSide::Client,
-            0,
-        ) {
-            log::error!("Failed to empty client clipboard files: {}", e);
+        {
+            let mut state = CLIPBOARD_STATE.lock().unwrap();
+            #[cfg(not(any(feature = "flutter", target_os = "android")))]
+            if !state.sessions.is_empty() {
+                return;
+            }
+            #[cfg(not(target_os = "android"))]
+            clipboard_listener::unsubscribe(Self::CLIENT_CLIPBOARD_NAME);
+            state.running = false;
+            #[cfg(all(
+                feature = "unix-file-copy-paste",
+                any(target_os = "linux", all(target_os = "macos", not(feature = "flutter")))
+            ))]
+            if let Err(e) = crate::clipboard::try_empty_clipboard_files_sync(
+                crate::clipboard::ClipboardSide::Client,
+                0,
+            ) {
+                log::error!("Failed to empty client clipboard files: {}", e);
+            }
+            #[cfg(all(feature = "unix-file-copy-paste", target_os = "linux"))]
+            clipboard::platform::unix::fuse::uninit_fuse_context(true);
         }
-        #[cfg(all(feature = "unix-file-copy-paste", target_os = "linux"))]
-        clipboard::platform::unix::fuse::uninit_fuse_context(true);
     }
 
     // `try_start_clipboard` is called by all session when connection is established. (When handling peer info).
@@ -2083,9 +2117,7 @@ impl Client {
     //
     // If clipboard update is detected, the text will be sent to all sessions by `send_clipboard_msg`.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn try_start_clipboard(
-        _client_clip_ctx: Option<ClientClipboardContext>,
-    ) -> Option<UnboundedReceiver<()>> {
+    fn try_start_clipboard() -> Option<UnboundedReceiver<()>> {
         let mut clipboard_lock = CLIPBOARD_STATE.lock().unwrap();
         if clipboard_lock.running {
             return None;
@@ -2100,19 +2132,17 @@ impl Client {
         }
 
         clipboard_lock.running = true;
+        clipboard_lock.generation = clipboard_lock.generation.wrapping_add(1);
+        let generation = clipboard_lock.generation;
         let (tx_started, rx_started) = unbounded_channel();
 
         log::info!("Start client clipboard loop");
         std::thread::spawn(move || {
-            let mut handler = ClientClipboardHandler {
-                ctx: None,
-                #[cfg(not(feature = "flutter"))]
-                client_clip_ctx: _client_clip_ctx,
-            };
+            let mut handler = ClientClipboardHandler { ctx: None };
 
             tx_started.send(()).ok();
             loop {
-                if !CLIPBOARD_STATE.lock().unwrap().running {
+                if !CLIPBOARD_STATE.lock().unwrap().is_running(generation) {
                     break;
                 }
                 match rx_cb_result.recv_timeout(Duration::from_millis(CLIPBOARD_INTERVAL)) {
@@ -2140,14 +2170,17 @@ impl Client {
                 }
             }
             log::info!("Stop client clipboard loop");
-            CLIPBOARD_STATE.lock().unwrap().running = false;
+            let mut state = CLIPBOARD_STATE.lock().unwrap();
+            if state.is_running(generation) {
+                state.running = false;
+            }
         });
 
         Some(rx_started)
     }
 
     #[cfg(target_os = "android")]
-    fn try_start_clipboard(_p: Option<()>) -> Option<UnboundedReceiver<()>> {
+    fn try_start_clipboard() -> Option<UnboundedReceiver<()>> {
         let mut clipboard_lock = CLIPBOARD_STATE.lock().unwrap();
         if clipboard_lock.running {
             return None;
@@ -2188,6 +2221,49 @@ impl ClipboardState {
             #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
             is_file_required: true,
             running: false,
+            #[cfg(not(target_os = "android"))]
+            generation: 0,
+            #[cfg(not(any(feature = "flutter", target_os = "android")))]
+            sessions: Vec::new(),
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn is_running(&self, generation: u64) -> bool {
+        self.running && self.generation == generation
+    }
+
+    #[cfg(not(any(feature = "flutter", target_os = "android")))]
+    fn remove_session(&mut self, sender: &UnboundedSender<Data>) {
+        self.sessions.retain(|session| !session.tx.same_channel(sender));
+    }
+
+    #[cfg(not(any(feature = "flutter", target_os = "android")))]
+    fn send_to_sessions(&self, msg: Message, _is_file: bool) {
+        for ctx in &self.sessions {
+            #[cfg(feature = "unix-file-copy-paste")]
+            if _is_file {
+                if ctx.is_file_supported && ctx.cfg.is_file_clipboard_required() {
+                    ctx.tx.send(Data::Message(msg.clone())).ok();
+                }
+                continue;
+            }
+            if !ctx.cfg.is_text_clipboard_required() {
+                continue;
+            }
+
+            let pi = ctx.cfg.lc.read().unwrap();
+            if let (Some(pi), Some(message::Union::MultiClipboards(clips))) =
+                (pi.peer_info.as_ref(), &msg.union)
+            {
+                if let Some(converted) = crate::clipboard::get_msg_if_not_support_multi_clip(
+                    &pi.version, &pi.platform, clips,
+                ) {
+                    ctx.tx.send(Data::Message(converted)).ok();
+                    continue;
+                }
+            }
+            ctx.tx.send(Data::Message(msg.clone())).ok();
         }
     }
 }
@@ -2195,8 +2271,6 @@ impl ClipboardState {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct ClientClipboardHandler {
     ctx: Option<crate::clipboard::ClipboardContext>,
-    #[cfg(not(feature = "flutter"))]
-    client_clip_ctx: Option<ClientClipboardContext>,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2208,10 +2282,8 @@ impl ClientClipboardHandler {
         }
         #[cfg(not(feature = "flutter"))]
         {
-            self.client_clip_ctx
-                .as_ref()
-                .map(|ctx| ctx.cfg.is_text_clipboard_required())
-                .unwrap_or(false)
+            CLIPBOARD_STATE.lock().unwrap().sessions.iter()
+                .any(|ctx| ctx.cfg.is_text_clipboard_required())
         }
     }
 
@@ -2223,10 +2295,8 @@ impl ClientClipboardHandler {
         }
         #[cfg(not(feature = "flutter"))]
         {
-            self.client_clip_ctx
-                .as_ref()
-                .map(|ctx| ctx.cfg.is_file_clipboard_required())
-                .unwrap_or(false)
+            CLIPBOARD_STATE.lock().unwrap().sessions.iter()
+                .any(|ctx| ctx.is_file_supported && ctx.cfg.is_file_clipboard_required())
         }
     }
 
@@ -2272,30 +2342,46 @@ impl ClientClipboardHandler {
 
     #[cfg(not(feature = "flutter"))]
     fn send_msg(&self, msg: Message, _is_file: bool) {
-        if let Some(ctx) = &self.client_clip_ctx {
-            #[cfg(feature = "unix-file-copy-paste")]
-            if _is_file {
-                if ctx.is_file_supported {
-                    let _ = ctx.tx.send(Data::Message(msg));
-                }
-                return;
-            }
+        CLIPBOARD_STATE.lock().unwrap().send_to_sessions(msg, _is_file);
+    }
+}
 
-            let pi = ctx.cfg.lc.read().unwrap().peer_info.clone();
-            if let Some(pi) = pi.as_ref() {
-                if let Some(message::Union::MultiClipboards(multi_clipboards)) = &msg.union {
-                    if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(
-                        &pi.version,
-                        &pi.platform,
-                        multi_clipboards,
-                    ) {
-                        let _ = ctx.tx.send(Data::Message(msg_out));
-                        return;
-                    }
-                }
-            }
-            let _ = ctx.tx.send(Data::Message(msg));
-        }
+#[cfg(all(test, not(any(feature = "flutter", target_os = "android", target_os = "ios"))))]
+mod clipboard_session_tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_delivery_continues_after_first_session_disconnects() {
+        let context = |tx| ClientClipboardContext {
+            cfg: SessionPermissionConfig {
+                lc: Default::default(),
+                server_keyboard_enabled: Arc::new(RwLock::new(true)),
+                server_file_transfer_enabled: Arc::new(RwLock::new(true)),
+                server_clipboard_enabled: Arc::new(RwLock::new(true)),
+            },
+            tx,
+            #[cfg(feature = "unix-file-copy-paste")]
+            is_file_supported: false,
+        };
+        let (first, mut first_rx) = unbounded_channel();
+        let (second, mut second_rx) = unbounded_channel();
+        let mut state = ClipboardState::new();
+        state.sessions.extend([context(first.clone()), context(second.clone())]);
+        let mut message = Message::new();
+        message.set_clipboard(Clipboard {
+            content: b"clipboard test".to_vec().into(),
+            ..Default::default()
+        });
+        state.send_to_sessions(message.clone(), false);
+        assert!(matches!(first_rx.try_recv().unwrap(), Data::Message(msg) if msg == message));
+        assert!(matches!(second_rx.try_recv().unwrap(), Data::Message(msg) if msg == message));
+        state.remove_session(&first);
+        state.send_to_sessions(message.clone(), false);
+        assert!(first_rx.try_recv().is_err());
+        assert!(matches!(second_rx.try_recv().unwrap(), Data::Message(msg) if msg == message));
+        state.remove_session(&second);
+        state.send_to_sessions(message, false);
+        assert!(second_rx.try_recv().is_err());
     }
 }
 
@@ -3173,8 +3259,8 @@ impl Deref for LoginConfigHandler {
 
 impl LoginConfigHandler {
     #[cfg(feature = "kfr-embedded")]
-    pub(crate) fn set_trust_ticket(&mut self, ticket: String) {
-        self.trust_ticket = Some(ticket);
+    pub(crate) fn set_trust_ticket(&mut self, ticket: Option<String>) {
+        self.trust_ticket = ticket;
     }
 
     #[cfg(feature = "kfr-embedded")]

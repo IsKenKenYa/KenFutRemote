@@ -360,10 +360,21 @@ pub(crate) fn sync_same_account_secret() -> Result<(), &'static str> {
     embedded_cm::set_same_account(same_account_secret(), user_id)
 }
 
+pub(crate) enum SessionCredentialError {
+    Transient(String),
+    Fatal(String),
+}
+
+impl From<String> for SessionCredentialError {
+    fn from(error: String) -> Self {
+        Self::Fatal(error)
+    }
+}
+
 pub(crate) async fn session_credential(
     peer_id: &str,
     password: String,
-) -> Result<SessionCredential, String> {
+) -> Result<SessionCredential, SessionCredentialError> {
     if !password.is_empty() {
         return Ok(SessionCredential::Password(password));
     }
@@ -386,7 +397,15 @@ pub(crate) async fn session_credential(
     }) {
         return Ok(SessionCredential::Password(password));
     }
-    let response = response.map_err(transport_error)?;
+    let response = response.map_err(|error| {
+        let transient = error.is_timeout() || error.is_connect();
+        let message = transport_error(error);
+        if transient {
+            SessionCredentialError::Transient(message)
+        } else {
+            SessionCredentialError::Fatal(message)
+        }
+    })?;
     match response.status() {
         StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
             Ok(legacy())
@@ -397,17 +416,27 @@ pub(crate) async fn session_credential(
         status if status.is_success() => {
             let ticket: TrustTicket = response.json().await.map_err(transport_error)?;
             if ticket.payload.target_peer_id != peer_id {
-                return Err(RESPONSE_ERROR.into());
+                return Err(RESPONSE_ERROR.to_owned().into());
             }
             Ok(SessionCredential::TrustTicket {
-                ticket: ticket.encode()?,
+                ticket: ticket.encode().map_err(str::to_owned)?,
                 legacy_password: same_account_secret().unwrap_or_default(),
             })
         }
         status => {
             let bytes = response.bytes().await.map_err(transport_error)?;
             let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            Err(response_error(status, &body, &[&token]))
+            let error = response_error(status, &body, &[&token]);
+            if matches!(
+                status,
+                StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            ) {
+                Err(SessionCredentialError::Transient(error))
+            } else {
+                Err(error.into())
+            }
         }
     }
 }
@@ -474,7 +503,15 @@ pub(crate) fn address_book() -> Result<Vec<AbPeer>, String> {
         return Ok(Vec::new());
     }
     let client = http_client_for(&server)?;
-    match fetch_address_book(&client, &server, &token) {
+    let fetched = fetch_address_book(&client, &server, &token);
+    let _rpc = crate::config::RPC.lock().unwrap();
+    if LocalConfig::get_option(TOKEN) != token
+        || LocalConfig::get_option(ACCOUNT_SERVER) != server.as_str()
+        || server_url()? != server
+    {
+        return Ok(Vec::new());
+    }
+    match fetched {
         Ok(entries) => {
             let peers = entries
                 .iter()

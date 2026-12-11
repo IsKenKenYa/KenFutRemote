@@ -264,8 +264,8 @@ impl Connection {
         Ok(())
     }
 
-    fn send_command(&self, data: Data) -> Command {
-        self.sender.send(data).map_err(|_| UNAVAILABLE)
+    pub(super) fn send_command(&self, data: Data) -> Command {
+        self.sender()?.send(data).map_err(|_| UNAVAILABLE)
     }
 }
 

@@ -189,12 +189,18 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
     runtime.spawn(async move {
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         let mut previous = online_state();
+        let mut lan_peers = librustdesk::lan::online_peer_ids();
         loop {
             timer.tick().await;
             let status = online_state();
             if previous != status {
                 status_events.emit(json!({"type": "online_state", "online_state": status}));
                 previous = status;
+            }
+            let seen = librustdesk::lan::online_peer_ids();
+            if seen != lan_peers {
+                lan_peers = seen;
+                status_events.emit(json!({"type": "peers_changed"}));
             }
         }
     });

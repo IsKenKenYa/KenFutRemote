@@ -1974,6 +1974,10 @@ impl Connection {
         if !self.check_trust_ticket_grant().await {
             return false;
         }
+        if self.temporary_authorization_revoked() {
+            self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG).await;
+            return false;
+        }
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
         self.unauthorized_id = None;
@@ -2779,7 +2783,7 @@ impl Connection {
     }
 
     fn validate_password(&mut self, allow_permanent_password: bool) -> bool {
-        if password::temporary_enabled() {
+        if self.remote_assist_enabled() && password::temporary_enabled() {
             let password = password::temporary_password();
             if self.validate_password_plain(&password) {
                 self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::TemporaryPassword);
@@ -2832,6 +2836,9 @@ impl Connection {
     }
 
     fn is_recent_session(&mut self, tfa: bool) -> bool {
+        if !tfa && !self.remote_assist_enabled() {
+            return false;
+        }
         SESSIONS
             .lock()
             .unwrap()
@@ -2857,6 +2864,19 @@ impl Connection {
             }
         }
         false
+    }
+
+    fn remote_assist_enabled(&self) -> bool {
+        #[cfg(feature = "kfr-embedded")]
+        if Config::get_option(keys::OPTION_KFR_REMOTE_ASSIST) == "N" {
+            return false;
+        }
+        true
+    }
+
+    fn temporary_authorization_revoked(&self) -> bool {
+        self.conn_audit_primary_auth == ConnAuditPrimaryAuth::TemporaryPassword
+            && !self.remote_assist_enabled()
     }
 
     #[inline]
@@ -3291,6 +3311,10 @@ impl Connection {
             let (failure, res) = self.check_failure(1).await;
             if !res {
                 return true;
+            }
+            if self.temporary_authorization_revoked() {
+                self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG).await;
+                return false;
             }
             if let Some(totp) = self.require_2fa.as_ref() {
                 if let Ok(res) = totp.check_current(&tfa.code) {

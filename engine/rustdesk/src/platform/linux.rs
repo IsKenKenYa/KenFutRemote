@@ -738,16 +738,16 @@ pub fn get_cursor() -> ResultType<Option<u64>> {
                 unsafe {
                     let img = XFixesGetCursorImage(*d);
                     if !img.is_null() {
-                        // Hidden X11 cursors must leave the controller's previous shape visible.
                         let count = (*img).width as usize * (*img).height as usize;
-                        if count != 0
-                            && !(*img).pixels.is_null()
-                            && cursor_image_has_visible_pixels(std::slice::from_raw_parts(
+                        if count != 0 && !(*img).pixels.is_null() {
+                            if cursor_image_has_visible_pixels(std::slice::from_raw_parts(
                                 (*img).pixels,
                                 count,
-                            ))
-                        {
-                            res = Some((*img).cursor_serial as u64);
+                            )) {
+                                res = Some((*img).cursor_serial as u64);
+                            } else if cfg!(feature = "kfr-embedded") {
+                                res = Some(u64::MAX);
+                            }
                         }
                         XFree(img as _);
                     }

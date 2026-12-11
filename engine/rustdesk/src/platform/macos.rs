@@ -52,7 +52,7 @@ type BooleanT = hbb_common::libc::c_int;
 
 static PRIVILEGES_SCRIPTS_DIR: Dir =
     include_dir!("$CARGO_MANIFEST_DIR/src/platform/privileges_scripts");
-static mut LATEST_SEED: i32 = 0;
+static mut LATEST_SEED: Option<i32> = None;
 const UPDATE_CLEANUP_FAILED_AFTER_COMMIT: &str = "UPDATE_CLEANUP_FAILED_AFTER_COMMIT";
 const UPDATE_DMG_FALLBACK: &str = "UPDATE_DMG_FALLBACK";
 // `kill -9` may not work without administrator privileges.
@@ -112,6 +112,7 @@ static CG_CURSOR_MUTEX: Mutex<()> = Mutex::new(());
 
 extern "C" {
     fn CGSCurrentCursorSeed() -> i32;
+    fn CGCursorIsVisible() -> u32;
     fn CGEventCreate(r: *const c_void) -> *const c_void;
     fn CGEventGetLocation(e: *const c_void) -> CGPoint;
     static kAXTrustedCheckOptionPrompt: CFStringRef;
@@ -651,18 +652,22 @@ pub fn get_cursor() -> ResultType<Option<u64>> {
 // and the closed hand alike, and the arrows with a badge, so a switch between them went unsent.
 fn unsafe_get_cursor() -> ResultType<Option<u64>> {
     unsafe {
+        if CGCursorIsVisible() == 0 {
+            LATEST_SEED = None;
+            return Ok(Some(u64::MAX));
+        }
         let seed = CGSCurrentCursorSeed();
-        if seed == LATEST_SEED {
+        if Some(seed) == LATEST_SEED {
             return Ok(None);
         }
-        LATEST_SEED = seed;
+        LATEST_SEED = Some(seed);
         Ok(Some(seed as u32 as u64))
     }
 }
 
 pub fn reset_input_cache() {
     unsafe {
-        LATEST_SEED = 0;
+        LATEST_SEED = None;
     }
 }
 

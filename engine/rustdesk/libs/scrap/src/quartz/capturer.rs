@@ -213,6 +213,10 @@ impl ScreenCaptureKit {
                 }
             }
             CAPTURE_IDLE => Err(io::ErrorKind::WouldBlock.into()),
+            CAPTURE_REBUILD => Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "ScreenCaptureKit stream needs rebuilding",
+            )),
             _ => Err(io::Error::other("ScreenCaptureKit capture failed")),
         }
     }
@@ -246,6 +250,7 @@ impl Drop for ScreenCaptureKitFrame {
 const CAPTURE_OK: i32 = 0;
 const CAPTURE_UNAVAILABLE: i32 = 1;
 const CAPTURE_IDLE: i32 = 3;
+const CAPTURE_REBUILD: i32 = 5;
 const CAPTURE_INVALID_INPUT: i32 = 4;
 
 extern "C" {

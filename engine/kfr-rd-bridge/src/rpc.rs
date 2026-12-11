@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
 
-use hbb_common::config::{Config, LanPeers, LocalConfig, OVERWRITE_SETTINGS, PeerConfig};
-use librustdesk::peer_online;
+use base::config::keys::OPTION_KFR_REMOTE_ASSIST;
+use hbb_common::config::{
+    Config, LanPeers, LocalConfig, OVERWRITE_SETTINGS, PeerConfig,
+    preset_permanent_password_storage_is_usable_for_auth,
+};
+use librustdesk::{audio_service, peer_online};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -24,7 +28,25 @@ struct PermanentPassword {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ServiceQuery {}
+struct EmptyRequest {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteAssist {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveMode {
+    verification_method: VerificationMethod,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AudioDeviceSelection {
+    device_id: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,13 +139,6 @@ struct Peer {
 }
 
 pub(crate) fn call(method: &str, parameters: &str) -> Response {
-    let _rpc = RPC.lock().unwrap();
-    let events = STATE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|bridge| bridge.events.clone())
-        .ok_or("Bridge is not initialized")?;
     if parameters.len() > 64 * 1024 {
         return Err("RPC parameters are too large".into());
     }
@@ -131,9 +146,19 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
     if !parameters.is_object() {
         return Err("RPC parameters must be an object".into());
     }
+    if method == "list_peers" {
+        return list_peers();
+    }
+    let _rpc = RPC.lock().unwrap();
+    let events = STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|bridge| bridge.events.clone())
+        .ok_or("Bridge is not initialized")?;
     let response = match method {
         "get_service_status" => {
-            parse::<ServiceQuery>(parameters)?;
+            parse::<EmptyRequest>(parameters)?;
             encode(service::status()?)
         }
         "control_service" => {
@@ -184,6 +209,62 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
             "verification_method": VerificationMethod::configured().as_str(),
             "allow_same_account": api::allow_same_account(),
         })),
+        "get_remote_assist_enabled" => {
+            parse::<EmptyRequest>(parameters)?;
+            Ok(json!({"enabled": Config::get_option(OPTION_KFR_REMOTE_ASSIST) != "N"}))
+        }
+        "set_remote_assist_enabled" => {
+            let RemoteAssist { enabled } = parse(parameters)?;
+            save_option(OPTION_KFR_REMOTE_ASSIST, if enabled { "Y" } else { "N" })?;
+            service::notify_reload()?;
+            Ok(json!({"ok": true, "enabled": enabled}))
+        }
+        "clear_permanent_password" => {
+            parse::<EmptyRequest>(parameters)?;
+            let (preset, salt) = Config::get_preset_password_storage_and_salt();
+            if preset_permanent_password_storage_is_usable_for_auth(&preset, &salt) {
+                return Err("Permanent password is managed by configuration".into());
+            }
+            if !Config::set_permanent_password("") {
+                return Err("Could not clear permanent password".into());
+            }
+            service::notify_reload()?;
+            Ok(json!({"ok": true, "has_password": false}))
+        }
+        "set_approve_mode" => {
+            let ApproveMode { verification_method } = parse(parameters)?;
+            let method = verification_method.as_str();
+            save_option(VERIFICATION_METHOD, method)?;
+            service::notify_reload()?;
+            Ok(json!({"ok": true, "verification_method": method}))
+        }
+        "list_audio_devices" => {
+            parse::<EmptyRequest>(parameters)?;
+            let devices = audio_devices()?;
+            let selected = Config::get_option(audio_service::AUDIO_INPUT_OPTION);
+            let selected = if selected.is_empty() {
+                "default".to_owned()
+            } else {
+                format!("input:{selected}")
+            };
+            Ok(json!({"devices": devices, "selected": selected}))
+        }
+        "set_audio_device" => {
+            let AudioDeviceSelection { device_id } = parse(parameters)?;
+            let name = if device_id == "default" {
+                ""
+            } else {
+                let name = device_id.strip_prefix("input:").ok_or("Unknown audio device")?;
+                if !audio_devices()?.iter().any(|device| device.id == device_id) {
+                    return Err("Unknown audio device".into());
+                }
+                name
+            };
+            save_option(audio_service::AUDIO_INPUT_OPTION, name)?;
+            audio_service::restart();
+            service::notify_reload()?;
+            Ok(json!({"ok": true, "selected": device_id}))
+        }
         "set_allow_same_account" => {
             let enabled = parameters
                 .get("enabled")
@@ -229,7 +310,6 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
             service::notify_reload()?;
             Ok(json!({"ok": true}))
         }
-        "list_peers" => list_peers(),
         "set_peer_alias" => {
             let PeerAlias { id, alias } = parse(parameters)?;
             validate_peer(&id)?;
@@ -284,6 +364,15 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
 }
 
 fn list_peers() -> Response {
+    let (runtime, online, events) = {
+        let state = STATE.lock().unwrap();
+        let bridge = state.as_ref().ok_or("Bridge is not initialized")?;
+        (
+            bridge.runtime.handle().clone(),
+            bridge.online_peers.clone(),
+            bridge.events.clone(),
+        )
+    };
     let self_id = Config::get_id();
     let mut peers = BTreeMap::new();
     for peer in api::address_book()? {
@@ -309,6 +398,7 @@ fn list_peers() -> Response {
             );
         }
     }
+    let lan_online = librustdesk::lan::online_peer_ids();
     for lan_peer in LanPeers::load().peers {
         if lan_peer.id == self_id || validate_peer(&lan_peer.id).is_err() {
             continue;
@@ -316,12 +406,13 @@ fn list_peers() -> Response {
         if !LocalConfig::get_option(&format!("kfr-peer-hidden-{}", lan_peer.id)).is_empty() {
             continue;
         }
+        let online = lan_online.contains(&lan_peer.id);
         let entry = peers.entry(lan_peer.id.clone()).or_insert_with(|| Peer {
             id: lan_peer.id,
             alias: lan_peer.hostname.clone(),
             platform: lan_peer.platform.clone(),
-            online: true,
             favorite: false,
+            online,
         });
         if entry.alias.trim().is_empty() && !lan_peer.hostname.trim().is_empty() {
             entry.alias = lan_peer.hostname;
@@ -329,7 +420,7 @@ fn list_peers() -> Response {
         if entry.platform.trim().is_empty() && !lan_peer.platform.trim().is_empty() {
             entry.platform = lan_peer.platform;
         }
-        entry.online = true;
+        entry.online |= online;
     }
     for (id, _, config) in PeerConfig::peers(None) {
         if id == self_id || validate_peer(&id).is_err() {
@@ -356,15 +447,15 @@ fn list_peers() -> Response {
             ..Peer::default()
         });
     }
-    let state = STATE.lock().unwrap();
-    let bridge = state.as_ref().ok_or("Bridge is not initialized")?;
-    let online = bridge.online_peers.read().unwrap();
-    for peer in peers.values_mut() {
-        peer.favorite = favorites.contains(&peer.id);
-        peer.online = peer.online || online.contains(&peer.id);
-        let alias = LocalConfig::get_option(&format!("kfr-peer-alias-{}", peer.id));
-        if let Ok(alias) = serde_json::from_str(&alias) {
-            peer.alias = alias;
+    {
+        let online = online.read().unwrap();
+        for peer in peers.values_mut() {
+            peer.favorite = favorites.contains(&peer.id);
+            peer.online |= online.contains(&peer.id);
+            let alias = LocalConfig::get_option(&format!("kfr-peer-alias-{}", peer.id));
+            if let Ok(alias) = serde_json::from_str(&alias) {
+                peer.alias = alias;
+            }
         }
     }
     let _ = std::thread::Builder::new()
@@ -376,23 +467,60 @@ fn list_peers() -> Response {
         });
     if !peers.is_empty() {
         let ids = peers.keys().cloned().collect();
-        let online = bridge.online_peers.clone();
-        let events = bridge.events.clone();
-        bridge
-            .runtime
-            .spawn(peer_online::query_online_states(ids, move |on, off| {
-                let mut online = online.write().unwrap();
-                let added = on
-                    .into_iter()
-                    .filter(|id| online.insert(id.clone()))
-                    .count();
-                let removed = off.into_iter().filter(|id| online.remove(id)).count();
-                if added + removed != 0 {
-                    events.emit(json!({"type": "peers_changed"}));
-                }
-            }));
+        runtime.spawn(peer_online::query_online_states(ids, move |on, off| {
+            let mut online = online.write().unwrap();
+            let added = on
+                .into_iter()
+                .filter(|id| online.insert(id.clone()))
+                .count();
+            let removed = off.into_iter().filter(|id| online.remove(id)).count();
+            if added + removed != 0 {
+                events.emit(json!({"type": "peers_changed"}));
+            }
+        }));
     }
     Ok(json!({"peers": peers.into_values().collect::<Vec<_>>() }))
+}
+
+#[derive(Serialize)]
+struct AudioDevice {
+    id: String,
+    name: String,
+    is_default: bool,
+}
+
+fn audio_devices() -> Result<Vec<AudioDevice>, String> {
+    let mut devices = vec![AudioDevice {
+        id: "default".to_owned(),
+        name: "System Default".to_owned(),
+        is_default: true,
+    }];
+    devices.extend(
+        audio_service::input_devices()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|(id, name)| AudioDevice {
+                id: format!("input:{id}"),
+                name,
+                is_default: false,
+            }),
+    );
+    Ok(devices)
+}
+
+fn save_option(key: &str, value: &str) -> Result<(), String> {
+    if OVERWRITE_SETTINGS.read().unwrap().contains_key(key) {
+        return if Config::get_option(key) == value {
+            Ok(())
+        } else {
+            Err(format!("{key} is locked"))
+        };
+    }
+    Config::update_options(&[(key, value)]).map_err(|error| error.to_string())?;
+    if Config::get_option(key) != value {
+        return Err(format!("Could not save {key}"));
+    }
+    Ok(())
 }
 
 fn update_peers(

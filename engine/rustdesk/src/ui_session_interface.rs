@@ -1738,6 +1738,10 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn switch_display(&self, display: &SwitchDisplay);
     fn set_peer_info(&self, peer_info: &PeerInfo); // flutter
     fn set_displays(&self, displays: &Vec<DisplayInfo>);
+    fn sync_displays(&self, displays: &Vec<DisplayInfo>) -> Option<i32> {
+        self.set_displays(displays);
+        None
+    }
     fn set_platform_additions(&self, data: &str);
     fn on_connected(&self, conn_type: ConnType);
     fn update_privacy_mode(&self);
@@ -1776,6 +1780,9 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn adapt_size(&self);
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
+    fn transport_lost(&self, _reason: &str) -> bool {
+        false
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn clipboard(&self, content: String);
     fn cancel_msgbox(&self, tag: &str);
@@ -2010,7 +2017,6 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
 }
 
 #[cfg(feature = "kfr-embedded")]
-#[tokio::main(flavor = "current_thread")]
 pub async fn run_embedded_session<T: InvokeUiSession>(
     mut handler: Session<T>,
     round: u32,
@@ -2018,9 +2024,7 @@ pub async fn run_embedded_session<T: InvokeUiSession>(
     receiver: mpsc::UnboundedReceiver<Data>,
     token: String,
     pending_connect: hbb_common::tokio_util::sync::CancellationToken,
-    credential: impl std::future::Future<
-        Output = Result<crate::embedded_cm::SessionCredential, String>,
-    >,
+    credential: crate::embedded_cm::SessionCredential,
 ) {
     tokio::select! {
         biased;
@@ -2028,21 +2032,12 @@ pub async fn run_embedded_session<T: InvokeUiSession>(
         _ = async {
             use crate::embedded_cm::SessionCredential;
 
-            match credential.await {
-                Ok(SessionCredential::Password(password)) => handler.password = password,
-                Ok(SessionCredential::TrustTicket { ticket, legacy_password }) => {
-                    let Ok(mut login) = handler.lc.write() else {
-                        handler.on_error("Login settings are unavailable");
-                        return;
-                    };
-                    login.set_trust_ticket(ticket);
-                    handler.password = legacy_password;
-                }
-                Err(error) => {
-                    handler.on_error(&error);
-                    return;
-                }
-            }
+            let (ticket, password) = match credential {
+                SessionCredential::Password(password) => (None, password),
+                SessionCredential::TrustTicket { ticket, legacy_password } => (Some(ticket), legacy_password),
+            };
+            handler.lc.write().unwrap().set_trust_ticket(ticket);
+            handler.password = password;
             run_session(handler, round, sender, receiver, token).await;
         } => {}
     }

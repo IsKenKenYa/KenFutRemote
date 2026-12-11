@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const NAME: &'static str = "audio";
 pub const AUDIO_DATA_SIZE_U8: usize = 960 * 4; // 10ms in 48000 stereo
+pub const AUDIO_INPUT_OPTION: &str = "audio-input";
 static RESTARTING: AtomicBool = AtomicBool::new(false);
 
 lazy_static::lazy_static! {
@@ -66,15 +67,27 @@ fn get_audio_input() -> String {
         .lock()
         .unwrap()
         .clone()
-        .unwrap_or(Config::get_option("audio-input"))
+        .unwrap_or_else(|| Config::get_option(AUDIO_INPUT_OPTION))
+}
+
+#[cfg(all(feature = "kfr-embedded", not(any(target_os = "linux", target_os = "android"))))]
+pub fn input_devices() -> ResultType<Vec<(String, String)>> {
+    cpal_impl::input_devices()
+}
+
+#[cfg(all(feature = "kfr-embedded", target_os = "linux"))]
+pub fn input_devices() -> ResultType<Vec<(String, String)>> {
+    Ok(crate::platform::linux::get_pa_sources()
+        .into_iter()
+        .filter(|(_, description)| !description.is_empty())
+        .map(|(_, description)| (description.clone(), description))
+        .collect())
 }
 
 pub fn restart() {
-    log::info!("restart the audio service, freezing now...");
-    if RESTARTING.load(Ordering::SeqCst) {
-        return;
+    if !RESTARTING.swap(true, Ordering::AcqRel) {
+        log::info!("Audio capture restart requested");
     }
-    RESTARTING.store(true, Ordering::SeqCst);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -212,6 +225,18 @@ mod cpal_impl {
 
     const AUDIO_PACKETS_PER_SECOND: usize = 100;
 
+    #[cfg(feature = "kfr-embedded")]
+    pub(super) fn input_devices() -> ResultType<Vec<(String, String)>> {
+        let mut devices = std::collections::BTreeSet::new();
+        for device in HOST.input_devices()? {
+            let name = device.name()?;
+            if !name.is_empty() {
+                devices.insert(name);
+            }
+        }
+        Ok(devices.into_iter().map(|name| (name.clone(), name)).collect())
+    }
+
     #[cfg(feature = "screencapturekit")]
     lazy_static::lazy_static! {
         static ref HOST_SCREEN_CAPTURE_KIT: Result<Host, cpal::HostUnavailable> = cpal::host_from_id(cpal::HostId::ScreenCaptureKit);
@@ -244,18 +269,9 @@ mod cpal_impl {
     fn run_restart(sp: EmptyExtraFieldService, state: &mut State) -> ResultType<()> {
         state.reset();
         sp.snapshot(|_sps: ServiceSwap<_>| Ok(()))?;
-        match &state.stream {
-            None => {
-                state.stream = Some(play(&sp)?);
-            }
-            _ => {}
-        }
-        if let Some(stream) = &state.stream {
-            sp.send_shared(stream.format.clone());
-            #[cfg(target_os = "macos")]
-            log::info!("Audio capture stream recreated; replacement format sent");
-        }
-        RESTARTING.store(false, Ordering::SeqCst);
+        let stream = play(&sp)?;
+        sp.send_shared(stream.format.clone());
+        state.stream = Some(stream);
         Ok(())
     }
 
@@ -276,18 +292,17 @@ mod cpal_impl {
     }
 
     pub fn run(sp: EmptyExtraFieldService, state: &mut State) -> ResultType<()> {
-        if let Some(stream) = &state.stream {
-            if stream.errors.needs_restart() {
-                // Recreate on the service thread, outside the capture callbacks.
-                log::warn!("Recreating audio capture stream after an error");
-                super::restart();
+        let requested = RESTARTING.swap(false, Ordering::AcqRel);
+        let interrupted = state.stream.as_ref().is_some_and(|stream| stream.errors.needs_restart());
+        if requested || interrupted {
+            if let Err(error) = run_restart(sp, state) {
+                // 服务线程延时后重新枚举设备，等待被拔出的设备恢复。
+                RESTARTING.store(true, Ordering::Release);
+                return Err(error);
             }
+            return Ok(());
         }
-        if !RESTARTING.load(Ordering::SeqCst) {
-            run_serv_snapshot(sp, state)
-        } else {
-            run_restart(sp, state)
-        }
+        run_serv_snapshot(sp, state)
     }
 
     #[derive(Clone, Copy)]
@@ -458,10 +473,14 @@ mod cpal_impl {
                 }
             }
         }
-        let device = device.unwrap_or(
-            HOST.default_input_device()
+        let device = match device {
+            Some(device) => device,
+            #[cfg(feature = "kfr-embedded")]
+            None if !audio_input.is_empty() => bail!("Configured audio input is unavailable"),
+            None => HOST
+                .default_input_device()
                 .with_context(|| "Failed to get default input device for loopback")?,
-        );
+        };
         log::info!("Input device: {}", device.name().unwrap_or("".to_owned()));
         let format = device
             .default_input_config()

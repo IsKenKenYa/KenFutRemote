@@ -86,6 +86,8 @@ pub struct Remote<T: InvokeUiSession> {
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
     // Set after PeerInfo for this round, not when the transport connects.
     is_connected: bool,
+    #[cfg(not(any(feature = "flutter", target_os = "android", target_os = "ios")))]
+    clipboard: Option<crate::client::ClientClipboardRegistration>,
     // Whether the scheduled initial snapshot may still be sent.
     // The connection loop clears this when handling its result or a live clipboard update.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -157,6 +159,8 @@ impl<T: InvokeUiSession> Remote<T> {
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             last_update_jobs_status: (Instant::now(), Default::default()),
             is_connected: false,
+            #[cfg(not(any(feature = "flutter", target_os = "android", target_os = "ios")))]
+            clipboard: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             initial_clipboard_pending: false,
             first_frame: false,
@@ -313,7 +317,11 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
-                                        self.handler.on_establish_connection_error(err.to_string());
+                                        if self.handler.is_restarting_remote_device()
+                                            || !self.handler.ui_handler.transport_lost("Connection interrupted")
+                                        {
+                                            self.handler.on_establish_connection_error(err.to_string());
+                                        }
                                         break;
                                     }
                                     Ok(ref bytes) => {
@@ -332,7 +340,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
-                                } else {
+                                } else if !self.handler.ui_handler.transport_lost("Reset by the peer") {
                                     log::info!("Reset by the peer");
                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
                                 }
@@ -352,7 +360,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
-                                self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                if !self.handler.ui_handler.transport_lost("Timeout") {
+                                    self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                }
                                 break;
                             }
                             if !self.read_jobs.is_empty() {
@@ -394,6 +404,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                     .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT);
                             if peer_gone {
                                 log::info!("Peer stopped answering, reconnecting");
+                                if self.handler.ui_handler.transport_lost("Peer stopped answering") {
+                                    break;
+                                }
                                 #[cfg(feature = "flutter")]
                                 self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
                                 // Sciter knows no `restarting-show` and would show a dialog that
@@ -480,7 +493,7 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    fn handle_disconnected(&self, round: u32) {
+    fn handle_disconnected(&mut self, round: u32) {
         // set_disconnected_ok is used to check if new connection round is started.
         let _set_disconnected_ok = self
             .handler
@@ -496,10 +509,16 @@ impl<T: InvokeUiSession> Remote<T> {
             crate::flutter::update_text_clipboard_required();
             #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
             crate::flutter::update_file_clipboard_required();
+            #[cfg(any(feature = "flutter", target_os = "android"))]
             Client::try_stop_clipboard();
         }
+        #[cfg(not(any(feature = "flutter", target_os = "android", target_os = "ios")))]
+        self.clipboard.take();
 
-        #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+        #[cfg(any(
+            target_os = "windows",
+            all(feature = "unix-file-copy-paste", any(not(target_os = "macos"), feature = "flutter"))
+        ))]
         if self.handler.is_default() && _set_disconnected_ok {
             // Linux client cleanup runs synchronously in try_stop_clipboard() before FUSE is
             // unmounted. Keep this async path for other file-clipboard platforms.
@@ -1821,21 +1840,20 @@ impl<T: InvokeUiSession> Remote<T> {
                             #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
                             crate::flutter::update_file_clipboard_required();
 
-                            #[cfg(feature = "flutter")]
-                            #[cfg(not(target_os = "ios"))]
-                            let rx = Client::try_start_clipboard(None);
-                            #[cfg(not(feature = "flutter"))]
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            let rx = Client::try_start_clipboard(Some(
-                                crate::client::ClientClipboardContext {
+                            #[cfg(not(any(feature = "flutter", target_os = "android", target_os = "ios")))]
+                            if self.clipboard.is_none() {
+                                let context = crate::client::ClientClipboardContext {
                                     cfg: self.handler.get_permission_config(),
                                     tx: self.sender.clone(),
                                     #[cfg(feature = "unix-file-copy-paste")]
                                     is_file_supported: crate::is_support_file_copy_paste(
                                         &peer_version,
                                     ),
-                                },
-                            ));
+                                };
+                                self.clipboard = Some(crate::client::ClientClipboardRegistration::new(context));
+                            }
+                            #[cfg(not(target_os = "ios"))]
+                            let rx = Client::try_start_clipboard();
                             // To make sure current text clipboard data is updated.
                             #[cfg(not(target_os = "ios"))]
                             if let Some(mut rx) = rx {
@@ -2381,27 +2399,30 @@ impl<T: InvokeUiSession> Remote<T> {
                             thread.video_sender.send(MediaData::Reset).ok();
                         }
 
-                        let mut scale = 1.0;
-                        if let Some(pi) = &self.handler.lc.read().unwrap().peer_info {
-                            if let Some(d) = pi.displays.get(s.display as usize) {
-                                scale = d.scale;
-                            }
-                        }
+                        let display_scale = self.handler.lc.read().unwrap().peer_info.as_ref()
+                            .and_then(|pi| pi.displays.get(s.display as usize))
+                            .map(|display| display.scale);
 
-                        if s.width > 0 && s.height > 0 {
+                        if s.width > 0 && s.height > 0
+                            && (display_scale.is_some() || !cfg!(feature = "kfr-embedded"))
+                        {
                             self.handler.set_display(
                                 s.x,
                                 s.y,
                                 s.width,
                                 s.height,
                                 s.cursor_embedded,
-                                scale,
+                                display_scale.unwrap_or(1.0),
                             );
                         }
                     }
                     Some(misc::Union::CloseReason(c)) => {
                         self.sent_close_reason = true; // The controlled end will close, no need to send close reason
-                        self.handler.msgbox("error", "Connection Error", &c, "");
+                        if self.handler.is_restarting_remote_device() {
+                            self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
+                        } else {
+                            self.handler.msgbox("error", "Connection Error", &c, "");
+                        }
                         return false;
                     }
                     Some(misc::Union::BackNotification(notification)) => {
@@ -2612,7 +2633,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::PeerInfo(pi)) => {
-                    self.handler.set_displays(&pi.displays);
+                    let fallback = self.handler.ui_handler.sync_displays(&pi.displays);
+                    #[cfg(feature = "kfr-embedded")]
+                    if let Some(peer) = self.handler.lc.write().unwrap().peer_info.as_mut() {
+                        peer.displays.clone_from(&pi.displays);
+                    }
+                    if let Some(display) = fallback {
+                        self.handler.switch_display(display);
+                    }
                     self.handler.set_platform_additions(&pi.platform_additions);
                 }
                 Some(message::Union::ScreenshotResponse(response)) => {

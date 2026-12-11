@@ -193,8 +193,14 @@ pub(crate) fn probe_hwcodec() -> Result<(), String> {
 }
 
 fn reload_host() -> Result<(), String> {
+    use librustdesk::audio_service::{self, AUDIO_INPUT_OPTION};
+
     let previous = ServerConfig::get();
+    let previous_audio = Config::get_option(AUDIO_INPUT_OPTION);
     reload_runtime_config().map_err(|error| error.to_string())?;
+    if previous_audio != Config::get_option(AUDIO_INPUT_OPTION) {
+        audio_service::restart();
+    }
     api::sync_same_account_secret()?;
     if previous != ServerConfig::get() {
         Config::reset_online();

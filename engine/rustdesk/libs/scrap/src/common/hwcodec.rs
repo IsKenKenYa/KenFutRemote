@@ -225,10 +225,11 @@ impl EncoderApi for HwRamEncoder {
 
 #[cfg(feature = "kfr-high-fps")]
 pub(crate) fn bitrate_at_fps(bitrate: u32, fps: u32) -> u32 {
-    const BASE_FPS: u32 = 60;
+    const BASE_FPS: u32 = 30;
     const MAX_BITRATE_KBPS: u64 = 200_000;
     // 码率随目标帧率增加，网络拥塞时仍使用 QoS 给出的比例。
-    (u64::from(bitrate) * u64::from(fps.max(BASE_FPS)) / u64::from(BASE_FPS))
+    let rate = fps.clamp(BASE_FPS, 60) + fps.saturating_sub(60) / 2;
+    (u64::from(bitrate) * u64::from(rate) / u64::from(BASE_FPS))
         .min(MAX_BITRATE_KBPS) as u32
 }
 

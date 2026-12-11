@@ -1,9 +1,19 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <stdatomic.h>
 
-enum { CaptureOK, CaptureUnavailable, CaptureFailed, CaptureIdle, CaptureInvalidInput };
+enum { CaptureOK, CaptureUnavailable, CaptureFailed, CaptureIdle, CaptureInvalidInput, CaptureRebuild };
 static const int64_t CaptureTimeout = 5 * NSEC_PER_SEC;
+static atomic_uint DisplayGeneration;
+
+static void display_changed(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *context) {
+    (void)display;
+    (void)context;
+    if (!(flags & kCGDisplayBeginConfigurationFlag)) {
+        atomic_fetch_add_explicit(&DisplayGeneration, 1, memory_order_relaxed);
+    }
+}
 
 API_AVAILABLE(macos(12.3))
 @interface ScrapScreenCapture : NSObject <SCStreamOutput, SCStreamDelegate> {
@@ -12,6 +22,7 @@ API_AVAILABLE(macos(12.3))
     dispatch_queue_t _queue;
     CVPixelBufferRef _latest;
     BOOL _stopped;
+    unsigned int _displayGeneration;
 }
 @end
 
@@ -61,6 +72,18 @@ int scrap_sck_start(CGDirectDisplayID displayID, size_t width, size_t height, bo
     if (width == 0 || height == 0) return CaptureInvalidInput;
     if (@available(macOS 12.3, *)) {
         if (NSClassFromString(@"SCStream") == Nil) return CaptureUnavailable;
+        static BOOL registered;
+        @synchronized ([ScrapScreenCapture class]) {
+            if (!registered) {
+                CGError result = CGDisplayRegisterReconfigurationCallback(display_changed, NULL);
+                if (result != kCGErrorSuccess) {
+                    NSLog(@"ScreenCaptureKit could not observe display changes (%d)", result);
+                    return CaptureFailed;
+                }
+                registered = YES;
+            }
+        }
+        unsigned int generation = atomic_load_explicit(&DisplayGeneration, memory_order_relaxed);
         @autoreleasepool {
             dispatch_semaphore_t ready = dispatch_semaphore_create(0);
             __block SCDisplay *display;
@@ -91,6 +114,7 @@ int scrap_sck_start(CGDirectDisplayID displayID, size_t width, size_t height, bo
             config.queueDepth = queueDepth;
 
             ScrapScreenCapture *capture = [ScrapScreenCapture new];
+            capture->_displayGeneration = generation;
             capture->_queue = dispatch_queue_create("com.iskenkenya.scrap.sck", DISPATCH_QUEUE_SERIAL);
             SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:capture];
             NSError *error;
@@ -136,13 +160,19 @@ int scrap_sck_frame(void *handle, size_t width, size_t height, void **buffer,
         ScrapScreenCapture *capture = (__bridge ScrapScreenCapture *)handle;
         CVPixelBufferRef image;
         @synchronized (capture) {
-            if (capture->_stopped) return CaptureFailed;
+            if (capture->_stopped ||
+                capture->_displayGeneration != atomic_load_explicit(&DisplayGeneration, memory_order_relaxed)) {
+                return CaptureRebuild;
+            }
             image = capture->_latest;
             capture->_latest = NULL;
         }
         if (!image) return CaptureIdle;
-        if (CVPixelBufferGetWidth(image) != width || CVPixelBufferGetHeight(image) != height ||
-            CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        if (CVPixelBufferGetWidth(image) != width || CVPixelBufferGetHeight(image) != height) {
+            CVPixelBufferRelease(image);
+            return CaptureRebuild;
+        }
+        if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
             CVPixelBufferRelease(image);
             return CaptureFailed;
         }

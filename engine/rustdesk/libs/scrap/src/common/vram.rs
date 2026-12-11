@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     ffi::c_void,
     sync::{Arc, Mutex},
 };
@@ -33,8 +33,7 @@ mod repeat_tests;
 // https://cybersided.com/two-monitors-two-gpus/
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getadapterluid#remarks
 lazy_static::lazy_static! {
-    static ref ENOCDE_NOT_USE: Arc<Mutex<HashMap<String, bool>>> = Default::default();
-    static ref FALLBACK_GDI_DISPLAYS: Arc<Mutex<HashSet<String>>> = Default::default();
+    static ref DISABLED_VRAM_SERVICES: Arc<Mutex<HashSet<String>>> = Default::default();
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +209,17 @@ impl EncoderApi for VRamEncoder {
 }
 
 impl VRamEncoder {
+    pub fn try_get_for_service(
+        service: &str,
+        device: &AdapterDevice,
+        format: CodecFormat,
+    ) -> Option<FeatureContext> {
+        if DISABLED_VRAM_SERVICES.lock().unwrap().contains(service) {
+            return None;
+        }
+        Self::try_get(device, format)
+    }
+
     pub fn try_get(device: &AdapterDevice, format: CodecFormat) -> Option<FeatureContext> {
         let v: Vec<_> = Self::available(format)
             .drain(..)
@@ -227,14 +237,8 @@ impl VRamEncoder {
     }
 
     pub fn available(format: CodecFormat) -> Vec<FeatureContext> {
-        let fallbacks = FALLBACK_GDI_DISPLAYS.lock().unwrap().clone();
-        if !fallbacks.is_empty() {
-            log::info!("fallback gdi displays not empty: {fallbacks:?}");
-            return vec![];
-        }
-        let not_use = ENOCDE_NOT_USE.lock().unwrap().clone();
-        if not_use.values().any(|not_use| *not_use) {
-            log::info!("currently not use vram encoders: {not_use:?}");
+        let ram_available = crate::hwcodec::HwRamEncoder::try_get(format).is_some();
+        if !ram_available && !DISABLED_VRAM_SERVICES.lock().unwrap().is_empty() {
             return vec![];
         }
         let data_format = match format {
@@ -248,7 +252,7 @@ impl VRamEncoder {
             .filter(|c| c.driver == Driver::FFMPEG)
             .filter(|c| c.data_format == data_format)
             .collect();
-        if crate::hwcodec::HwRamEncoder::try_get(format).is_some() {
+        if ram_available {
             // has fallback, no need to require all adapters support
             v
         } else {
@@ -300,23 +304,11 @@ impl VRamEncoder {
 
     pub fn set_not_use(video_service_name: String, not_use: bool) {
         log::info!("set {video_service_name} not use vram encode to {not_use}");
-        ENOCDE_NOT_USE
-            .lock()
-            .unwrap()
-            .insert(video_service_name, not_use);
-    }
-
-    pub fn set_fallback_gdi(video_service_name: String, fallback: bool) {
-        if fallback {
-            FALLBACK_GDI_DISPLAYS
-                .lock()
-                .unwrap()
-                .insert(video_service_name);
+        let mut disabled = DISABLED_VRAM_SERVICES.lock().unwrap();
+        if not_use {
+            disabled.insert(video_service_name);
         } else {
-            FALLBACK_GDI_DISPLAYS
-                .lock()
-                .unwrap()
-                .remove(&video_service_name);
+            disabled.remove(&video_service_name);
         }
     }
 }

@@ -204,7 +204,9 @@ pub struct Scenario {
 }
 
 /// Bitrate at ratio 1.0; balanced quality (0.67) then encodes at about 4 Mbps.
-const BASE_KBPS: f64 = 6000.0;
+// 各场景的链路容量以 4 Mbps 的 balanced 视频负载为基准。
+// 固定这个负载，避免编译选项同时改变测试中的链路和发送压力之比。
+const BALANCED_KBPS: f64 = 4_020.0;
 /// The frame rate hardware encoders are configured for.
 const ENCODER_CONFIGURED_FPS: f64 = 30.0;
 /// Log-normal spread of frame sizes around their budget.
@@ -371,7 +373,7 @@ pub fn run(sc: &Scenario) -> Report {
         // The video loop reports the bitrate as soon as it applies a new ratio.
         let fps = qos.fps();
         let ratio = qos.ratio();
-        let bitrate_kbps = BASE_KBPS * ratio as f64;
+        let bitrate_kbps = BALANCED_KBPS * f64::from(ratio / Quality::Balanced.ratio());
         qos.store_bitrate(bitrate_kbps as u32);
         let produce_rate = match sc.content {
             Content::Video => fps as f64,
