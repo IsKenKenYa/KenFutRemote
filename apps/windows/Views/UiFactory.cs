@@ -5,6 +5,7 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.UI;
@@ -14,6 +15,14 @@ namespace KenFutRemote.WinUI.Views;
 internal static class UiFactory
 {
     private static readonly Windows.UI.ViewManagement.AccessibilitySettings Accessibility = new();
+
+    internal static void SubmitOnEnter(Control field, Func<Task> submit) =>
+        field.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(async (_, args) =>
+        {
+            if (args.Key != Windows.System.VirtualKey.Enter || args.KeyStatus.WasKeyDown) return;
+            args.Handled = true;
+            await submit();
+        }), handledEventsToo: true);
 
     public static SolidColorBrush Brush(byte r, byte g, byte b, byte a = 255) => new(Color.FromArgb(a, r, g, b));
 

@@ -28,7 +28,7 @@
             </Grid.RowDefinitions>
 
             <!-- Top Drag Area (mirrors macOS traffic-light breathing space) -->
-            <Grid Grid.Row="0" Background="Transparent">
+            <Grid x:Name="BrandTitleBar" Grid.Row="0" Background="Transparent">
                 <StackPanel
                     Orientation="Horizontal"
                     Spacing="8"
@@ -211,7 +211,6 @@
                     Spacing="10"
                     VerticalAlignment="Center" />
 
-                <!-- Middle: Draggable spacer -->
                 <Border x:Name="HeaderDragSpacer" Grid.Column="1" Background="Transparent" />
 
                 <!-- Right: Floating Pill Utility Group (全部设备 / 刷新 / 账户) -->
@@ -258,7 +257,10 @@
                 </Border>
             </Grid>
 
-            <StackPanel x:Name="IncomingStatusHost" Grid.Row="1" Spacing="6" />
+            <StackPanel Grid.Row="1" Spacing="6">
+                <InfoBar x:Name="PreferenceStatus" Severity="Error" />
+                <StackPanel x:Name="IncomingStatusHost" Spacing="6" />
+            </StackPanel>
 
             <!-- Scrollable Stage Content -->
             <ScrollViewer

@@ -23,6 +23,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const uint WM_KILLFOCUS = 0x0008;
     private const uint WM_CAPTURECHANGED = 0x0215;
     private const uint WM_SETCURSOR = 0x0020;
+    private const uint WM_DPICHANGED = 0x02E0;
     private const int HTCLIENT = 1;
     private const uint WM_SURFACE_STOPPED = 0x8001;
     private const uint WM_SET_REMOTE_CURSOR = 0x8002;
@@ -36,6 +37,9 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const int VK_F11 = 0x7A;
     private const int VK_O = 0x4F;
     private const int GWL_STYLE = -16;
+    private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_NOZORDER = 0x0004;
+    private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_FRAMECHANGED = 0x0020;
     private const uint SWP_NOOWNERZORDER = 0x0200;
     private const uint MONITOR_DEFAULTTONEAREST = 2;
@@ -44,6 +48,8 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const uint IMAGE_ICON = 1;
     private const uint LR_LOADFROMFILE = 0x0010;
     private const uint LR_DEFAULTSIZE = 0x0040;
+    private const int DefaultWidth = 1280, DefaultHeight = 760;
+    private const uint DefaultDpi = 96;
 
     private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
@@ -84,6 +90,9 @@ public sealed class DirectFlipStreamWindow : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct MONITORINFO
     {
         public uint cbSize;
@@ -109,6 +118,21 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
     [DllImport("user32.dll")]
     private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForSystem();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out POINT point);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(POINT point);
+
+    [DllImport("user32.dll")]
+    private static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -149,7 +173,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
     [DllImport("user32.dll")]
     private static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
     [DllImport("user32.dll")]
@@ -181,7 +205,9 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private bool _isFullscreen;
     private volatile bool _showDetailedTelemetryInTitle;
     private RECT _windowedRect;
-    private IntPtr _remoteCursor = IntPtr.Zero;
+    private RemoteCursorState _remoteCursor = new();
+    private readonly RemoteHardwareCursorCache _cursorCache = new();
+    private IntPtr _windowCursor;
     private IntPtr _nativeHwnd;
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -198,12 +224,13 @@ public sealed class DirectFlipStreamWindow : IDisposable
             Trace.TraceWarning("独立显示窗口未收到释放输入通知。");
     }
 
-    internal void SetRemoteCursor(IntPtr hCursor)
+    internal void SetRemoteCursor(RemoteCursorState cursor)
     {
-        Volatile.Write(ref _remoteCursor, hCursor);
+        Volatile.Write(ref _remoteCursor, cursor);
         IntPtr hwnd = NativeHwnd;
-        if (hwnd != IntPtr.Zero)
-            PostMessageW(hwnd, WM_SET_REMOTE_CURSOR, IntPtr.Zero, IntPtr.Zero);
+        if (hwnd != IntPtr.Zero && !_closeRequested &&
+            !PostMessageW(hwnd, WM_SET_REMOTE_CURSOR, IntPtr.Zero, IntPtr.Zero))
+            Trace.TraceWarning("独立显示窗口未收到光标变更通知。");
     }
 
     internal void Launch(
@@ -220,6 +247,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
             try { WindowThreadMain(deviceName, targetFps, allowTearing, excludeFromCapture, diagnostics); }
             finally
             {
+                _cursorCache.Dispose();
                 _completion.TrySetResult();
                 Closed?.Invoke();
             }
@@ -289,12 +317,13 @@ public sealed class DirectFlipStreamWindow : IDisposable
         string baseTitle = _rustDeskFrames is null
             ? $"{deviceName} · 独立低延迟窗口 [O 性能信息 · F11 全屏 · Esc 退出]"
             : $"{deviceName} · 独立低延迟窗口 [F11 全屏 · 关闭窗口返回主控]";
+        uint systemDpi = GetDpiForSystem();
         IntPtr hwnd = CreateWindowExW(
             0,
             ClassName,
             baseTitle,
             WS_OVERLAPPEDWINDOW,
-            120, 80, 1280, 760,
+            120, 80, ScaleWindowSize(DefaultWidth, systemDpi), ScaleWindowSize(DefaultHeight, systemDpi),
             IntPtr.Zero, IntPtr.Zero, hInstance, IntPtr.Zero);
 
         if (hwnd == IntPtr.Zero)
@@ -306,6 +335,12 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
         Windows[hwnd] = this;
         Volatile.Write(ref _nativeHwnd, hwnd);
+        uint windowDpi = GetDpiForWindow(hwnd);
+        if (windowDpi != 0 && windowDpi != systemDpi &&
+            !SetWindowPos(hwnd, IntPtr.Zero, 0, 0, ScaleWindowSize(DefaultWidth, windowDpi),
+                ScaleWindowSize(DefaultHeight, windowDpi), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
+            Trace.TraceWarning($"无法按显示器 DPI 调整独立显示窗口（Win32 {Marshal.GetLastWin32Error()}）。");
+        UpdateWindowCursor(hwnd, windowDpi);
 
         int dark = 1;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
@@ -395,21 +430,49 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private static IntPtr DispatchWindowMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam) =>
         Windows.TryGetValue(hwnd, out var window) ? window.WndProc(hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
 
+    private static int ScaleWindowSize(int size, uint dpi) =>
+        (int)Math.Round(size * ((dpi == 0 ? DefaultDpi : dpi) / (double)DefaultDpi));
+
+    private void RequestSurfaceResize(IntPtr hwnd)
+    {
+        if (!GetClientRect(hwnd, out var rect) || rect.Right <= rect.Left || rect.Bottom <= rect.Top) return;
+        uint width = (uint)(rect.Right - rect.Left), height = (uint)(rect.Bottom - rect.Top);
+        _remoteSurface?.RequestResize(width, height);
+        _loopback?.RequestResize(width, height);
+    }
+
+    private void UpdateWindowCursor(IntPtr hwnd, uint dpi)
+    {
+        if (_rustDeskFrames is null) return;
+        var cursor = Volatile.Read(ref _remoteCursor);
+        IntPtr handle = IntPtr.Zero;
+        if (cursor.Visible)
+        {
+            if (cursor.Bitmap is { } bitmap) handle = _cursorCache.GetOrCreate(bitmap, dpi);
+            if (handle == IntPtr.Zero) handle = RemoteHardwareCursorCache.GetSystemCursor(cursor.Shape);
+        }
+        _windowCursor = handle;
+        if (GetCursorPos(out var point) && WindowFromPoint(point) == hwnd &&
+            ScreenToClient(hwnd, ref point) && GetClientRect(hwnd, out var client) &&
+            point.X >= client.Left && point.X < client.Right && point.Y >= client.Top && point.Y < client.Bottom)
+            SetCursor(handle);
+    }
+
     private IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
         switch (msg)
         {
             case WM_SIZE:
-                if (GetClientRect(hWnd, out var rc))
-                {
-                    uint w = (uint)Math.Max(0, rc.Right - rc.Left);
-                    uint h = (uint)Math.Max(0, rc.Bottom - rc.Top);
-                    if (w > 0 && h > 0)
-                    {
-                        _remoteSurface?.RequestResize(w, h);
-                        _loopback?.RequestResize(w, h);
-                    }
-                }
+                RequestSurfaceResize(hWnd);
+                return IntPtr.Zero;
+
+            case WM_DPICHANGED:
+                var suggested = Marshal.PtrToStructure<RECT>(lParam);
+                if (!SetWindowPos(hWnd, IntPtr.Zero, suggested.Left, suggested.Top,
+                        suggested.Right - suggested.Left, suggested.Bottom - suggested.Top, SWP_NOZORDER | SWP_NOACTIVATE))
+                    Trace.TraceWarning($"无法应用独立显示窗口的新 DPI（Win32 {Marshal.GetLastWin32Error()}）。");
+                RequestSurfaceResize(hWnd);
+                UpdateWindowCursor(hWnd, (uint)(wParam.ToInt64() & 0xFFFF));
                 return IntPtr.Zero;
 
             case WM_KEYDOWN:
@@ -429,22 +492,15 @@ public sealed class DirectFlipStreamWindow : IDisposable
                 break;
 
             case WM_SETCURSOR:
-                if (((int)(lParam.ToInt64() & 0xFFFF)) == HTCLIENT)
+                if (_rustDeskFrames is not null && (lParam.ToInt64() & 0xFFFF) == HTCLIENT)
                 {
-                    IntPtr cursor = Volatile.Read(ref _remoteCursor);
-                    if (cursor != IntPtr.Zero)
-                    {
-                        SetCursor(cursor);
-                        return (IntPtr)1;
-                    }
+                    SetCursor(_windowCursor);
+                    return (IntPtr)1;
                 }
                 break;
 
             case WM_SET_REMOTE_CURSOR:
-                {
-                    IntPtr cursor = Volatile.Read(ref _remoteCursor);
-                    if (cursor != IntPtr.Zero) SetCursor(cursor);
-                }
+                UpdateWindowCursor(hWnd, GetDpiForWindow(hWnd));
                 return IntPtr.Zero;
 
             case WM_CLOSE:

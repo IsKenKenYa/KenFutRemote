@@ -12,9 +12,24 @@ namespace KenFutRemote.WinUI.Views;
 
 public sealed class StreamVideoInputGrid : Grid
 {
-    internal void SetRemoteCursor(string shape)
+    private string? _cursorShape;
+    private InputSystemCursor? _systemCursor;
+    private bool _cursorVisible = true;
+
+    internal void SetRemoteCursor(string shape, bool visible)
     {
-        var cursor = shape switch
+        if (_cursorShape == shape && _cursorVisible == visible) return;
+        if (_cursorShape != shape)
+        {
+            _systemCursor = InputSystemCursor.Create(ToSystemCursorShape(shape));
+            _cursorShape = shape;
+        }
+        _cursorVisible = visible;
+        ProtectedCursor = visible ? _systemCursor : null!;
+    }
+
+    private static InputSystemCursorShape ToSystemCursorShape(string shape) =>
+        shape switch
         {
             "ibeam" => InputSystemCursorShape.IBeam,
             "pointingHand" or "hand" => InputSystemCursorShape.Hand,
@@ -25,8 +40,6 @@ public sealed class StreamVideoInputGrid : Grid
             "operationNotAllowed" => InputSystemCursorShape.UniversalNo,
             _ => InputSystemCursorShape.Arrow,
         };
-        ProtectedCursor = InputSystemCursor.Create(cursor);
-    }
 }
 
 public interface IStreamInputSink

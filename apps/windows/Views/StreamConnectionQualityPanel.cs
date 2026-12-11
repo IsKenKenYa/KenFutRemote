@@ -145,7 +145,7 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
             : local is { CaptureWidth: > 0, CaptureHeight: > 0 } capture ? $"{capture.CaptureWidth} × {capture.CaptureHeight}" : "—";
         _fps.Text = FormatMetric(remote?.Fps ?? local?.RenderFps, "FPS");
         _rtt.Text = FormatMetric(remote?.RttMs, "ms");
-        _bitrate.Text = FormatMetric(remote?.BitrateKbps / 1000, "Mbps");
+        _bitrate.Text = remote is null ? "—" : FormatBitrate(remote.BitrateKbps);
         if (_render is not null) _render.Text = FormatMetric(local?.RenderMs, "ms");
         if (_drops is not null) _drops.Text = local?.DroppedFrames.ToString() ?? "—";
     }
@@ -160,6 +160,8 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
 
     private static string FormatMetric(double? value, string unit) =>
         value is > 0 ? $"{value.Value:F1} {unit}" : "—";
+
+    internal static string FormatBitrate(double kbps) => $"{kbps / 1000.0:F2} Mbps";
 
     private static TextBlock AddMetric(StackPanel metrics, string label)
     {

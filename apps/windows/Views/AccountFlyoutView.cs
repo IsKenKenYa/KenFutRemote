@@ -160,8 +160,9 @@ internal static class AccountFlyoutView
 
         var loginButton = UiFactory.PrimaryButton("登录");
         loginButton.HorizontalAlignment = HorizontalAlignment.Stretch;
-        loginButton.Click += async (_, _) =>
+        async Task LoginAsync()
         {
+            if (!loginButton.IsEnabled) return;
             string user = username.Text.Trim();
             string secret = password.Password;
             string code = totp.Text.Trim();
@@ -187,7 +188,11 @@ internal static class AccountFlyoutView
                 status.Visibility = Visibility.Visible;
                 loginButton.IsEnabled = username.IsEnabled = password.IsEnabled = totp.IsEnabled = true;
             }
-        };
+        }
+        loginButton.Click += async (_, _) => await LoginAsync();
+        UiFactory.SubmitOnEnter(username, LoginAsync);
+        UiFactory.SubmitOnEnter(password, LoginAsync);
+        UiFactory.SubmitOnEnter(totp, LoginAsync);
 
         root.Children.Add(username);
         root.Children.Add(password);

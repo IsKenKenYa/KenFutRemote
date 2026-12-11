@@ -4,6 +4,8 @@
 
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml.Controls;
 
 namespace KenFutRemote.WinUI.Rendering;
 
@@ -16,7 +18,10 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     private static readonly Guid IID_ISwapChainPanelNative = new("63aad0b8-7c24-40ff-85a8-640d944cc325");
     private static readonly Guid IID_IDXGIDevice = new("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
     private static readonly Guid IID_IDXGIAdapter1 = new("29038f61-3839-4626-91fd-086879011a05");
+    private const int DXGI_ERROR_NOT_FOUND = unchecked((int)0x887A0002);
     private ulong? _adapterLuid;
+    private ulong _failedAdapterLuid;
+    private Exception? _adapterError;
 
     internal const uint D3D_DRIVER_TYPE_UNKNOWN = 0;
     internal const uint D3D_DRIVER_TYPE_HARDWARE = 1;
@@ -101,6 +106,17 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     private float _scaleX = 1.0f, _scaleY = 1.0f;
     private sealed record ResizeRequest(uint Width, uint Height, float ScaleX, float ScaleY);
     private ResizeRequest? _resizeRequest;
+    private readonly object _renderLock = new();
+    private volatile bool _disposed;
+    private int _resizeQueued;
+    private int _resizeErrorReported;
+    private Action<Exception>? _onResizeError;
+    private IntPtr _hwnd;
+    private SwapChainPanel? _panel;
+    private DispatcherQueue? _panelDispatcher;
+    private IntPtr _cachedTexture, _cachedSrv;
+    private D3D11_TEXTURE2D_DESC _cachedDescription;
+    private uint _cachedWidth, _cachedHeight;
 
     public static bool TryFindPrimaryHardwareOutput(
         out IntPtr factory2, out IntPtr adapter1, out IntPtr output1,
@@ -113,7 +129,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         if (CreateDXGIFactory1(in IID_IDXGIFactory2, out factory2) < 0 || factory2 == IntPtr.Zero)
             return false;
 
-        var fVtbl = *(IntPtr**)factory2;
+        var fVtbl = VTable(factory2);
         var enumAdapters1 = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)fVtbl[12];
 
         for (uint ai = 0; ; ai++)
@@ -121,7 +137,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
             IntPtr cand = IntPtr.Zero;
             if (enumAdapters1(factory2, ai, &cand) < 0 || cand == IntPtr.Zero) break;
 
-            var aVtbl = *(IntPtr**)cand;
+            var aVtbl = VTable(cand);
             var getDesc1 = (delegate* unmanaged[Stdcall]<IntPtr, DXGI_ADAPTER_DESC1*, int>)aVtbl[10];
             DXGI_ADAPTER_DESC1 ad = default;
             getDesc1(cand, &ad);
@@ -137,7 +153,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
             {
                 if (Marshal.QueryInterface(outPtr, in IID_IDXGIOutput1, out IntPtr out1) == 0 && out1 != IntPtr.Zero)
                 {
-                    var oVtbl = *(IntPtr**)out1;
+                    var oVtbl = VTable(out1);
                     var getOutDesc = (delegate* unmanaged[Stdcall]<IntPtr, DXGI_OUTPUT_DESC*, int>)oVtbl[7];
                     DXGI_OUTPUT_DESC od = default;
                     if (getOutDesc(out1, &od) >= 0 && od.AttachedToDesktop != 0 &&
@@ -182,19 +198,8 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         try
         {
             InitDevice(bindPrimaryOutput, videoSupport);
-
             _swapFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-            var desc = MakeSwapDesc(_desiredW, _desiredH, _swapFlags);
-            var fVtbl = *(IntPtr**)Factory2;
-            IntPtr sc1 = IntPtr.Zero;
-            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr*, int>)fVtbl[24])(
-                Factory2, Device, &desc, IntPtr.Zero, &sc1);
-            if (hr < 0 || sc1 == IntPtr.Zero)
-                throw new InvalidOperationException($"CreateSwapChainForComposition failed: 0x{hr:X8}");
-            _swapChain1 = sc1;
-            InitSwapChain2(_desiredW, _desiredH);
-
-            ApplyScaleTransform(_scaleX, _scaleY);
+            CreateSwapChain();
             CreatePipeline();
         }
         catch
@@ -204,17 +209,24 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         }
     }
 
-    internal void AttachToPanel(Microsoft.UI.Xaml.Controls.SwapChainPanel panel)
+    internal void AttachToPanel(SwapChainPanel panel)
     {
-        IntPtr panelUnk = WinRT.MarshalInspectable<Microsoft.UI.Xaml.Controls.SwapChainPanel>.FromManaged(panel);
+        SetPanelSwapChain(panel, _swapChain1);
+        _panel = panel;
+        _panelDispatcher = panel.DispatcherQueue;
+    }
+
+    private static void SetPanelSwapChain(SwapChainPanel panel, IntPtr swapChain)
+    {
+        IntPtr panelUnk = WinRT.MarshalInspectable<SwapChainPanel>.FromManaged(panel);
         try
         {
             if (Marshal.QueryInterface(panelUnk, in IID_ISwapChainPanelNative, out IntPtr nativePanel) < 0 || nativePanel == IntPtr.Zero)
                 throw new InvalidOperationException("QueryInterface(ISwapChainPanelNative) failed");
             try
             {
-                var vtable = *(IntPtr**)nativePanel;
-                int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)vtable[3])(nativePanel, _swapChain1);
+                var vtable = VTable(nativePanel);
+                int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)vtable[3])(nativePanel, swapChain);
                 if (hr < 0) Marshal.ThrowExceptionForHR(hr);
             }
             finally { Marshal.Release(nativePanel); }
@@ -227,6 +239,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     {
         IsHwndMode = true;
         AllowTearing = allowTearing;
+        _hwnd = hwnd;
         _desiredW = Math.Max(64u, width);
         _desiredH = Math.Max(64u, height);
 
@@ -236,17 +249,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
             _swapFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
                          (allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
-            var desc = MakeSwapDesc(_desiredW, _desiredH, _swapFlags);
-            var fVtbl = *(IntPtr**)Factory2;
-            IntPtr sc1 = IntPtr.Zero;
-            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr, IntPtr*, int>)fVtbl[15])(
-                Factory2, Device, hwnd, &desc, IntPtr.Zero, IntPtr.Zero, &sc1);
-            if (hr < 0 || sc1 == IntPtr.Zero)
-                throw new InvalidOperationException($"CreateSwapChainForHwnd failed: 0x{hr:X8}");
-            _swapChain1 = sc1;
-            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, int>)fVtbl[8])(Factory2, hwnd, DXGI_MWA_NO_ALT_ENTER);
-
-            InitSwapChain2(_desiredW, _desiredH);
+            CreateSwapChain();
             CreatePipeline();
         }
         catch
@@ -256,41 +259,78 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         }
     }
 
+    internal void EnableIdleRedraw(Action<Exception> onError) => _onResizeError = onError;
+
     public void RequestResize(uint width, uint height, float scaleX = 1.0f, float scaleY = 1.0f)
     {
+        if (_disposed) return;
         Volatile.Write(ref _resizeRequest, new ResizeRequest(
             Math.Max(64u, width), Math.Max(64u, height),
             scaleX > 0 ? scaleX : 1.0f, scaleY > 0 ? scaleY : 1.0f));
+        QueueIdleRedraw();
+    }
+
+    private void QueueIdleRedraw()
+    {
+        if (_onResizeError is null || _disposed ||
+            Interlocked.CompareExchange(ref _resizeQueued, 1, 0) != 0) return;
+        ThreadPool.UnsafeQueueUserWorkItem(static surface => surface.RedrawAfterResize(), this, preferLocal: false);
+    }
+
+    private void RedrawAfterResize()
+    {
+        try
+        {
+            lock (_renderLock)
+            {
+                if (!_disposed && ApplyPendingResize() && _cachedWidth != 0)
+                    Marshal.ThrowExceptionForHR(PresentSrv(_cachedSrv, _cachedWidth, _cachedHeight, vsync: false));
+            }
+            Volatile.Write(ref _resizeErrorReported, 0);
+        }
+        catch (Exception error)
+        {
+            if (Interlocked.Exchange(ref _resizeErrorReported, 1) == 0)
+                _onResizeError?.Invoke(error);
+        }
+        finally
+        {
+            Volatile.Write(ref _resizeQueued, 0);
+            if (Volatile.Read(ref _resizeRequest) is not null) QueueIdleRedraw();
+        }
     }
 
     public bool ApplyPendingResize()
     {
-        if (_swapChain1 == IntPtr.Zero || Interlocked.Exchange(ref _resizeRequest, null) is not { } requested) return false;
+        if (Interlocked.Exchange(ref _resizeRequest, null) is not { } requested) return false;
         _desiredW = requested.Width;
         _desiredH = requested.Height;
         _scaleX = requested.ScaleX;
         _scaleY = requested.ScaleY;
+        if (_swapChain1 == IntPtr.Zero) return false;
         if (_desiredW == SwapWidth && _desiredH == SwapHeight)
         {
             ApplyScaleTransform(_scaleX, _scaleY);
             return true;
         }
 
-        var ctxVtbl = *(IntPtr**)Context;
+        var ctxVtbl = VTable(Context);
         ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, IntPtr, void>)ctxVtbl[33])(Context, 0, null, IntPtr.Zero);
         if (_backBufferRtv != IntPtr.Zero) { Marshal.Release(_backBufferRtv); _backBufferRtv = IntPtr.Zero; }
 
-        var scVtbl = *(IntPtr**)_swapChain1;
-        if (((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, uint, uint, uint, int>)scVtbl[13])(
-            _swapChain1, 0, _desiredW, _desiredH, DXGI_FORMAT_UNKNOWN, _swapFlags) >= 0)
+        var scVtbl = VTable(_swapChain1);
+        int result = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, uint, uint, uint, int>)scVtbl[13])(
+            _swapChain1, 0, _desiredW, _desiredH, DXGI_FORMAT_UNKNOWN, _swapFlags);
+        if (result < 0)
         {
-            SwapWidth = _desiredW;
-            SwapHeight = _desiredH;
             CreateBackBufferRtv();
-            ApplyScaleTransform(_scaleX, _scaleY);
-            return true;
+            throw new InvalidOperationException($"无法调整串流画面大小（0x{result:X8}）。");
         }
-        return false;
+        SwapWidth = _desiredW;
+        SwapHeight = _desiredH;
+        CreateBackBufferRtv();
+        ApplyScaleTransform(_scaleX, _scaleY);
+        return true;
     }
 
     public void WaitFrameLatency(uint timeoutMs = 32)
@@ -301,7 +341,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     public int PresentSrv(IntPtr srv, uint srcW, uint srcH, bool vsync = true)
     {
         if (_backBufferRtv == IntPtr.Zero || srv == IntPtr.Zero || _swapChain1 == IntPtr.Zero) return -1;
-        var ctxVtbl = *(IntPtr**)Context;
+        var ctxVtbl = VTable(Context);
 
         float srcAspect = (float)srcW / Math.Max(1u, srcH);
         float dstAspect = (float)SwapWidth / Math.Max(1u, SwapHeight);
@@ -326,17 +366,29 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
         uint syncInterval = (IsHwndMode && AllowTearing && !vsync) ? 0u : 1u;
         uint presentFlags = (syncInterval == 0u && AllowTearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
-        var scVtbl = *(IntPtr**)_swapChain1;
+        var scVtbl = VTable(_swapChain1);
         return ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, int>)scVtbl[8])(_swapChain1, syncInterval, presentFlags);
     }
 
     internal void PresentRustDeskFrame(IntPtr sharedHandle, uint width, uint height, ulong adapterLuid)
     {
-        if (width == 0 || height == 0) throw new InvalidOperationException("远端画面尺寸无效。");
-        if (adapterLuid != 0 && adapterLuid != GetAdapterLuid())
-            throw new InvalidOperationException("远端解码与显示使用了不同的显卡，请检查显卡设置。");
+        lock (_renderLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            PresentSharedFrame(sharedHandle, width, height, adapterLuid);
+        }
+    }
 
-        var deviceVtable = *(IntPtr**)Device;
+    private void PresentSharedFrame(IntPtr sharedHandle, uint width, uint height, ulong adapterLuid)
+    {
+        if (width == 0 || height == 0) throw new InvalidOperationException("远端画面尺寸无效。");
+        if (adapterLuid != 0 && (Device == IntPtr.Zero || adapterLuid != GetAdapterLuid()))
+            RecreateOnAdapter(adapterLuid);
+        if (Device == IntPtr.Zero)
+            throw new InvalidOperationException("串流显卡不可用，请重新连接。", _adapterError);
+        ApplyPendingResize();
+
+        var deviceVtable = VTable(Device);
         var textureId = IID_ID3D11Texture2D;
         IntPtr texture = IntPtr.Zero;
         // 借用 Rust 传入的 DXGI 共享句柄。纹理与视图各持有自己的 COM 引用。
@@ -345,21 +397,93 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         if (result < 0 || texture == IntPtr.Zero)
             throw new InvalidOperationException($"无法打开远端共享纹理（0x{result:X8}）。");
 
-        IntPtr srv = IntPtr.Zero;
         try
         {
-            result = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, int>)deviceVtable[7])(
-                Device, texture, IntPtr.Zero, &srv);
-            if (result < 0 || srv == IntPtr.Zero)
-                throw new InvalidOperationException($"无法读取远端共享纹理（0x{result:X8}）。");
-            ApplyPendingResize();
-            result = PresentSrv(srv, width, height, vsync: false);
+            CacheFrame(texture);
+            result = PresentSrv(_cachedSrv, width, height, vsync: false);
             if (result < 0) throw new InvalidOperationException($"无法显示远端画面（0x{result:X8}）。");
+            _cachedWidth = width;
+            _cachedHeight = height;
         }
         finally
         {
-            if (srv != IntPtr.Zero) Marshal.Release(srv);
             Marshal.Release(texture);
+        }
+    }
+
+    private void CacheFrame(IntPtr texture)
+    {
+        var desc = default(D3D11_TEXTURE2D_DESC);
+        ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, void>)VTable(texture)[10])(texture, &desc);
+        desc.Usage = desc.CPUAccessFlags = desc.MiscFlags = 0;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (_cachedTexture == IntPtr.Zero ||
+            _cachedDescription.Width != desc.Width || _cachedDescription.Height != desc.Height ||
+            _cachedDescription.Format != desc.Format || _cachedDescription.MipLevels != desc.MipLevels ||
+            _cachedDescription.ArraySize != desc.ArraySize || _cachedDescription.SampleDesc.Count != desc.SampleDesc.Count ||
+            _cachedDescription.SampleDesc.Quality != desc.SampleDesc.Quality)
+        {
+            var deviceVtable = VTable(Device);
+            IntPtr copy = IntPtr.Zero;
+            Marshal.ThrowExceptionForHR(
+                ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, IntPtr, IntPtr*, int>)deviceVtable[5])(
+                    Device, &desc, IntPtr.Zero, &copy));
+            IntPtr srv = IntPtr.Zero;
+            int result = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, int>)deviceVtable[7])(
+                Device, copy, IntPtr.Zero, &srv);
+            if (result < 0)
+            {
+                Marshal.Release(copy);
+                Marshal.ThrowExceptionForHR(result);
+            }
+            ReleaseCachedFrame();
+            _cachedTexture = copy;
+            _cachedSrv = srv;
+            _cachedDescription = desc;
+        }
+        // 解码器可在回调结束后重用共享纹理。重绘只读取本地副本。
+        CopyTextureResource(Context, _cachedTexture, texture);
+    }
+
+    private void RecreateOnAdapter(ulong luid)
+    {
+        if (_failedAdapterLuid == luid && _adapterError is { } previousError)
+            throw new InvalidOperationException(previousError.Message, previousError);
+        try
+        {
+            ReleaseGraphics();
+            InitDevice(bindPrimaryOutput: false, videoSupport: true, adapterLuid: luid);
+            CreateSwapChain();
+            CreatePipeline();
+            if (_panel is { } panel && _panelDispatcher is { } dispatcher)
+            {
+                IntPtr swapChain = _swapChain1;
+                Marshal.AddRef(swapChain);
+                if (!dispatcher.TryEnqueue(() =>
+                {
+                    try
+                    {
+                        if (!_disposed && Volatile.Read(ref _swapChain1) == swapChain)
+                            SetPanelSwapChain(panel, swapChain);
+                    }
+                    catch (Exception error) { _onResizeError?.Invoke(error); }
+                    finally { Marshal.Release(swapChain); }
+                }))
+                {
+                    Marshal.Release(swapChain);
+                    throw new InvalidOperationException("显示窗口已关闭。");
+                }
+            }
+            _failedAdapterLuid = 0;
+            _adapterError = null;
+        }
+        catch (Exception error)
+        {
+            ReleaseGraphics();
+            _failedAdapterLuid = luid;
+            var failure = new InvalidOperationException("无法使用远端解码所用的显卡，请检查显卡驱动后重新连接。", error);
+            _adapterError = failure;
+            throw failure;
         }
     }
 
@@ -370,11 +494,11 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         IntPtr adapter = IntPtr.Zero, adapter1 = IntPtr.Zero;
         try
         {
-            Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)(*(IntPtr**)dxgiDevice)[7])(
+            Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)VTable(dxgiDevice)[7])(
                 dxgiDevice, &adapter));
             Marshal.ThrowExceptionForHR(Marshal.QueryInterface(adapter, in IID_IDXGIAdapter1, out adapter1));
             DXGI_ADAPTER_DESC1 description = default;
-            Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<IntPtr, DXGI_ADAPTER_DESC1*, int>)(*(IntPtr**)adapter1)[10])(
+            Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<IntPtr, DXGI_ADAPTER_DESC1*, int>)VTable(adapter1)[10])(
                 adapter1, &description));
             ulong luid = unchecked((ulong)description.AdapterLuid);
             _adapterLuid = luid;
@@ -400,7 +524,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
             SampleDesc = new DXGI_SAMPLE_DESC { Count = 1 },
             BindFlags = D3D11_BIND_SHADER_RESOURCE | (renderTarget ? D3D11_BIND_RENDER_TARGET : 0u),
         };
-        var devVtbl = *(IntPtr**)Device;
+        var devVtbl = VTable(Device);
         IntPtr tex = IntPtr.Zero, srv = IntPtr.Zero;
         if (((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, IntPtr, IntPtr*, int>)devVtbl[5])(Device, &desc, IntPtr.Zero, &tex) >= 0 && tex != IntPtr.Zero)
         {
@@ -419,7 +543,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         target = IntPtr.Zero;
         var srcDesc = default(D3D11_TEXTURE2D_DESC);
         // ID3D11Texture2D::GetDesc 在整个继承链上排在虚表槽位 10。
-        ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, void>)(*(IntPtr**)srcTex)[10])(srcTex, &srcDesc);
+        ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, void>)VTable(srcTex)[10])(srcTex, &srcDesc);
         if (srcDesc.Width < 2 || srcDesc.Height < 2) return false;
 
         var desc = new D3D11_TEXTURE2D_DESC
@@ -436,7 +560,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         };
         IntPtr created = IntPtr.Zero;
         // ID3D11Device::CreateTexture2D 在虚表槽位 5。
-        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, IntPtr, IntPtr*, int>)(*(IntPtr**)device)[5])(
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_TEXTURE2D_DESC*, IntPtr, IntPtr*, int>)VTable(device)[5])(
             device, &desc, IntPtr.Zero, &created);
         if (hr < 0 || created == IntPtr.Zero) return false;
         target = created;
@@ -445,9 +569,11 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
     /// <summary>ID3D11DeviceContext::CopyResource（虚表槽位 47）整块拷贝纹理内容。</summary>
     internal static unsafe void CopyTextureResource(IntPtr context, IntPtr dst, IntPtr src) =>
-        ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, void>)(*(IntPtr**)context)[47])(context, dst, src);
+        ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, void>)VTable(context)[47])(context, dst, src);
 
-    private void InitDevice(bool bindPrimaryOutput, bool videoSupport)
+    private static IntPtr* VTable(IntPtr instance) => ((IntPtr**)instance)[0];
+
+    private void InitDevice(bool bindPrimaryOutput, bool videoSupport, ulong adapterLuid = 0)
     {
         uint flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | (videoSupport ? D3D11_CREATE_DEVICE_VIDEO_SUPPORT : 0u);
         uint* levels = stackalloc uint[] { 0xb100, 0xb000, 0xa100, 0xa000 };
@@ -466,10 +592,62 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
             if (CreateDXGIFactory1(in IID_IDXGIFactory2, out var f2) < 0 || f2 == IntPtr.Zero)
                 throw new InvalidOperationException("CreateDXGIFactory1 failed");
             Factory2 = f2;
-            if (D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero, flags, levels, 2, D3D11_SDK_VERSION, out var dev, out _, out var ctx) < 0 || dev == IntPtr.Zero)
-                throw new InvalidOperationException("D3D11CreateDevice hardware failed");
+            if (adapterLuid != 0) FindAdapter(adapterLuid);
+            uint driverType = Adapter1 == IntPtr.Zero ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_UNKNOWN;
+            int result = D3D11CreateDevice(Adapter1, driverType, IntPtr.Zero, flags, levels, 2,
+                D3D11_SDK_VERSION, out var dev, out _, out var ctx);
+            if (result < 0 || dev == IntPtr.Zero)
+                throw new InvalidOperationException($"无法创建设备 {GpuName}（0x{result:X8}）。");
             Device = dev; Context = ctx;
+            if (adapterLuid != 0) _adapterLuid = adapterLuid;
         }
+    }
+
+    private void FindAdapter(ulong luid)
+    {
+        var enumAdapters1 = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)VTable(Factory2)[12];
+        for (uint index = 0; ; index++)
+        {
+            IntPtr adapter = IntPtr.Zero;
+            int result = enumAdapters1(Factory2, index, &adapter);
+            if (result == DXGI_ERROR_NOT_FOUND)
+                throw new InvalidOperationException("DXGI 未找到远端解码所用的显卡。");
+            Marshal.ThrowExceptionForHR(result);
+            try
+            {
+                DXGI_ADAPTER_DESC1 desc = default;
+                var getDesc1 = (delegate* unmanaged[Stdcall]<IntPtr, DXGI_ADAPTER_DESC1*, int>)VTable(adapter)[10];
+                Marshal.ThrowExceptionForHR(getDesc1(adapter, &desc));
+                if (unchecked((ulong)desc.AdapterLuid) != luid) continue;
+                GpuName = new string(desc.Description).TrimEnd('\0');
+                Adapter1 = adapter;
+                return;
+            }
+            finally
+            {
+                if (Adapter1 != adapter) Marshal.Release(adapter);
+            }
+        }
+    }
+
+    private void CreateSwapChain()
+    {
+        var desc = MakeSwapDesc(_desiredW, _desiredH, _swapFlags);
+        var fVtbl = VTable(Factory2);
+        IntPtr swapChain = IntPtr.Zero;
+        int result = IsHwndMode
+            ? ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr, IntPtr*, int>)fVtbl[15])(
+                Factory2, Device, _hwnd, &desc, IntPtr.Zero, IntPtr.Zero, &swapChain)
+            : ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr*, int>)fVtbl[24])(
+                Factory2, Device, &desc, IntPtr.Zero, &swapChain);
+        if (result < 0 || swapChain == IntPtr.Zero)
+            throw new InvalidOperationException($"无法创建串流交换链（0x{result:X8}）。");
+        _swapChain1 = swapChain;
+        if (IsHwndMode)
+            Marshal.ThrowExceptionForHR(
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, int>)fVtbl[8])(Factory2, _hwnd, DXGI_MWA_NO_ALT_ENTER));
+        InitSwapChain2(_desiredW, _desiredH);
+        ApplyScaleTransform(_scaleX, _scaleY);
     }
 
     private static DXGI_SWAP_CHAIN_DESC1 MakeSwapDesc(uint w, uint h, uint flags) => new()
@@ -485,7 +663,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     {
         if (Marshal.QueryInterface(_swapChain1, in IID_IDXGISwapChain2, out _swapChain2) == 0 && _swapChain2 != IntPtr.Zero)
         {
-            var sc2Vtbl = *(IntPtr**)_swapChain2;
+            var sc2Vtbl = VTable(_swapChain2);
             ((delegate* unmanaged[Stdcall]<IntPtr, uint, int>)sc2Vtbl[31])(_swapChain2, 1);
             _waitable = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr>)sc2Vtbl[33])(_swapChain2);
         }
@@ -498,22 +676,25 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     {
         if (IsHwndMode || _swapChain2 == IntPtr.Zero) return;
         var m = new DXGI_MATRIX_3X2_F { _11 = 1.0f / Math.Max(0.1f, sx), _22 = 1.0f / Math.Max(0.1f, sy) };
-        var sc2Vtbl = *(IntPtr**)_swapChain2;
-        ((delegate* unmanaged[Stdcall]<IntPtr, DXGI_MATRIX_3X2_F*, int>)sc2Vtbl[34])(_swapChain2, &m);
+        var sc2Vtbl = VTable(_swapChain2);
+        Marshal.ThrowExceptionForHR(
+            ((delegate* unmanaged[Stdcall]<IntPtr, DXGI_MATRIX_3X2_F*, int>)sc2Vtbl[34])(_swapChain2, &m));
     }
 
     private void CreateBackBufferRtv()
     {
         if (_backBufferRtv != IntPtr.Zero) { Marshal.Release(_backBufferRtv); _backBufferRtv = IntPtr.Zero; }
-        var scVtbl = *(IntPtr**)_swapChain1;
+        var scVtbl = VTable(_swapChain1);
         Guid texIid = IID_ID3D11Texture2D;
         IntPtr backTex = IntPtr.Zero;
-        if (((delegate* unmanaged[Stdcall]<IntPtr, uint, Guid*, IntPtr*, int>)scVtbl[9])(_swapChain1, 0, &texIid, &backTex) < 0) return;
+        Marshal.ThrowExceptionForHR(
+            ((delegate* unmanaged[Stdcall]<IntPtr, uint, Guid*, IntPtr*, int>)scVtbl[9])(_swapChain1, 0, &texIid, &backTex));
         try
         {
-            var devVtbl = *(IntPtr**)Device;
+            var devVtbl = VTable(Device);
             IntPtr rtv = IntPtr.Zero;
-            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, int>)devVtbl[9])(Device, backTex, IntPtr.Zero, &rtv);
+            Marshal.ThrowExceptionForHR(
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, int>)devVtbl[9])(Device, backTex, IntPtr.Zero, &rtv));
             _backBufferRtv = rtv;
         }
         finally { Marshal.Release(backTex); }
@@ -522,34 +703,9 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     private void CreatePipeline()
     {
         byte[] src = Encoding.UTF8.GetBytes(HlslSource);
-        var devVtbl = *(IntPtr**)Device;
-        fixed (byte* pSrc = src)
-        {
-            D3DCompile(pSrc, (nuint)src.Length, "kfr_surface.hlsl", IntPtr.Zero, IntPtr.Zero, "VSMain", "vs_5_0", 0, 0, out IntPtr vsBlob, out IntPtr vsErr);
-            if (vsErr != IntPtr.Zero) Marshal.Release(vsErr);
-            if (vsBlob != IntPtr.Zero)
-            {
-                var bVtbl = *(IntPtr**)vsBlob;
-                IntPtr vs = IntPtr.Zero;
-                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, nuint, IntPtr, IntPtr*, int>)devVtbl[12])(
-                    Device, ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr>)bVtbl[3])(vsBlob), ((delegate* unmanaged[Stdcall]<IntPtr, nuint>)bVtbl[4])(vsBlob), IntPtr.Zero, &vs);
-                _vs = vs;
-                Marshal.Release(vsBlob);
-            }
-
-            D3DCompile(pSrc, (nuint)src.Length, "kfr_surface.hlsl", IntPtr.Zero, IntPtr.Zero, "PSMain", "ps_5_0", 0, 0, out IntPtr psBlob, out IntPtr psErr);
-            if (psErr != IntPtr.Zero) Marshal.Release(psErr);
-            if (psBlob != IntPtr.Zero)
-            {
-                var bVtbl = *(IntPtr**)psBlob;
-                IntPtr ps = IntPtr.Zero;
-                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, nuint, IntPtr, IntPtr*, int>)devVtbl[15])(
-                    Device, ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr>)bVtbl[3])(psBlob), ((delegate* unmanaged[Stdcall]<IntPtr, nuint>)bVtbl[4])(psBlob), IntPtr.Zero, &ps);
-                _ps = ps;
-                Marshal.Release(psBlob);
-            }
-        }
-
+        _vs = CreateShader(src, "VSMain", "vs_5_0", 12);
+        _ps = CreateShader(src, "PSMain", "ps_5_0", 15);
+        var devVtbl = VTable(Device);
         var sampDesc = new D3D11_SAMPLER_DESC
         {
             Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -557,17 +713,62 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
             MaxAnisotropy = 1, ComparisonFunc = D3D11_COMPARISON_NEVER, MaxLOD = float.MaxValue,
         };
         IntPtr samp = IntPtr.Zero;
-        ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_SAMPLER_DESC*, IntPtr*, int>)devVtbl[23])(Device, &sampDesc, &samp);
+        Marshal.ThrowExceptionForHR(
+            ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_SAMPLER_DESC*, IntPtr*, int>)devVtbl[23])(Device, &sampDesc, &samp));
         _sampler = samp;
 
         var cbDesc = new D3D11_BUFFER_DESC { ByteWidth = (uint)sizeof(AspectConstants), BindFlags = D3D11_BIND_CONSTANT_BUFFER };
         IntPtr cb = IntPtr.Zero;
-        ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_BUFFER_DESC*, IntPtr, IntPtr*, int>)devVtbl[3])(Device, &cbDesc, IntPtr.Zero, &cb);
+        Marshal.ThrowExceptionForHR(
+            ((delegate* unmanaged[Stdcall]<IntPtr, D3D11_BUFFER_DESC*, IntPtr, IntPtr*, int>)devVtbl[3])(Device, &cbDesc, IntPtr.Zero, &cb));
         _cb = cb;
+    }
+
+    private IntPtr CreateShader(byte[] source, string entryPoint, string target, int deviceSlot)
+    {
+        fixed (byte* code = source)
+        {
+            int result = D3DCompile(code, (nuint)source.Length, "kfr_surface.hlsl", IntPtr.Zero,
+                IntPtr.Zero, entryPoint, target, 0, 0, out IntPtr blob, out IntPtr errors);
+            if (errors != IntPtr.Zero) Marshal.Release(errors);
+            try
+            {
+                Marshal.ThrowExceptionForHR(result);
+                var blobVtbl = VTable(blob);
+                IntPtr buffer = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr>)blobVtbl[3])(blob);
+                nuint length = ((delegate* unmanaged[Stdcall]<IntPtr, nuint>)blobVtbl[4])(blob);
+                IntPtr shader = IntPtr.Zero;
+                Marshal.ThrowExceptionForHR(
+                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, nuint, IntPtr, IntPtr*, int>)VTable(Device)[deviceSlot])(
+                        Device, buffer, length, IntPtr.Zero, &shader));
+                return shader;
+            }
+            finally { if (blob != IntPtr.Zero) Marshal.Release(blob); }
+        }
     }
 
     public void Dispose()
     {
+        lock (_renderLock)
+        {
+            _disposed = true;
+            ReleaseGraphics();
+        }
+    }
+
+    private void ReleaseCachedFrame()
+    {
+        if (_cachedSrv != IntPtr.Zero) { Marshal.Release(_cachedSrv); _cachedSrv = IntPtr.Zero; }
+        if (_cachedTexture != IntPtr.Zero) { Marshal.Release(_cachedTexture); _cachedTexture = IntPtr.Zero; }
+        _cachedWidth = _cachedHeight = 0;
+    }
+
+    private void ReleaseGraphics()
+    {
+        ReleaseCachedFrame();
+        _adapterLuid = null;
+        if (Context != IntPtr.Zero)
+            ((delegate* unmanaged[Stdcall]<IntPtr, void>)VTable(Context)[110])(Context);
         if (_cb != IntPtr.Zero) { Marshal.Release(_cb); _cb = IntPtr.Zero; }
         if (_sampler != IntPtr.Zero) { Marshal.Release(_sampler); _sampler = IntPtr.Zero; }
         if (_ps != IntPtr.Zero) { Marshal.Release(_ps); _ps = IntPtr.Zero; }
@@ -576,7 +777,13 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         if (_waitable != IntPtr.Zero) { CloseHandle(_waitable); _waitable = IntPtr.Zero; }
         if (_swapChain2 != IntPtr.Zero) { Marshal.Release(_swapChain2); _swapChain2 = IntPtr.Zero; }
         if (_swapChain1 != IntPtr.Zero) { Marshal.Release(_swapChain1); _swapChain1 = IntPtr.Zero; }
-        if (Context != IntPtr.Zero) { Marshal.Release(Context); Context = IntPtr.Zero; }
+        if (Context != IntPtr.Zero)
+        {
+            // DXGI 需要先释放并刷新旧的 Flip Model 交换链，才能在同一个 HWND 上创建新的交换链。
+            ((delegate* unmanaged[Stdcall]<IntPtr, void>)VTable(Context)[111])(Context);
+            Marshal.Release(Context);
+            Context = IntPtr.Zero;
+        }
         if (Device != IntPtr.Zero) { Marshal.Release(Device); Device = IntPtr.Zero; }
         if (Output1 != IntPtr.Zero) { Marshal.Release(Output1); Output1 = IntPtr.Zero; }
         if (Adapter1 != IntPtr.Zero) { Marshal.Release(Adapter1); Adapter1 = IntPtr.Zero; }

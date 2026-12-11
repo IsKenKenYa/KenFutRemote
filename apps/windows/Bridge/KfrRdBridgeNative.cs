@@ -188,10 +188,28 @@ internal sealed record KfrRdEvent(
 internal sealed record KfrRdFileEntry(
     string Name, string Path, bool IsDir, ulong Size, long Modified)
 {
-    public override string ToString() => IsDir ? $"[文件夹] {Name}" : $"{Name}　{Size:N0} 字节";
+    public override string ToString() => IsDir ? $"[文件夹] {Name}" : $"{Name}　{FormatSize(Size)}";
+
+    internal static string FormatSize(double bytes) => bytes switch
+    {
+        >= 1_073_741_824 => $"{bytes / 1_073_741_824:0.##} GB",
+        >= 1_048_576 => $"{bytes / 1_048_576:0.##} MB",
+        >= 1_024 => $"{bytes / 1_024:0.##} KB",
+        _ => $"{bytes:0} B",
+    };
 }
 
 internal sealed record KfrRdPasswordStatus(bool HasPassword, string VerificationMethod, bool AllowSameAccount = true);
+internal sealed record KfrRdRemoteAssistState(bool Enabled);
+internal sealed record KfrRdRemoteAssistResult(bool Ok, bool Enabled);
+internal sealed record KfrRdClearPasswordResult(bool Ok, bool HasPassword);
+internal sealed record KfrRdApproveModeResult(bool Ok, string VerificationMethod);
+internal sealed record KfrRdAudioDevice(string Id, string Name, bool IsDefault)
+{
+    public override string ToString() => IsDefault ? $"{Name}（默认）" : Name;
+}
+internal sealed record KfrRdAudioDevices(KfrRdAudioDevice[] Devices, string Selected);
+internal sealed record KfrRdAudioSelection(bool Ok, string Selected);
 internal sealed record KfrRdFileReply(bool Ok, int? JobId = null);
 
 public sealed record KfrRdBootstrapResult(
@@ -298,6 +316,25 @@ public sealed class KfrRdBridgeClient : IDisposable
 
     internal KfrRdPasswordStatus GetPermanentPasswordStatus() =>
         Call<KfrRdPasswordStatus>("get_permanent_password_status", "读取固定密码状态");
+
+    internal KfrRdRemoteAssistState GetRemoteAssistEnabled() =>
+        Call<KfrRdRemoteAssistState>("get_remote_assist_enabled", "读取远程协助设置");
+
+    internal KfrRdRemoteAssistResult SetRemoteAssistEnabled(bool enabled) =>
+        Call<KfrRdRemoteAssistResult>("set_remote_assist_enabled", "保存远程协助设置", new { enabled });
+
+    internal KfrRdClearPasswordResult ClearPermanentPassword() =>
+        Call<KfrRdClearPasswordResult>("clear_permanent_password", "清除固定密码");
+
+    internal KfrRdApproveModeResult SetApproveMode(string verificationMethod) =>
+        Call<KfrRdApproveModeResult>("set_approve_mode", "保存密码验证方式",
+            new { verification_method = verificationMethod });
+
+    internal KfrRdAudioDevices ListAudioDevices() =>
+        Call<KfrRdAudioDevices>("list_audio_devices", "读取音频设备");
+
+    internal KfrRdAudioSelection SetAudioDevice(string deviceId) =>
+        Call<KfrRdAudioSelection>("set_audio_device", "选择音频设备", new { device_id = deviceId });
 
     internal void SetPermanentPassword(string password, string verificationMethod)
     {

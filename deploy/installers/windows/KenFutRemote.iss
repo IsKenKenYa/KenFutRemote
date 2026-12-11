@@ -40,15 +40,30 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 CloseApplications=yes
 RestartApplications=no
+ShowLanguageDialog=no
 
 [Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
+#if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
+Name: "zh_CN"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#else
+Name: "zh_CN"; MessagesFile: "ChineseSimplified.isl"
+#endif
+
+[CustomMessages]
+zh_CN.Shortcuts=快捷方式
+zh_CN.ServicesAndNetwork=系统服务与网络
+zh_CN.CreateDesktopIcon=创建桌面快捷方式
+zh_CN.InstallService=安装 KenFutRemote 系统服务（支持远程控制锁屏、登录界面和权限提示）
+zh_CN.ConfigureFirewall=添加 Windows 防火墙规则，允许设备直连
+zh_CN.StartAutomatically=开机自动启动 KenFutRemote
+zh_CN.LaunchApp=立即启动 KenFutRemote
+zh_CN.FirewallError=无法更新 KenFutRemote 的防火墙规则。请检查 Windows 防火墙服务后重试。
 
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式:"
-Name: "installservice"; Description: "安装 KenFutRemote Session 0 系统服务（支持锁屏、登录界面与 UAC 远控）"; GroupDescription: "系统服务与网络:"
-Name: "firewall"; Description: "添加 Windows 防火墙放行规则（提升 P2P 直连成功率）"; GroupDescription: "系统服务与网络:"
-Name: "autostart"; Description: "开机自动启动 KenFutRemote"; GroupDescription: "系统服务与网络:"
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:Shortcuts}"
+Name: "installservice"; Description: "{cm:InstallService}"; GroupDescription: "{cm:ServicesAndNetwork}"
+Name: "firewall"; Description: "{cm:ConfigureFirewall}"; GroupDescription: "{cm:ServicesAndNetwork}"
+Name: "autostart"; Description: "{cm:StartAutomatically}"; GroupDescription: "{cm:ServicesAndNetwork}"
 
 [Files]
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -62,10 +77,8 @@ Name: "{autodesktop}\KenFutRemote"; Filename: "{app}\KenFutRemote.WinUI.exe"; Ta
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "KenFutRemote"; ValueData: """{app}\KenFutRemote.WinUI.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""KenFutRemote Client"" dir=in action=allow program=""{app}\KenFutRemote.WinUI.exe"" enable=yes"; Flags: runhidden waituntilterminated; Tasks: firewall
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""KenFutRemote Service"" dir=in action=allow program=""{app}\kfr-service.exe"" enable=yes"; Flags: runhidden waituntilterminated; Tasks: firewall
 Filename: "{app}\kfr-service.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; Tasks: installservice; Check: FileExists(ExpandConstant('{app}\kfr-service.exe'))
-Filename: "{app}\KenFutRemote.WinUI.exe"; Description: "立即启动 KenFutRemote"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\KenFutRemote.WinUI.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\kfr-service.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallKfrService"; Check: FileExists(ExpandConstant('{app}\kfr-service.exe'))
@@ -73,11 +86,52 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""KenFutRemote Service"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveServiceFw"
 
 [Code]
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+const
+  TrayMenuCommand = $0111;
+  TrayExitUiOnly = 1003;
+
+procedure AddFirewallRule(const Name, Executable: String);
 var
   ResultCode: Integer;
 begin
-  // 覆盖安装或升级前，自动停止 Session 0 服务并结束常驻托盘与后台进程，避免文件占用报错。
+  if not FileExists(Executable) then
+    Exit;
+  if not Exec(ExpandConstant('{sys}\netsh.exe'),
+      'advfirewall firewall add rule name="' + Name +
+      '" dir=in action=allow program="' + Executable + '" enable=yes',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    RaiseException(CustomMessage('FirewallError'));
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep <> ssPostInstall) or not WizardIsTaskSelected('firewall') then
+    Exit;
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -NonInteractive -Command "$ErrorActionPreference = ''Stop''; ' +
+      'Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object { ' +
+      '$_.DisplayName -like ''KenFutRemote*'' } | Remove-NetFirewallRule"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    RaiseException(CustomMessage('FirewallError'));
+  AddFirewallRule('KenFutRemote Client', ExpandConstant('{app}\KenFutRemote.WinUI.exe'));
+  AddFirewallRule('KenFutRemote Service', ExpandConstant('{app}\kfr-service.exe'));
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+  TrayWindow: HWND;
+begin
+  // 使用托盘现有的退出命令，让应用在释放文件前移除通知区域图标。
+  TrayWindow := FindWindowByWindowName('KenFutRemoteTray');
+  if (TrayWindow <> 0) and PostMessage(TrayWindow, TrayMenuCommand, TrayExitUiOnly, 0) then
+    Sleep(2500)
+  else if Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM KenFutRemote.WinUI.exe',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    Sleep(2500);
+
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop KenFutRemote', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(600);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM KenFutRemote.WinUI.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
