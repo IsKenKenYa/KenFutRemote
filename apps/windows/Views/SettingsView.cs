@@ -13,8 +13,10 @@ internal static class SettingsView
 {
     private static readonly string[] TabLabels = ["常规", "安全", "串流", "键盘", "网络", "诊断", "关于"];
     private static readonly string[] ResolutionOptions = ["原始分辨率", "1080p", "720p"];
-    private static readonly int[] FpsValues = [30, 60, 120, 165];
-    private static readonly string[] FpsLabels = ["30", "60", "120", "165"];
+    private static readonly string[] StreamPresetKeys = ["balanced_60", "smooth_144", "ultra_240"];
+    private static readonly string[] StreamPresetLabels = ["均衡 60Hz", "流畅高刷 120/144Hz", "极速原画 165/240Hz"];
+    private static readonly string[] CodecKeys = ["auto", "h265", "h264", "av1"];
+    private static readonly string[] CodecLabels = ["自动（硬件优先）", "H.265", "H.264", "AV1"];
     private static readonly string[] ThemeLabels = ["跟随系统", "浅色", "深色"];
     private static readonly string[] ModifierLabels = ["Ctrl", "Cmd / Win", "Alt / Opt"];
 
@@ -311,6 +313,7 @@ internal static class SettingsView
     private static FrameworkElement BuildStreamTab(AppShellController shell)
     {
         var panel = new StackPanel { Spacing = 4 };
+        var feedback = UiFactory.Caption("");
 
         panel.Children.Add(UiFactory.SettingsGroupTitle("画面", isFirst: true));
         var resolutionCombo = new ComboBox
@@ -327,13 +330,41 @@ internal static class SettingsView
         panel.Children.Add(UiFactory.SettingsCard(
             "\uE740", "采集分辨率", "降低分辨率可减少带宽占用", resolutionCombo));
 
-        int fpsIndex = Array.IndexOf(FpsValues, shell.TargetFps);
-        var fpsSegment = UiFactory.SegmentedControl(FpsLabels, fpsIndex >= 0 ? fpsIndex : 1, index =>
+        var presetWarning = new InfoBar
         {
-            shell.TargetFps = FpsValues[index];
+            Severity = InfoBarSeverity.Warning,
+            IsClosable = false,
+            Title = "高帧率负载提示",
+            Message = "极速原画（165/240Hz）会显著提升 GPU 编解码与网络带宽占用；如出现卡顿可切换回流畅高刷或均衡档。",
+            IsOpen = shell.StreamPreset == "ultra_240",
+            Margin = new Thickness(0, 4, 0, 4),
+        };
+
+        int presetIndex = Array.IndexOf(StreamPresetKeys, shell.StreamPreset);
+        var presetSegment = UiFactory.SegmentedControl(StreamPresetLabels, presetIndex >= 0 ? presetIndex : 0, async index =>
+        {
+            string preset = StreamPresetKeys[index];
+            shell.StreamPreset = preset;
+            shell.TargetFps = AppShellController.PresetTargetFps(preset);
+            presetWarning.IsOpen = preset == "ultra_240";
+            feedback.Text = "正在保存串流预设…";
+            feedback.Foreground = UiFactory.MutedText;
+            try
+            {
+                var result = await shell.RustDesk.SetStreamPresetAsync(preset);
+                shell.TargetFps = result.TargetFps > 0 ? result.TargetFps : AppShellController.PresetTargetFps(preset);
+                feedback.Text = $"已切换为「{StreamPresetLabels[index]}」（目标 {shell.TargetFps} FPS）。";
+                feedback.Foreground = UiFactory.SuccessText;
+            }
+            catch (KfrRdBridgeException error)
+            {
+                feedback.Text = error.Message;
+                feedback.Foreground = UiFactory.DangerRed;
+            }
         });
         panel.Children.Add(UiFactory.SettingsCard(
-            "\uEC4A", "目标帧率", "默认串流帧率上限（FPS）", fpsSegment));
+            "\uEC4A", "帧率与画质预设", "按网络与显示器刷新率选择串流档位", presetSegment));
+        panel.Children.Add(presetWarning);
 
         panel.Children.Add(UiFactory.SettingsGroupTitle("硬件"));
         var gpu = shell.GpuReport;
@@ -359,6 +390,48 @@ internal static class SettingsView
             wrap: false));
 
         panel.Children.Add(UiFactory.SettingsCard("\uE950", "硬件编解码", codecSummary, statusBadge));
+
+        int codecIndex = Array.IndexOf(CodecKeys, shell.PreferredCodec);
+        var codecCombo = new ComboBox
+        {
+            Width = 200,
+            ItemsSource = CodecLabels,
+            SelectedIndex = codecIndex >= 0 ? codecIndex : 0,
+        };
+        codecCombo.SelectionChanged += async (_, _) =>
+        {
+            if (codecCombo.SelectedIndex is not (>= 0 and int idx) || idx >= CodecKeys.Length) return;
+            string codec = CodecKeys[idx];
+            if (shell.PreferredCodec == codec) return;
+            shell.PreferredCodec = codec;
+            feedback.Text = "正在保存首选编码器…";
+            feedback.Foreground = UiFactory.MutedText;
+            try
+            {
+                await shell.RustDesk.SetPreferredCodecAsync(codec);
+                feedback.Text = $"首选视频编码器已设为「{CodecLabels[idx]}」。";
+                feedback.Foreground = UiFactory.SuccessText;
+            }
+            catch (KfrRdBridgeException error)
+            {
+                feedback.Text = error.Message;
+                feedback.Foreground = UiFactory.DangerRed;
+            }
+        };
+        var advancedContent = new StackPanel { Spacing = 4 };
+        advancedContent.Children.Add(UiFactory.SettingsCard(
+            "\uE713", "首选视频编码器", "默认按硬件能力自动选择，需要排障时可手动指定", codecCombo));
+        var advancedExpander = new Expander
+        {
+            Header = "高级",
+            IsExpanded = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(0, 8, 0, 0),
+            Content = advancedContent,
+        };
+        panel.Children.Add(advancedExpander);
+        panel.Children.Add(feedback);
         return panel;
     }
 
@@ -418,8 +491,9 @@ internal static class SettingsView
     private static FrameworkElement BuildNetworkTab(KfrRdBridgeClient bridge)
     {
         var panel = new StackPanel { Spacing = 4 };
-        panel.Children.Add(UiFactory.SettingsGroupTitle("服务器（兼容 RustDesk）", isFirst: true));
+        panel.Children.Add(UiFactory.SettingsGroupTitle("服务器", isFirst: true));
 
+        var serverUrl = new TextBox { Width = 260, PlaceholderText = "https://remote.example.test" };
         var idServer = new TextBox { Width = 260, PlaceholderText = "id.example.test:21116" };
         var relayServer = new TextBox { Width = 260, PlaceholderText = "relay.example.test:21117" };
         var apiServer = new TextBox { Width = 260, PlaceholderText = "https://api.example.test" };
@@ -427,10 +501,30 @@ internal static class SettingsView
         var status = UiFactory.Caption("");
         bool busy = false;
 
-        void ShowStatus(string message, bool success = false)
+        Button syncButton = null!;
+        Button pasteButton = null!;
+        Button saveButton = null!;
+
+        void ShowStatus(string message, bool success = false, bool isError = false)
         {
             status.Text = message;
-            status.Foreground = success ? UiFactory.SuccessText : UiFactory.MutedText;
+            status.Foreground = isError
+                ? UiFactory.DangerRed
+                : (success ? UiFactory.SuccessText : UiFactory.MutedText);
+        }
+
+        void SetBusy(bool value)
+        {
+            busy = value;
+            bool enabled = !value;
+            serverUrl.IsEnabled = enabled;
+            idServer.IsEnabled = enabled;
+            relayServer.IsEnabled = enabled;
+            apiServer.IsEnabled = enabled;
+            key.IsEnabled = enabled;
+            syncButton.IsEnabled = enabled;
+            pasteButton.IsEnabled = enabled;
+            saveButton.IsEnabled = enabled;
         }
 
         void Apply(RustDeskServerConfig config)
@@ -439,13 +533,38 @@ internal static class SettingsView
             relayServer.Text = config.RelayServer;
             apiServer.Text = config.ApiServer;
             key.Text = config.Key;
+            if (string.IsNullOrWhiteSpace(serverUrl.Text) && !string.IsNullOrWhiteSpace(config.ApiServer))
+                serverUrl.Text = config.ApiServer;
         }
 
-        async Task UpdateAsync(bool save)
+        async Task SyncBootstrapAsync()
         {
             if (busy) return;
-            busy = true;
-            idServer.IsEnabled = relayServer.IsEnabled = apiServer.IsEnabled = key.IsEnabled = false;
+            string url = serverUrl.Text.Trim();
+            if (string.IsNullOrEmpty(url))
+            {
+                ShowStatus("请输入服务器地址（例如 https://remote.example.test）。", isError: true);
+                return;
+            }
+            SetBusy(true);
+            ShowStatus("正在同步服务器配置…");
+            try
+            {
+                var result = await bridge.BootstrapServerAsync(url);
+                Apply(result.ToServerConfig());
+                string versionSuffix = string.IsNullOrWhiteSpace(result.ServerVersion)
+                    ? ""
+                    : $"（v{result.ServerVersion}）";
+                ShowStatus($"已同步并应用服务器配置{versionSuffix}。", success: true);
+            }
+            catch (Exception error) { ShowStatus(error.Message, isError: true); }
+            finally { SetBusy(false); }
+        }
+
+        async Task UpdateManualAsync(bool save)
+        {
+            if (busy) return;
+            SetBusy(true);
             try
             {
                 var draft = new RustDeskServerConfig(
@@ -455,15 +574,18 @@ internal static class SettingsView
                 Apply(result);
                 ShowStatus(save ? "已保存服务器配置。" : "已读取服务器配置。", success: true);
             }
-            catch (Exception error) { ShowStatus(error.Message); }
-            finally
-            {
-                idServer.IsEnabled = relayServer.IsEnabled = apiServer.IsEnabled = key.IsEnabled = true;
-                busy = false;
-            }
+            catch (Exception error) { ShowStatus(error.Message, isError: true); }
+            finally { SetBusy(false); }
         }
 
-        var pasteButton = UiFactory.SecondaryButton("一键粘贴", async (_, _) =>
+        syncButton = UiFactory.PrimaryButton("同步配置", async (_, _) => await SyncBootstrapAsync());
+        var bootstrapControls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        bootstrapControls.Children.Add(serverUrl);
+        bootstrapControls.Children.Add(syncButton);
+        panel.Children.Add(UiFactory.SettingsCard(
+            "\uE774", "服务器地址", "输入服务器网址，一键获取 ID、中继、API 与公钥", bootstrapControls));
+
+        pasteButton = UiFactory.SecondaryButton("一键粘贴", async (_, _) =>
         {
             if (busy) return;
             try
@@ -477,22 +599,34 @@ internal static class SettingsView
                 Apply(parsed);
                 ShowStatus("已填入服务器配置，请检查后保存。", success: true);
             }
-            catch (Exception error) { ShowStatus(error.Message); }
+            catch (Exception error) { ShowStatus(error.Message, isError: true); }
         });
-        var saveButton = UiFactory.PrimaryButton("保存", async (_, _) => await UpdateAsync(true));
+        saveButton = UiFactory.PrimaryButton("保存", async (_, _) => await UpdateManualAsync(true));
         var actionButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         actionButtons.Children.Add(pasteButton);
         actionButtons.Children.Add(saveButton);
 
-        panel.Children.Add(UiFactory.SettingsCard("\uE968", "ID 服务器", null, idServer));
-        panel.Children.Add(UiFactory.SettingsCard("\uE8AB", "中继服务器", null, relayServer));
-        panel.Children.Add(UiFactory.SettingsCard("\uE753", "API 服务器", null, apiServer));
-        panel.Children.Add(UiFactory.SettingsCard("\uE192", "公钥 Key", null, key));
-        panel.Children.Add(UiFactory.SettingsCard(
+        var manualFields = new StackPanel { Spacing = 4 };
+        manualFields.Children.Add(UiFactory.SettingsCard("\uE968", "ID 服务器", null, idServer));
+        manualFields.Children.Add(UiFactory.SettingsCard("\uE8AB", "中继服务器", null, relayServer));
+        manualFields.Children.Add(UiFactory.SettingsCard("\uE753", "API 服务器", null, apiServer));
+        manualFields.Children.Add(UiFactory.SettingsCard("\uE192", "公钥 Key", null, key));
+        manualFields.Children.Add(UiFactory.SettingsCard(
             "\uE77F", "从剪贴板导入配置", "粘贴四项服务器配置后自动填入，请核对后保存", actionButtons));
+
+        var manualExpander = new Expander
+        {
+            Header = "高级手动配置（可选）",
+            IsExpanded = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(0, 8, 0, 0),
+            Content = manualFields,
+        };
+        panel.Children.Add(manualExpander);
         panel.Children.Add(status);
 
-        panel.Loaded += async (_, _) => await UpdateAsync(false);
+        panel.Loaded += async (_, _) => await UpdateManualAsync(false);
         return panel;
     }
 

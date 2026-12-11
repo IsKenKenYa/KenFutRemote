@@ -255,6 +255,47 @@ final class KfrRdBridge: @unchecked Sendable {
         try call("set_server_config", json: Self.json(config))
     }
 
+    func bootstrapServer(_ serverUrl: String) throws -> KfrRdBootstrapServerResponse {
+        let trimmed = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
+        struct Parameters: Encodable { let server_url: String }
+        return try call("bootstrap_server", json: Self.json(Parameters(server_url: trimmed)))
+    }
+
+    func setStreamPreset(
+        _ preset: StreamPreset,
+        peerId: String? = nil,
+        sessionHandle: UInt64? = nil
+    ) throws -> KfrRdStreamPresetReply {
+        if let peerId, peerId.utf8.contains(0) { throw KfrRdBridgeError.invalidText }
+        struct Parameters: Encodable {
+            let preset: String
+            let peer_id: String?
+            let session_handle: UInt64?
+        }
+        let params = Parameters(preset: preset.rawValue, peer_id: peerId, session_handle: sessionHandle)
+        let reply: KfrRdStreamPresetReply = try call("set_stream_preset", json: Self.json(params))
+        guard reply.ok else { throw KfrRdBridgeError.rejected("切换串流档位") }
+        return reply
+    }
+
+    func setPreferredCodec(
+        _ codec: PreferredVideoCodec,
+        peerId: String? = nil,
+        sessionHandle: UInt64? = nil
+    ) throws -> KfrRdPreferredCodecReply {
+        if let peerId, peerId.utf8.contains(0) { throw KfrRdBridgeError.invalidText }
+        struct Parameters: Encodable {
+            let codec: String
+            let peer_id: String?
+            let session_handle: UInt64?
+        }
+        let params = Parameters(codec: codec.rawValue, peer_id: peerId, session_handle: sessionHandle)
+        let reply: KfrRdPreferredCodecReply = try call("set_preferred_codec", json: Self.json(params))
+        guard reply.ok else { throw KfrRdBridgeError.rejected("设置优先编码器") }
+        return reply
+    }
+
     func localIdentity() throws -> KfrRdLocalIdentity { try call("get_local_identity") }
 
     func permanentPasswordStatus() throws -> KfrRdPermanentPasswordStatus {
@@ -284,6 +325,9 @@ final class KfrRdBridge: @unchecked Sendable {
         let operation = switch method {
         case "get_server_config": "读取服务器配置"
         case "set_server_config": "保存服务器配置"
+        case "bootstrap_server": "同步服务器配置"
+        case "set_stream_preset": "切换串流档位"
+        case "set_preferred_codec": "设置优先编码器"
         case "get_local_identity": "读取本机 ID"
         case "refresh_one_time_password": "刷新一次性密码"
         case "get_permanent_password_status": "读取固定密码设置"
@@ -455,6 +499,26 @@ actor KfrRdService {
 
     func saveServerConfig(_ config: RustDeskServerConfig) throws -> RustDeskServerConfig {
         try connection().saveServerConfig(config)
+    }
+
+    func bootstrapServer(_ serverUrl: String) throws -> KfrRdBootstrapServerResponse {
+        try connection().bootstrapServer(serverUrl)
+    }
+
+    func setStreamPreset(
+        _ preset: StreamPreset,
+        peerId: String? = nil,
+        sessionHandle: UInt64? = nil
+    ) throws -> KfrRdStreamPresetReply {
+        try connection().setStreamPreset(preset, peerId: peerId, sessionHandle: sessionHandle)
+    }
+
+    func setPreferredCodec(
+        _ codec: PreferredVideoCodec,
+        peerId: String? = nil,
+        sessionHandle: UInt64? = nil
+    ) throws -> KfrRdPreferredCodecReply {
+        try connection().setPreferredCodec(codec, peerId: peerId, sessionHandle: sessionHandle)
     }
 
     func permanentPasswordStatus() throws -> KfrRdPermanentPasswordStatus {

@@ -15,6 +15,7 @@ struct RemotePointerInputCaptureView: NSViewRepresentable {
     let videoWidth: Int
     let videoHeight: Int
     let cursorShape: String
+    let hardwareCursor: NSCursor?
     let input: StreamInputRouter
 
     func makeNSView(context: Context) -> PointerCaptureNSView {
@@ -22,7 +23,7 @@ struct RemotePointerInputCaptureView: NSViewRepresentable {
         v.windowRef = windowRef
         v.videoWidth = videoWidth
         v.videoHeight = videoHeight
-        v.updateCursorShape(cursorShape)
+        v.updateCursor(shape: cursorShape, hardwareCursor: hardwareCursor)
         v.input = input
         return v
     }
@@ -31,7 +32,7 @@ struct RemotePointerInputCaptureView: NSViewRepresentable {
         nsView.windowRef = windowRef
         nsView.videoWidth = videoWidth
         nsView.videoHeight = videoHeight
-        nsView.updateCursorShape(cursorShape)
+        nsView.updateCursor(shape: cursorShape, hardwareCursor: hardwareCursor)
         nsView.input = input
     }
 }
@@ -43,6 +44,7 @@ final class PointerCaptureNSView: NSView {
     weak var input: StreamInputRouter?
 
     private var activeCursorShape: String = "arrow"
+    private var activeHardwareCursor: NSCursor?
     private var leftHeld = false
     private var rightHeld = false
     private var middleHeld = false
@@ -54,15 +56,28 @@ final class PointerCaptureNSView: NSView {
         input?.acceptsInput == true ? super.hitTest(point) : nil
     }
 
-    func updateCursorShape(_ shape: String) {
-        guard shape != activeCursorShape else { return }
+    func updateCursor(shape: String, hardwareCursor: NSCursor?) {
+        guard shape != activeCursorShape || hardwareCursor !== activeHardwareCursor else { return }
         activeCursorShape = shape
+        activeHardwareCursor = hardwareCursor
         window?.invalidateCursorRects(for: self)
+        if let win = window, win.isKeyWindow {
+            let loc = win.mouseLocationOutsideOfEventStream
+            if win.contentView?.hitTest(loc) === self,
+               let resolved = resolvedCursor() {
+                resolved.set()
+            }
+        }
+    }
+
+    private func resolvedCursor() -> NSCursor? {
+        if let activeHardwareCursor { return activeHardwareCursor }
+        return MacCursorShapeHelper.nsCursor(for: activeCursorShape)
     }
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        if let cursor = MacCursorShapeHelper.nsCursor(for: activeCursorShape) {
+        if let cursor = resolvedCursor() {
             addCursorRect(bounds, cursor: cursor)
         }
     }

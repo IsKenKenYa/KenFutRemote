@@ -7,6 +7,7 @@ struct KfrRdEvent: Decodable, Sendable {
         case sessionState = "session_state"
         case routeChanged = "route_changed"
         case displays, cursor, clipboard
+        case cursorShape = "cursor_shape"
         case fileProgress = "file_progress"
         case incomingRequest = "incoming_request"
         case incomingConnected = "incoming_connected"
@@ -28,6 +29,7 @@ struct KfrRdEvent: Decodable, Sendable {
         case fileJob(KfrRdFileJob)
         case fileOverride(KfrRdFileOverride)
         case terminal(KfrRdTerminalOutput)
+        case cursorShape(KfrRdCursorShape)
     }
 
     let type: Kind
@@ -99,6 +101,7 @@ struct KfrRdEvent: Decodable, Sendable {
         case .fsJobProgress: .fileJob(try KfrRdFileJob(from: decoder))
         case .fsOverrideConfirm: .fileOverride(try KfrRdFileOverride(from: decoder))
         case .terminalOutput: .terminal(try KfrRdTerminalOutput(from: decoder))
+        case .cursorShape: .cursorShape(try KfrRdCursorShape(from: decoder))
         default: nil
         }
     }
@@ -148,4 +151,28 @@ struct KfrRdAuthenticationChallenge: Identifiable, Sendable {
     let text: String
     let isTwoFactor: Bool
     let isRetry: Bool
+}
+
+public struct KfrRdCursorShape: Decodable, Equatable, Sendable {
+    public let cursorId: UInt64
+    public let hotx: Int
+    public let hoty: Int
+    public let width: Int
+    public let height: Int
+    public let colorsBase64: String
+
+    private enum CodingKeys: String, CodingKey {
+        case cursorId = "cursor_id"
+        case hotx, hoty, width, height
+        case colorsBase64 = "colors_base64"
+    }
+
+    public init(cursorId: UInt64, hotx: Int, hoty: Int, width: Int, height: Int, colorsBase64: String) {
+        self.cursorId = cursorId
+        self.hotx = hotx
+        self.hoty = hoty
+        self.width = width
+        self.height = height
+        self.colorsBase64 = colorsBase64
+    }
 }

@@ -13,6 +13,8 @@
             IsTabStop="True"
             AllowDrop="True"
             LostFocus="OnVideoLostFocus"
+            PointerEntered="OnVideoPointerEntered"
+            PointerExited="OnVideoPointerExited"
             PointerMoved="OnVideoPointerMoved"
             PointerPressed="OnVideoPointerPressed"
             PointerReleased="OnVideoPointerReleased"
@@ -159,6 +161,19 @@
             RequestedTheme="Dark"
             VerticalAlignment="Top"
             Margin="12,10,12,0" />
+        <InfoBar
+            x:Name="StreamWarningBar"
+            RequestedTheme="Dark"
+            Severity="Warning"
+            IsOpen="False"
+            IsClosable="True"
+            IsTabStop="False"
+            Visibility="Collapsed"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Top"
+            MaxWidth="640"
+            Margin="16,54,16,0"
+            Closed="OnStreamWarningBarClosed" />
         <Grid
             x:Name="TransferProgressHost"
             HorizontalAlignment="Right"

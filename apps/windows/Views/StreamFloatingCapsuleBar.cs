@@ -1,4 +1,5 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
+using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -60,10 +61,10 @@ internal sealed class StreamFloatingCapsuleBar
     public StreamFloatingCapsuleBar(
         string deviceName,
         string initialRouteLabel,
-        int initialTargetFps,
+        string initialPreset,
         bool isLocalPreview,
         Action<uint> onSelectDisplay,
-        Action<int> onSelectPreset,
+        Action<string> onSelectPreset,
         Action onTogglePrivacy,
         Action onToggleMute,
         Action<StreamKeyChord> onSendKeyChord,
@@ -151,7 +152,7 @@ internal sealed class StreamFloatingCapsuleBar
         };
         _expandedTelemetry = new TextBlock
         {
-            Text = $"{initialTargetFps} FPS",
+            Text = $"{AppShellController.PresetTargetFps(initialPreset)} FPS",
             FontSize = 11,
             FontFamily = UiFactory.MonoFont,
             Foreground = WhiteBrush,
@@ -212,7 +213,7 @@ internal sealed class StreamFloatingCapsuleBar
             _displayButton.Visibility = Visibility.Collapsed;
             dockStack.Children.Add(_displayButton);
 
-            string targetLabel = TargetLabel(initialTargetFps);
+            string targetLabel = PresetShortLabel(initialPreset);
             _fpsPresetBtn = MakeFlyoutButton(targetLabel, BuildQualityFlyout(onSelectPreset));
             UiFactory.SetMetricLabel(_fpsPresetBtn, targetLabel);
             dockStack.Children.Add(_fpsPresetBtn);
@@ -426,9 +427,10 @@ internal sealed class StreamFloatingCapsuleBar
     }
 
 
-    public void SetTargetPreset(int fps)
+    public void SetTargetPreset(string preset)
     {
-        if (_fpsPresetBtn is not null && _fpsPresetBtn.Content is TextBlock label) label.Text = TargetLabel(fps);
+        if (_fpsPresetBtn is not null && _fpsPresetBtn.Content is TextBlock label)
+            label.Text = PresetShortLabel(preset);
     }
 
     public void SetOsdVisible(bool visible)
@@ -448,15 +450,21 @@ internal sealed class StreamFloatingCapsuleBar
         _expandedDock.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private MenuFlyout BuildQualityFlyout(Action<int> onSelectPreset)
+    private MenuFlyout BuildQualityFlyout(Action<string> onSelectPreset)
     {
         var menu = new MenuFlyout();
-        foreach (int fps in new[] { 60, 120, 144, 165, 240 })
-            AddFlyoutItem(menu, $"{fps} FPS", () => onSelectPreset(fps));
+        AddFlyoutItem(menu, "均衡 60Hz", () => onSelectPreset("balanced_60"));
+        AddFlyoutItem(menu, "流畅高刷 120/144Hz", () => onSelectPreset("smooth_144"));
+        AddFlyoutItem(menu, "极速原画 165/240Hz", () => onSelectPreset("ultra_240"));
         return menu;
     }
 
-    private static string TargetLabel(int fps) => $"{fps} FPS";
+    private static string PresetShortLabel(string preset) => preset switch
+    {
+        "smooth_144" => "高刷 144Hz",
+        "ultra_240" => "极速 240Hz",
+        _ => "均衡 60Hz",
+    };
 
     private void AddFlyoutItem(MenuFlyout flyout, string text, Action action)
     {

@@ -403,7 +403,13 @@ struct MainSidebarView: View {
                 .font(CcType.bodySemibold)
                 .foregroundStyle(CcPalette.textPrimary)
 
-            Picker("目标帧率", selection: $store.settings.targetFps) {
+            Picker("目标帧率", selection: Binding(
+                get: { store.settings.targetFps },
+                set: { fps in
+                    store.settings.targetFps = fps
+                    store.settings.streamPreset = StreamPreset.from(targetFps: fps)
+                }
+            )) {
                 ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
                     Text("\(fps) FPS").monospacedDigit().tag(fps)
                 }

@@ -183,13 +183,109 @@ public enum CaptureResolutionPreset: String, Codable, Sendable, CaseIterable, Ha
     }
 }
 
+/// 串流帧率与画质三档预设，与 `kfr-rd-bridge` `set_stream_preset` 对齐。
+public enum StreamPreset: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case balanced60 = "balanced_60"
+    case smooth144 = "smooth_144"
+    case ultra240 = "ultra_240"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .balanced60: "均衡 60Hz"
+        case .smooth144: "流畅高刷 120/144Hz"
+        case .ultra240: "极速原画 165/240Hz"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .balanced60: "均衡 60Hz"
+        case .smooth144: "高刷 144Hz"
+        case .ultra240: "极速 240Hz"
+        }
+    }
+
+    public var targetFps: Int {
+        switch self {
+        case .balanced60: 60
+        case .smooth144: 144
+        case .ultra240: 240
+        }
+    }
+
+    public static func from(targetFps: Int) -> StreamPreset {
+        if targetFps <= 60 { return .balanced60 }
+        if targetFps <= 144 { return .smooth144 }
+        return .ultra240
+    }
+
+    /// 评估高帧率或虚拟显示器超频时的非阻塞负载提示。
+    public static func highLoadWarning(
+        preset: StreamPreset,
+        activeDisplay: RemoteDisplayDescriptor?,
+        localPhysicalHz: Int
+    ) -> String? {
+        let target = preset.targetFps
+        if let display = activeDisplay, display.isVirtual {
+            let referenceHz = localPhysicalHz > 0 ? localPhysicalHz : display.refreshRateHz
+            if referenceHz > 0, target > referenceHz {
+                return "当前为虚拟显示器，目标帧率 \(target)Hz 高于物理刷新率 \(referenceHz)Hz，将增加 GPU 与网络带宽负载。"
+            }
+        }
+        if preset == .ultra240 {
+            return "极速原画档位（165/240Hz）会显著提升 GPU 编解码与网络带宽负载。"
+        }
+        return nil
+    }
+}
+
+/// 手动视频编码器偏好，与 `kfr-rd-bridge` `set_preferred_codec` 对齐。
+public enum PreferredVideoCodec: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case auto
+    case h265
+    case h264
+    case av1
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: "自动（硬件优先）"
+        case .h265: "H.265"
+        case .h264: "H.264"
+        case .av1: "AV1"
+        }
+    }
+}
+
 /// 本机采集与画面显示设置。
 public struct StreamSettings: Codable, Sendable, Equatable {
     public var targetFps: Int
     public var captureResolution: CaptureResolutionPreset
+    public var streamPreset: StreamPreset
+    public var preferredCodec: PreferredVideoCodec
+
+    public init(
+        targetFps: Int,
+        captureResolution: CaptureResolutionPreset,
+        streamPreset: StreamPreset? = nil,
+        preferredCodec: PreferredVideoCodec = .auto
+    ) {
+        self.targetFps = targetFps
+        self.captureResolution = captureResolution
+        self.streamPreset = streamPreset ?? StreamPreset.from(targetFps: targetFps)
+        self.preferredCodec = preferredCodec
+    }
 
     public static let supportedFrameRates: [Int] = [60, 120, 144, 165, 240]
-    public static let `default` = StreamSettings(targetFps: 144, captureResolution: .balancedLogical)
+    public static let `default` = StreamSettings(
+        targetFps: 144,
+        captureResolution: .balancedLogical,
+        streamPreset: .smooth144,
+        preferredCodec: .auto
+    )
 }
 
 /// 本机预览或 RustDesk 会话的窗口状态。

@@ -32,6 +32,8 @@ struct StreamSessionView: View {
     @State private var rdStats: KfrRdSessionStats?
     @State private var activeResolution: CaptureResolutionPreset
     @State private var activeTargetFps: Int
+    @State private var activeStreamPreset: StreamPreset
+    @State private var dismissedLoadWarning: String?
     @State private var filterMode: CaptureFilterMode = .sckWindowFilter
     @State private var showTelemetryOsd: Bool = false
 
@@ -64,6 +66,8 @@ struct StreamSessionView: View {
     @State private var localAudioMuted: Bool = false
     @State private var syncRemoteCursorShape: Bool = true
     @State private var remoteCursorShape: String = "arrow"
+    @State private var remoteHardwareCursor: NSCursor?
+    @State private var cursorCache = MacHardwareCursorCache()
     @State private var remoteDisplays: [RemoteDisplayDescriptor] = []
     @State private var activeDisplayIndex: UInt32 = 0
     @State private var remotePrivacyEnabled: Bool = false
@@ -87,10 +91,31 @@ struct StreamSessionView: View {
         self.onDisconnect = onDisconnect
         _activeResolution = State(initialValue: session.settings.captureResolution)
         _activeTargetFps = State(initialValue: session.settings.targetFps)
+        _activeStreamPreset = State(initialValue: session.settings.streamPreset)
     }
 
     private var isLocalMacLoopback: Bool {
         session.device.id == "local-this-mac"
+    }
+
+    private var activeRemoteDisplay: RemoteDisplayDescriptor? {
+        remoteDisplays.first(where: { $0.index == activeDisplayIndex }) ?? remoteDisplays.first
+    }
+
+    private var localPhysicalRefreshHz: Int {
+        if displayRefreshHz > 0 { return Int(displayRefreshHz.rounded()) }
+        return streamWindowRef.window?.screen?.maximumFramesPerSecond
+            ?? NSScreen.main?.maximumFramesPerSecond
+            ?? 60
+    }
+
+    private var activeHighLoadWarning: String? {
+        guard !isLocalMacLoopback, rdReady else { return nil }
+        return StreamPreset.highLoadWarning(
+            preset: activeStreamPreset,
+            activeDisplay: activeRemoteDisplay,
+            localPhysicalHz: localPhysicalRefreshHz
+        )
     }
 
     var body: some View {
@@ -140,6 +165,7 @@ struct StreamSessionView: View {
                     videoWidth: captureWidth,
                     videoHeight: captureHeight,
                     cursorShape: input.acceptsInput && syncRemoteCursorShape ? remoteCursorShape : "arrow",
+                    hardwareCursor: input.acceptsInput && syncRemoteCursorShape ? remoteHardwareCursor : nil,
                     input: input
                 )
                 .ignoresSafeArea()
@@ -224,6 +250,7 @@ struct StreamSessionView: View {
                 activeDisplayIndex: activeDisplayIndex,
                 activeResolution: $activeResolution,
                 activeTargetFps: $activeTargetFps,
+                activeStreamPreset: $activeStreamPreset,
                 filterMode: $filterMode,
                 showQualityPanel: $showTelemetryOsd,
                 remotePrivacyEnabled: $remotePrivacyEnabled,
@@ -235,6 +262,7 @@ struct StreamSessionView: View {
                 syncRemoteCursorShape: $syncRemoteCursorShape,
                 onSelectDisplay: { idx in sendLiveReconfigure(displayIndex: idx) },
                 onSelectPreset: { fps in sendLiveReconfigure(fps: fps) },
+                onSelectStreamPreset: { preset in applyStreamPreset(preset) },
                 onTogglePrivacy: {
                     let enabled = !remotePrivacyEnabled
                     runRustDeskCommand({ try $0.setPrivacyMode($1, enabled) }) {
@@ -264,6 +292,13 @@ struct StreamSessionView: View {
                 onToggleFullscreen: { (streamWindowRef.window ?? NSApp.keyWindow)?.toggleFullScreen(nil) },
                 onDisconnect: { triggerDisconnect() }
             )
+
+            if let warning = activeHighLoadWarning, warning != dismissedLoadWarning {
+                highLoadWarningBanner(warning)
+                    .padding(.top, 56)
+                    .padding(.horizontal, CcSpace.s4)
+                    .transition(.opacity)
+            }
         }
         .modifier(StreamDragDropOverlay(sendRustDeskFiles: rdFileSender))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -314,6 +349,49 @@ struct StreamSessionView: View {
         }
         renderController.clearPendingFrame()
         onDisconnect()
+    }
+
+    private func highLoadWarningBanner(_ message: String) -> some View {
+        HStack(spacing: CcSpace.s2) {
+            Image(systemName: KfrIcon.warning.rawValue)
+                .font(.system(size: 13))
+                .foregroundStyle(CcPalette.warning)
+            Text(message)
+                .font(CcType.footnote)
+                .foregroundStyle(CcPalette.overlayText)
+                .lineLimit(2)
+            Button {
+                dismissedLoadWarning = message
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(CcPalette.overlayMuted)
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
+        }
+        .padding(.horizontal, CcSpace.s3)
+        .padding(.vertical, 7)
+        .modifier(CcGlassSurface(
+            shape: Capsule(),
+            tint: CcPalette.overlayBg,
+            dark: true
+        ))
+    }
+
+    private func applyStreamPreset(_ preset: StreamPreset) {
+        activeStreamPreset = preset
+        activeTargetFps = preset.targetFps
+        dismissedLoadWarning = nil
+        guard !isLocalMacLoopback else { return }
+        let peerId = session.device.id.contains(":") ? nil : session.device.id
+        runRustDeskCommand({ bridge, handle in
+            _ = try bridge.setStreamPreset(preset, peerId: peerId, sessionHandle: handle)
+        }) {
+            activeStreamPreset = preset
+            activeTargetFps = preset.targetFps
+        }
     }
 
     private func sendLiveReconfigure(fps: Int? = nil, displayIndex: UInt32? = nil) {
@@ -468,10 +546,17 @@ struct StreamSessionView: View {
                 rdReady = true
                 statusText = "已连接，正在等待远端画面…"
                 input.grantInput(session.effectivePermission != .viewOnly)
-                if let handle = rdLink?.handle, activeTargetFps > 0 {
-                    let target = UInt32(activeTargetFps)
+                if let handle = rdLink?.handle {
+                    let preset = activeStreamPreset
+                    let codec = session.settings.preferredCodec
+                    let peerId = session.device.id.contains(":") ? nil : session.device.id
                     Task {
-                        try? await rdService.perform { try $0.setFps(handle, target) }
+                        _ = try? await rdService.perform {
+                            try $0.setStreamPreset(preset, peerId: peerId, sessionHandle: handle)
+                        }
+                        _ = try? await rdService.perform {
+                            try $0.setPreferredCodec(codec, peerId: peerId, sessionHandle: handle)
+                        }
                     }
                 }
             case "error" where authentication != nil:
@@ -507,7 +592,21 @@ struct StreamSessionView: View {
                 activeDisplayIndex = index
             }
         case .cursor:
-            if let shape = event.shape { remoteCursorShape = shape }
+            if let shape = event.shape {
+                if let cursorId = UInt64(shape) {
+                    if let cached = cursorCache.cachedCursor(id: cursorId) {
+                        remoteHardwareCursor = cached
+                    }
+                } else {
+                    remoteHardwareCursor = nil
+                    remoteCursorShape = shape
+                }
+            }
+        case .cursorShape:
+            if case .cursorShape(let cursorShape) = event.payload,
+               let cursor = cursorCache.cursor(for: cursorShape) {
+                remoteHardwareCursor = cursor
+            }
         case .clipboard:
             if rdReady, clipboardSyncEnabled, let text = event.text { clipboardSync.applyRemoteText(text) }
         default:
@@ -654,6 +753,8 @@ struct StreamSessionView: View {
         rdStats = nil
         liveRouteTag = nil
         remoteDisplays = []
+        remoteHardwareCursor = nil
+        cursorCache.clear()
         presentedFrames = 0
         renderController.clearPendingFrame()
     }

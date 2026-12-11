@@ -39,12 +39,14 @@ struct SettingsSheetView: View {
     @State private var launchAtLogin = false
     @State private var changingLaunchAtLogin = false
     @State private var serverConfig = RustDeskServerConfig()
+    @State private var serverUrl = ""
+    @State private var showManualServerConfig = false
+    @State private var showAdvancedStream = false
+    @State private var streamStatus: (isError: Bool, text: String)?
     @State private var networkStatus: (isError: Bool, text: String)?
     @State private var networkBusy = false
     @State private var copiedVersion = false
     @State private var showThirdPartyNotices = false
-
-    private static let settingsFrameRates = [30, 60, 120, 165]
 
     init(store: AppStore) {
         self.store = store
@@ -304,8 +306,18 @@ struct SettingsSheetView: View {
 
     // MARK: - Tab 3: 串流
 
+    private var localDisplayRefreshHz: Int {
+        NSScreen.main?.maximumFramesPerSecond ?? 60
+    }
+
     private var streamTab: some View {
-        VStack(alignment: .leading, spacing: CcSpace.s4) {
+        let loadWarning = StreamPreset.highLoadWarning(
+            preset: store.settings.streamPreset,
+            activeDisplay: nil,
+            localPhysicalHz: localDisplayRefreshHz
+        )
+
+        return VStack(alignment: .leading, spacing: CcSpace.s4) {
             MacSettingsGroup(title: "画面") {
                 MacSettingsRow(
                     title: "采集分辨率",
@@ -322,16 +334,77 @@ struct SettingsSheetView: View {
 
                 MacFormDivider()
 
-                MacSettingsRow(title: "目标帧率") {
-                    Picker("目标帧率", selection: $store.settings.targetFps) {
-                        ForEach(Self.settingsFrameRates, id: \.self) { fps in
-                            Text("\(fps)").monospacedDigit().tag(fps)
+                MacSettingsRow(
+                    title: "帧率与画质档位",
+                    subtitle: "本机屏幕原生刷新率：\(localDisplayRefreshHz) Hz"
+                ) {
+                    Picker("帧率与画质档位", selection: Binding(
+                        get: { store.settings.streamPreset },
+                        set: { preset in selectStreamPreset(preset) }
+                    )) {
+                        ForEach(StreamPreset.allCases) { preset in
+                            Text(preset.displayName).monospacedDigit().tag(preset)
                         }
                     }
                     .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 220)
+                    .frame(width: 190)
                 }
+
+                if let loadWarning {
+                    MacFormDivider()
+                    HStack(alignment: .top, spacing: CcSpace.s2) {
+                        Image(systemName: KfrIcon.warning.rawValue)
+                            .font(.system(size: 13))
+                            .foregroundStyle(CcPalette.warning)
+                        Text(loadWarning)
+                            .font(CcType.footnote)
+                            .foregroundStyle(CcPalette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, CcSpace.s3)
+                    .padding(.vertical, CcSpace.s2)
+                    .background(CcPalette.warningBg)
+                }
+
+                if let streamStatus {
+                    MacFormDivider()
+                    Label(
+                        streamStatus.text,
+                        systemImage: streamStatus.isError ? KfrIcon.warning.rawValue : KfrIcon.checkCircle.rawValue
+                    )
+                    .font(CcType.footnote)
+                    .foregroundStyle(streamStatus.isError ? CcPalette.danger : CcPalette.successText)
+                    .padding(.horizontal, CcSpace.s3)
+                    .padding(.vertical, CcSpace.s2)
+                }
+            }
+
+            MacSettingsGroup {
+                DisclosureGroup(isExpanded: $showAdvancedStream) {
+                    MacFormDivider()
+                    MacSettingsRow(
+                        title: "优先视频编码器",
+                        subtitle: "默认自动选择可用硬件编码器"
+                    ) {
+                        Picker("优先视频编码器", selection: Binding(
+                            get: { store.settings.preferredCodec },
+                            set: { codec in selectPreferredCodec(codec) }
+                        )) {
+                            ForEach(PreferredVideoCodec.allCases) { codec in
+                                Text(codec.displayName).tag(codec)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 170)
+                    }
+                } label: {
+                    Text("高级")
+                        .font(CcType.bodyMedium)
+                        .foregroundStyle(CcPalette.textPrimary)
+                }
+                .padding(.horizontal, CcSpace.s3)
+                .padding(.vertical, CcSpace.s2)
             }
 
             MacSettingsGroup(title: "硬件") {
@@ -428,52 +501,22 @@ struct SettingsSheetView: View {
 
     private var networkTab: some View {
         VStack(alignment: .leading, spacing: CcSpace.s4) {
-            MacSettingsGroup(title: "服务器（兼容 RustDesk）") {
-                MacSettingsRow(title: "ID 服务器") {
-                    TextField("例如：id.example.test:21116", text: $serverConfig.idServer)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 240)
-                }
-                MacFormDivider()
-                MacSettingsRow(title: "中继服务器") {
-                    TextField("例如：relay.example.test:21117", text: $serverConfig.relayServer)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 240)
-                }
-                MacFormDivider()
-                MacSettingsRow(title: "API 服务器") {
-                    TextField("例如：https://api.example.test", text: $serverConfig.apiServer)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 240)
-                }
-                MacFormDivider()
-                MacSettingsRow(title: "公钥 Key") {
-                    TextField("id_ed25519.pub 内容", text: $serverConfig.key)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 240)
-                }
-                MacFormDivider()
+            MacSettingsGroup(title: "服务器") {
                 MacSettingsRow(
-                    title: "从剪贴板导入配置",
-                    subtitle: "粘贴四项服务器配置后自动填入，请核对后保存"
+                    title: "服务器地址",
+                    subtitle: "输入服务器地址自动同步 ID、中继、API 与公钥配置"
                 ) {
                     HStack(spacing: CcSpace.s2) {
-                        Button("一键粘贴") {
-                            do {
-                                serverConfig = try RustDeskServerConfig.parse(
-                                    NSPasteboard.general.string(forType: .string) ?? ""
-                                )
-                                networkStatus = (false, "已填入配置，请核对后保存。")
-                            } catch {
-                                networkStatus = (true, error.localizedDescription)
-                            }
-                        }
-                        .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                        TextField("https://remote.example.test", text: $serverUrl)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 220)
+                            .onSubmit { Task { await syncServerConfig() } }
 
-                        Button("保存") {
-                            Task { await updateServerConfig(save: true) }
+                        Button("同步配置") {
+                            Task { await syncServerConfig() }
                         }
                         .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                        .disabled(networkBusy || serverUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
 
@@ -488,6 +531,66 @@ struct SettingsSheetView: View {
                     .padding(.horizontal, CcSpace.s3)
                     .padding(.vertical, CcSpace.s2)
                 }
+            }
+            .disabled(networkBusy)
+
+            MacSettingsGroup {
+                DisclosureGroup(isExpanded: $showManualServerConfig) {
+                    MacFormDivider()
+                    MacSettingsRow(title: "ID 服务器") {
+                        TextField("例如：id.example.test:21116", text: $serverConfig.idServer)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 240)
+                    }
+                    MacFormDivider()
+                    MacSettingsRow(title: "中继服务器") {
+                        TextField("例如：relay.example.test:21117", text: $serverConfig.relayServer)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 240)
+                    }
+                    MacFormDivider()
+                    MacSettingsRow(title: "API 服务器") {
+                        TextField("例如：https://api.example.test", text: $serverConfig.apiServer)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 240)
+                    }
+                    MacFormDivider()
+                    MacSettingsRow(title: "公钥 Key") {
+                        TextField("id_ed25519.pub 内容", text: $serverConfig.key)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 240)
+                    }
+                    MacFormDivider()
+                    MacSettingsRow(
+                        title: "从剪贴板导入配置",
+                        subtitle: "粘贴四项服务器配置后自动填入，请核对后保存"
+                    ) {
+                        HStack(spacing: CcSpace.s2) {
+                            Button("一键粘贴") {
+                                do {
+                                    serverConfig = try RustDeskServerConfig.parse(
+                                        NSPasteboard.general.string(forType: .string) ?? ""
+                                    )
+                                    networkStatus = (false, "已填入配置，请核对后保存。")
+                                } catch {
+                                    networkStatus = (true, error.localizedDescription)
+                                }
+                            }
+                            .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+
+                            Button("保存") {
+                                Task { await updateServerConfig(save: true) }
+                            }
+                            .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                        }
+                    }
+                } label: {
+                    Text("高级手动配置（可选）")
+                        .font(CcType.bodyMedium)
+                        .foregroundStyle(CcPalette.textPrimary)
+                }
+                .padding(.horizontal, CcSpace.s3)
+                .padding(.vertical, CcSpace.s2)
             }
             .disabled(networkBusy)
         }
@@ -666,6 +769,49 @@ struct SettingsSheetView: View {
         }
     }
 
+    private func syncServerConfig() async {
+        let trimmed = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !networkBusy, !trimmed.isEmpty else { return }
+        networkBusy = true
+        defer { networkBusy = false }
+        do {
+            let reply = try await store.bootstrapServer(trimmed)
+            serverConfig = reply.serverConfig
+            if let version = reply.serverVersion, !version.isEmpty {
+                networkStatus = (false, "已同步服务器配置（\(version)）。")
+            } else {
+                networkStatus = (false, "已同步服务器配置。")
+            }
+        } catch {
+            networkStatus = (true, error.localizedDescription)
+        }
+    }
+
+    private func selectStreamPreset(_ preset: StreamPreset) {
+        store.settings.streamPreset = preset
+        store.settings.targetFps = preset.targetFps
+        streamStatus = nil
+        Task {
+            do {
+                _ = try await store.applyStreamPreset(preset)
+            } catch {
+                streamStatus = (true, error.localizedDescription)
+            }
+        }
+    }
+
+    private func selectPreferredCodec(_ codec: PreferredVideoCodec) {
+        store.settings.preferredCodec = codec
+        streamStatus = nil
+        Task {
+            do {
+                _ = try await store.applyPreferredCodec(codec)
+            } catch {
+                streamStatus = (true, error.localizedDescription)
+            }
+        }
+    }
+
     private func updateServerConfig(save: Bool) async {
         guard !networkBusy else { return }
         networkBusy = true
@@ -676,6 +822,9 @@ struct SettingsSheetView: View {
                 networkStatus = (false, "已保存服务器配置。")
             } else {
                 serverConfig = try await store.rdService.serverConfig()
+                if serverUrl.isEmpty && !serverConfig.apiServer.isEmpty {
+                    serverUrl = serverConfig.apiServer
+                }
                 networkStatus = nil
             }
         } catch {

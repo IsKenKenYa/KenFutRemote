@@ -27,6 +27,7 @@ struct StreamFloatingCapsuleBar: View {
 
     @Binding var activeResolution: CaptureResolutionPreset
     @Binding var activeTargetFps: Int
+    @Binding var activeStreamPreset: StreamPreset
     @Binding var filterMode: CaptureFilterMode
     @Binding var showQualityPanel: Bool
     @Binding var remotePrivacyEnabled: Bool
@@ -39,6 +40,7 @@ struct StreamFloatingCapsuleBar: View {
 
     let onSelectDisplay: (UInt32) -> Void
     let onSelectPreset: (Int) -> Void
+    let onSelectStreamPreset: (StreamPreset) -> Void
     let onTogglePrivacy: () -> Void
     let onToggleRemoteAudio: () -> Void
     let onToggleLocalMute: () -> Void
@@ -252,13 +254,16 @@ struct StreamFloatingCapsuleBar: View {
         } else {
             Menu {
                 ForEach(Array(remoteDisplays.enumerated()), id: \.element.id) { idx, disp in
+                    let hz = disp.refreshRateHz > 0 ? disp.refreshRateHz : Int(disp.refresh_hz)
+                    let virtualTag = disp.isVirtual ? " · 虚拟屏" : ""
+                    let title = "屏 \(idx + 1) (\(disp.width)×\(disp.height) · \(hz)Hz\(virtualTag))"
                     Button {
                         onSelectDisplay(disp.index)
                     } label: {
                         if disp.index == activeDisplayIndex {
-                            Label("屏 \(idx + 1) (\(disp.width)×\(disp.height))", systemImage: KfrIcon.check.rawValue)
+                            Label(title, systemImage: KfrIcon.check.rawValue)
                         } else {
-                            Text("屏 \(idx + 1) (\(disp.width)×\(disp.height))")
+                            Text(title)
                         }
                     }
                 }
@@ -270,26 +275,26 @@ struct StreamFloatingCapsuleBar: View {
             .help("切换远端显示器")
         }
 
-        // 目标帧率与画质
+        // 三档帧率与画质预设
         Menu {
-            ForEach(StreamSettings.supportedFrameRates, id: \.self) { fps in
+            ForEach(StreamPreset.allCases) { preset in
                 Button {
-                    onSelectPreset(fps)
+                    onSelectStreamPreset(preset)
                 } label: {
-                    if activeTargetFps == fps {
-                        Label("\(fps) FPS", systemImage: KfrIcon.check.rawValue)
+                    if activeStreamPreset == preset {
+                        Label(preset.displayName, systemImage: KfrIcon.check.rawValue)
                     } else {
-                        Text("\(fps) FPS")
+                        Text(preset.displayName)
                     }
                 }
             }
         } label: {
-            capsuleMenuLabel(title: "\(activeTargetFps) Hz", icon: nil)
+            capsuleMenuLabel(title: activeStreamPreset.shortLabel, icon: nil)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
         .disabled(!rustDeskReady)
-        .help("调整帧率")
+        .help("切换帧率与画质档位")
 
         // 控制 / 仅观看模式
         let viewing = input.isViewOnly || !input.canControl

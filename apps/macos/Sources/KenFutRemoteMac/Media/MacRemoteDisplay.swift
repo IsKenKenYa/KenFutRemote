@@ -9,10 +9,57 @@ public struct RemoteDisplayDescriptor: Codable, Sendable, Equatable, Identifiabl
     public let width: UInt32
     public let height: UInt32
     public let refresh_hz: UInt16
+    public let refreshRateHz: Int
+    public let isVirtual: Bool
     public let is_primary: Bool
 
+    private enum CodingKeys: String, CodingKey {
+        case index, name, width, height
+        case refresh_hz
+        case refreshRateHz = "refresh_rate_hz"
+        case isVirtual = "is_virtual"
+        case is_primary
+    }
+
+    public init(
+        index: UInt32,
+        name: String,
+        width: UInt32,
+        height: UInt32,
+        refresh_hz: UInt16,
+        refreshRateHz: Int? = nil,
+        isVirtual: Bool = false,
+        is_primary: Bool
+    ) {
+        self.index = index
+        self.name = name
+        self.width = width
+        self.height = height
+        self.refresh_hz = refresh_hz
+        self.refreshRateHz = refreshRateHz ?? Int(refresh_hz)
+        self.isVirtual = isVirtual
+        self.is_primary = is_primary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        index = try values.decode(UInt32.self, forKey: .index)
+        name = try values.decode(String.self, forKey: .name)
+        width = try values.decode(UInt32.self, forKey: .width)
+        height = try values.decode(UInt32.self, forKey: .height)
+        let decodedRate = try values.decodeIfPresent(Int.self, forKey: .refreshRateHz)
+        let decodedLegacy = try values.decodeIfPresent(UInt16.self, forKey: .refresh_hz)
+        let resolvedRate = decodedRate ?? Int(decodedLegacy ?? 60)
+        refreshRateHz = max(0, resolvedRate)
+        refresh_hz = decodedLegacy ?? UInt16(clamping: refreshRateHz)
+        isVirtual = try values.decodeIfPresent(Bool.self, forKey: .isVirtual) ?? false
+        is_primary = try values.decodeIfPresent(Bool.self, forKey: .is_primary) ?? false
+    }
+
     public var label: String {
-        "\(name) (\(width)×\(height) · \(refresh_hz)Hz)"
+        let hz = refreshRateHz > 0 ? refreshRateHz : Int(refresh_hz)
+        let suffix = isVirtual ? " · 虚拟屏" : ""
+        return "\(name) (\(width)×\(height) · \(hz)Hz\(suffix))"
     }
 }
 
@@ -46,4 +93,82 @@ public enum MacCursorShapeHelper {
         }
     }
 
+    /// 将 RGBA8888 字节数组解码为 macOS 硬件光标（hotSpot 以左上角为原点）。
+    public static func makeHardwareCursor(
+        rgbaData: Data,
+        width: Int,
+        height: Int,
+        hotX: Int,
+        hotY: Int
+    ) -> NSCursor? {
+        guard width > 0, height > 0, width <= 512, height <= 512 else { return nil }
+        let bytesPerRow = width * 4
+        let expectedBytes = bytesPerRow * height
+        guard rgbaData.count >= expectedBytes else { return nil }
+        let pixelData = rgbaData.count == expectedBytes ? rgbaData : rgbaData.prefix(expectedBytes)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue)
+        guard let provider = CGDataProvider(data: pixelData as CFData),
+              let cgImage = CGImage(
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: bitmapInfo,
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: .defaultIntent
+              ) else { return nil }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
+        let clampedX = max(0, min(width - 1, hotX))
+        let clampedY = max(0, min(height - 1, hotY))
+        return NSCursor(image: image, hotSpot: NSPoint(x: clampedX, y: clampedY))
+    }
+}
+
+/// 按 `cursor_id` 缓存远端硬件光标，避免重复 Base64 解码与 CGImage 分配。
+@MainActor
+public final class MacHardwareCursorCache {
+    private var entries: [UInt64: NSCursor] = [:]
+    private var order: [UInt64] = []
+    private let maxEntries: Int
+
+    public init(maxEntries: Int = 128) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    public func cachedCursor(id: UInt64) -> NSCursor? {
+        entries[id]
+    }
+
+    public func cursor(for shape: KfrRdCursorShape) -> NSCursor? {
+        if let cached = entries[shape.cursorId] {
+            return cached
+        }
+        guard let rgbaData = Data(base64Encoded: shape.colorsBase64),
+              let cursor = MacCursorShapeHelper.makeHardwareCursor(
+                  rgbaData: rgbaData,
+                  width: shape.width,
+                  height: shape.height,
+                  hotX: shape.hotx,
+                  hotY: shape.hoty
+              ) else {
+            return nil
+        }
+        entries[shape.cursorId] = cursor
+        order.append(shape.cursorId)
+        if order.count > maxEntries {
+            let evicted = order.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+        return cursor
+    }
+
+    public func clear() {
+        entries.removeAll()
+        order.removeAll()
+    }
 }

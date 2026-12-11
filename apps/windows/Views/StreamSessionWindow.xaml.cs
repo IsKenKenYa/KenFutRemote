@@ -22,9 +22,36 @@ public sealed partial class StreamSessionWindow : Window
     private const uint WDA_NONE = 0x0;
     private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    private const uint WM_SETCURSOR = 0x0020;
+    private const int HTCLIENT = 1;
+    private const nuint CursorSubclassId = 0x4B465201;
+
+    private delegate IntPtr SubclassProc(
+        IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, nuint uIdSubclass, nuint dwRefData);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetCursor(IntPtr hCursor);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindowExW(
+        IntPtr hWndParent, IntPtr hWndChildAfter, string? lpszClass, string? lpszWindow);
+
+    [DllImport("comctl32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowSubclass(
+        IntPtr hWnd, SubclassProc pfnSubclass, nuint uIdSubclass, nuint dwRefData);
+
+    [DllImport("comctl32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RemoveWindowSubclass(
+        IntPtr hWnd, SubclassProc pfnSubclass, nuint uIdSubclass);
+
+    [DllImport("comctl32.dll")]
+    private static extern IntPtr DefSubclassProc(
+        IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
@@ -57,13 +84,22 @@ public sealed partial class StreamSessionWindow : Window
     private int _mediaAttempt;
     private DirectFlipStreamWindow? _directFlipWindow;
     private Win32KeyboardHook? _keyboardHook;
+    private readonly RemoteHardwareCursorCache _cursorCache = new();
+    private readonly SubclassProc _cursorSubclassProc;
+    private IntPtr _cursorSubclassHwnd = IntPtr.Zero;
+    private IntPtr _activeHardwareCursor = IntPtr.Zero;
+    private bool _pointerOverVideo;
     private bool _pollingStreamMetrics;
     private bool _excludeSelfFromCapture = true;
     private bool _showTelemetryOsd;
     private bool _remotePrivacyEnabled;
     private bool _remoteAudioMuted;
     private bool _isFullScreen;
+    private string _activePreset;
     private int _activeTargetFps;
+    private KfrRdDisplay[] _remoteDisplays = [];
+    private uint _activeDisplayIndex;
+    private string? _dismissedWarningKey;
     private bool _disconnectNotified;
     private bool _started;
     private bool _startingStream;
@@ -93,12 +129,14 @@ public sealed partial class StreamSessionWindow : Window
         _shell = shell;
         _timingPollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         _timingPollTimer.Tick += OnTimingPollTick;
+        _cursorSubclassProc = OnCursorSubclassMessage;
 
         InitializeComponent();
         _inputRouter = new StreamInputRouter(
             VideoInputSurface, session.Device.Platform, shell.KeyboardMapping,
             !MayControl);
-        _activeTargetFps = Math.Clamp(_displayRefreshHz, 30, 240);
+        _activePreset = shell.StreamPreset;
+        _activeTargetFps = AppShellController.PresetTargetFps(_activePreset);
 
         Title = _target?.Mode switch
         {
@@ -138,10 +176,10 @@ public sealed partial class StreamSessionWindow : Window
         _capsuleBar = new StreamFloatingCapsuleBar(
             deviceName: session.Device.DisplayName,
             initialRouteLabel: IsLocalPreview ? "本机预览" : "等待连接",
-            initialTargetFps: _activeTargetFps,
+            initialPreset: _activePreset,
             isLocalPreview: IsLocalPreview,
             onSelectDisplay: index => SendLiveReconfigure(displayIndex: index),
-            onSelectPreset: fps => SendLiveReconfigure(fps: fps),
+            onSelectPreset: preset => SendLiveReconfigure(preset: preset),
             onTogglePrivacy: TogglePrivacy,
             onToggleMute: ToggleRemoteMute,
             onSendKeyChord: SendSystemKeyChord,
@@ -203,6 +241,7 @@ public sealed partial class StreamSessionWindow : Window
         {
             if (_started) return;
             _started = true;
+            if (!IsLocalPreview && !IsTool) InstallCursorSubclass();
             StartStream();
         };
     }
@@ -367,15 +406,21 @@ public sealed partial class StreamSessionWindow : Window
                     else
                     {
                         if (!_mediaReady) _capsuleBar.SetStatusText("已连接，正在等待远端画面…");
-                        int targetFps = _activeTargetFps;
-                        if (targetFps > 0)
+                        string preset = _activePreset;
+                        string codec = _shell.PreferredCodec;
+                        string? peerId = _target?.PeerId is { Length: > 0 } rawPeerId && !rawPeerId.Contains(':')
+                            ? rawPeerId
+                            : null;
+                        UpdateHighFpsWarning();
+                        _ = Task.Run(async () =>
                         {
-                            _ = Task.Run(() =>
+                            try
                             {
-                                try { _shell.RustDesk.SetFps(handle, (uint)targetFps); }
-                                catch (KfrRdBridgeException) { /* 初始帧率同步失败不阻断已建成的会话 */ }
-                            });
-                        }
+                                await _shell.RustDesk.SetStreamPresetAsync(preset, peerId, handle);
+                                await _shell.RustDesk.SetPreferredCodecAsync(codec, peerId, handle);
+                            }
+                            catch (KfrRdBridgeException) { /* 初始预设同步失败不阻断已建成的会话 */ }
+                        });
                     }
                     break;
                 case "session_state" when message.State is "closed" or "disconnected" or "error" or "failed":
@@ -407,11 +452,36 @@ public sealed partial class StreamSessionWindow : Window
                     SetLiveRoute(route);
                     break;
                 case "displays" when message.Displays is { } displays && message.ActiveIndex is { } active:
+                    _remoteDisplays = displays;
+                    _activeDisplayIndex = active;
                     _capsuleBar.SetRemoteDisplays(displays.Select(display =>
-                        (display.Index, $"{display.Name} · {display.Width}×{display.Height}")).ToArray(), active);
+                        (display.Index, FormatDisplayLabel(display))).ToArray(), active);
+                    UpdateHighFpsWarning();
                     break;
                 case "cursor" when message.Cursor is { } shape:
-                    VideoInputSurface.SetRemoteCursor(shape);
+                    if (long.TryParse(shape, out long cachedCursorId))
+                    {
+                        if (_cursorCache.TryGet(cachedCursorId, out IntPtr cached))
+                            ApplyHardwareCursor(cached);
+                    }
+                    else
+                    {
+                        ClearHardwareCursor();
+                        VideoInputSurface.SetRemoteCursor(shape);
+                    }
+                    break;
+                case "cursor_shape" when message.CursorId is { } cursorId &&
+                    message.CursorWidth is { } cursorWidth &&
+                    message.CursorHeight is { } cursorHeight &&
+                    message.ColorsBase64 is { } colorsBase64:
+                    IntPtr hCursor = _cursorCache.GetOrCreate(
+                        cursorId,
+                        cursorWidth,
+                        cursorHeight,
+                        message.CursorHotX ?? 0,
+                        message.CursorHotY ?? 0,
+                        colorsBase64);
+                    if (hCursor != IntPtr.Zero) ApplyHardwareCursor(hCursor);
                     break;
                 case "clipboard" when _mediaReady && message.Text is { } text && !IsViewOnly:
                     try
@@ -758,6 +828,14 @@ public sealed partial class StreamSessionWindow : Window
         _rdFrames?.Resize(w, h, sender.CompositionScaleX, sender.CompositionScaleY);
     }
 
+    private void OnVideoPointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        _pointerOverVideo = true;
+        IntPtr hCursor = Volatile.Read(ref _activeHardwareCursor);
+        if (hCursor != IntPtr.Zero) SetCursor(hCursor);
+    }
+
+    private void OnVideoPointerExited(object sender, PointerRoutedEventArgs e) => _pointerOverVideo = false;
     private void OnVideoPointerMoved(object sender, PointerRoutedEventArgs e) { if (AllowRemoteInput && InputSink is { } sink) _inputRouter.OnPointerMoved(sink, e); }
     private void OnVideoPointerPressed(object sender, PointerRoutedEventArgs e)
     {
@@ -824,7 +902,7 @@ public sealed partial class StreamSessionWindow : Window
         if (_keyboardHook is { } hook) hook.CaptureSystemShortcuts = mapping.PassSystemShortcuts;
     }
 
-    private async void SendLiveReconfigure(int? fps = null, uint? displayIndex = null)
+    private async void SendLiveReconfigure(string? preset = null, uint? displayIndex = null)
     {
         ulong handle = _rdSession;
         if (!_mediaReady)
@@ -835,17 +913,137 @@ public sealed partial class StreamSessionWindow : Window
 
         try
         {
-            if (fps is { } selectedFps)
+            if (preset is { } selectedPreset)
             {
-                await Task.Run(() => _shell.RustDesk.SetFps(handle, (uint)selectedFps));
+                _activePreset = selectedPreset;
+                _activeTargetFps = AppShellController.PresetTargetFps(selectedPreset);
+                _shell.StreamPreset = selectedPreset;
+                _shell.TargetFps = _activeTargetFps;
+                _capsuleBar.SetTargetPreset(selectedPreset);
+                _dismissedWarningKey = null;
+                UpdateHighFpsWarning();
+
+                string? peerId = _target?.PeerId is { Length: > 0 } rawPeerId && !rawPeerId.Contains(':')
+                    ? rawPeerId
+                    : null;
+                var result = await _shell.RustDesk.SetStreamPresetAsync(selectedPreset, peerId, handle);
                 if (_rdSession != handle) return;
-                _activeTargetFps = selectedFps;
-                _capsuleBar.SetTargetPreset(selectedFps);
+                if (result.TargetFps > 0)
+                {
+                    _activeTargetFps = result.TargetFps;
+                    _shell.TargetFps = result.TargetFps;
+                }
             }
             if (displayIndex is { } display)
+            {
                 await Task.Run(() => _shell.RustDesk.SwitchDisplay(handle, display));
+                if (_rdSession != handle) return;
+                _activeDisplayIndex = display;
+                _dismissedWarningKey = null;
+                UpdateHighFpsWarning();
+            }
         }
         catch (KfrRdBridgeException error) { _capsuleBar.SetNotice(error.Message); }
+    }
+
+    private static string FormatDisplayLabel(KfrRdDisplay display)
+    {
+        string hz = display.RefreshRateHz > 0 ? $" · {display.RefreshRateHz}Hz" : "";
+        string kind = display.IsVirtual ? " · 虚拟屏" : "";
+        return $"{display.Name} · {display.Width}×{display.Height}{hz}{kind}";
+    }
+
+    private void UpdateHighFpsWarning()
+    {
+        if (IsLocalPreview || IsTool) return;
+        KfrRdDisplay? current = _remoteDisplays.FirstOrDefault(d => d.Index == _activeDisplayIndex);
+        int targetFps = AppShellController.PresetTargetFps(_activePreset);
+
+        string? warningKey = null;
+        string? title = null;
+        string? message = null;
+
+        if (current is { IsVirtual: true } &&
+            ((current.RefreshRateHz > 0 && targetFps > current.RefreshRateHz) || targetFps > _displayRefreshHz))
+        {
+            int limitHz = current.RefreshRateHz > 0 ? Math.Min(current.RefreshRateHz, _displayRefreshHz) : _displayRefreshHz;
+            warningKey = $"virtual:{current.Index}:{_activePreset}:{limitHz}";
+            title = "虚拟显示器高刷新率提示";
+            message = $"当前为虚拟显示器，目标 {targetFps}Hz 高于物理刷新率（{limitHz}Hz），将显著增加 GPU 与带宽负载。";
+        }
+        else if (_activePreset == "ultra_240")
+        {
+            warningKey = $"ultra:{_activeDisplayIndex}";
+            title = "高帧率负载提示";
+            message = "极速原画（165/240Hz）会显著提升 GPU 编解码与网络带宽占用，若出现掉帧可切换回流畅高刷。";
+        }
+
+        if (warningKey is null || warningKey == _dismissedWarningKey)
+        {
+            StreamWarningBar.IsOpen = false;
+            StreamWarningBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        StreamWarningBar.Tag = warningKey;
+        StreamWarningBar.Title = title!;
+        StreamWarningBar.Message = message!;
+        StreamWarningBar.Visibility = Visibility.Visible;
+        StreamWarningBar.IsOpen = true;
+    }
+
+    private void OnStreamWarningBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        if (args.Reason == InfoBarCloseReason.CloseButton && sender.Tag is string key)
+            _dismissedWarningKey = key;
+        sender.Visibility = Visibility.Collapsed;
+        RestoreVideoFocus();
+    }
+
+    private void InstallCursorSubclass()
+    {
+        if (_cursorSubclassHwnd != IntPtr.Zero) return;
+        IntPtr hwnd = WindowNative.GetWindowHandle(this);
+        IntPtr xamlBridge = FindWindowExW(hwnd, IntPtr.Zero, "Microsoft.UI.Content.DesktopChildSiteBridge", null);
+        IntPtr target = xamlBridge != IntPtr.Zero ? xamlBridge : hwnd;
+        if (target != IntPtr.Zero && SetWindowSubclass(target, _cursorSubclassProc, CursorSubclassId, 0))
+            _cursorSubclassHwnd = target;
+    }
+
+    private void RemoveCursorSubclass()
+    {
+        if (_cursorSubclassHwnd == IntPtr.Zero) return;
+        RemoveWindowSubclass(_cursorSubclassHwnd, _cursorSubclassProc, CursorSubclassId);
+        _cursorSubclassHwnd = IntPtr.Zero;
+    }
+
+    private IntPtr OnCursorSubclassMessage(
+        IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, nuint uIdSubclass, nuint dwRefData)
+    {
+        if (uMsg == WM_SETCURSOR && ((int)(lParam.ToInt64() & 0xFFFF)) == HTCLIENT)
+        {
+            IntPtr hCursor = Volatile.Read(ref _activeHardwareCursor);
+            if (_pointerOverVideo && hCursor != IntPtr.Zero)
+            {
+                SetCursor(hCursor);
+                return (IntPtr)1;
+            }
+        }
+        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+
+    private void ApplyHardwareCursor(IntPtr hCursor)
+    {
+        Volatile.Write(ref _activeHardwareCursor, hCursor);
+        if (_pointerOverVideo && hCursor != IntPtr.Zero) SetCursor(hCursor);
+        _directFlipWindow?.SetRemoteCursor(hCursor);
+    }
+
+    private void ClearHardwareCursor()
+    {
+        Volatile.Write(ref _activeHardwareCursor, IntPtr.Zero);
+        _cursorCache.ClearActive();
+        _directFlipWindow?.SetRemoteCursor(IntPtr.Zero);
     }
 
     private async void TogglePrivacy()
@@ -983,6 +1181,8 @@ public sealed partial class StreamSessionWindow : Window
         };
         _directFlipWindow.Launch(_session.Device.DisplayName, _activeTargetFps, _allowTearing,
             IsLocalPreview && _excludeSelfFromCapture, _diagnostics, _rdFrames);
+        IntPtr currentCursor = Volatile.Read(ref _activeHardwareCursor);
+        if (currentCursor != IntPtr.Zero) _directFlipWindow.SetRemoteCursor(currentCursor);
     }
 
     private async void OnRetryCaptureClick(object sender, RoutedEventArgs e)
@@ -1014,10 +1214,14 @@ public sealed partial class StreamSessionWindow : Window
         _capsuleBar.Stop();
         _keyboardHook?.Dispose(); _keyboardHook = null;
         _authDialog?.Hide();
+        Volatile.Write(ref _activeHardwareCursor, IntPtr.Zero);
+        RemoveCursorSubclass();
+        _directFlipWindow?.SetRemoteCursor(IntPtr.Zero);
         _directFlipWindow?.Close(); _directFlipWindow = null;
         StopPreview(); StopRemoteClient();
         try { await Task.WhenAll(_streamStart, _streamCleanup); }
         catch (Exception ex) { System.Diagnostics.Trace.TraceError(ex.Message); }
+        _cursorCache.Dispose();
         _onDisconnected(this);
         _allowClose = true;
         Close();

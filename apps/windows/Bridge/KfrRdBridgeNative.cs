@@ -157,7 +157,13 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("diagnostic_report")] string? DiagnosticReport = null,
     [property: JsonPropertyName("terminal_id")] int? TerminalId = null,
     [property: JsonPropertyName("data_base64")] string? DataBase64 = null,
-    [property: JsonPropertyName("closed")] bool? Closed = null)
+    [property: JsonPropertyName("closed")] bool? Closed = null,
+    [property: JsonPropertyName("cursor_id")] long? CursorId = null,
+    [property: JsonPropertyName("hotx")] int? CursorHotX = null,
+    [property: JsonPropertyName("hoty")] int? CursorHotY = null,
+    [property: JsonPropertyName("width")] int? CursorWidth = null,
+    [property: JsonPropertyName("height")] int? CursorHeight = null,
+    [property: JsonPropertyName("colors_base64")] string? ColorsBase64 = null)
 {
     internal ulong? Handle => FeatureHandle ?? SessionHandle;
     [JsonIgnore] internal byte[]? TerminalBytes { get; init; }
@@ -172,11 +178,33 @@ internal sealed record KfrRdFileEntry(
 internal sealed record KfrRdPasswordStatus(bool HasPassword, string VerificationMethod, bool AllowSameAccount = true);
 internal sealed record KfrRdFileReply(bool Ok, int? JobId = null);
 
+public sealed record KfrRdBootstrapResult(
+    [property: JsonPropertyName("id_server")] string IdServer = "",
+    [property: JsonPropertyName("relay_server")] string RelayServer = "",
+    [property: JsonPropertyName("api_server")] string ApiServer = "",
+    [property: JsonPropertyName("key")] string Key = "",
+    [property: JsonPropertyName("allow_register")] bool? AllowRegister = null,
+    [property: JsonPropertyName("server_version")] string? ServerVersion = null)
+{
+    public RustDeskServerConfig ToServerConfig() => new(IdServer, RelayServer, ApiServer, Key);
+}
+
+public sealed record KfrRdStreamPresetResult(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("preset")] string Preset = "balanced_60",
+    [property: JsonPropertyName("target_fps")] int TargetFps = 60);
+
+public sealed record KfrRdPreferredCodecResult(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("codec")] string Codec = "auto");
+
 internal sealed record KfrRdDisplay(
     [property: JsonPropertyName("index")] uint Index,
     [property: JsonPropertyName("name")] string Name,
     [property: JsonPropertyName("width")] uint Width,
-    [property: JsonPropertyName("height")] uint Height);
+    [property: JsonPropertyName("height")] uint Height,
+    [property: JsonPropertyName("refresh_rate_hz")] int RefreshRateHz = 0,
+    [property: JsonPropertyName("is_virtual")] bool IsVirtual = false);
 
 public sealed class KfrRdBridgeClient : IDisposable
 {
@@ -201,6 +229,33 @@ public sealed class KfrRdBridgeClient : IDisposable
 
     public RustDeskServerConfig SetServerConfig(RustDeskServerConfig config) =>
         Call<RustDeskServerConfig>("set_server_config", "保存服务器配置", config);
+
+    public Task<KfrRdBootstrapResult> BootstrapServerAsync(string serverUrl)
+    {
+        string trimmed = serverUrl.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            throw new KfrRdBridgeException("请输入服务器地址（例如 https://remote.example.test）。");
+        return Task.Run(() => Call<KfrRdBootstrapResult>(
+            "bootstrap_server", "同步服务器配置", new { server_url = trimmed }));
+    }
+
+    public Task<KfrRdStreamPresetResult> SetStreamPresetAsync(
+        string preset, string? peerId = null, ulong? sessionHandle = null)
+    {
+        var parameters = new Dictionary<string, object> { ["preset"] = preset };
+        if (!string.IsNullOrWhiteSpace(peerId)) parameters["peer_id"] = peerId;
+        if (sessionHandle is > 0) parameters["session_handle"] = sessionHandle.Value;
+        return Task.Run(() => Call<KfrRdStreamPresetResult>("set_stream_preset", "切换串流预设", parameters));
+    }
+
+    public Task<KfrRdPreferredCodecResult> SetPreferredCodecAsync(
+        string codec, string? peerId = null, ulong? sessionHandle = null)
+    {
+        var parameters = new Dictionary<string, object> { ["codec"] = codec };
+        if (!string.IsNullOrWhiteSpace(peerId)) parameters["peer_id"] = peerId;
+        if (sessionHandle is > 0) parameters["session_handle"] = sessionHandle.Value;
+        return Task.Run(() => Call<KfrRdPreferredCodecResult>("set_preferred_codec", "切换首选视频编码器", parameters));
+    }
 
     public KfrRdLocalIdentity GetLocalIdentity()
     {

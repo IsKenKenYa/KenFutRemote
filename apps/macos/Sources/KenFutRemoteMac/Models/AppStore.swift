@@ -174,6 +174,23 @@ final class AppStore {
         try await refreshRustDeskPeers()
     }
 
+    func bootstrapServer(_ serverUrl: String) async throws -> KfrRdBootstrapServerResponse {
+        let reply = try await rdService.bootstrapServer(serverUrl)
+        await refreshRustDeskIdentity()
+        return reply
+    }
+
+    func applyStreamPreset(_ preset: StreamPreset) async throws -> KfrRdStreamPresetReply {
+        settings.streamPreset = preset
+        settings.targetFps = preset.targetFps
+        return try await rdService.setStreamPreset(preset)
+    }
+
+    func applyPreferredCodec(_ codec: PreferredVideoCodec) async throws -> KfrRdPreferredCodecReply {
+        settings.preferredCodec = codec
+        return try await rdService.setPreferredCodec(codec)
+    }
+
     func changeRustDeskPeer(_ method: String, id: String, alias: String? = nil, favorite: Bool? = nil) async {
         do {
             try await rdService.changePeer(method, id: id, alias: alias, favorite: favorite)

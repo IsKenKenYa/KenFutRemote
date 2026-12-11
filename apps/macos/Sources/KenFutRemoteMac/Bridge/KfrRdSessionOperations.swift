@@ -4,6 +4,35 @@ struct KfrRdAcknowledgment: Decodable, Sendable {
     let ok: Bool
 }
 
+struct KfrRdBootstrapServerResponse: Decodable, Equatable, Sendable {
+    let idServer: String
+    let relayServer: String
+    let apiServer: String
+    let key: String
+    let allowRegister: Bool?
+    let serverVersion: String?
+
+    var serverConfig: RustDeskServerConfig {
+        RustDeskServerConfig(
+            idServer: idServer,
+            relayServer: relayServer,
+            apiServer: apiServer,
+            key: key
+        )
+    }
+}
+
+struct KfrRdStreamPresetReply: Decodable, Equatable, Sendable {
+    let ok: Bool
+    let preset: String
+    let targetFps: UInt32
+}
+
+struct KfrRdPreferredCodecReply: Decodable, Equatable, Sendable {
+    let ok: Bool
+    let codec: String
+}
+
 struct KfrRdPermanentPasswordStatus: Decodable, Sendable {
     let hasPassword: Bool
     let verificationMethod: String

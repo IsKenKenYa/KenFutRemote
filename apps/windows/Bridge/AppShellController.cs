@@ -18,9 +18,18 @@ internal sealed class AppShellController : IDisposable
     public bool AutoStartEnabled { get; set; } = true;
     public bool BlockLocalScreenOnControl { get; set; }
     public string CaptureResolution { get; set; } = "原始分辨率";
+    public string StreamPreset { get; set; } = "balanced_60";
+    public string PreferredCodec { get; set; } = "auto";
     public int TargetFps { get; set; } = 60;
     public event Action<KeyboardMapping>? KeyboardMappingChanged;
     public event Action<ElementTheme>? ThemeChanged;
+
+    public static int PresetTargetFps(string preset) => preset switch
+    {
+        "smooth_144" => 144,
+        "ultra_240" => 240,
+        _ => 60,
+    };
 
     public void SetKeyboardMapping(KeyboardMapping mapping)
     {

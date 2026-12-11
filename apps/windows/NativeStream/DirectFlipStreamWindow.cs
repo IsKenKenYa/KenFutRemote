@@ -19,7 +19,10 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const int SW_SHOW = 5;
     private const uint WM_SIZE = 0x0005;
     private const uint WM_CLOSE = 0x0010;
+    private const uint WM_SETCURSOR = 0x0020;
+    private const int HTCLIENT = 1;
     private const uint WM_REMOTE_SURFACE_DETACHED = 0x8001;
+    private const uint WM_SET_REMOTE_CURSOR = 0x8002;
     private const uint WM_DESTROY = 0x0002;
     private const uint WM_KEYDOWN = 0x0100;
     private const int VK_ESCAPE = 0x1B;
@@ -127,6 +130,9 @@ public sealed class DirectFlipStreamWindow : IDisposable
     [DllImport("user32.dll")]
     private static extern IntPtr LoadCursorW(IntPtr hInstance, IntPtr lpCursorName);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetCursor(IntPtr hCursor);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr LoadImageW(IntPtr hInst, string name, uint type, int cx, int cy, uint fuLoad);
 
@@ -169,10 +175,19 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private bool _isFullscreen;
     private bool _showDetailedTelemetryInTitle;
     private RECT _windowedRect;
+    private IntPtr _remoteCursor = IntPtr.Zero;
 
     public IntPtr NativeHwnd { get; private set; } = IntPtr.Zero;
 
     public event Action? Closed;
+
+    internal void SetRemoteCursor(IntPtr hCursor)
+    {
+        Volatile.Write(ref _remoteCursor, hCursor);
+        IntPtr hwnd = NativeHwnd;
+        if (hwnd != IntPtr.Zero)
+            PostMessageW(hwnd, WM_SET_REMOTE_CURSOR, IntPtr.Zero, IntPtr.Zero);
+    }
 
     internal void Launch(
         string deviceName, int targetFps, bool allowTearing, bool excludeFromCapture,
@@ -388,6 +403,25 @@ public sealed class DirectFlipStreamWindow : IDisposable
                     return IntPtr.Zero;
                 }
                 break;
+
+            case WM_SETCURSOR:
+                if (((int)(lParam.ToInt64() & 0xFFFF)) == HTCLIENT)
+                {
+                    IntPtr cursor = Volatile.Read(ref _remoteCursor);
+                    if (cursor != IntPtr.Zero)
+                    {
+                        SetCursor(cursor);
+                        return (IntPtr)1;
+                    }
+                }
+                break;
+
+            case WM_SET_REMOTE_CURSOR:
+                {
+                    IntPtr cursor = Volatile.Read(ref _remoteCursor);
+                    if (cursor != IntPtr.Zero) SetCursor(cursor);
+                }
+                return IntPtr.Zero;
 
             case WM_CLOSE:
                 if (_remoteSurface is { } surface)
