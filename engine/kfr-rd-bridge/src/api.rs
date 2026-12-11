@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{net::IpAddr, sync::OnceLock, time::Duration};
 
 use hbb_common::config::{Ab, AbEntry, AbPeer, Config, LocalConfig};
 use librustdesk::embedded_cm::{self, ALLOW_SAME_ACCOUNT_OPTION, SessionCredential, TrustTicket};
@@ -57,7 +57,7 @@ pub(crate) fn parse_bootstrap_response(body: &str) -> Result<BootstrapResponse, 
 
 pub(crate) fn bootstrap_server(server_url: &str) -> Result<Value, &'static str> {
     let server = bootstrap_url(server_url)?;
-    let body = http_client()?
+    let body = http_client_for(&server)?
         .get(endpoint(&server, "/api/v1/bootstrap"))
         .send()
         .map_err(|_| REQUEST_ERROR)?;
@@ -106,8 +106,12 @@ pub(crate) fn login(credentials: Credentials) -> Result<Value, &'static str> {
         return Err("Username and password are required");
     }
     let server = server_url()?;
-    let client = http_client()?;
+    let client = http_client_for(&server)?;
     let identity = identity();
+    let mut device_info =
+        serde_json::from_str::<Value>(&librustdesk::get_login_device_info_json())
+            .map_err(|_| RESPONSE_ERROR)?;
+    device_info["name"] = json!(friendly_device_name(device_info["name"].as_str()));
     let mut request = json!({
         "username": credentials.username,
         "password": credentials.password,
@@ -115,8 +119,7 @@ pub(crate) fn login(credentials: Credentials) -> Result<Value, &'static str> {
         "uuid": identity["uuid"],
         "type": "account",
         "autoLogin": true,
-        "deviceInfo": serde_json::from_str::<Value>(&librustdesk::get_login_device_info_json())
-            .map_err(|_| RESPONSE_ERROR)?,
+        "deviceInfo": device_info,
     });
     let mut response = json_response(client.post(endpoint(&server, "/api/login")).json(&request))?;
     if let Some(code) = credentials.totp_code.filter(|code| !code.is_empty()) {
@@ -179,24 +182,20 @@ pub(crate) fn sync_self_device_if_logged_in() {
     if LocalConfig::get_option(ACCOUNT_SERVER) != server.as_str() {
         return;
     }
-    if let Ok(client) = http_client() {
+    if let Ok(client) = http_client_for(&server) {
         register_self_device(&client, &server, &token);
     }
 }
 
 fn register_self_device(client: &Client, server: &Url, token: &str) {
     let id = Config::get_id();
-    if id.is_empty() {
+    if id.is_empty() || id == "0" {
         return;
     }
     let uuid = librustdesk::common::encode64(hbb_common::get_uuid());
     let device_info =
         serde_json::from_str::<Value>(&librustdesk::get_login_device_info_json()).unwrap_or_default();
-    let hostname = device_info["name"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .unwrap_or("KenFutRemote")
-        .to_owned();
+    let hostname = friendly_device_name(device_info["name"].as_str());
     let os = device_info["os"]
         .as_str()
         .filter(|value| !value.is_empty())
@@ -341,12 +340,7 @@ pub(crate) async fn session_credential(
     if librustdesk::common::is_direct_ip_access(peer_id) || !allows_trust_ticket_api(&server) {
         return Ok(legacy());
     }
-    let client = reqwest::Client::builder()
-        .use_rustls_tls()
-        .redirect(Policy::none())
-        .timeout(TIMEOUT)
-        .build()
-        .map_err(|_| REQUEST_ERROR)?;
+    let client = async_http_client_for(&server)?;
     let response = client
         .post(endpoint(&server, "/api/v1/sessions/trust-ticket"))
         .bearer_auth(&token)
@@ -423,7 +417,7 @@ pub(crate) fn logout() -> Result<Value, &'static str> {
     sync_same_account_secret()?;
     // 先撤销本地凭据与同账号免密授权，再通知远端注销，避免网络等待期间继续放行入站连接。
     let remote = parse_server(&server).and_then(|server| {
-        http_client()?
+        http_client_for(&server)?
             .post(endpoint(&server, "/api/logout"))
             .bearer_auth(token)
             .json(&identity())
@@ -446,7 +440,7 @@ pub(crate) fn address_book() -> Result<Vec<AbPeer>, &'static str> {
     if LocalConfig::get_option(ACCOUNT_SERVER) != server.as_str() {
         return Ok(Vec::new());
     }
-    let client = http_client()?;
+    let client = http_client_for(&server)?;
     match fetch_address_book(&client, &server, &token) {
         Ok(entries) => {
             let peers = entries
@@ -598,13 +592,68 @@ fn fetch_accessible_device_groups(
     Ok(peers)
 }
 
-fn http_client() -> Result<Client, &'static str> {
-    Client::builder()
+fn is_ip_https_server(server: &Url) -> bool {
+    server.scheme() == "https"
+        && server.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+        })
+}
+
+fn http_client_for(server: &Url) -> Result<Client, &'static str> {
+    let mut builder = Client::builder()
         .use_rustls_tls()
         .redirect(Policy::none())
-        .timeout(TIMEOUT)
-        .build()
-        .map_err(|_| REQUEST_ERROR)
+        .timeout(TIMEOUT);
+    if is_ip_https_server(server) {
+        // 纯 IP 自建服务器使用 kfrs --tls-auto 自签证书，域名仍严格校验系统信任链。
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder.build().map_err(|_| REQUEST_ERROR)
+}
+
+fn async_http_client_for(server: &Url) -> Result<reqwest::Client, &'static str> {
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(Policy::none())
+        .timeout(TIMEOUT);
+    if is_ip_https_server(server) {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder.build().map_err(|_| REQUEST_ERROR)
+}
+
+fn is_generic_hostname(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "bogon"
+        || lower == "localhost"
+        || lower == "localhost.localdomain"
+        || lower == "unknown"
+}
+
+fn friendly_device_name(fallback: Option<&str>) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        static COMPUTER_NAME: OnceLock<Option<String>> = OnceLock::new();
+        let name = COMPUTER_NAME.get_or_init(|| {
+            std::process::Command::new("/usr/sbin/scutil")
+                .args(["--get", "ComputerName"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !is_generic_hostname(value))
+        });
+        if let Some(name) = name {
+            return name.clone();
+        }
+    }
+    fallback
+        .map(str::trim)
+        .filter(|value| !is_generic_hostname(value))
+        .unwrap_or("KenFutRemote")
+        .to_owned()
 }
 
 fn server_url() -> Result<Url, &'static str> {

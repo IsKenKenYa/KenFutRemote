@@ -296,7 +296,7 @@ fn list_peers() -> Response {
         entry.online = true;
     }
     for (id, _, config) in PeerConfig::peers(None) {
-        if id == self_id {
+        if id == self_id || validate_peer(&id).is_err() {
             continue;
         }
         let peer = peers.entry(id.clone()).or_insert_with(|| Peer {
@@ -312,7 +312,7 @@ fn list_peers() -> Response {
     }
     let favorites: HashSet<_> = LocalConfig::get_fav().into_iter().collect();
     for id in &favorites {
-        if id == &self_id {
+        if id == &self_id || validate_peer(id).is_err() {
             continue;
         }
         peers.entry(id.clone()).or_insert_with(|| Peer {
@@ -368,6 +368,7 @@ fn update_peers(
 
 pub(crate) fn validate_peer(id: &str) -> Result<(), &'static str> {
     if id.is_empty()
+        || id == "0"
         || id.len() > 128
         || matches!(id, "." | "..")
         || !id
