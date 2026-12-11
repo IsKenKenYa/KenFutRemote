@@ -234,6 +234,20 @@ async fn registrations_nat_online_and_peer_signed_punch() {
     };
     assert!(!r.request_pk);
 
+    let devices = json_request(
+        &state.router(None),
+        "GET",
+        "/api/v1/admin/devices",
+        Some(ADMIN_TOKEN),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(devices[0]["peer_id"], "peer123");
+    assert_eq!(devices[0]["online"], true);
+    assert_eq!(devices[0]["ip"], "127.0.0.1");
+    assert_eq!(devices[0]["remote_ip"], "127.0.0.1");
+
     let mut query = tcp(nat_addr).await;
     let mut peers = vec!["absent".to_owned(); 9];
     peers[0] = "peer123".into();

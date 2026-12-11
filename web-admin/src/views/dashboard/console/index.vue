@@ -206,6 +206,7 @@
   import { ElMessage } from 'element-plus'
   import { ApiError, api as kfrApi } from '@/api/kfr-client'
   import type { AdminOverview } from '@/api/kfr-types'
+  import { copyText as copyToClipboard } from '@/utils/clipboard'
   import { formatBitsPerSec, formatUptime } from '@/utils/kfr-format'
 
   defineOptions({ name: 'Console' })
@@ -246,16 +247,15 @@
 
   async function copyText(text: string, key: string, successMsg: string): Promise<void> {
     if (!text) return
-    try {
-      await navigator.clipboard.writeText(text)
-      copiedKey.value = key
-      ElMessage.success(successMsg)
-      window.setTimeout(() => {
-        if (copiedKey.value === key) copiedKey.value = null
-      }, 1800)
-    } catch {
+    if (!(await copyToClipboard(text))) {
       ElMessage.error('复制失败，请手动选中复制')
+      return
     }
+    copiedKey.value = key
+    ElMessage.success(successMsg)
+    window.setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = null
+    }, 1800)
   }
 
   function startPolling(): void {

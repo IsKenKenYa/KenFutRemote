@@ -2,9 +2,9 @@ use std::sync::{Arc, atomic::Ordering::Relaxed};
 
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, Path, State as Extract},
+    extract::{FromRequestParts, Path, Query, State as Extract},
     http::{StatusCode, request::Parts},
-    routing::{delete, get, patch},
+    routing::{delete, get, patch, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,6 +26,8 @@ pub(crate) fn router() -> Router<Arc<State>> {
         .route("/sessions/{id}", delete(disconnect))
         .route("/users", get(users).post(create_user))
         .route("/users/{id}", patch(update_user))
+        .route("/users/{id}/password", put(reset_user_password))
+        .route("/users/{id}/role", put(update_user_role))
         .route("/invites", get(invites).post(create_invite))
         .route("/invites/{code}", delete(delete_invite))
         .route("/audit-logs", get(audit_logs))
@@ -88,14 +90,17 @@ async fn devices(Extract(state): Extract<Arc<State>>, _: Admin) -> ApiResult<Jso
          ORDER BY peer_id"
     ).fetch_all(&state.db).await?;
     let online = state.peers.online_ids();
+    let addrs = state.peers.online_addrs();
     let values = devices
         .into_iter()
         .map(|device| {
+            let ip = addrs.get(&device.peer_id).map(ToString::to_string);
             let mut value = json!({
                 "peer_id": device.peer_id, "user_id": device.user_id,
                 "name": device.name, "device_name": device.name, "platform": device.platform,
                 "last_seen": device.last_seen,
-                "online": online.contains(&device.peer_id),
+                "online": ip.is_some() || online.contains(&device.peer_id),
+                "ip": ip, "remote_ip": ip,
             });
             if let Some(owner) = device.owner_username {
                 value["owner_user_id"] = json!(device.user_id);
@@ -117,20 +122,25 @@ async fn delete_device(
 ) -> ApiResult<StatusCode> {
     let _write = state.peers.writes.lock().await;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let owned = sqlx::query("DELETE FROM devices WHERE peer_id = ?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    let device_name: Option<String> =
+        sqlx::query_scalar("DELETE FROM devices WHERE peer_id = ? RETURNING name")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let key = sqlx::query("DELETE FROM rendezvous_keys WHERE peer_id = ?")
         .bind(&id)
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    if owned + key == 0 {
+    if device_name.is_none() && key == 0 {
         return Err(ApiError::missing("Device not found"));
     }
-    storage::audit(&mut tx, &admin.0, "device.delete", &id).await?;
+    // 设备移除后已无法查询名称，审计记录保留当时的设备名称和 ID。
+    let target = match device_name {
+        Some(name) if !name.is_empty() => json!({ "id": id, "name": name }).to_string(),
+        _ => id.clone(),
+    };
+    storage::audit(&mut tx, &admin.0, "device.delete", &target).await?;
     tx.commit().await?;
     state.peers.remove(&id);
     state.relay.disconnect_peer(&id);
@@ -210,7 +220,7 @@ async fn create_user(
     Ok((StatusCode::CREATED, Json(user_json(user))))
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct UserUpdate {
     role: Option<String>,
     is_admin: Option<bool>,
@@ -224,6 +234,52 @@ async fn update_user(
     admin: Admin,
     Path(id): Path<String>,
     Json(req): Json<UserUpdate>,
+) -> ApiResult<Json<Value>> {
+    apply_user_update(&state, admin, id, req, "user.update").await
+}
+
+#[derive(Deserialize)]
+struct PasswordReset {
+    password: String,
+}
+
+async fn reset_user_password(
+    Extract(state): Extract<Arc<State>>,
+    admin: Admin,
+    Path(id): Path<String>,
+    Json(req): Json<PasswordReset>,
+) -> ApiResult<Json<Value>> {
+    let update = UserUpdate {
+        password: Some(req.password),
+        ..Default::default()
+    };
+    apply_user_update(&state, admin, id, update, "user.reset-password").await
+}
+
+#[derive(Deserialize)]
+struct RoleUpdate {
+    role: String,
+}
+
+async fn update_user_role(
+    Extract(state): Extract<Arc<State>>,
+    admin: Admin,
+    Path(id): Path<String>,
+    Json(req): Json<RoleUpdate>,
+) -> ApiResult<Json<Value>> {
+    let update = UserUpdate {
+        role: Some(req.role),
+        ..Default::default()
+    };
+    apply_user_update(&state, admin, id, update, "user.role").await
+}
+
+async fn apply_user_update(
+    state: &State,
+    admin: Admin,
+    id: String,
+    req: UserUpdate,
+    action: &str,
 ) -> ApiResult<Json<Value>> {
     let role = req
         .role
@@ -252,15 +308,17 @@ async fn update_user(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::missing("User not found"))?;
-    let administrators: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE role = 'admin' AND disabled = 0)",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if !administrators {
-        return Err(ApiError::conflict(
-            "Keep at least one enabled administrator",
-        ));
+    if action != "user.reset-password" {
+        let administrators: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE role = 'admin' AND disabled = 0)",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !administrators {
+            return Err(ApiError::conflict(
+                "Keep at least one enabled administrator",
+            ));
+        }
     }
     if hash.is_some() || updated.disabled {
         sqlx::query("DELETE FROM sessions WHERE user_id = ?")
@@ -268,7 +326,7 @@ async fn update_user(
             .execute(&mut *tx)
             .await?;
     }
-    storage::audit(&mut tx, &admin.0, "user.update", &id).await?;
+    storage::audit(&mut tx, &admin.0, action, &id).await?;
     tx.commit().await?;
     Ok(Json(user_json(updated)))
 }
@@ -362,15 +420,48 @@ async fn delete_invite(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn audit_logs(Extract(state): Extract<Arc<State>>, _: Admin) -> ApiResult<Json<Vec<Value>>> {
+#[derive(Deserialize)]
+struct AuditPage {
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+async fn audit_logs(
+    Extract(state): Extract<Arc<State>>,
+    _: Admin,
+    Query(page): Query<AuditPage>,
+) -> ApiResult<([(&'static str, String); 1], Json<Vec<Value>>)> {
+    let mut tx = state.db.begin().await?;
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_logs")
+        .fetch_one(&mut *tx)
+        .await?;
     let entries: Vec<Audit> = sqlx::query_as(
-        "SELECT audit_logs.id, actor, users.username AS actor_username, action, target, audit_logs.created_at
-         FROM audit_logs LEFT JOIN users ON users.id = actor ORDER BY audit_logs.id DESC LIMIT 200",
-    ).fetch_all(&state.db).await?;
+        "WITH page AS (
+             SELECT id, actor, action, target, created_at,
+                    CASE WHEN action = 'device.delete' AND json_valid(target) THEN target END AS deleted_device
+             FROM audit_logs ORDER BY id DESC LIMIT ? OFFSET ?
+         )
+         SELECT logs.id, logs.actor, actor.username AS actor_username, logs.action,
+                coalesce(json_extract(logs.deleted_device, '$.id'), logs.target) AS target,
+                coalesce(target_user.username, json_extract(logs.deleted_device, '$.name'),
+                         nullif(device.name, '')) AS target_name,
+                logs.created_at
+         FROM page AS logs
+         LEFT JOIN users AS actor ON actor.id = logs.actor
+         LEFT JOIN users AS target_user ON target_user.id = logs.target AND logs.action NOT GLOB 'device.*'
+         LEFT JOIN devices AS device ON device.peer_id = logs.target AND logs.action GLOB 'device.*'
+         ORDER BY logs.id DESC",
+    )
+    .bind(page.limit.unwrap_or(200).min(1000))
+    .bind(page.offset.unwrap_or(0))
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
     let entries = entries.into_iter().map(|entry| {
         let mut value = json!({
             "id": entry.id.to_string(), "actor": entry.actor_username.as_deref().unwrap_or(&entry.actor),
-            "action": entry.action, "target": entry.target,
+            "action": entry.action, "target": entry.target, "target_name": entry.target_name,
+            "detail": audit_detail(&entry.action),
             "created_at": entry.created_at, "created_at_unix": entry.created_at,
         });
         if let Some(username) = entry.actor_username {
@@ -379,7 +470,26 @@ async fn audit_logs(Extract(state): Extract<Arc<State>>, _: Admin) -> ApiResult<
         }
         value
     }).collect();
-    Ok(Json(entries))
+    Ok(([("x-total-count", total.to_string())], Json(entries)))
+}
+
+fn audit_detail(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "user.create" => "创建用户",
+        "user.update" => "更新用户信息",
+        "user.reset-password" | "admin.reset-password" => "重置密码并撤销会话",
+        "user.role" => "修改用户角色",
+        "admin.initialize" => "初始化管理员",
+        "auth.login" => "登录",
+        "auth.logout" => "退出登录",
+        "auth.register" => "注册账号",
+        "device.delete" => "移除设备",
+        "relay.disconnect" => "断开中继会话",
+        "invite.create" => "生成邀请码",
+        "invite.delete" => "删除邀请码",
+        "settings.update" => "更新系统设置",
+        _ => return None,
+    })
 }
 
 async fn get_settings(Extract(state): Extract<Arc<State>>, _: Admin) -> ApiResult<Json<Settings>> {

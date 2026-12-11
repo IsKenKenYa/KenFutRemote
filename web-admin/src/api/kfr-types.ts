@@ -7,6 +7,7 @@ export interface LoginRequest {
 export interface LoginResponse {
   token?: string
   access_token?: string
+  user?: { id?: string; username?: string; role?: string; disabled?: boolean }
   username?: string
   role?: string
   is_admin?: boolean
@@ -38,8 +39,8 @@ export interface AdminDevice {
   owner?: string
   owner_username?: string
   owner_user_id?: string
-  ip?: string
-  last_ip?: string
+  ip?: string | null
+  remote_ip?: string | null
   last_seen_unix?: number
   last_seen_at?: string | number
   version?: string
@@ -114,8 +115,8 @@ export interface AdminAuditLog {
   actor_username?: string
   action: string
   target?: string
-  target_id?: string
-  detail?: string
+  target_name?: string | null
+  detail?: string | null
   ip?: string
   created_at_unix?: number
   created_at?: string | number

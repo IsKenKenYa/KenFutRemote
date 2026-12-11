@@ -138,7 +138,7 @@ configure() {
         local saved_host
         saved_host=$(awk '/^PUBLIC_HOST=/ {sub(/^PUBLIC_HOST=/, ""); print}' "$env_file")
         [[ $saved_host == "$public_host" ]] ||
-            die "Changing the host requires updating $data_dir/kfrs-tls.pem and $env_file together."
+            printf '%s\n' 'kfrs will automatically reissue its self-signed TLS certificate for the new PUBLIC_HOST on restart.' >&2
     fi
     {
         if [[ -f $env_file ]]; then

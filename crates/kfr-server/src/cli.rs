@@ -54,6 +54,10 @@ struct Serve {
     public_host: String,
     #[arg(long, env = "KFR_TLS_AUTO", value_parser = clap::builder::BoolishValueParser::new())]
     tls_auto: bool,
+    #[arg(long, env = "KFR_TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    #[arg(long, env = "KFR_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
     #[arg(long, default_value = DATA_DIR)]
     data_dir: PathBuf,
     #[arg(long, default_value_t = 21114)]
@@ -239,7 +243,7 @@ async fn serve(options: Serve) -> Result<()> {
         &options.data_dir,
         &url_host(&host),
         ports,
-        options.tls_auto,
+        tls.is_some(),
         options.relay_max_mbps_per_session,
         &token,
     )
@@ -284,8 +288,14 @@ async fn startup_files(
     let dir = options.data_dir.clone();
     let host = host.to_owned();
     let tls_auto = options.tls_auto;
+    let cert = options.tls_cert.clone();
+    let key = options.tls_key.clone();
     tokio::task::spawn_blocking(move || {
-        let tls = tls_auto.then(|| tls::load(&dir, &host)).transpose()?;
+        let tls = match (cert, key) {
+            (Some(cert), Some(key)) => Some(tls::load_custom(&cert, &key)?),
+            (None, None) => tls_auto.then(|| tls::load(&dir, &host)).transpose()?,
+            _ => anyhow::bail!("--tls-cert and --tls-key must be provided together"),
+        };
         let path = dir.join(ADMIN_TOKEN);
         if !path.try_exists()? {
             publish_once(&path, random_token(32)?.as_bytes())?;

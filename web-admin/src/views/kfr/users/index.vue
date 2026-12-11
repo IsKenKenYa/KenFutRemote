@@ -1,6 +1,6 @@
 <!-- 用户与邀请码管理 -->
 <template>
-  <div class="art-card p-5">
+  <div class="art-card min-w-0 p-5">
     <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
       <ElTabs v-model="activeTab" class="!mb-0">
         <ElTabPane :label="`用户管理（${users.length}）`" name="users" />
@@ -37,7 +37,7 @@
     </div>
 
     <!-- 用户列表 -->
-    <ElTable v-if="activeTab === 'users'" v-loading="loading" :data="filteredUsers" stripe>
+    <ElTable v-if="activeTab === 'users'" v-loading="loading" :data="pagedUsers" class="w-full" stripe>
       <ElTableColumn label="用户" min-width="180">
         <template #default="{ row }">
           <div class="font-medium text-g-900">{{ row.username }}</div>
@@ -69,8 +69,14 @@
         </template>
       </ElTableColumn>
 
-      <ElTableColumn label="操作" width="110" align="right" fixed="right">
+      <ElTableColumn label="操作" width="230" align="right">
         <template #default="{ row }">
+          <ElButton type="primary" link size="small" @click="openUserEdit(row, 'password')">
+            重置密码
+          </ElButton>
+          <ElButton type="primary" link size="small" @click="openUserEdit(row, 'role')">
+            修改角色
+          </ElButton>
           <ElButton
             :type="isUserDisabled(row) ? 'primary' : 'danger'"
             link
@@ -84,7 +90,7 @@
     </ElTable>
 
     <!-- 邀请码列表 -->
-    <ElTable v-else v-loading="loading" :data="filteredInvites" stripe>
+    <ElTable v-else v-loading="loading" :data="filteredInvites" class="w-full" stripe>
       <ElTableColumn label="邀请码" min-width="220">
         <template #default="{ row }">
           <div class="inline-flex items-center gap-2">
@@ -144,8 +150,20 @@
       </ElTableColumn>
     </ElTable>
 
+    <ElPagination
+      v-if="activeTab === 'users'"
+      v-model:current-page="userPage"
+      v-model:page-size="userPageSize"
+      :page-sizes="tablePageSizes"
+      :total="filteredUsers.length"
+      :pager-count="5"
+      layout="total, sizes, prev, pager, next"
+      size="small"
+      class="mt-4 flex-wrap"
+    />
+
     <!-- 新建用户弹窗 -->
-    <ElDialog v-model="userDialogOpen" title="新建用户" width="420px" destroy-on-close>
+    <ElDialog v-model="userDialogOpen" title="新建用户" width="min(480px, 92vw)" destroy-on-close>
       <ElForm :model="userForm" label-position="top">
         <ElFormItem label="用户名" required>
           <ElInput v-model.trim="userForm.username" placeholder="例如 alice" />
@@ -163,18 +181,47 @@
       </template>
     </ElDialog>
 
+    <ElDialog
+      v-model="editDialogOpen"
+      :title="editMode === 'password' ? '重置密码' : '修改角色'"
+      width="min(480px, 92vw)"
+      destroy-on-close
+      :close-on-click-modal="!submitting"
+      :close-on-press-escape="!submitting"
+      :show-close="!submitting"
+      @closed="editPassword = ''"
+    >
+      <p class="mb-3 break-all">{{ editingUser?.username }}</p>
+      <ElForm label-position="top" @submit.prevent="handleEditUser">
+        <ElFormItem v-if="editMode === 'password'" label="新密码" required>
+          <ElInput v-model="editPassword" type="password" show-password autocomplete="new-password" />
+          <span class="text-xs text-g-600">密码须为 8 至 1024 字节。重置后该账号需重新登录。</span>
+        </ElFormItem>
+        <ElFormItem v-else label="角色" required>
+          <ElSelect v-model="editRole">
+            <ElOption label="管理员" value="admin" />
+            <ElOption label="普通用户" value="member" />
+          </ElSelect>
+        </ElFormItem>
+      </ElForm>
+      <template #footer>
+        <ElButton :disabled="submitting" @click="editDialogOpen = false">取消</ElButton>
+        <ElButton type="primary" :loading="submitting" @click="handleEditUser">保存</ElButton>
+      </template>
+    </ElDialog>
+
     <!-- 生成邀请码弹窗 -->
-    <ElDialog v-model="inviteDialogOpen" title="生成邀请码" width="440px" destroy-on-close>
+    <ElDialog v-model="inviteDialogOpen" title="生成邀请码" width="min(480px, 92vw)" destroy-on-close>
       <ElForm :model="inviteForm" label-position="top">
         <ElFormItem label="最大可用次数（1 为一次性邀请码）" required>
-          <div class="flex items-center gap-2 w-full">
+          <div class="flex flex-wrap items-center gap-2 w-full">
             <ElInputNumber v-model="inviteForm.max_uses" :min="1" :max="1000" />
             <ElButton size="small" @click="inviteForm.max_uses = 1">一次性</ElButton>
             <ElButton size="small" @click="inviteForm.max_uses = 5">5 次</ElButton>
           </div>
         </ElFormItem>
         <ElFormItem label="有效期（小时）" required>
-          <div class="flex items-center gap-2 w-full">
+          <div class="flex flex-wrap items-center gap-2 w-full">
             <ElInputNumber v-model="inviteForm.ttl_hours" :min="1" :max="8760" />
             <ElButton size="small" @click="inviteForm.ttl_hours = 24">24h</ElButton>
             <ElButton size="small" @click="inviteForm.ttl_hours = 168">7 天</ElButton>
@@ -194,8 +241,11 @@
 
 <script setup lang="ts">
   import { ElMessage, ElMessageBox } from 'element-plus'
-  import { ApiError, api as kfrApi } from '@/api/kfr-client'
+  import { ApiError, api as kfrApi, getStoredUser } from '@/api/kfr-client'
   import type { AdminInvite, AdminUser } from '@/api/kfr-types'
+  import { tablePageSizes, useTablePagination } from '@/hooks/core/useTablePagination'
+  import { useUserStore } from '@/store/modules/user'
+  import { copyText } from '@/utils/clipboard'
   import { formatDateTime } from '@/utils/kfr-format'
 
   defineOptions({ name: 'KfrUsers' })
@@ -210,6 +260,12 @@
 
   const userDialogOpen = ref(false)
   const userForm = reactive({ username: '', password: '', is_admin: false })
+
+  const editDialogOpen = ref(false)
+  const editingUser = ref<AdminUser | null>(null)
+  const editMode = ref<'password' | 'role'>('password')
+  const editPassword = ref('')
+  const editRole = ref<'admin' | 'member'>('member')
 
   const inviteDialogOpen = ref(false)
   const inviteForm = reactive({ max_uses: 1, ttl_hours: 72, note: '' })
@@ -244,6 +300,9 @@
     if (!q) return users.value
     return users.value.filter((item) => [item.username, item.id, item.role || ''].join(' ').toLowerCase().includes(q))
   })
+  const { currentPage: userPage, pageSize: userPageSize, pageRows: pagedUsers } =
+    useTablePagination(filteredUsers)
+  watch(searchQuery, () => { userPage.value = 1 })
 
   const filteredInvites = computed(() => {
     const q = searchQuery.value.trim().toLowerCase()
@@ -325,17 +384,54 @@
     }
   }
 
-  async function copyInviteCode(code: string): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(code)
-      copiedCode.value = code
-      ElMessage.success(`已复制邀请码 ${code}`)
-      window.setTimeout(() => {
-        if (copiedCode.value === code) copiedCode.value = null
-      }, 1800)
-    } catch {
-      ElMessage.error('复制失败，请手动复制')
+  function openUserEdit(user: AdminUser, mode: 'password' | 'role'): void {
+    editingUser.value = user
+    editMode.value = mode
+    editPassword.value = ''
+    editRole.value = isUserAdmin(user) ? 'admin' : 'member'
+    editDialogOpen.value = true
+  }
+
+  async function handleEditUser(): Promise<void> {
+    const user = editingUser.value
+    if (!user || submitting.value) return
+    const resetPassword = editMode.value === 'password'
+    if (resetPassword) {
+      const size = new TextEncoder().encode(editPassword.value).length
+      if (size < 8 || size > 1024) {
+        ElMessage.warning('密码长度须为 8 至 1024 字节')
+        return
+      }
     }
+
+    submitting.value = true
+    try {
+      const updated = resetPassword
+        ? await kfrApi.resetUserPassword(user.id, editPassword.value)
+        : await kfrApi.updateUserRole(user.id, editRole.value)
+      users.value = users.value.map((item) => item.id === updated.id ? updated : item)
+      editDialogOpen.value = false
+      ElMessage.success(resetPassword ? '已重置密码' : '已修改角色')
+      if (updated.username === getStoredUser().username && (resetPassword || !isUserAdmin(updated))) {
+        useUserStore().logOut()
+      }
+    } catch (err) {
+      ElMessage.error(err instanceof ApiError ? err.message : '更新用户失败')
+    } finally {
+      submitting.value = false
+    }
+  }
+
+  async function copyInviteCode(code: string): Promise<void> {
+    if (!(await copyText(code))) {
+      ElMessage.error('复制失败，请手动复制')
+      return
+    }
+    copiedCode.value = code
+    ElMessage.success('已复制邀请码')
+    window.setTimeout(() => {
+      if (copiedCode.value === code) copiedCode.value = null
+    }, 1800)
   }
 
   async function handleCreateInvite(): Promise<void> {

@@ -1,6 +1,6 @@
 <!-- 审计日志与系统设置 -->
 <template>
-  <div class="art-card p-5">
+  <div class="art-card min-w-0 p-5">
     <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
       <ElTabs v-model="activeTab" class="!mb-0">
         <ElTabPane :label="`审计日志（${logs.length}）`" name="audit" />
@@ -32,7 +32,7 @@
     </div>
 
     <!-- 审计日志表格 -->
-    <ElTable v-if="activeTab === 'audit'" v-loading="loading" :data="filteredLogs" stripe>
+    <ElTable v-if="activeTab === 'audit'" v-loading="loading" :data="pagedLogs" class="w-full" stripe>
       <ElTableColumn label="时间" width="180">
         <template #default="{ row }">
           <span class="font-mono-kfr text-xs text-g-600">
@@ -67,7 +67,6 @@
         </template>
       </ElTableColumn>
     </ElTable>
-
     <!-- 系统设置表单 -->
     <div v-else class="max-w-[640px] pt-2">
       <ElForm :model="formSettings" label-position="top">
@@ -126,18 +125,35 @@
         </div>
       </ElForm>
     </div>
+    <ElPagination
+      v-if="activeTab === 'audit'"
+      v-model:current-page="auditPage"
+      v-model:page-size="auditPageSize"
+      :page-sizes="tablePageSizes"
+      :total="filteredLogs.length"
+      :pager-count="5"
+      layout="total, sizes, prev, pager, next"
+      size="small"
+      class="mt-4 flex-wrap"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
   import { ElMessage } from 'element-plus'
+  import { useRoute } from 'vue-router'
   import { ApiError, api as kfrApi } from '@/api/kfr-client'
   import type { AdminAuditLog, AdminSettings } from '@/api/kfr-types'
+  import { tablePageSizes, useTablePagination } from '@/hooks/core/useTablePagination'
   import { formatDateTime } from '@/utils/kfr-format'
 
   defineOptions({ name: 'KfrAudit' })
 
+  const route = useRoute()
   const activeTab = ref<'audit' | 'settings'>('audit')
+  watch(() => route.name, (name) => {
+    activeTab.value = name === 'KfrSettings' ? 'settings' : 'audit'
+  }, { immediate: true })
   const logs = ref<AdminAuditLog[]>([])
   const loading = ref(true)
   const saving = ref(false)
@@ -172,6 +188,7 @@
         logActor(item),
         item.action,
         logTarget(item),
+        item.target || '',
         item.detail || '',
         item.ip || ''
       ]
@@ -180,6 +197,9 @@
         .includes(q)
     })
   })
+  const { currentPage: auditPage, pageSize: auditPageSize, pageRows: pagedLogs } =
+    useTablePagination(filteredLogs)
+  watch([searchQuery, actionFilter], () => { auditPage.value = 1 })
 
   const isSettingsDirty = computed(
     () =>
@@ -192,7 +212,7 @@
   }
 
   function logTarget(item: AdminAuditLog): string {
-    return item.target || item.target_id || '—'
+    return item.target_name || item.target || '—'
   }
 
   function resetSettings(): void {
