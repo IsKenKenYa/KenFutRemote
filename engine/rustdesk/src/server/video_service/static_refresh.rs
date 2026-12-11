@@ -82,6 +82,7 @@ pub(super) struct StaticRefresh<'a> {
     elapsed_since_encode: Duration,
     repeat_output_counter: usize,
     repeat_output_limit: usize,
+    repeat_quality: Option<f32>,
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
@@ -107,7 +108,7 @@ impl<'a> StaticRefresh<'a> {
                 "h264_qsv" | "hevc_qsv" => HardwareBackend::Qsv,
                 "h264_amf" | "hevc_amf" => HardwareBackend::Amf,
                 "h264_vaapi" => HardwareBackend::Vaapi,
-                "hevc_videotoolbox" => HardwareBackend::VideoToolbox,
+                "h264_videotoolbox" | "hevc_videotoolbox" => HardwareBackend::VideoToolbox,
                 "h264_mediacodec" | "hevc_mediacodec" => HardwareBackend::MediaCodec,
                 _ => HardwareBackend::Other,
             },
@@ -135,6 +136,7 @@ impl<'a> StaticRefresh<'a> {
             elapsed_since_encode: Duration::ZERO,
             repeat_output_counter: 0,
             repeat_output_limit: 0,
+            repeat_quality: None,
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
@@ -189,13 +191,19 @@ impl<'a> StaticRefresh<'a> {
         frame_controller: &mut VideoFrameController,
     ) -> ResultType<()> {
         let spf = spf.max(Duration::from_secs(1) / MAX_REPEAT_FPS);
+        if self
+            .repeat_quality
+            .is_some_and(|previous| quality > previous)
+        {
+            self.repeat_output_limit = self.repeat_output_limit.max(self.repeat_output_counter + 1);
+        }
+        self.repeat_quality = Some(quality);
         self.repeat_output_limit = self.repeat_output_limit.max(max_repeat_frames(
             self.codec_format,
             quality,
             self.hardware_backend,
         ));
         if !self.source.is_monitor()
-            || self.codec_format == CodecFormat::AV1
             || !self.source_ready
             || (self.repeat_failures >= MAX_REPEAT_FAILURES
                 && !matches!(
@@ -598,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_changes_preserve_the_largest_budget_until_a_new_frame() {
+    fn quality_increase_refreshes_once_after_exhausting_the_repeat_budget() {
         let sp = GenericService::new("repeat-quality-change-test".to_owned(), false);
         let recorder = Arc::new(Mutex::new(None));
         let mut refresh = new_refresh(
@@ -620,9 +628,9 @@ mod tests {
             (true, BR_BALANCED, 11, 11),
             (false, BR_BEST, 20, 20),
             (false, 0.1, 50, 50),
-            (false, BR_BEST, 50, 50),
-            (false, 0.1, 50, 50),
-            (true, BR_BEST, 20, 60),
+            (false, BR_BEST, 50, 51),
+            (false, 0.1, 50, 51),
+            (true, BR_BEST, 20, 61),
         ] {
             if new_frame {
                 refresh.on_frame(&EncodeInput::YUV(&[1]));

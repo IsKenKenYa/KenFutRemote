@@ -4,6 +4,8 @@ use hbb_common::config::APP_NAME;
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
+use kfr_rd_bridge::{MACOS_AGENT_LABEL as AGENT_LABEL, MACOS_AGENT_PLIST as AGENT_PLIST};
+#[cfg(target_os = "macos")]
 use librustdesk::platform::KFR_BUNDLED_SERVER_ENV;
 
 #[cfg(target_os = "macos")]
@@ -12,10 +14,6 @@ const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/com.iskenkenya.kfremote
 const DAEMON_LABEL: &str = "com.iskenkenya.kfremote.service";
 #[cfg(target_os = "macos")]
 const DAEMON_PLIST: &str = "/Library/LaunchDaemons/com.iskenkenya.kfremote.service.plist";
-#[cfg(target_os = "macos")]
-const AGENT_LABEL: &str = "com.iskenkenya.kfremote.server";
-#[cfg(target_os = "macos")]
-const AGENT_PLIST: &str = "/Library/LaunchAgents/com.iskenkenya.kfremote.server.plist";
 
 fn main() {
     if let Ok(mut name) = APP_NAME.write() {
@@ -29,7 +27,7 @@ fn main() {
 
     #[cfg(windows)]
     if matches!(mode, "--service" | "--server") {
-        if let Err(err) = configure_windows_shared_app_dir() {
+        if let Err(err) = configure_windows_app_dir(mode == "--service") {
             eprintln!("failed to initialize KenFutRemote service directory: {err}");
             std::process::exit(1);
         }
@@ -46,18 +44,20 @@ fn main() {
                 std::process::exit(1);
             }
             hbb_common::init_log(false, "server");
-            #[cfg(windows)]
-            if let Err(err) = kfr_rd_bridge::load_windows_service_account() {
-                eprintln!("failed to load KenFutRemote service account: {err}");
+            if let Err(err) = kfr_rd_bridge::initialize_host() {
+                eprintln!("failed to initialize KenFutRemote host: {err}");
                 std::process::exit(1);
             }
             librustdesk::start_server(true, false);
         }
         "--check-hwcodec-config" => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
-                let cfg = scrap::hwcodec::check_available_hwcodec();
-                scrap::hwcodec::HwCodecConfig::set(cfg);
+                if scrap::codec::enable_hwcodec_option() {
+                    let cfg = scrap::hwcodec::check_available_hwcodec();
+                    scrap::hwcodec::HwCodecConfig::set(cfg);
+                    scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Check);
+                }
             }
         }
         "--install-service" => {
@@ -83,8 +83,19 @@ fn main() {
 }
 
 #[cfg(windows)]
-fn configure_windows_shared_app_dir() -> Result<(), String> {
-    let path = librustdesk::platform::kfr_shared_app_dir(false).map_err(|e| e.to_string())?;
+fn configure_windows_app_dir(scm_process: bool) -> Result<(), String> {
+    use std::path::PathBuf;
+
+    let path = if scm_process || librustdesk::platform::is_installed_daemon() {
+        librustdesk::platform::kfr_shared_app_dir(false).map_err(|e| e.to_string())?
+    } else {
+        let local = std::env::var_os("LOCALAPPDATA").ok_or("LocalAppData is unavailable")?;
+        PathBuf::from(local).join("KenFutRemote")
+    };
+    if !path.is_absolute() {
+        return Err("The host configuration directory must be an absolute path".into());
+    }
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
     let path = path
         .to_str()
         .ok_or("Invalid KenFutRemote service directory")?;
@@ -333,16 +344,15 @@ fn uninstall_os_service() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn configure_macos_app_dir() -> Result<(), String> {
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-        && home != "/var/root"
-    {
-        let dir = format!("{home}/Library/Application Support/KenFutRemote");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        *hbb_common::config::APP_DIR
-            .write()
-            .map_err(|e| e.to_string())? = dir;
+    let home = std::env::var("HOME").map_err(|_| "The host home directory is unavailable")?;
+    if !Path::new(&home).is_absolute() {
+        return Err("The host home directory must be an absolute path".into());
     }
+    let dir = format!("{home}/Library/Application Support/KenFutRemote");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    *hbb_common::config::APP_DIR
+        .write()
+        .map_err(|e| e.to_string())? = dir;
     Ok(())
 }
 

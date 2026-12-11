@@ -61,7 +61,7 @@ impl Events {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, PartialEq, Serialize)]
 pub(crate) struct ServerConfig {
     pub(crate) id_server: String,
     pub(crate) relay_server: String,
@@ -82,7 +82,7 @@ impl ServerConfig {
         }
     }
 
-    pub(crate) fn save(&self) -> Result<Self, &'static str> {
+    pub(crate) fn save(&self) -> Result<Self, String> {
         let options = [
             ("custom-rendezvous-server", self.id_server.trim()),
             ("relay-server", self.relay_server.trim()),
@@ -93,13 +93,13 @@ impl ServerConfig {
             .iter()
             .any(|(_, value)| value.contains('\0') || value.len() > 4096)
         {
-            return Err("Invalid server configuration");
+            return Err("Invalid server configuration".into());
         }
         Config::update_options(&options).map_err(|_| "Could not save server configuration")?;
         crate::api::sync_same_account_secret()?;
         Config::reset_online();
-        // Windows 服务进程在启动时读取 Config2，共享目录中的新设置在重启服务后生效。
         RendezvousMediator::restart();
+        crate::service::notify_reload()?;
         Ok(Self::get())
     }
 }
@@ -150,6 +150,10 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
     if state.is_some() {
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    let service_running = crate::service::managed_host_installed().map_err(|_| UNAVAILABLE)?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let service_running = false;
     crate::diagnostics::init(std::path::Path::new(path));
     crate::diagnostics::record_event(
         hbb_common::log::Level::Info,
@@ -160,6 +164,7 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
         return Err(UNAVAILABLE);
     }
     crate::api::sync_same_account_secret().map_err(|_| UNAVAILABLE)?;
+    crate::service::probe_hwcodec().map_err(|_| UNAVAILABLE)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -195,13 +200,11 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
     });
     let incoming_events = events.clone();
     embedded_cm::set_hook(move |event| incoming_events.emit(incoming_json(event)));
-    #[cfg(not(windows))]
-    runtime.spawn(RendezvousMediator::start_embedded());
     #[cfg(windows)]
     let stop_lan_listener = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    #[cfg(not(windows))]
-    let service_running = false;
     if !service_running {
+        #[cfg(not(windows))]
+        runtime.spawn(RendezvousMediator::start_embedded());
         #[cfg(windows)]
         {
             let host = runtime.spawn(RendezvousMediator::start_embedded());
@@ -237,31 +240,6 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
             }
         });
     runtime.spawn_blocking(crate::api::sync_self_device_if_logged_in);
-    #[cfg(windows)]
-    {
-        static HWCODEC_PROBE: std::sync::Once = std::sync::Once::new();
-        HWCODEC_PROBE.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("kfr-hwcodec-probe".to_owned())
-                .spawn(|| {
-                    if !scrap::hwcodec::HwCodecConfig::already_set() {
-                        crate::diagnostics::record_event(
-                            hbb_common::log::Level::Info,
-                            "kfr_rd_bridge::hwcodec",
-                            "probing Windows GPU hardware encoders/decoders (NVENC/AMF/QSV/MF)",
-                        );
-                        let cfg = scrap::hwcodec::check_available_hwcodec();
-                        scrap::hwcodec::HwCodecConfig::set(cfg);
-                        scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Check);
-                        crate::diagnostics::record_event(
-                            hbb_common::log::Level::Info,
-                            "kfr_rd_bridge::hwcodec",
-                            "Windows GPU hardware codec probe complete",
-                        );
-                    }
-                });
-        });
-    }
     *state = Some(Bridge {
         runtime,
         events,

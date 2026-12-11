@@ -6,6 +6,7 @@ mod input;
 #[cfg(target_os = "macos")]
 mod mac_video;
 mod rpc;
+mod service;
 mod session;
 mod session_ui;
 
@@ -14,7 +15,6 @@ pub use ffi::*;
 #[cfg(test)]
 mod tests;
 
-#[cfg(windows)]
-pub fn load_windows_service_account() -> Result<(), &'static str> {
-    api::sync_same_account_secret()
-}
+pub use service::initialize_host;
+#[cfg(target_os = "macos")]
+pub use service::{MACOS_AGENT_LABEL, MACOS_AGENT_PLIST};

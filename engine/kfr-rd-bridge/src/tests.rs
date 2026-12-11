@@ -198,6 +198,14 @@ fn bridge_lifecycle_through_public_abi() {
         rpc("get_local_identity", json!({}))["one_time_password"],
         changed["one_time_password"]
     );
+    crate::service::tests::verify_cross_process(temporary.path());
+    let service = rpc("get_service_status", json!({}));
+    assert!(service["installed"].is_boolean() && service["running"].is_boolean());
+    assert!(matches!(service["backend"].as_str(), Some("in_process" | "macos_launchd" | "windows_scm")));
+    assert_eq!(rpc("control_service", json!({"action": "reload_config"}))["ok"], true);
+    assert_eq!(rpc("control_service", json!({"action": "unknown"}))["ok"], false);
+    assert_eq!(rpc("set_clipboard", json!({"session_handle": 0, "text": "中文"}))["error"], "Unknown session");
+    assert_eq!(rpc("set_clipboard", json!({"session_handle": 0, "text": null}))["error"], "Invalid RPC parameters");
 
     let mut local_peer = PeerConfig::default();
     local_peer.info.platform = "Linux".into();

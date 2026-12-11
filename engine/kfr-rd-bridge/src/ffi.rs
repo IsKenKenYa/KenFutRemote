@@ -88,7 +88,7 @@ pub extern "C" fn kfr_rd_session_disconnect(handle: u64) {
 pub extern "C" fn kfr_rd_session_stats_json(handle: u64) -> *mut c_char {
     json_result(|| {
         let session = session::get(handle).map_err(|_| "Unknown session")?;
-        Ok(session.stats())
+        Ok::<_, &'static str>(session.stats())
     })
 }
 
@@ -217,9 +217,9 @@ fn status(work: impl FnOnce() -> Result<(), i32>) -> i32 {
     boundary(PANIC, || work().map_or_else(|code| code, |()| 0))
 }
 
-fn json_result(work: impl FnOnce() -> Result<Value, &'static str>) -> *mut c_char {
+fn json_result<E: ToString>(work: impl FnOnce() -> Result<Value, E>) -> *mut c_char {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let json = work().unwrap_or_else(|error| json!({"ok": false, "error": error}));
+        let json = work().unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}));
         CString::new(json.to_string()).map_or_else(|_| std::ptr::null_mut(), CString::into_raw)
     }));
     result.unwrap_or_else(|_| {

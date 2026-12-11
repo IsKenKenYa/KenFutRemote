@@ -1,9 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use hbb_common::{
-    config::{Config, LanPeers, LocalConfig, OVERWRITE_SETTINGS, PeerConfig},
-    password_security,
-};
+use hbb_common::config::{Config, LanPeers, LocalConfig, OVERWRITE_SETTINGS, PeerConfig};
 use librustdesk::peer_online;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -11,10 +8,11 @@ use serde_json::{Value, json};
 use crate::{
     api,
     config::{self, RPC, STATE, ServerConfig},
+    service::{self, Action},
     session,
 };
 
-type Response = Result<Value, &'static str>;
+type Response = Result<Value, String>;
 
 const VERIFICATION_METHOD: &str = "verification-method";
 
@@ -22,6 +20,23 @@ const VERIFICATION_METHOD: &str = "verification-method";
 struct PermanentPassword {
     password: String,
     verification_method: Option<VerificationMethod>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceQuery {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceControl {
+    action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClipboardPush {
+    session_handle: u64,
+    text: String,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -110,13 +125,32 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
         .map(|bridge| bridge.events.clone())
         .ok_or("Bridge is not initialized")?;
     if parameters.len() > 64 * 1024 {
-        return Err("RPC parameters are too large");
+        return Err("RPC parameters are too large".into());
     }
     let parameters: Value = serde_json::from_str(parameters).map_err(|_| "Invalid JSON")?;
     if !parameters.is_object() {
-        return Err("RPC parameters must be an object");
+        return Err("RPC parameters must be an object".into());
     }
     let response = match method {
+        "get_service_status" => {
+            parse::<ServiceQuery>(parameters)?;
+            encode(service::status()?)
+        }
+        "control_service" => {
+            let ServiceControl { action } = parse(parameters)?;
+            Ok(json!({"ok": true, "state": service::control(action)?}))
+        }
+        "set_clipboard" => {
+            let ClipboardPush {
+                session_handle,
+                text,
+            } = parse(parameters)?;
+            session::get(session_handle)
+                .map_err(|_| "Unknown session")?
+                .set_clipboard(text)
+                .map_err(|_| "Clipboard is unavailable for this session")?;
+            Ok(json!({"ok": true}))
+        }
         "get_server_config" => encode(ServerConfig::get()),
         "set_server_config" => encode(parse::<ServerConfig>(parameters)?.save()?),
         "bootstrap_server" => {
@@ -138,17 +172,12 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
         }
         "get_local_identity" => Ok(json!({
             "device_id": Config::get_id(),
-            "one_time_password": password_security::temporary_password(),
+            "one_time_password": service::temporary_password(false)?,
             "online_state": config::online_state(),
             "account_username": api::current_account(),
         })),
         "refresh_one_time_password" => {
-            let previous = password_security::temporary_password();
-            password_security::update_temporary_password();
-            if password_security::temporary_password() == previous {
-                password_security::update_temporary_password();
-            }
-            Ok(json!({"one_time_password": password_security::temporary_password()}))
+            Ok(json!({"one_time_password": service::temporary_password(true)?}))
         }
         "get_permanent_password_status" => Ok(json!({
             "has_password": Config::has_permanent_password(),
@@ -161,6 +190,7 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
                 .and_then(Value::as_bool)
                 .ok_or("enabled boolean is required")?;
             let saved = api::set_allow_same_account(enabled)?;
+            service::notify_reload()?;
             Ok(json!({"ok": true, "allow_same_account": saved}))
         }
         "set_permanent_password" => {
@@ -168,14 +198,14 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
                 .get("verification_method")
                 .is_some_and(Value::is_null)
             {
-                return Err("Invalid verification method");
+                return Err("Invalid verification method".into());
             }
             let PermanentPassword {
                 password,
                 verification_method,
             } = parse(parameters)?;
             if password.len() > 1024 || password.contains('\0') {
-                return Err("Invalid permanent password");
+                return Err("Invalid permanent password".into());
             }
             if let Some(method) = verification_method {
                 let locked = OVERWRITE_SETTINGS
@@ -183,19 +213,20 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
                     .unwrap()
                     .contains_key(VERIFICATION_METHOD);
                 if locked && VerificationMethod::configured().as_str() != method.as_str() {
-                    return Err("Verification method is locked");
+                    return Err("Verification method is locked".into());
                 }
             }
             if !Config::set_permanent_password(&password) {
-                return Err("Could not save permanent password");
+                return Err("Could not save permanent password".into());
             }
             if let Some(method) = verification_method {
                 Config::update_options(&[(VERIFICATION_METHOD, method.as_str())])
                     .map_err(|_| "Password saved, but could not save verification method")?;
                 if VerificationMethod::configured().as_str() != method.as_str() {
-                    return Err("Password saved, but could not save verification method");
+                    return Err("Password saved, but could not save verification method".into());
                 }
             }
+            service::notify_reload()?;
             Ok(json!({"ok": true}))
         }
         "list_peers" => list_peers(),
@@ -203,7 +234,7 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
             let PeerAlias { id, alias } = parse(parameters)?;
             validate_peer(&id)?;
             if alias.len() > 256 || alias.contains('\0') {
-                return Err("Invalid peer alias");
+                return Err("Invalid peer alias".into());
             }
             let key = format!("kfr-peer-alias-{id}");
             let alias = serde_json::to_string(alias.trim()).map_err(|_| "Invalid peer alias")?;
@@ -232,14 +263,19 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
             })
         }
         "api_login" => api::login(parse(parameters)?),
-        "api_logout" => api::logout(),
+        "api_logout" | "logout" => api::logout(),
         "get_diagnostic_logs" => Ok(crate::diagnostics::snapshot_json()),
-        _ => Err("Unknown RPC method"),
+        _ => Err("Unknown RPC method".into()),
     };
     if response.is_ok()
         && matches!(
             method,
-            "set_peer_alias" | "set_peer_favorite" | "remove_peer" | "api_login" | "api_logout"
+            "set_peer_alias"
+                | "set_peer_favorite"
+                | "remove_peer"
+                | "api_login"
+                | "api_logout"
+                | "logout"
         )
     {
         events.emit(json!({"type": "peers_changed"}));
@@ -387,5 +423,5 @@ fn parse<T: DeserializeOwned>(parameters: Value) -> Result<T, &'static str> {
 }
 
 fn encode(value: impl Serialize) -> Response {
-    serde_json::to_value(value).map_err(|_| "Could not encode RPC result")
+    serde_json::to_value(value).map_err(|_| "Could not encode RPC result".into())
 }

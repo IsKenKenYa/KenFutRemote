@@ -1,5 +1,5 @@
 use super::*;
-use scrap::codec::{Quality, BR_BALANCED, BR_BEST, BR_SPEED};
+use scrap::codec::{Quality, BR_BALANCED, BR_BEST};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -30,14 +30,15 @@ d. second timeout / TestDelay reply => real fps is the minimum over all users;
 
 ratio adjust:
 a. user set image quality => update to the maximum ratio of the latest quality
-b. 3 seconds timeout => update ratio according to network delay
-    When network delay < DELAY_THRESHOLD_150MS, increase ratio, max 150kbps;
-    When a user calls for a reduction (two bad replies in a row, or a probe still
+b. two good replies from every viewer => recover toward the requested ratio
+    with fresh replies, including when capture is idle. After a timeout or failed
+    recovery, probe with smaller steps while frames are being sent.
+c. When a user calls for a reduction (two bad replies in a row, or a probe still
     out at the second tick past two seconds), decrease ratio by the step that user's
     own delay and confirmation call for, the most conservative step over all users;
     one slow reply or one short stall does not, and one user's spike is never paired
     with another user's confirmation.
-c. confirmed congestion => decrease ratio at once, when the 3 seconds cooldown allows
+    Confirmed congestion decreases the ratio as soon as the cooldown permits.
 
 delay:
     TestDelay shares the video stream, so it measures the queue in front of it rather
@@ -70,7 +71,11 @@ const MAX_BR_MULTIPLE: f32 = 1.0;
 
 const HISTORY_DELAY_LEN: usize = 2;
 const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
-const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if encode more than 2 times in one second
+const DYNAMIC_SCREEN_THRESHOLD: usize = 2;
+const RATIO_RECOVERY_INTERVAL: Duration = Duration::from_millis(500);
+const RATIO_RESTORE_GUARD: Duration = Duration::from_secs(5);
+const RATIO_CAUTION_INTERVAL: Duration = Duration::from_secs(3);
+const RATIO_CAUTION_STEP_KBPS: u32 = 150;
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
 
@@ -309,7 +314,7 @@ impl UserData {
 
 #[derive(Default, Debug, Clone)]
 struct DisplayData {
-    send_counter: usize, // Number of times encode during period
+    frames_last_second: usize,
     support_changing_quality: bool,
 }
 
@@ -321,6 +326,8 @@ pub struct VideoQoS {
     displays: HashMap<String, DisplayData>,
     bitrate_store: u32,
     adjust_ratio_instant: Instant,
+    recover_ratio_instant: Option<Instant>,
+    cautious_ratio_recovery: bool,
     abr_config: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
     #[cfg(test)]
@@ -336,6 +343,8 @@ impl Default for VideoQoS {
             displays: Default::default(),
             bitrate_store: 0,
             adjust_ratio_instant: Instant::now(),
+            recover_ratio_instant: None,
+            cautious_ratio_recovery: false,
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
             #[cfg(test)]
@@ -639,12 +648,15 @@ impl VideoQoS {
             && self.first_reply_adjusts_ratio
             && self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64
         {
-            self.adjust_ratio(false);
+            self.adjust_ratio();
         }
         if reduce_bitrate
             && self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64
         {
-            self.adjust_ratio(false);
+            self.adjust_ratio();
+        }
+        if self.users.contains_key(&id) {
+            self.recover_ratio();
         }
     }
 
@@ -697,17 +709,13 @@ impl VideoQoS {
 
     pub fn update_display_data(&mut self, video_service_name: &str, send_counter: usize) {
         if let Some(display) = self.displays.get_mut(video_service_name) {
-            display.send_counter += send_counter;
+            display.frames_last_second = send_counter;
         }
         self.adjust_fps();
         let abr_enabled = self.in_vbr_state();
         if abr_enabled {
             if self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64 {
-                let dynamic_screen = self
-                    .displays
-                    .iter()
-                    .any(|d| d.1.send_counter >= ADJUST_RATIO_INTERVAL * DYNAMIC_SCREEN_THRESHOLD);
-                self.adjust_ratio(dynamic_screen);
+                self.adjust_ratio();
             }
         } else {
             self.ratio = self.latest_quality().ratio();
@@ -782,21 +790,61 @@ impl VideoQoS {
         self.in_vbr_state() && !self.displays.is_empty() && self.ratio > self.min_ratio() * 1.02
     }
 
-    // Every ratio adjustment starts a new window for the dynamic screen counters.
-    fn reset_send_counters(&mut self) {
-        self.displays.values_mut().for_each(|d| d.send_counter = 0);
+    fn recover_ratio(&mut self) {
+        let target = self.latest_quality().ratio();
+        if !self.in_vbr_state()
+            || !self.users.values().all(|u| {
+                u.delay.good_samples >= 2 && u.delay.stall_ticks == 0 && u.delay.avg_delay() < 50
+            })
+        {
+            return;
+        }
+        let dynamic = self
+            .displays
+            .values()
+            .any(|display| display.frames_last_second > DYNAMIC_SCREEN_THRESHOLD);
+        if self.ratio >= target {
+            if dynamic
+                && self
+                    .recover_ratio_instant
+                    .is_some_and(|last| self.since(last) >= RATIO_RESTORE_GUARD)
+            {
+                self.cautious_ratio_recovery = false;
+            }
+            return;
+        }
+        let cautious = dynamic && self.cautious_ratio_recovery;
+        let interval = if cautious {
+            RATIO_CAUTION_INTERVAL
+        } else {
+            RATIO_RECOVERY_INTERVAL
+        };
+        if self
+            .recover_ratio_instant
+            .is_some_and(|last| self.since(last) < interval)
+        {
+            return;
+        }
+        let next = if cautious {
+            let step = self.ratio * (RATIO_CAUTION_STEP_KBPS as f32 / self.bitrate().max(1) as f32);
+            self.ratio + step.min(self.ratio * 0.15)
+        } else {
+            let fraction = if dynamic { 0.55 } else { 0.65 };
+            let recovered = self.ratio + (target - self.ratio) * fraction;
+            if recovered >= target * 0.98 {
+                target
+            } else {
+                recovered
+            }
+        };
+        self.ratio = next.min(target);
+        self.recover_ratio_instant = Some(self.now());
     }
 
-    // Adjust quality ratio based on network delay and screen changes
-    fn adjust_ratio(&mut self, dynamic_screen: bool) {
+    fn adjust_ratio(&mut self) {
         if !self.in_vbr_state() {
             return;
         }
-        // Get maximum delay from all users
-        let max_delay = self.users.iter().map(|u| u.1.delay.avg_delay()).max();
-        let Some(max_delay) = max_delay else {
-            return;
-        };
         // Each viewer judges its own delay; the stream takes the most conservative
         // step any viewer asks for.
         let reduction = self
@@ -804,73 +852,34 @@ impl VideoQoS {
             .values()
             .filter_map(|u| u.delay.ratio_reduction())
             .reduce(f32::min);
-        if reduction.is_none() && max_delay >= DELAY_THRESHOLD_150MS {
-            // Elevated but unconfirmed: no change, and no cooldown either, so a
-            // confirmation on the next reply is acted on at once.
-            self.reset_send_counters();
+        let Some(factor) = reduction else {
             return;
-        }
+        };
 
         let target_ratio = self.latest_quality().ratio();
         let current_ratio = self.ratio;
-        let current_bitrate = self.bitrate();
-
-        // Calculate ratio for adding 150kbps bandwidth
-        let ratio_add_150kbps = if current_bitrate > 0 {
-            Some((current_bitrate + 150) as f32 * current_ratio / current_bitrate as f32)
-        } else {
-            None
-        };
-
         let min = self.min_ratio();
         let max = target_ratio * MAX_BR_MULTIPLE;
-
-        let mut v = current_ratio;
-
-        // Three bad replies in a row confirm congestion; with a bitrate-targeted
-        // encoder the bitrate is then the only thing that drains the queue, so it
-        // comes down hard.  Increases need every viewer below the threshold.
-        if let Some(factor) = reduction {
-            v = current_ratio * factor;
-        } else if max_delay < 50 {
-            if dynamic_screen {
-                v = current_ratio * 1.15;
-            }
-        } else if max_delay < 100 {
-            if dynamic_screen {
-                v = current_ratio * 1.1;
-            }
-        } else if dynamic_screen {
-            v = current_ratio * 1.05;
+        let next = (current_ratio * factor).clamp(min, max);
+        if next < current_ratio && !self.cautious_ratio_recovery {
+            let failed_recovery = self
+                .recover_ratio_instant
+                .take()
+                .is_some_and(|last| self.since(last) < RATIO_RESTORE_GUARD);
+            // 低码率下的正常延迟无法证明链路有足够余量再次快速提速。
+            self.cautious_ratio_recovery =
+                failed_recovery || self.users.values().any(|user| user.delay.stall_ticks >= 2);
         }
-
-        // Limit quality increase rate for better stability
-        if let Some(ratio_add_150kbps) = ratio_add_150kbps {
-            if v > ratio_add_150kbps
-                && ratio_add_150kbps > current_ratio
-                && current_ratio >= BR_SPEED
+        for user in self.users.values_mut() {
+            if user.delay.needs_bitrate_reduction()
+                && user.delay.replies_after_bitrate_reduction.is_none()
             {
-                v = ratio_add_150kbps;
+                // One outstanding probe may have started before the bitrate change.
+                user.delay.replies_after_bitrate_reduction =
+                    Some(if next < current_ratio { 0 } else { 2 });
             }
         }
-
-        if reduction.is_some() {
-            for user in self.users.values_mut() {
-                if user.delay.needs_bitrate_reduction()
-                    && user.delay.replies_after_bitrate_reduction.is_none()
-                {
-                    // One outstanding probe may have started before the bitrate change.
-                    user.delay.replies_after_bitrate_reduction =
-                        Some(if v.clamp(min, max) < current_ratio {
-                            0
-                        } else {
-                            2
-                        });
-                }
-            }
-        }
-        self.ratio = v.clamp(min, max);
-        self.reset_send_counters();
+        self.ratio = next;
         self.adjust_ratio_instant = self.now();
     }
 
@@ -996,6 +1005,61 @@ mod tests {
         }
         assert_eq!(qos.fps(), FPS);
         qos
+    }
+
+    fn bitrate_qos() -> VideoQoS {
+        let mut qos = stable_qos();
+        qos.new_display("screen".to_owned());
+        qos.set_support_changing_quality("screen", true);
+        qos.store_bitrate(6_000);
+        qos
+    }
+
+    #[test]
+    fn confirmed_congestion_cuts_bitrate_on_the_second_bad_reply() {
+        let mut qos = bitrate_qos();
+        let baseline = qos.ratio();
+        qos.advance_ms(3_000);
+        qos.user_network_delay(1, 800);
+        assert_eq!(qos.ratio(), baseline);
+        qos.user_network_delay(1, 800);
+        assert!(qos.ratio() < baseline * 0.9);
+    }
+
+    #[test]
+    fn bitrate_recovers_within_a_few_good_replies() {
+        let mut qos = bitrate_qos();
+        let baseline = qos.ratio();
+        for _ in 0..6 {
+            qos.advance_ms(1_000);
+            qos.user_network_delay(1, 800);
+            qos.update_display_data("screen", 30);
+        }
+        assert!(qos.ratio() < baseline * 0.75);
+        for _ in 0..5 {
+            qos.advance_ms(1_000);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("screen", 30);
+        }
+        assert!(qos.ratio() >= baseline * 0.95);
+    }
+
+    #[test]
+    fn static_screen_recovers_bitrate_without_new_encodes() {
+        let mut qos = bitrate_qos();
+        let baseline = qos.ratio();
+        for _ in 0..6 {
+            qos.advance_ms(1_000);
+            qos.user_network_delay(1, 800);
+            qos.update_display_data("screen", 0);
+        }
+        assert!(qos.ratio() < baseline * 0.75);
+        for _ in 0..5 {
+            qos.advance_ms(1_000);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("screen", 0);
+        }
+        assert!(qos.ratio() >= baseline * 0.95);
     }
 
     #[test]

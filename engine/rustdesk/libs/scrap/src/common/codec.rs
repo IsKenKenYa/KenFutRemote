@@ -639,16 +639,12 @@ impl Decoder {
         }
         #[cfg(feature = "hwcodec")]
         {
-            decoding.ability_h264 |= if HwRamDecoder::try_get(CodecFormat::H264).is_some() {
-                1
-            } else {
-                0
-            };
-            decoding.ability_h265 |= if HwRamDecoder::try_get(CodecFormat::H265).is_some() {
-                1
-            } else {
-                0
-            };
+            if decoding.ability_h264 == 0 && HwRamDecoder::try_get(CodecFormat::H264).is_some() {
+                decoding.ability_h264 = 1;
+            }
+            if decoding.ability_h265 == 0 && HwRamDecoder::try_get(CodecFormat::H265).is_some() {
+                decoding.ability_h265 = 1;
+            }
         }
         #[cfg(all(feature = "vram", not(all(windows, feature = "kfr-zero-copy"))))]
         let vram = enable_vram_option(false);

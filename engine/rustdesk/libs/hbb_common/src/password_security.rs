@@ -2,6 +2,8 @@ use crate::config::Config;
 use sodiumoxide::{base64, crypto::secretbox};
 use std::sync::{Arc, RwLock};
 
+mod shared_password;
+
 lazy_static::lazy_static! {
     pub static ref TEMPORARY_PASSWORD:Arc<RwLock<String>> = Arc::new(RwLock::new(get_auto_password()));
 }
@@ -31,12 +33,31 @@ fn get_auto_password() -> String {
 
 // Should only be called in server
 pub fn update_temporary_password() {
-    *TEMPORARY_PASSWORD.write().unwrap() = get_auto_password();
+    if let Err(error) = temporary_password_checked(true) {
+        crate::log::error!("Could not rotate temporary password: {error}");
+    }
 }
 
 // Should only be called in server
 pub fn temporary_password() -> String {
-    TEMPORARY_PASSWORD.read().unwrap().clone()
+    temporary_password_checked(false).unwrap_or_else(|error| {
+        crate::throttled_log!(
+            std::time::Duration::from_secs(30),
+            error,
+            "Temporary password unavailable: {error}"
+        );
+        String::new()
+    })
+}
+
+pub fn temporary_password_checked(rotate: bool) -> crate::ResultType<String> {
+    if crate::config::APP_NAME.read().unwrap().as_str() == "KenFutRemote" {
+        return shared_password::get(&Config::path("temporary-password.toml"), rotate);
+    }
+    if rotate {
+        *TEMPORARY_PASSWORD.write().unwrap() = get_auto_password();
+    }
+    Ok(TEMPORARY_PASSWORD.read().unwrap().clone())
 }
 
 fn verification_method() -> VerificationMethod {

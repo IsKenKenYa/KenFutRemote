@@ -24,6 +24,7 @@ serde_json = "1"
 rdev = { git = "https://github.com/rustdesk-org/rdev" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+rustdesk = { path = "../rustdesk", features = ["screencapturekit", "hwcodec"] }
 core-foundation-sys = "0.7"
 core-video-sys = "0.1"
 plist = "1.6"
@@ -31,6 +32,7 @@ plist = "1.6"
 [target.'cfg(windows)'.dependencies]
 rustdesk = { path = "../rustdesk", features = ["vram"] }
 windows = { version = "0.61", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+windows-service = "0.6"
 
 [dev-dependencies]
 tempfile = "3"

@@ -693,6 +693,10 @@ pub async fn start_server(is_server: bool, no_server: bool) {
     });
 
     if is_server {
+        #[cfg(any(feature = "hwcodec", target_os = "macos", target_os = "linux"))]
+        let shared_host_config = cfg!(feature = "kfr-embedded")
+            && hbb_common::config::APP_NAME.read().unwrap().as_str() == "KenFutRemote"
+            && !hbb_common::config::APP_DIR.read().unwrap().is_empty();
         #[cfg(windows)]
         if !crate::is_server() {
             if let Err(err) = start_gui_ipc().await {
@@ -748,12 +752,16 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             allow_err!(input_service::setup_uinput(0, 1920, 0, 1080).await);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        wait_initial_config_sync().await;
+        if !shared_host_config {
+            wait_initial_config_sync().await;
+        }
         allow_err!(crate::trusted_devices::initialize());
         #[cfg(target_os = "windows")]
         crate::platform::try_kill_broker();
         #[cfg(feature = "hwcodec")]
-        scrap::hwcodec::start_check_process();
+        if !shared_host_config {
+            scrap::hwcodec::start_check_process();
+        }
         crate::RendezvousMediator::start_all().await;
     } else {
         match crate::ipc::connect(1000, "").await {

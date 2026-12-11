@@ -394,10 +394,17 @@ impl Connection {
     }
 
     pub(crate) fn send_input(&self, input: &str) -> Command {
-        let input = Input::parse(input)?;
+        self.apply_input(Input::parse(input)?)
+    }
+
+    pub(crate) fn set_clipboard(&self, text: String) -> Command {
+        self.apply_input(Input::ClipboardText { text })
+    }
+
+    fn apply_input(&self, input: Input) -> Command {
         self.command(|| {
             self.require_control()?;
-            input.send(&self.session)
+            input.send(&self.session, &self.sender)
         })
     }
 

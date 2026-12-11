@@ -2019,7 +2019,7 @@ pub async fn run_embedded_session<T: InvokeUiSession>(
     token: String,
     pending_connect: hbb_common::tokio_util::sync::CancellationToken,
     credential: impl std::future::Future<
-        Output = Result<crate::embedded_cm::SessionCredential, &'static str>,
+        Output = Result<crate::embedded_cm::SessionCredential, String>,
     >,
 ) {
     tokio::select! {
@@ -2039,7 +2039,7 @@ pub async fn run_embedded_session<T: InvokeUiSession>(
                     handler.password = legacy_password;
                 }
                 Err(error) => {
-                    handler.on_error(error);
+                    handler.on_error(&error);
                     return;
                 }
             }

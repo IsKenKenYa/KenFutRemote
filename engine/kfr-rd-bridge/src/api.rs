@@ -1,4 +1,6 @@
-use std::{net::IpAddr, sync::OnceLock, time::Duration};
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
+use std::{error::Error, net::IpAddr, time::Duration};
 
 use hbb_common::config::{Ab, AbEntry, AbPeer, Config, LocalConfig};
 use librustdesk::embedded_cm::{self, ALLOW_SAME_ACCOUNT_OPTION, SessionCredential, TrustTicket};
@@ -19,7 +21,6 @@ const ACCOUNT_ID_SERVER: &str = "kfr-account-id-server";
 const ACCOUNT_USERNAME: &str = "kfr-account-username";
 const ACCOUNT_AB_GUID: &str = "kfr-account-ab-guid";
 const USER_INFO: &str = "user_info";
-const REQUEST_ERROR: &str = "RustDesk API request failed";
 const RESPONSE_ERROR: &str = "Invalid RustDesk API response";
 
 #[derive(Deserialize)]
@@ -55,16 +56,13 @@ pub(crate) fn parse_bootstrap_response(body: &str) -> Result<BootstrapResponse, 
     Ok(response)
 }
 
-pub(crate) fn bootstrap_server(server_url: &str) -> Result<Value, &'static str> {
+pub(crate) fn bootstrap_server(server_url: &str) -> Result<Value, String> {
     let server = bootstrap_url(server_url)?;
-    let body = http_client_for(&server)?
-        .get(endpoint(&server, "/api/v1/bootstrap"))
-        .send()
-        .map_err(|_| REQUEST_ERROR)?;
-    if !body.status().is_success() {
-        return Err(REQUEST_ERROR);
-    }
-    let response = parse_bootstrap_response(&body.text().map_err(|_| RESPONSE_ERROR)?)?;
+    let body = json_response(
+        http_client_for(&server)?.get(endpoint(&server, "/api/v1/bootstrap")),
+        &[],
+    )?;
+    let response = parse_bootstrap_response(&body.to_string())?;
     let saved = ServerConfig {
         id_server: response.id_server,
         relay_server: response.relay_server,
@@ -101,16 +99,15 @@ pub(crate) struct Credentials {
     totp_code: Option<String>,
 }
 
-pub(crate) fn login(credentials: Credentials) -> Result<Value, &'static str> {
+pub(crate) fn login(credentials: Credentials) -> Result<Value, String> {
     if credentials.username.trim().is_empty() || credentials.password.is_empty() {
-        return Err("Username and password are required");
+        return Err("Username and password are required".into());
     }
     let server = server_url()?;
     let client = http_client_for(&server)?;
     let identity = identity();
-    let mut device_info =
-        serde_json::from_str::<Value>(&librustdesk::get_login_device_info_json())
-            .map_err(|_| RESPONSE_ERROR)?;
+    let mut device_info = serde_json::from_str::<Value>(&librustdesk::get_login_device_info_json())
+        .map_err(|_| RESPONSE_ERROR)?;
     device_info["name"] = json!(friendly_device_name(device_info["name"].as_str()));
     let mut request = json!({
         "username": credentials.username,
@@ -121,21 +118,53 @@ pub(crate) fn login(credentials: Credentials) -> Result<Value, &'static str> {
         "autoLogin": true,
         "deviceInfo": device_info,
     });
-    let mut response = json_response(client.post(endpoint(&server, "/api/login")).json(&request))?;
-    if let Some(code) = credentials.totp_code.filter(|code| !code.is_empty()) {
-        if response["type"] == "tfa_check" {
-            request["type"] = json!("tfa_code");
-            request["tfaCode"] = json!(code);
-            if let Some(secret) = response.get("secret") {
-                request["secret"] = secret.clone();
-            }
-            response = json_response(client.post(endpoint(&server, "/api/login")).json(&request))?;
+    let secrets = [
+        credentials.password.as_str(),
+        credentials.totp_code.as_deref().unwrap_or(""),
+    ];
+    let (mut status, mut response) = json_response_with_status(
+        client.post(endpoint(&server, "/api/login")).json(&request),
+        &secrets,
+    )?;
+    if requires_totp(&response) {
+        let code = credentials
+            .totp_code
+            .as_deref()
+            .filter(|code| !code.is_empty())
+            .ok_or_else(|| {
+                format!("RustDesk API HTTP {status}: Two-factor authentication (TOTP) required")
+            })?;
+        request["type"] = json!("tfa_code");
+        request["tfaCode"] = json!(code);
+        if let Some(secret) = response.get("secret") {
+            request["secret"] = secret.clone();
+        }
+        let secrets = [
+            secrets[0],
+            secrets[1],
+            request["secret"].as_str().unwrap_or(""),
+        ];
+        (status, response) = json_response_with_status(
+            client.post(endpoint(&server, "/api/login")).json(&request),
+            &secrets,
+        )?;
+        if requires_totp(&response) {
+            return Err(format!(
+                "RustDesk API HTTP {status}: Two-factor authentication code was not accepted"
+            ));
         }
     }
     let token = response["access_token"]
         .as_str()
         .filter(|token| !token.is_empty())
-        .ok_or("RustDesk login requires valid credentials and verification")?;
+        .ok_or_else(|| {
+            let secrets = [
+                secrets[0],
+                secrets[1],
+                request["secret"].as_str().unwrap_or(""),
+            ];
+            response_error(status, &response, &secrets)
+        })?;
     let id_server = ServerConfig::get().id_server;
     LocalConfig::update_options(|options, _| {
         options.insert(TOKEN.to_owned(), token.to_owned());
@@ -150,6 +179,7 @@ pub(crate) fn login(credentials: Credentials) -> Result<Value, &'static str> {
     })
     .map_err(|_| "Could not save RustDesk account")?;
     sync_same_account_secret()?;
+    crate::service::notify_reload()?;
     register_self_device(&client, &server, token);
     Ok(json!({"access_token": token}))
 }
@@ -193,8 +223,8 @@ fn register_self_device(client: &Client, server: &Url, token: &str) {
         return;
     }
     let uuid = librustdesk::common::encode64(hbb_common::get_uuid());
-    let device_info =
-        serde_json::from_str::<Value>(&librustdesk::get_login_device_info_json()).unwrap_or_default();
+    let device_info = serde_json::from_str::<Value>(&librustdesk::get_login_device_info_json())
+        .unwrap_or_default();
     let hostname = friendly_device_name(device_info["name"].as_str());
     let os = device_info["os"]
         .as_str()
@@ -235,7 +265,7 @@ fn register_self_device(client: &Client, server: &Url, token: &str) {
     else {
         return;
     };
-    let Ok(profile) = decode(profile_resp) else {
+    let Ok(profile) = decode(profile_resp, &[token]) else {
         return;
     };
     if let Some(guid) = profile["guid"].as_str().filter(|value| !value.is_empty()) {
@@ -248,6 +278,10 @@ fn register_self_device(client: &Client, server: &Url, token: &str) {
             return;
         }
         if let Err(error) = sync_same_account_secret() {
+            hbb_common::log::warn!("{error}");
+            return;
+        }
+        if let Err(error) = crate::service::notify_reload() {
             hbb_common::log::warn!("{error}");
             return;
         }
@@ -329,7 +363,7 @@ pub(crate) fn sync_same_account_secret() -> Result<(), &'static str> {
 pub(crate) async fn session_credential(
     peer_id: &str,
     password: String,
-) -> Result<SessionCredential, &'static str> {
+) -> Result<SessionCredential, String> {
     if !password.is_empty() {
         return Ok(SessionCredential::Password(password));
     }
@@ -347,14 +381,12 @@ pub(crate) async fn session_credential(
         .json(&json!({"target_peer_id": peer_id}))
         .send()
         .await;
-    if signed_in_server().as_ref() != Some(&(server, token)) {
+    if !signed_in_server().is_some_and(|(current_server, current_token)| {
+        current_server == server && current_token == token
+    }) {
         return Ok(SessionCredential::Password(password));
     }
-    let response = match response {
-        Ok(response) => response,
-        Err(error) if error.is_request() || error.is_timeout() => return Ok(legacy()),
-        Err(_) => return Err(REQUEST_ERROR),
-    };
+    let response = response.map_err(transport_error)?;
     match response.status() {
         StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
             Ok(legacy())
@@ -363,20 +395,20 @@ pub(crate) async fn session_credential(
             Ok(SessionCredential::Password(password))
         }
         status if status.is_success() => {
-            let ticket: TrustTicket = response.json().await.map_err(|_| RESPONSE_ERROR)?;
+            let ticket: TrustTicket = response.json().await.map_err(transport_error)?;
             if ticket.payload.target_peer_id != peer_id {
-                return Err(RESPONSE_ERROR);
+                return Err(RESPONSE_ERROR.into());
             }
             Ok(SessionCredential::TrustTicket {
                 ticket: ticket.encode()?,
                 legacy_password: same_account_secret().unwrap_or_default(),
             })
         }
-        status if status.is_server_error() => {
-            hbb_common::log::trace!("Trust-ticket API returned HTTP {status}");
-            Ok(SessionCredential::Password(password))
+        status => {
+            let bytes = response.bytes().await.map_err(transport_error)?;
+            let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            Err(response_error(status, &body, &[&token]))
         }
-        _ => Err(REQUEST_ERROR),
     }
 }
 
@@ -394,9 +426,11 @@ fn signed_in_server() -> Option<(Url, String)> {
     Some((server, token))
 }
 
-pub(crate) fn logout() -> Result<Value, &'static str> {
+pub(crate) fn logout() -> Result<Value, String> {
     let token = LocalConfig::get_option(TOKEN);
     if token.is_empty() {
+        sync_same_account_secret()?;
+        crate::service::notify_reload()?;
         return Ok(json!({"ok": true}));
     }
     let server = LocalConfig::get_option(ACCOUNT_SERVER);
@@ -416,22 +450,21 @@ pub(crate) fn logout() -> Result<Value, &'static str> {
     Ab::remove();
     sync_same_account_secret()?;
     // 先撤销本地凭据与同账号免密授权，再通知远端注销，避免网络等待期间继续放行入站连接。
-    let remote = parse_server(&server).and_then(|server| {
-        http_client_for(&server)?
-            .post(endpoint(&server, "/api/logout"))
-            .bearer_auth(token)
-            .json(&identity())
-            .send()
-            .and_then(Response::error_for_status)
-            .map_err(|_| REQUEST_ERROR)
-    });
-    if remote.is_err() {
-        hbb_common::log::warn!("RustDesk API logout request failed");
+    crate::service::notify_reload()?;
+    let server = parse_server(&server)?;
+    let response = http_client_for(&server)?
+        .post(endpoint(&server, "/api/logout"))
+        .bearer_auth(&token)
+        .json(&identity())
+        .send()
+        .map_err(transport_error)?;
+    if !response.status().is_success() {
+        decode(response, &[&token])?;
     }
     Ok(json!({"ok": true}))
 }
 
-pub(crate) fn address_book() -> Result<Vec<AbPeer>, &'static str> {
+pub(crate) fn address_book() -> Result<Vec<AbPeer>, String> {
     let token = LocalConfig::get_option(TOKEN);
     if token.is_empty() {
         return Ok(Vec::new());
@@ -469,19 +502,18 @@ pub(crate) fn address_book() -> Result<Vec<AbPeer>, &'static str> {
     }
 }
 
-fn fetch_address_book(
-    client: &Client,
-    server: &Url,
-    token: &str,
-) -> Result<Vec<AbEntry>, &'static str> {
+fn fetch_address_book(client: &Client, server: &Url, token: &str) -> Result<Vec<AbEntry>, String> {
     let profile = client
         .post(endpoint(server, "/api/ab/personal"))
         .bearer_auth(token)
         .json(&json!({}))
         .send()
-        .map_err(|_| REQUEST_ERROR)?;
+        .map_err(transport_error)?;
     if profile.status() == StatusCode::NOT_FOUND {
-        let legacy = json_response(client.get(endpoint(server, "/api/ab")).bearer_auth(token))?;
+        let legacy = json_response(
+            client.get(endpoint(server, "/api/ab")).bearer_auth(token),
+            &[token],
+        )?;
         if legacy.is_null() {
             return Ok(Vec::new());
         }
@@ -490,7 +522,7 @@ fn fetch_address_book(
         entry.name = "Legacy address book".to_owned();
         return Ok(vec![entry]);
     }
-    let profile = decode(profile)?;
+    let profile = decode(profile, &[token])?;
     let guid = profile["guid"]
         .as_str()
         .filter(|guid| !guid.is_empty())
@@ -512,6 +544,7 @@ fn fetch_address_book(
                     ("ab", guid.to_owned()),
                 ])
                 .json(&json!({})),
+            &[token],
         )?;
         let total = result["total"].as_u64().ok_or(RESPONSE_ERROR)?;
         let peers = serde_json::from_value::<Vec<AbPeer>>(result["data"].clone())
@@ -532,25 +565,25 @@ fn fetch_address_book(
             return Ok(result_entries);
         }
     }
-    Err("RustDesk address book exceeds the page limit")
+    Err("RustDesk address book exceeds the page limit".into())
 }
 
 fn fetch_accessible_device_groups(
     client: &Client,
     server: &Url,
     token: &str,
-) -> Result<Vec<AbPeer>, &'static str> {
+) -> Result<Vec<AbPeer>, String> {
     let response = client
         .post(endpoint(server, "/api/device-group/accessible"))
         .bearer_auth(token)
         .query(&[("current", "1"), ("pageSize", "100")])
         .json(&json!({}))
         .send()
-        .map_err(|_| REQUEST_ERROR)?;
+        .map_err(transport_error)?;
     if !response.status().is_success() {
         return Ok(Vec::new());
     }
-    let body = decode(response)?;
+    let body = decode(response, &[token])?;
     let Some(items) = body["data"].as_array() else {
         return Ok(Vec::new());
     };
@@ -594,12 +627,12 @@ fn fetch_accessible_device_groups(
 
 fn is_ip_https_server(server: &Url) -> bool {
     server.scheme() == "https"
-        && server.host_str().is_some_and(|host| {
-            host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
-        })
+        && server
+            .host_str()
+            .is_some_and(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok())
 }
 
-fn http_client_for(server: &Url) -> Result<Client, &'static str> {
+fn http_client_for(server: &Url) -> Result<Client, String> {
     let mut builder = Client::builder()
         .use_rustls_tls()
         .redirect(Policy::none())
@@ -608,10 +641,10 @@ fn http_client_for(server: &Url) -> Result<Client, &'static str> {
         // 纯 IP 自建服务器使用 kfrs --tls-auto 自签证书，域名仍严格校验系统信任链。
         builder = builder.danger_accept_invalid_certs(true);
     }
-    builder.build().map_err(|_| REQUEST_ERROR)
+    builder.build().map_err(transport_error)
 }
 
-fn async_http_client_for(server: &Url) -> Result<reqwest::Client, &'static str> {
+fn async_http_client_for(server: &Url) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .redirect(Policy::none())
@@ -619,7 +652,7 @@ fn async_http_client_for(server: &Url) -> Result<reqwest::Client, &'static str> 
     if is_ip_https_server(server) {
         builder = builder.danger_accept_invalid_certs(true);
     }
-    builder.build().map_err(|_| REQUEST_ERROR)
+    builder.build().map_err(transport_error)
 }
 
 fn is_generic_hostname(name: &str) -> bool {
@@ -687,16 +720,185 @@ fn identity() -> Value {
     })
 }
 
-fn json_response(request: RequestBuilder) -> Result<Value, &'static str> {
-    decode(request.send().map_err(|_| REQUEST_ERROR)?)
+fn requires_totp(body: &Value) -> bool {
+    body["type"] == "tfa_check" || body["totp_required"] == true || body["requires_totp"] == true
 }
 
-fn decode(response: Response) -> Result<Value, &'static str> {
+fn json_response(request: RequestBuilder, secrets: &[&str]) -> Result<Value, String> {
+    json_response_with_status(request, secrets).map(|(_, body)| body)
+}
+
+fn json_response_with_status(
+    request: RequestBuilder,
+    secrets: &[&str],
+) -> Result<(StatusCode, Value), String> {
+    let response = request.send().map_err(transport_error)?;
+    Ok((response.status(), decode(response, secrets)?))
+}
+
+fn decode(response: Response, secrets: &[&str]) -> Result<Value, String> {
     let status = response.status();
-    let body: Value = response.json().map_err(|_| RESPONSE_ERROR)?;
-    if status.is_success() && body["error"].is_null() {
+    let bytes = response.bytes().map_err(transport_error)?;
+    let body = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(body) => body,
+        Err(_) => return Err(format!("RustDesk API HTTP {status}: {RESPONSE_ERROR}")),
+    };
+    if status.is_success() && body["error"].is_null() && body["ok"] != false {
         Ok(body)
     } else {
-        Err(REQUEST_ERROR)
+        Err(response_error(status, &body, secrets))
+    }
+}
+
+fn response_error(status: StatusCode, body: &Value, secrets: &[&str]) -> String {
+    let mut error = format!("RustDesk API HTTP {status}");
+    let detail = [
+        &body["message"],
+        &body["msg"],
+        &body["error"]["message"],
+        &body["error"],
+    ]
+    .into_iter()
+    .find_map(|field| {
+        field
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    });
+    if let Some(detail) = detail {
+        let mut detail = detail.to_owned();
+        for secret in secrets
+            .iter()
+            .copied()
+            .chain(
+                [
+                    "password",
+                    "access_token",
+                    "token",
+                    "secret",
+                    "refresh_token",
+                ]
+                .into_iter()
+                .filter_map(|key| body[key].as_str()),
+            )
+            .filter(|secret| !secret.is_empty())
+        {
+            detail = detail.replace(secret, "[redacted]");
+        }
+        let detail: String = detail
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(512)
+            .collect();
+        error.push_str(": ");
+        error.push_str(&detail);
+    } else if requires_totp(body) {
+        error.push_str(": Two-factor authentication (TOTP) required");
+    } else if status.is_success() {
+        error.push_str(": The server response did not contain a successful result");
+    }
+    error
+}
+
+fn transport_error(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut message = if error.is_timeout() {
+        "RustDesk API request timed out".to_owned()
+    } else {
+        format!("RustDesk API: {error}")
+    };
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        let detail = error.to_string();
+        if !message.ends_with(&detail) {
+            message.push_str(": ");
+            message.push_str(&detail);
+        }
+        cause = error.source();
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    #[test]
+    fn api_preserves_http_status_and_messages_without_credentials() {
+        for field in ["error", "message", "msg"] {
+            let body = json!({(field): "Wrong password TEST_PASSWORD; token TEST_TOKEN", "token": "TEST_TOKEN"});
+            let error = response_error(StatusCode::UNAUTHORIZED, &body, &["TEST_PASSWORD"]);
+            assert!(error.contains("401"));
+            assert!(error.contains("Wrong password"));
+            assert!(!error.contains("TEST_PASSWORD") && !error.contains("TEST_TOKEN"));
+        }
+        assert!(
+            response_error(StatusCode::FORBIDDEN, &json!({"totp_required": true}), &[])
+                .contains("TOTP")
+        );
+    }
+
+    #[test]
+    fn non_json_http_error_keeps_the_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            assert!(client.read(&mut request).unwrap() > 0);
+            client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops").unwrap();
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(TIMEOUT)
+            .build()
+            .unwrap();
+        let response = json_response(client.get(format!("http://{address}/")), &[]);
+        server.join().unwrap();
+        assert!(response.unwrap_err().contains("503 Service Unavailable"));
+    }
+
+    #[test]
+    fn transport_causes_are_reported_without_request_urls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(TIMEOUT)
+            .build()
+            .unwrap();
+        let error = json_response(
+            client.get(format!("http://{address}/?token=TEST_TOKEN")),
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.to_ascii_lowercase().contains("refused"), "{error}");
+        assert!(!error.contains("TEST_TOKEN"));
+    }
+
+    #[test]
+    fn request_timeout_has_an_actionable_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (finished, done) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_connection, _) = listener.accept().unwrap();
+            done.recv_timeout(TIMEOUT).unwrap();
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let error = json_response(client.get(format!("http://{address}/")), &[]).unwrap_err();
+        finished.send(()).unwrap();
+        server.join().unwrap();
+        assert!(error.contains("timed out"), "{error}");
     }
 }
