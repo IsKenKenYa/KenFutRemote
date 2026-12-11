@@ -1,0 +1,96 @@
+/* KenFutRemote 设计令牌：与 docs/design/kfr-tokens.css 保持完全一致 */
+:root {
+  --font-ui: -apple-system, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "HarmonyOS Sans SC", Roboto, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  --font-mono: "SF Mono", "Cascadia Mono", "Roboto Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  --fs-caption: 11px;
+  --fs-footnote: 12px;
+  --fs-body: 13px;
+  --fs-callout: 14px;
+  --fs-title3: 15px;
+  --fs-title2: 17px;
+  --fs-title1: 22px;
+  --fs-display: 28px;
+
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+
+  --r-control: 6px;
+  --r-row: 8px;
+  --r-card: 12px;
+  --r-panel: 16px;
+  --r-pill: 999px;
+
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 260ms;
+  --ease: cubic-bezier(.2, 0, 0, 1);
+
+  --brand-blue-1: #668DFF;
+  --brand-blue-2: #2346CD;
+  --brand-gold: #FCA106;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-window: #F5F6F8;
+  --bg-sidebar: #EEF0F3;
+  --bg-content: #FFFFFF;
+  --bg-elevated: #FFFFFF;
+  --bg-subtle: #F0F1F4;
+  --bg-hover: rgba(0, 0, 0, .05);
+  --bg-selected: rgba(53, 99, 233, .10);
+  --border-hairline: rgba(0, 0, 0, .08);
+  --border-strong: rgba(0, 0, 0, .14);
+  --text-primary: #1A1B1F;
+  --text-secondary: #5B5F68;
+  --text-tertiary: #8A8E97;
+  --accent: #3563E9;
+  --accent-hover: #2B55D6;
+  --accent-text: #3563E9;
+  --on-accent: #FFFFFF;
+  --success: #16A34A;
+  --success-text: #15803D;
+  --success-bg: rgba(22, 163, 74, .10);
+  --warning: #D97706;
+  --warning-bg: rgba(217, 119, 6, .10);
+  --danger: #DC2626;
+  --danger-bg: rgba(220, 38, 38, .08);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, .06);
+  --shadow-2: 0 8px 24px rgba(0, 0, 0, .12);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-window: #161618;
+  --bg-sidebar: #1C1C1F;
+  --bg-content: #1E1E21;
+  --bg-elevated: #26262A;
+  --bg-subtle: #2C2C31;
+  --bg-hover: rgba(255, 255, 255, .06);
+  --bg-selected: rgba(112, 150, 255, .18);
+  --border-hairline: rgba(255, 255, 255, .08);
+  --border-strong: rgba(255, 255, 255, .16);
+  --text-primary: #F2F3F5;
+  --text-secondary: #A4A8B2;
+  --text-tertiary: #767A84;
+  --accent: #3D6CF0;
+  --accent-hover: #5580F5;
+  --accent-text: #8AA8FF;
+  --on-accent: #FFFFFF;
+  --success: #34C759;
+  --success-text: #4ADE80;
+  --success-bg: rgba(52, 199, 89, .14);
+  --warning: #FBBF24;
+  --warning-bg: rgba(251, 191, 36, .12);
+  --danger: #F87171;
+  --danger-bg: rgba(248, 113, 113, .12);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, .4);
+  --shadow-2: 0 8px 24px rgba(0, 0, 0, .45);
+}

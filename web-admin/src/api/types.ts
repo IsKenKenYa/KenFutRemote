@@ -1,0 +1,126 @@
+export interface LoginRequest {
+  username: string
+  password: string
+  totp_code?: string
+}
+
+export interface LoginResponse {
+  token?: string
+  access_token?: string
+  username?: string
+  role?: string
+  is_admin?: boolean
+  totp_required?: boolean
+  message?: string
+}
+
+export interface AdminOverview {
+  online_devices: number
+  total_devices: number
+  active_relay_sessions: number
+  relay_tx_bps: number
+  relay_rx_bps: number
+  total_users: number
+  server_version: string
+  public_key: string
+  bootstrap_url: string
+  uptime_secs: number
+}
+
+export interface AdminDevice {
+  peer_id: string
+  device_name?: string
+  hostname?: string
+  os?: string
+  platform?: string
+  online: boolean
+  owner?: string
+  owner_username?: string
+  owner_user_id?: string
+  ip?: string
+  last_ip?: string
+  last_seen_unix?: number
+  last_seen_at?: string | number
+  version?: string
+}
+
+export interface AdminRelaySession {
+  id: string
+  peer_a?: string
+  peer_b?: string
+  source_peer_id?: string
+  target_peer_id?: string
+  forwarded_bytes: number
+  tx_bytes?: number
+  rx_bytes?: number
+  rate_limit_mbps?: number
+  max_mbps?: number
+  created_at_unix?: number
+  started_at?: string | number
+  duration_secs?: number
+}
+
+export interface AdminUser {
+  id: string
+  username: string
+  role?: string
+  is_admin?: boolean
+  disabled?: boolean
+  enabled?: boolean
+  status?: string
+  device_count?: number
+  created_at_unix?: number
+  created_at?: string | number
+}
+
+export interface CreateUserRequest {
+  username: string
+  password: string
+  is_admin?: boolean
+  role?: string
+}
+
+export interface PatchUserRequest {
+  disabled?: boolean
+  enabled?: boolean
+  is_admin?: boolean
+  role?: string
+}
+
+export interface AdminInvite {
+  code: string
+  max_uses: number
+  used_count: number
+  expires_at_unix?: number
+  expires_at?: string | number
+  created_at_unix?: number
+  created_at?: string | number
+  created_by?: string
+  note?: string
+  revoked?: boolean
+}
+
+export interface CreateInviteRequest {
+  max_uses: number
+  ttl_hours: number
+  note?: string
+}
+
+export interface AdminAuditLog {
+  id: string
+  actor?: string
+  actor_user_id?: string
+  actor_username?: string
+  action: string
+  target?: string
+  target_id?: string
+  detail?: string
+  ip?: string
+  created_at_unix?: number
+  created_at?: string | number
+}
+
+export interface AdminSettings {
+  allow_register: boolean
+  relay_max_mbps_per_session: number
+}
