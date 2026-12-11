@@ -11,6 +11,8 @@ fn main() {
             librustdesk::start_os_service();
         }
         "--server" => {
+            #[cfg(target_os = "macos")]
+            configure_macos_app_dir();
             hbb_common::init_log(false, "server");
             librustdesk::start_server(true, false);
         }
@@ -212,12 +214,26 @@ fn uninstall_os_service() -> Result<(), String> {
     let _ = Command::new("launchctl")
         .args(["bootout", "system", DAEMON_PLIST])
         .status();
+    let _ = Command::new("pkill")
+        .args(["-f", "com.iskenkenya.kfremote.service --server"])
+        .status();
     for path in [DAEMON_PLIST, AGENT_PLIST, HELPER_BIN] {
         if Path::new(path).exists() {
             std::fs::remove_file(path).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_app_dir() {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() && home != "/var/root" {
+            let dir = format!("{home}/Library/Application Support/KenFutRemote");
+            let _ = std::fs::create_dir_all(&dir);
+            *hbb_common::config::APP_DIR.write().unwrap() = dir;
+        }
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
