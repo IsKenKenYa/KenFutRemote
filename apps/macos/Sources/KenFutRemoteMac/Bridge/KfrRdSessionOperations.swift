@@ -34,12 +34,12 @@ struct KfrRdPreferredCodecReply: Decodable, Equatable, Sendable {
 }
 
 struct KfrRdPermanentPasswordStatus: Decodable, Sendable {
-    let hasPassword: Bool
-    let verificationMethod: String
-    let allowSameAccount: Bool?
+    var hasPassword: Bool
+    var verificationMethod: String
+    var allowSameAccount: Bool?
 }
 
-enum KfrRdVerificationMethod: String, CaseIterable, Identifiable, Encodable, Sendable {
+enum KfrRdVerificationMethod: String, CaseIterable, Codable, Identifiable, Sendable {
     case temporary = "use-temporary-password"
     case permanent = "use-permanent-password"
     case both = "use-both-passwords"
@@ -53,6 +53,17 @@ enum KfrRdVerificationMethod: String, CaseIterable, Identifiable, Encodable, Sen
         case .both: "一次性密码或固定密码"
         }
     }
+}
+
+struct KfrRdAudioDeviceList: Decodable, Sendable {
+    struct Device: Decodable, Identifiable, Sendable {
+        let id: String
+        let name: String
+        let isDefault: Bool
+    }
+
+    let devices: [Device]
+    var selected: String
 }
 
 enum KfrRdFileOperation: String, Sendable {

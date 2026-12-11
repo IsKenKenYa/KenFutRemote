@@ -100,10 +100,12 @@ struct DeviceDetailView: View {
                 Text(securityLabel)
             }
 
-            HStack(spacing: 5) {
-                Image(systemName: KfrIcon.monitor.rawValue)
-                    .accessibilityHidden(true)
-                Text(device.resolutionHint)
+            if !device.resolutionHint.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: KfrIcon.monitor.rawValue)
+                        .accessibilityHidden(true)
+                    Text(device.resolutionHint)
+                }
             }
 
             HStack(spacing: 5) {

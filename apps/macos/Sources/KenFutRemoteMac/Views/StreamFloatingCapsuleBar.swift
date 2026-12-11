@@ -12,6 +12,7 @@ enum StreamKeyChord: String, CaseIterable {
 
 
 struct StreamFloatingCapsuleBar: View {
+    let isFullScreen: Bool
     let deviceName: String
     let isLocalMacLoopback: Bool
     let routeLabel: String
@@ -56,6 +57,12 @@ struct StreamFloatingCapsuleBar: View {
     @State private var isExpanded = false
     @State private var isHovering = false
     @State private var isDimmed = false
+    @State private var isTucked = false
+    @State private var dockOffset: CGFloat = 0
+    @State private var dockWidth: CGFloat = 0
+    @State private var barWidth: CGFloat = 0
+    @GestureState private var dragOffset: CGFloat = 0
+    @State private var hoverTask: Task<Void, Never>?
     @State private var collapseTask: Task<Void, Never>?
 
     private var healthColor: Color {
@@ -80,18 +87,38 @@ struct StreamFloatingCapsuleBar: View {
 
 
     var body: some View {
-        capsuleContainer
-            .padding(.top, 14)
-            .padding(.horizontal, CcSpace.s3)
+        if isFullScreen {
+            floatingBar
+        } else {
+            StreamSessionTopBar(deviceName: deviceName, routeLabel: routeLabel, healthColor: healthColor) {
+                if isLocalMacLoopback {
+                    localLoopbackControls
+                } else {
+                    remoteControls
+                }
+                disconnectButton
+            }
+        }
+    }
+
+    private var floatingBar: some View {
+        Group {
+            if isTucked { edgeTab } else { capsuleContainer }
+        }
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { dockWidth = $0 }
             .onHover { hovering in
                 isHovering = hovering
+                hoverTask?.cancel()
+                hoverTask = nil
+                guard !isTucked else { return }
                 if hovering {
                     collapseTask?.cancel()
-                    collapseTask = nil
                     isDimmed = false
                     if !isExpanded {
-                        withAnimation(reduceMotion ? nil : CcMotion.easeFast) {
-                            isExpanded = true
+                        hoverTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(300))
+                            guard !Task.isCancelled, isHovering, !isTucked, dragOffset == 0 else { return }
+                            expand()
                         }
                     }
                 } else {
@@ -100,9 +127,57 @@ struct StreamFloatingCapsuleBar: View {
             }
             .onAppear(perform: scheduleAutoCollapse)
             .onDisappear {
+                hoverTask?.cancel()
+                hoverTask = nil
                 collapseTask?.cancel()
                 collapseTask = nil
+                isHovering = false
             }
+            .padding(.top, isTucked ? 0 : 14)
+            .offset(x: clampedOffset(clampedOffset(dockOffset) + dragOffset))
+            .frame(maxWidth: .infinity)
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { barWidth = $0 }
+    }
+
+    private func clampedOffset(_ offset: CGFloat) -> CGFloat {
+        let limit = max(0, (barWidth - dockWidth) / 2 - CcSpace.s3)
+        return min(limit, max(-limit, offset))
+    }
+
+    private func expand() {
+        hoverTask?.cancel()
+        collapseTask?.cancel()
+        isDimmed = false
+        withAnimation(reduceMotion ? nil : CcMotion.easeFast) {
+            isTucked = false
+            isExpanded = true
+        }
+        if !isHovering { scheduleAutoCollapse() }
+    }
+
+    private var dragHandle: some View {
+        Image(systemName: "line.3.horizontal")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(CcPalette.overlayMuted)
+            .frame(width: 20, height: 28)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(coordinateSpace: .global)
+                .updating($dragOffset) { value, offset, _ in offset = value.translation.width }
+                .onChanged { _ in hoverTask?.cancel() }
+                .onEnded { value in dockOffset = clampedOffset(clampedOffset(dockOffset) + value.translation.width) })
+            .help("拖动控制栏")
+    }
+
+    private var edgeTab: some View {
+        Button(action: expand) {
+            Image(systemName: KfrIcon.chevronDown.rawValue)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(CcPalette.overlayText)
+                .frame(width: 32, height: 14)
+                .background(CcPalette.overlayBg, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("显示远控控制栏")
     }
 
     private var capsuleContainer: some View {
@@ -143,45 +218,39 @@ struct StreamFloatingCapsuleBar: View {
     }
 
     private var collapsedPill: some View {
-        Button {
-            collapseTask?.cancel()
-            isDimmed = false
-            withAnimation(reduceMotion ? nil : CcMotion.easeBase) {
-                isExpanded = true
+        HStack(spacing: 0) {
+            dragHandle
+            Button(action: expand) {
+                HStack(spacing: CcSpace.s2) {
+                    CcStatusDot(color: healthColor)
+                    Text(deviceName)
+                        .font(CcType.footnoteMedium)
+                        .foregroundStyle(CcPalette.overlayText)
+                        .lineLimit(1)
+                    Text(collapsedSummaryText)
+                        .font(CcType.footnote.monospacedDigit())
+                        .foregroundStyle(CcPalette.overlayMuted)
+                        .lineLimit(1)
+                    Image(systemName: KfrIcon.chevronDown.rawValue)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(CcPalette.overlayMuted)
+                }
+                .padding(.trailing, CcSpace.s3)
+                .frame(height: 30)
+                .contentShape(Rectangle())
             }
-            if !isHovering { scheduleAutoCollapse() }
-        } label: {
-            HStack(spacing: CcSpace.s2) {
-                CcStatusDot(color: healthColor)
-                Text(deviceName)
-                    .font(CcType.footnoteMedium)
-                    .foregroundStyle(CcPalette.overlayText)
-                    .lineLimit(1)
-                Text(collapsedSummaryText)
-                    .font(CcType.footnote.monospacedDigit())
-                    .foregroundStyle(CcPalette.overlayMuted)
-                    .lineLimit(1)
-                Image(systemName: KfrIcon.chevronDown.rawValue)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(CcPalette.overlayMuted)
-            }
-            .padding(.horizontal, CcSpace.s3)
-            .frame(height: 30)
-            .modifier(CcGlassSurface(
-                shape: Capsule(),
-                tint: CcPalette.overlayBg,
-                interactive: true,
-                dark: true
-            ))
+            .buttonStyle(.plain)
+            .accessibilityLabel("展开远控控制栏，\(deviceName) \(collapsedSummaryText)")
         }
-        .buttonStyle(.plain)
+        .modifier(CcGlassSurface(shape: Capsule(), tint: CcPalette.overlayBg, interactive: true, dark: true))
         .opacity(isDimmed ? 0.65 : 1.0)
-        .accessibilityLabel("展开远控控制栏，\(deviceName) \(collapsedSummaryText)")
     }
 
     private var expandedDock: some View {
         HStack(spacing: CcSpace.s1) {
+            dragHandle
             Button {
+                hoverTask?.cancel()
                 collapseTask?.cancel()
                 withAnimation(reduceMotion ? nil : CcMotion.easeFast) {
                     isExpanded = false
@@ -215,20 +284,26 @@ struct StreamFloatingCapsuleBar: View {
 
             capsuleDivider
 
-            Button(action: onDisconnect) {
-                HStack(spacing: 5) {
-                    Image(systemName: KfrIcon.disconnect.rawValue)
-                        .font(.system(size: 13))
-                    Text("断开")
-                        .font(CcType.footnoteMedium)
+            Button {
+                hoverTask?.cancel()
+                collapseTask?.cancel()
+                dockOffset = clampedOffset(dockOffset)
+                withAnimation(reduceMotion ? nil : CcMotion.easeFast) {
+                    isExpanded = false
+                    isTucked = true
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .frame(height: 28)
-                .background(CcPalette.overlayDanger, in: Capsule())
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(CcPalette.overlayText)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("断开远控连接")
+            .help("隐藏控制栏")
+            .accessibilityLabel("隐藏控制栏")
+
+            disconnectButton
         }
         .padding(5)
         .modifier(CcGlassSurface(
@@ -238,9 +313,33 @@ struct StreamFloatingCapsuleBar: View {
         ))
     }
 
+    private var disconnectButton: some View {
+        Button(action: onDisconnect) {
+            Label("断开", systemImage: KfrIcon.disconnect.rawValue)
+                .font(CcType.footnoteMedium)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(CcPalette.overlayDanger, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("断开远控连接")
+    }
+
     @ViewBuilder
     private var remoteControls: some View {
-        // 显示器切换
+        if isFullScreen {
+            floatingDisplaySelector
+        } else if remoteDisplays.count > 1 {
+            displayTabs
+        }
+
+        streamPresetMenu
+        remoteSessionControls
+    }
+
+    @ViewBuilder
+    private var floatingDisplaySelector: some View {
         if remoteDisplays.count <= 1 {
             capsuleButton(
                 title: "屏 1",
@@ -275,7 +374,34 @@ struct StreamFloatingCapsuleBar: View {
             .help("切换远端显示器")
         }
 
-        // 三档帧率与画质预设
+    }
+
+    private var displayTabs: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 2) {
+                ForEach(remoteDisplays) { display in
+                    let selected = display.index == activeDisplayIndex
+                    Button {
+                        onSelectDisplay(display.index)
+                    } label: {
+                        Text("屏 \(Int(display.index) + 1)")
+                            .font(CcType.footnoteMedium)
+                            .foregroundStyle(CcPalette.overlayText)
+                            .frame(width: 42, height: 24)
+                            .background(selected ? CcPalette.accent : CcPalette.overlayBtn, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(display.label)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
+        .frame(width: min(174, CGFloat(remoteDisplays.count) * 44 - 2), height: 24)
+        .accessibilityLabel("切换远端显示器")
+    }
+
+    private var streamPresetMenu: some View {
         Menu {
             ForEach(StreamPreset.allCases) { preset in
                 Button {
@@ -295,7 +421,10 @@ struct StreamFloatingCapsuleBar: View {
         .fixedSize()
         .disabled(!rustDeskReady)
         .help("切换帧率与画质档位")
+    }
 
+    @ViewBuilder
+    private var remoteSessionControls: some View {
         // 控制 / 仅观看模式
         let viewing = input.isViewOnly || !input.canControl
         capsuleIconButton(
@@ -310,6 +439,7 @@ struct StreamFloatingCapsuleBar: View {
         // 键盘映射
         Menu {
             StreamKeyboardControls(settings: $keyboardSettings)
+            Toggle("反转滚动方向", isOn: $keyboardSettings.naturalScroll)
         } label: {
             capsuleIconMenuLabel(icon: .keyboard, active: keyboardSettings.systemShortcutPassthrough)
         }
@@ -531,6 +661,44 @@ struct StreamFloatingCapsuleBar: View {
             .frame(width: 28, height: 28)
             .background(active ? CcPalette.accent : Color.clear, in: Capsule())
             .contentShape(Capsule())
+    }
+}
+
+struct StreamSessionTopBar<Controls: View>: View {
+    let deviceName: String
+    let routeLabel: String
+    let healthColor: Color
+    @ViewBuilder let controls: Controls
+
+    var body: some View {
+        HStack(spacing: 8) {
+            CcStatusDot(color: healthColor)
+                .accessibilityHidden(true)
+            Text(deviceName)
+                .font(CcType.footnoteMedium)
+                .foregroundStyle(CcPalette.overlayText)
+                .lineLimit(1)
+                .help(deviceName)
+            Text(routeLabel)
+                .font(CcType.footnote)
+                .foregroundStyle(CcPalette.overlayMuted)
+                .lineLimit(1)
+            if #available(macOS 15.0, *) {
+                Rectangle()
+                    .fill(.clear)
+                    .contentShape(Rectangle())
+                    .gesture(WindowDragGesture())
+                    .accessibilityHidden(true)
+            } else {
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: CcSpace.s1) { controls }
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.leading, 76)
+        .padding(.trailing, 8)
+        .frame(height: 34)
+        .background(Color(srgbHex: 0x141418))
     }
 }
 

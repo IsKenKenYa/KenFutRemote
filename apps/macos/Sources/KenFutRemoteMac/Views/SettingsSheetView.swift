@@ -31,10 +31,8 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
 struct SettingsSheetView: View {
     @Bindable var store: AppStore
-    @Environment(\.dismissWindow) private var dismissWindow
     @AppStorage("kfr.appearance") private var appearanceRaw: String = KfrAppearanceMode.system.rawValue
 
-    @State private var selectedTab: SettingsTab
     @State private var launchStatus: String?
     @State private var launchAtLogin = false
     @State private var changingLaunchAtLogin = false
@@ -45,13 +43,9 @@ struct SettingsSheetView: View {
     @State private var streamStatus: (isError: Bool, text: String)?
     @State private var networkStatus: (isError: Bool, text: String)?
     @State private var networkBusy = false
+    @State private var exportingDiagnostics = false
     @State private var copiedVersion = false
     @State private var showThirdPartyNotices = false
-
-    init(store: AppStore) {
-        self.store = store
-        _selectedTab = State(initialValue: store.settingsInitialTab)
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -60,7 +54,7 @@ struct SettingsSheetView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: CcSpace.s4) {
-                    switch selectedTab {
+                    switch store.settingsTab {
                     case .general:
                         generalTab
                     case .security:
@@ -85,17 +79,12 @@ struct SettingsSheetView: View {
         .ignoresSafeArea(.container, edges: .top)
         .frame(width: 680, height: 560)
         .background(CcPalette.bgContent)
-        .onAppear {
-            selectedTab = store.settingsInitialTab
-            launchAtLogin = SMAppService.mainApp.status == .enabled
-            store.permissions.refreshAllNoPrompt()
-            store.diagnostics.refreshHardwareProfile(engineAbiVersion: store.engineAbiVersion)
-        }
-        .onChange(of: store.settingsInitialTab) { _, nextTab in
-            selectedTab = nextTab
+        .task {
+            await updateLaunchAtLogin()
+            await store.diagnostics.refreshHardwareProfile(engineAbiVersion: store.engineAbiVersion)
         }
         .onExitCommand {
-            dismissWindow(id: "settings")
+            NSApp.keyWindow?.performClose(nil)
         }
         .sheet(isPresented: $showThirdPartyNotices) {
             thirdPartyNoticesSheet
@@ -107,7 +96,7 @@ struct SettingsSheetView: View {
     private var settingsHeader: some View {
         VStack(spacing: 4) {
             ZStack {
-                Text(selectedTab.rawValue)
+                Text(store.settingsTab.rawValue)
                     .font(CcType.bodySemibold)
                     .foregroundStyle(CcPalette.textPrimary)
             }
@@ -116,9 +105,9 @@ struct SettingsSheetView: View {
 
             HStack(spacing: 2) {
                 ForEach(SettingsTab.allCases) { tab in
-                    let isSelected = selectedTab == tab
+                    let isSelected = store.settingsTab == tab
                     Button {
-                        selectedTab = tab
+                        store.settingsTab = tab
                     } label: {
                         VStack(spacing: 3) {
                             ZStack(alignment: .topTrailing) {
@@ -172,26 +161,7 @@ struct SettingsSheetView: View {
                 ) {
                     Toggle("开机自动启动", isOn: Binding(
                         get: { launchAtLogin },
-                        set: { enabled in
-                            Task {
-                                changingLaunchAtLogin = true
-                                defer {
-                                    launchAtLogin = SMAppService.mainApp.status == .enabled
-                                    changingLaunchAtLogin = false
-                                }
-                                do {
-                                    if enabled {
-                                        try await Task.detached { try SMAppService.mainApp.register() }.value
-                                    } else {
-                                        try await Task.detached { try SMAppService.mainApp.unregister() }.value
-                                    }
-                                    launchStatus = SMAppService.mainApp.status == .requiresApproval
-                                        ? "请在系统设置的登录项中允许 KenFutRemote。" : nil
-                                } catch {
-                                    launchStatus = error.localizedDescription
-                                }
-                            }
-                        }
+                        set: { enabled in Task { await updateLaunchAtLogin(enabled) } }
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
@@ -221,21 +191,20 @@ struct SettingsSheetView: View {
                 }
             }
 
+            MacSettingsGroup(title: "电源") {
+                MacSettingsRow(title: "始终保持唤醒（无连接时也不休眠）") {
+                    Toggle("始终保持唤醒（无连接时也不休眠）", isOn: $store.keepAwakeAlways)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+            }
+
             MacSettingsGroup(title: "被控") {
                 MacSettingsRow(
                     title: "被控时遮挡本机屏幕并静音",
                     subtitle: "物理显示器显示黑屏、扬声器静音；断开或锁屏后自动恢复（Ctrl+Option+Shift+P 退出）"
                 ) {
-                    Toggle("被控时遮挡本机屏幕并静音", isOn: Binding(
-                        get: { store.privacyScreen.isActive },
-                        set: { enabled in
-                            if enabled {
-                                store.privacyScreen.activate(muteLocalSpeaker: true)
-                            } else {
-                                store.privacyScreen.deactivate()
-                            }
-                        }
-                    ))
+                    Toggle("被控时遮挡本机屏幕并静音", isOn: $store.autoPrivacyScreenOnIncoming)
                     .labelsHidden()
                     .toggleStyle(.switch)
                 }
@@ -407,6 +376,8 @@ struct SettingsSheetView: View {
                 .padding(.vertical, CcSpace.s2)
             }
 
+            AudioDeviceSettingsView(service: store.rdService)
+
             MacSettingsGroup(title: "硬件") {
                 if let hw = store.diagnostics.hardwareProfile {
                     let codecs = [
@@ -426,7 +397,7 @@ struct SettingsSheetView: View {
                 } else {
                     MacSettingsRow(title: "硬件编解码", subtitle: "正在探测 VideoToolbox 支持情况") {
                         Button("刷新探测") {
-                            store.diagnostics.refreshHardwareProfile(engineAbiVersion: store.engineAbiVersion)
+                            Task { await store.diagnostics.refreshHardwareProfile(engineAbiVersion: store.engineAbiVersion) }
                         }
                         .buttonStyle(KfrActionButtonStyle(variant: .secondary))
                     }
@@ -516,6 +487,7 @@ struct SettingsSheetView: View {
                             Task { await syncServerConfig() }
                         }
                         .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                        .fixedSize(horizontal: true, vertical: false)
                         .disabled(networkBusy || serverUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
@@ -636,17 +608,10 @@ struct SettingsSheetView: View {
                         .buttonStyle(KfrActionButtonStyle(variant: .secondary))
 
                         Button("导出…") {
-                            do {
-                                let url = try store.diagnostics.exportDiagnosticBundle(
-                                    permissions: store.permissions,
-                                    engineAbiVersion: store.engineAbiVersion
-                                )
-                                NSWorkspace.shared.activateFileViewerSelecting([url])
-                            } catch {
-                                store.alertMessage = "导出诊断包失败：\(error.localizedDescription)"
-                            }
+                            Task { await exportDiagnostics() }
                         }
                         .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                        .disabled(exportingDiagnostics)
                     }
                 }
 
@@ -788,8 +753,6 @@ struct SettingsSheetView: View {
     }
 
     private func selectStreamPreset(_ preset: StreamPreset) {
-        store.settings.streamPreset = preset
-        store.settings.targetFps = preset.targetFps
         streamStatus = nil
         Task {
             do {
@@ -801,7 +764,6 @@ struct SettingsSheetView: View {
     }
 
     private func selectPreferredCodec(_ codec: PreferredVideoCodec) {
-        store.settings.preferredCodec = codec
         streamStatus = nil
         Task {
             do {
@@ -809,6 +771,48 @@ struct SettingsSheetView: View {
             } catch {
                 streamStatus = (true, error.localizedDescription)
             }
+        }
+    }
+
+    private func updateLaunchAtLogin(_ requestedValue: Bool? = nil) async {
+        guard !changingLaunchAtLogin else { return }
+        changingLaunchAtLogin = true
+        let (enabled, message): (Bool, String?) = await Task.detached(priority: .userInitiated) {
+            let service = SMAppService.mainApp
+            var message: String?
+            do {
+                if let requestedValue {
+                    if requestedValue {
+                        try service.register()
+                    } else {
+                        try service.unregister()
+                    }
+                }
+            } catch {
+                message = error.localizedDescription
+            }
+            let status = service.status
+            if message == nil, status == .requiresApproval {
+                message = "请在系统设置的登录项中允许 KenFutRemote。"
+            }
+            return (status == .enabled, message)
+        }.value
+        launchAtLogin = enabled
+        launchStatus = message
+        changingLaunchAtLogin = false
+    }
+
+    private func exportDiagnostics() async {
+        guard !exportingDiagnostics else { return }
+        exportingDiagnostics = true
+        defer { exportingDiagnostics = false }
+        do {
+            let url = try await store.diagnostics.exportDiagnosticBundle(
+                permissions: store.permissions, engineAbiVersion: store.engineAbiVersion
+            )
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch {
+            store.alertMessage = "导出诊断包失败：\(error.localizedDescription)"
         }
     }
 
@@ -829,6 +833,59 @@ struct SettingsSheetView: View {
             }
         } catch {
             networkStatus = (true, error.localizedDescription)
+        }
+    }
+}
+
+private struct AudioDeviceSettingsView: View {
+    let service: KfrRdService
+    @State private var devices: KfrRdAudioDeviceList?
+    @State private var saving = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Group {
+            if let devices, !devices.devices.isEmpty {
+                MacSettingsGroup(title: "音频") {
+                    MacSettingsRow(title: "音频设备", subtitle: errorMessage) {
+                        Picker("音频设备", selection: Binding(
+                            get: { self.devices?.selected ?? devices.selected },
+                            set: { id in Task { await selectDevice(id) } }
+                        )) {
+                            if !devices.devices.contains(where: { $0.id == devices.selected }) {
+                                Text("当前设备不可用").tag(devices.selected)
+                            }
+                            ForEach(devices.devices) { device in
+                                Text(device.name).tag(device.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 220)
+                        .disabled(saving)
+                    }
+                }
+            }
+        }
+        .task {
+            do {
+                devices = try await service.perform { try $0.listAudioDevices() }
+            } catch {
+                // 连接组件尚未就绪时，隐藏音频设备选择。
+                devices = nil
+            }
+        }
+    }
+
+    private func selectDevice(_ id: String) async {
+        guard !saving, id != devices?.selected else { return }
+        saving = true
+        errorMessage = nil
+        defer { saving = false }
+        do {
+            let selected = try await service.perform { try $0.setAudioDevice(id) }
+            devices?.selected = selected
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

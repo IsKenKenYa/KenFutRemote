@@ -5,14 +5,15 @@ import SwiftUI
 
 struct DeviceGridView: View {
     let devices: [DeviceItem]
-    let rustDeskPeerIDs: Set<String>
-    let onRefresh: () -> Void
     let onSelect: (DeviceItem) -> Void
     let onConnect: (DeviceItem) -> Void
     let onWatch: (DeviceItem) -> Void
     let onToggleFavorite: (DeviceItem) -> Void
     let onEditAddressBook: (DeviceItem) -> Void
     let onRevokeOrRemove: (DeviceItem) -> Void
+    let onAddDevice: () -> Void
+    let onConnectByID: () -> Void
+    let onSignIn: (() -> Void)?
 
     @State private var searchText = ""
 
@@ -44,7 +45,6 @@ struct DeviceGridView: View {
                         ForEach(filteredDevices) { device in
                             DeviceGridCard(
                                 device: device,
-                                isRustDeskPeer: rustDeskPeerIDs.contains(device.id),
                                 onSelect: { onSelect(device) },
                                 onConnect: { onConnect(device) },
                                 onWatch: { onWatch(device) },
@@ -100,12 +100,18 @@ struct DeviceGridView: View {
 
     @ViewBuilder
     private var emptyState: some View {
-        if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            ContentUnavailableView(
-                "暂无已登记设备",
-                systemImage: KfrIcon.device.rawValue,
-                description: Text("前往「添加直连设备」或「远程协助」连接新设备。")
-            )
+        if devices.isEmpty {
+            ContentUnavailableView {
+                Label("暂无远程设备", systemImage: KfrIcon.device.rawValue)
+            } description: {
+                EmptyView()
+            } actions: {
+                Button("添加直连设备", action: onAddDevice)
+                Button("连接设备 ID", action: onConnectByID)
+                if let onSignIn {
+                    Button("登录账户", action: onSignIn)
+                }
+            }
         } else {
             ContentUnavailableView.search(text: searchText)
         }
@@ -114,7 +120,6 @@ struct DeviceGridView: View {
 
 private struct DeviceGridCard: View {
     let device: DeviceItem
-    let isRustDeskPeer: Bool
     let onSelect: () -> Void
     let onConnect: () -> Void
     let onWatch: () -> Void
@@ -125,7 +130,6 @@ private struct DeviceGridCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
-    private var isLocalMac: Bool { device.id == "local-this-mac" }
     private var isFavorite: Bool { device.displayName.hasPrefix("★ ") }
     private var cleanName: String { isFavorite ? String(device.displayName.dropFirst(2)) : device.displayName }
 
@@ -189,53 +193,28 @@ private struct DeviceGridCard: View {
         .animation(reduceMotion ? nil : CcMotion.easeFast, value: hovering)
         .onHover { hovering = $0 }
         .contentShape(.rect(cornerRadius: CcRadius.card))
-        .simultaneousGesture(
-            TapGesture(count: 2).onEnded {
-                if device.isOnline || isRustDeskPeer {
-                    onConnect()
-                } else {
-                    onSelect()
-                }
-            }
+        .gesture(
+            TapGesture(count: 2).onEnded { onConnect() }
+                .exclusively(before: TapGesture().onEnded { onSelect() })
         )
-        .overlay(alignment: .bottomTrailing) {
-            EmptyView()
-        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(cleanName)，\(statusText)")
         .accessibilityAction(named: "查看详情", onSelect)
-        .accessibilityAction(named: "进入桌面") {
-            if device.isOnline || isRustDeskPeer { onConnect() }
-        }
-        .background {
-            Button(action: onSelect) {
-                Color.clear
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("查看 \(cleanName) 详情")
-        }
+        .accessibilityAction(named: "进入桌面", onConnect)
         .contextMenu {
             Button("查看详情", systemImage: KfrIcon.info.rawValue, action: onSelect)
             Divider()
             Button("进入桌面", systemImage: KfrIcon.enter.rawValue, action: onConnect)
-                .disabled(!device.isOnline && !isRustDeskPeer)
             Button("仅观看", systemImage: KfrIcon.viewOnly.rawValue, action: onWatch)
-                .disabled(!device.isOnline && !isRustDeskPeer)
-            if isRustDeskPeer {
-                Divider()
-                Button(isFavorite ? "取消收藏" : "收藏设备", systemImage: KfrIcon.favorite.rawValue, action: onToggleFavorite)
-                Button("编辑别名…", systemImage: KfrIcon.edit.rawValue, action: onEditAddressBook)
-            }
-            if isRustDeskPeer && !isLocalMac {
-                Divider()
-                Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive, action: onRevokeOrRemove)
-            }
+            Divider()
+            Button(isFavorite ? "取消收藏" : "收藏设备", systemImage: KfrIcon.favorite.rawValue, action: onToggleFavorite)
+            Button("编辑别名…", systemImage: KfrIcon.edit.rawValue, action: onEditAddressBook)
+            Divider()
+            Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive, action: onRevokeOrRemove)
         }
     }
 
     private var statusText: String {
-        if isLocalMac { return "本机" }
-        if !device.isOnline { return isRustDeskPeer ? "离线" : "离线" }
-        return isRustDeskPeer ? "在线" : "直连"
+        device.isOnline ? "在线" : "离线"
     }
 }

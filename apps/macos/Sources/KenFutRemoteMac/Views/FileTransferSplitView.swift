@@ -17,14 +17,31 @@ struct FileTransferSplitView: View {
     @State private var submittingOverride = false
     @State private var showNewFolder = false
     @State private var folderName = ""
-    @State private var removal: KfrRdDirectoryEntry?
+    @State private var removal: Removal?
+    @State private var submittingBatch = false
 
     private struct Pane {
         var directory: KfrRdDirectory?
         var path = ""
-        var selection: String?
+        var selection: Set<String> = []
         var loading = false
-        var selectedEntry: KfrRdDirectoryEntry? { directory?.entries.first { $0.id == selection } }
+        var selectedEntries: [KfrRdDirectoryEntry] { directory?.entries.filter { selection.contains($0.path) } ?? [] }
+
+        mutating func update(_ listing: KfrRdDirectory) {
+            if directory?.path != listing.path {
+                selection.removeAll()
+            } else if !selection.isEmpty {
+                selection.formIntersection(listing.entries.lazy.map(\.path))
+            }
+            directory = listing
+            path = listing.path
+            loading = false
+        }
+    }
+
+    private struct Removal {
+        let entries: [KfrRdDirectoryEntry]
+        let isRemote: Bool
     }
 
     private struct DirectoryParameters: Encodable, Sendable {
@@ -40,6 +57,7 @@ struct FileTransferSplitView: View {
     private struct RemoveParameters: Encodable, Sendable {
         let path: String
         let is_dir: Bool
+        let is_remote: Bool
     }
 
     private struct JobParameters: Encodable, Sendable {
@@ -67,16 +85,22 @@ struct FileTransferSplitView: View {
             .disabled(!ready)
             HStack {
                 Button("上传 →") { transfer(upload: true) }
-                    .disabled(local.selectedEntry == nil || remote.directory == nil)
+                    .disabled(local.selection.isEmpty || remote.directory == nil)
                 Button("← 下载") { transfer(upload: false) }
-                    .disabled(remote.selectedEntry == nil || local.directory == nil)
+                    .disabled(remote.selection.isEmpty || local.directory == nil)
                 Spacer()
                 Button("新建远端文件夹") { folderName = ""; showNewFolder = true }
                     .disabled(remote.directory == nil)
-                Button("删除远端项目", role: .destructive) { removal = remote.selectedEntry }
-                    .disabled(remote.selectedEntry == nil)
+                Button("删除本机所选", role: .destructive) {
+                    removal = Removal(entries: local.selectedEntries, isRemote: false)
+                }
+                .disabled(local.selection.isEmpty)
+                Button("删除远端所选", role: .destructive) {
+                    removal = Removal(entries: remote.selectedEntries, isRemote: true)
+                }
+                .disabled(remote.selection.isEmpty)
             }
-            .disabled(!ready || local.loading || remote.loading)
+            .disabled(!ready || local.loading || remote.loading || submittingBatch)
             if let request = overrides.first {
                 HStack {
                     Text("目标已存在：\(request.path)").lineLimit(2)
@@ -114,21 +138,26 @@ struct FileTransferSplitView: View {
             Button("新建") { createFolder() }
                 .disabled(!Self.isFileName(folderName))
         }
-        .alert("删除远端项目", isPresented: Binding(
+        .alert("删除所选项目", isPresented: Binding(
             get: { removal != nil },
             set: { if !$0 { removal = nil } }
-        ), presenting: removal) { entry in
+        ), presenting: removal) { request in
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) {
-                Task { await mutate(.remove, RemoveParameters(path: entry.path, is_dir: entry.isDirectory)) }
+                performBatch(request.entries) { entry in
+                    let reply = try await call(.remove, RemoveParameters(path: entry.path, is_dir: entry.isDirectory,
+                                                                         is_remote: request.isRemote))
+                    track(reply)
+                }
             }
-        } message: { entry in
-            Text("确定删除「\(entry.name)」？")
+        } message: { request in
+            Text("确定删除\(request.isRemote ? "远端" : "本机")选中的 \(request.entries.count) 个项目？")
         }
     }
 
     private func pane(_ title: String, state: Binding<Pane>, isRemote: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let parent = state.wrappedValue.directory.flatMap { Self.parentPath(of: $0.path, isRemote: isRemote) }
+        return VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.subheadline.weight(.semibold))
             HStack {
                 TextField("目录路径", text: state.path)
@@ -138,23 +167,46 @@ struct FileTransferSplitView: View {
                     .disabled(state.wrappedValue.loading)
                 Button("主目录") { open("", isRemote: isRemote) }
                     .disabled(state.wrappedValue.loading)
+                Button("..") {
+                    if let parent { open(parent, isRemote: isRemote) }
+                }
+                .help("打开上级目录")
+                .disabled(parent == nil || state.wrappedValue.loading)
                 if state.wrappedValue.loading { ProgressView().controlSize(.small) }
             }
-            List(state.wrappedValue.directory?.entries ?? [], selection: state.selection) { entry in
-                HStack {
-                    Label(entry.name, systemImage: entry.isDirectory ? "folder" : "doc")
-                        .lineLimit(1)
-                    Spacer()
-                    if entry.isDirectory {
-                        Button("打开") { open(entry.path, isRemote: isRemote) }
-                            .buttonStyle(.borderless)
-                            .disabled(state.wrappedValue.loading)
-                    } else {
-                        Text(entry.size.formatted(.byteCount(style: .file)))
-                            .foregroundStyle(.secondary)
+            List(selection: state.selection) {
+                if let parent {
+                    Button {
+                        open(parent, isRemote: isRemote)
+                    } label: {
+                        Label("..", systemImage: "arrow.up")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .selectionDisabled()
+                    .disabled(state.wrappedValue.loading)
                 }
-                .tag(entry.id)
+                ForEach(state.wrappedValue.directory?.entries ?? []) { entry in
+                    HStack {
+                        Label(entry.name, systemImage: entry.isDirectory ? "folder" : "doc")
+                            .lineLimit(1)
+                        Spacer()
+                        if entry.isDirectory {
+                            Button("打开") { open(entry.path, isRemote: isRemote) }
+                                .buttonStyle(.borderless)
+                                .disabled(state.wrappedValue.loading)
+                        } else {
+                            Text(FileTransferFormatting.size(entry.size))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture(count: 2).onEnded {
+                        if entry.isDirectory { open(entry.path, isRemote: isRemote) }
+                    })
+                    .tag(entry.path)
+                }
             }
         }
         .padding(8)
@@ -174,9 +226,9 @@ struct FileTransferSplitView: View {
                 } else {
                     ProgressView().controlSize(.small)
                 }
-                Text("任务 \(job.id) · 已传输 \(job.finishedSize.formatted(.byteCount(style: .file)))")
+                Text("任务 \(job.id) · 已传输 \(FileTransferFormatting.size(job.finishedSize))")
                 if job.speed > 0 {
-                    Text("\(job.speed.formatted(.number.precision(.fractionLength(0)))) 字节/秒")
+                    Text(FileTransferFormatting.speed(job.speed))
                 }
                 Button("取消") { cancel(job.id) }.disabled(!ready)
             }
@@ -201,9 +253,9 @@ struct FileTransferSplitView: View {
                 switch event.payload {
                 case .directory(let directory):
                     if directory.isLocal == true {
-                        local = Pane(directory: directory, path: directory.path)
+                        local.update(directory)
                     } else {
-                        remote = Pane(directory: directory, path: directory.path)
+                        remote.update(directory)
                     }
                 case .fileJob(let job):
                     guard !cancelledJobs.contains(job.id) else { continue }
@@ -255,25 +307,47 @@ struct FileTransferSplitView: View {
     }
 
     private func transfer(upload: Bool) {
-        let source = upload ? local.selectedEntry : remote.selectedEntry
+        let sources = upload ? local.selectedEntries : remote.selectedEntries
         let destination = upload ? remote.directory : local.directory
-        guard ready, let source, let destination else { return }
-        guard !destination.path.isEmpty, Self.isFileName(source.name) else {
+        guard ready, let destination, !sources.isEmpty else { return }
+        guard !destination.path.isEmpty, sources.allSatisfy({ Self.isFileName($0.name) }) else {
             errorMessage = "请选择可写入的目标目录，并检查文件名。"
             return
         }
-        let to = Self.join(destination.path, source.name)
+        performBatch(sources) { source in
+            let to = Self.join(destination.path, source.name, isRemote: upload)
+            let reply = try await call(upload ? .upload : .download, TransferParameters(path: source.path, to: to))
+            track(reply, upload: upload)
+        }
+    }
+
+    private func performBatch(_ entries: [KfrRdDirectoryEntry],
+                              operation: @escaping (KfrRdDirectoryEntry) async throws -> Void) {
+        guard ready, !submittingBatch, !entries.isEmpty else { return }
+        submittingBatch = true
+        errorMessage = nil
         Task {
-            do {
-                let reply = try await call(upload ? .upload : .download, TransferParameters(path: source.path, to: to))
-                if let id = reply.jobId, jobs[id]?.done != true {
-                    uploads[id] = upload
-                    if jobs[id] == nil { queuedJobs.insert(id) }
+            defer { submittingBatch = false }
+            var failures = 0
+            var firstError: String?
+            for entry in entries {
+                guard ready else { return }
+                do { try await operation(entry) }
+                catch {
+                    failures += 1
+                    if firstError == nil { firstError = error.localizedDescription }
                 }
-            } catch {
-                errorMessage = error.localizedDescription
+            }
+            if let firstError {
+                errorMessage = "\(failures) 个项目未能提交。\(firstError)"
             }
         }
+    }
+
+    private func track(_ reply: KfrRdFileReply, upload: Bool? = nil) {
+        guard let id = reply.jobId, jobs[id]?.done != true else { return }
+        if let upload { uploads[id] = upload }
+        if jobs[id] == nil { queuedJobs.insert(id) }
     }
 
     private func createFolder() {
@@ -281,7 +355,7 @@ struct FileTransferSplitView: View {
             errorMessage = "请打开远端目标目录并输入有效的文件夹名称。"
             return
         }
-        let path = Self.join(directory.path, folderName)
+        let path = Self.join(directory.path, folderName, isRemote: true)
         Task { await mutate(.createDirectory, DirectoryParameters(path: path, is_remote: true)) }
     }
 
@@ -289,7 +363,7 @@ struct FileTransferSplitView: View {
         guard ready else { return }
         do {
             let reply = try await call(operation, parameters)
-            if let id = reply.jobId, jobs[id] == nil { queuedJobs.insert(id) }
+            track(reply)
         }
         catch { errorMessage = error.localizedDescription }
     }
@@ -327,9 +401,53 @@ struct FileTransferSplitView: View {
         !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\\") && !name.utf8.contains(0)
     }
 
-    private static func join(_ parent: String, _ name: String) -> String {
+    static func join(_ parent: String, _ name: String, isRemote: Bool) -> String {
         if parent.hasSuffix("/") || parent.hasSuffix("\\") { return parent + name }
-        let windowsPath = parent.contains("\\") || parent.dropFirst().first == ":"
-        return parent + (windowsPath ? "\\" : "/") + name
+        return parent + (usesWindowsPath(parent, isRemote: isRemote) ? "\\" : "/") + name
+    }
+
+    private static func parentPath(of path: String, isRemote: Bool) -> String? {
+        guard !path.isEmpty else { return nil }
+        if usesWindowsPath(path, isRemote: isRemote) {
+            let path = path.replacingOccurrences(of: "/", with: "\\")
+            let parts = path.split(separator: "\\")
+            if path.hasPrefix("\\\\") {
+                guard parts.count > 2 else { return nil }
+                return "\\\\" + parts.dropLast().joined(separator: "\\")
+            }
+            guard parts.count > 1 else { return nil }
+            let parent = parts.dropLast().joined(separator: "\\")
+            return parts.count == 2 && parent.hasSuffix(":") ? parent + "\\" : parent
+        }
+        guard path != "/" else { return nil }
+        let parent = (path as NSString).deletingLastPathComponent
+        return parent.isEmpty || parent == path ? nil : parent
+    }
+
+    private static func usesWindowsPath(_ path: String, isRemote: Bool) -> Bool {
+        isRemote && (path.hasPrefix("\\") || path.dropFirst().first == ":")
+    }
+}
+
+@MainActor
+enum FileTransferFormatting {
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .decimal
+        formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
+        return formatter
+    }()
+
+    static func size(_ bytes: UInt64) -> String {
+        byteFormatter.string(fromByteCount: Int64(clamping: bytes))
+    }
+
+    static func speed(_ bytesPerSecond: Double) -> String {
+        size(bytesPerSecond) + "/s"
+    }
+
+    static func size(_ bytes: Double) -> String {
+        let count = bytes >= Double(Int64.max) ? Int64.max : Int64(max(0, bytes))
+        return byteFormatter.string(fromByteCount: count)
     }
 }

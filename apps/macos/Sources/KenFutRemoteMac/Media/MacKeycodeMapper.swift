@@ -233,7 +233,7 @@ public enum MacKeycodeMapper {
     }
 }
 
-enum StreamModifier: String, CaseIterable, Identifiable {
+enum StreamModifier: String, CaseIterable, Codable, Identifiable, Sendable {
     case control = "Ctrl"
     case command = "Cmd / Win"
     case alt = "Alt / Opt"
@@ -270,12 +270,13 @@ struct MappedStreamKey: Equatable {
     let modifiers: UInt8
 }
 
-struct StreamKeyboardSettings: Equatable {
+struct StreamKeyboardSettings: Codable, Equatable, Sendable {
     var smartMatch = true
     var control: StreamModifier = .control
     var command: StreamModifier = .command
     var alt: StreamModifier = .alt
     var systemShortcutPassthrough = false
+    var naturalScroll = false
 
     func map(_ scanCode: UInt16, flags: NSEvent.ModifierFlags,
              source: DevicePlatform = .macos, target: DevicePlatform) -> MappedStreamKey {
@@ -290,12 +291,20 @@ struct StreamKeyboardSettings: Equatable {
         return MappedStreamKey(scanCode: outputCode, modifiers: outputFlags)
     }
 
+    func requiresQuitConfirmation(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
+        (smartMatch || systemShortcutPassthrough)
+            && Int(keyCode) == kVK_ANSI_Q
+            && flags.intersection([.command, .control, .option, .shift]) == .command
+    }
+
     func keepsShortcutLocal(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
         guard !systemShortcutPassthrough, flags.contains(.command), !flags.contains(.control) else {
             return false
         }
         switch Int(keyCode) {
-        case kVK_ANSI_Grave, kVK_ANSI_H, kVK_ANSI_M, kVK_ANSI_W, kVK_ANSI_Q, kVK_ANSI_Comma, kVK_Tab:
+        case kVK_ANSI_W:
+            return !smartMatch
+        case kVK_ANSI_Grave, kVK_ANSI_H, kVK_ANSI_M, kVK_ANSI_Q, kVK_ANSI_Comma, kVK_Tab:
             return true
         default:
             return false

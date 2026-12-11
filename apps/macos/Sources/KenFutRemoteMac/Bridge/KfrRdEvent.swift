@@ -8,6 +8,7 @@ struct KfrRdEvent: Decodable, Sendable {
         case routeChanged = "route_changed"
         case displays, cursor, clipboard
         case cursorShape = "cursor_shape"
+        case cursorVisibility = "cursor_visibility"
         case fileProgress = "file_progress"
         case incomingRequest = "incoming_request"
         case incomingConnected = "incoming_connected"
@@ -36,10 +37,14 @@ struct KfrRdEvent: Decodable, Sendable {
     let sessionHandle: UInt64?
     let onlineState: KfrRdOnlineState?
     let state: String?
+    let reconnectAttempt: Int?
+    let reconnectMaxAttempts: Int?
+    let reconnectReason: String?
     let routeTag: String?
     let displays: [RemoteDisplayDescriptor]?
     let activeIndex: UInt32?
     let shape: String?
+    let visible: Bool?
     let text: String?
     let percent: Int?
     let errorCode: String?
@@ -50,7 +55,9 @@ struct KfrRdEvent: Decodable, Sendable {
     let payload: Payload?
 
     private enum CodingKeys: String, CodingKey {
-        case type, state, displays, shape, text, percent, handle, title
+        case type, state, displays, shape, visible, text, percent, handle, title, prompt, attempt, reason
+        case canRemember = "can_remember"
+        case maxAttempts = "max_attempts"
         case isRetry = "is_retry"
         case sessionHandle = "session_handle"
         case onlineState = "online_state"
@@ -74,11 +81,17 @@ struct KfrRdEvent: Decodable, Sendable {
             sessionHandle = try values.decodeIfPresent(UInt64.self, forKey: .sessionHandle)
         }
         onlineState = try values.decodeIfPresent(KfrRdOnlineState.self, forKey: .onlineState)
-        state = try values.decodeIfPresent(String.self, forKey: .state)
+        let decodedState = try values.decodeIfPresent(String.self, forKey: .state)
+        state = decodedState
+        let reconnecting = type == .sessionState && decodedState == "reconnecting"
+        reconnectAttempt = reconnecting ? try values.decodeIfPresent(Int.self, forKey: .attempt) : nil
+        reconnectMaxAttempts = reconnecting ? try values.decodeIfPresent(Int.self, forKey: .maxAttempts) : nil
+        reconnectReason = reconnecting ? try values.decodeIfPresent(String.self, forKey: .reason) : nil
         routeTag = try values.decodeIfPresent(String.self, forKey: .routeTag)
         displays = try values.decodeIfPresent([RemoteDisplayDescriptor].self, forKey: .displays)
         activeIndex = try values.decodeIfPresent(UInt32.self, forKey: .activeIndex)
         shape = try values.decodeIfPresent(String.self, forKey: .shape)
+        visible = try values.decodeIfPresent(Bool.self, forKey: .visible)
         text = try values.decodeIfPresent(String.self, forKey: .text)
         percent = try values.decodeIfPresent(Int.self, forKey: .percent)
         errorCode = try values.decodeIfPresent(String.self, forKey: .errorCode)
@@ -95,7 +108,16 @@ struct KfrRdEvent: Decodable, Sendable {
                 title: try values.decode(String.self, forKey: .title),
                 text: try values.decode(String.self, forKey: .text),
                 isTwoFactor: type == .sessionTwoFactorRequired,
-                isRetry: type == .sessionPasswordRequired ? try values.decode(Bool.self, forKey: .isRetry) : false
+                isRetry: type == .sessionPasswordRequired ? try values.decode(Bool.self, forKey: .isRetry) : false,
+                canRemember: nil
+            ))
+        case .sessionState where decodedState == "auth_required" || decodedState == "two_factor_required":
+            .authentication(KfrRdAuthenticationChallenge(
+                title: decodedState == "two_factor_required" ? "两步验证" : "设备密码",
+                text: try values.decodeIfPresent(String.self, forKey: .prompt) ?? "",
+                isTwoFactor: decodedState == "two_factor_required",
+                isRetry: try values.decodeIfPresent(Bool.self, forKey: .isRetry) ?? false,
+                canRemember: try values.decodeIfPresent(Bool.self, forKey: .canRemember)
             ))
         case .fsDirList: .directory(try KfrRdDirectory(from: decoder))
         case .fsJobProgress: .fileJob(try KfrRdFileJob(from: decoder))
@@ -151,6 +173,7 @@ struct KfrRdAuthenticationChallenge: Identifiable, Sendable {
     let text: String
     let isTwoFactor: Bool
     let isRetry: Bool
+    let canRemember: Bool?
 }
 
 public struct KfrRdCursorShape: Decodable, Equatable, Sendable {

@@ -104,6 +104,11 @@ extension StreamInputEvent {
             payload = ["type": "mouse_wheel", "x": x, "y": y]
         case .key(let code, let pressed, let modifiers):
             payload = ["type": "key", "scancode": code, "pressed": pressed, "modifiers": modifiers]
+        case .text(let text):
+            guard !text.isEmpty, text.utf8.count <= Self.maxTextBytes else {
+                throw KfrRdBridgeError.invalidText
+            }
+            payload = ["type": "text", "text": text]
         case .sas:
             throw KfrRdBridgeError.invalidText
         }
@@ -153,7 +158,6 @@ final class KfrRdBridge: @unchecked Sendable {
     private let setSessionMute: SignedControl
     private let sendSessionSas: SessionCommand
     private let sendSessionInput: SendJSON
-    private let sendSessionFiles: SendJSON
     private let acceptIncoming: Incoming?
     private let rejectIncoming: Incoming?
     private let disconnectIncoming: Incoming?
@@ -209,7 +213,6 @@ final class KfrRdBridge: @unchecked Sendable {
             setSessionMute = try symbol("session_set_audio_mute", SignedControl.self)
             sendSessionSas = try symbol("session_send_sas", SessionCommand.self)
             sendSessionInput = try symbol("session_send_input_json", SendJSON.self)
-            sendSessionFiles = try symbol("session_send_files_json", SendJSON.self)
             acceptIncoming = optionalSymbol("incoming_accept", Incoming.self)
             rejectIncoming = optionalSymbol("incoming_reject", Incoming.self)
             disconnectIncoming = optionalSymbol("incoming_disconnect", Incoming.self)
@@ -302,6 +305,60 @@ final class KfrRdBridge: @unchecked Sendable {
         try call("get_permanent_password_status")
     }
 
+    func getRemoteAssistEnabled() throws -> Bool {
+        struct Reply: Decodable { let enabled: Bool }
+        let result: Reply = try call("get_remote_assist_enabled")
+        return result.enabled
+    }
+
+    func setRemoteAssistEnabled(_ enabled: Bool) throws -> Bool {
+        struct Parameters: Encodable { let enabled: Bool }
+        struct Reply: Decodable {
+            let ok: Bool
+            let enabled: Bool
+        }
+        let result: Reply = try call("set_remote_assist_enabled", json: Self.json(Parameters(enabled: enabled)))
+        guard result.ok else { throw KfrRdBridgeError.rejected("更新远程协助设置") }
+        return result.enabled
+    }
+
+    func clearPermanentPassword() throws {
+        struct Reply: Decodable {
+            let ok: Bool
+            let hasPassword: Bool
+        }
+        let result: Reply = try call("clear_permanent_password")
+        guard result.ok, !result.hasPassword else { throw KfrRdBridgeError.rejected("清除固定密码") }
+    }
+
+    func setApproveMode(_ method: KfrRdVerificationMethod) throws {
+        struct Parameters: Encodable { let verification_method: KfrRdVerificationMethod }
+        struct Reply: Decodable {
+            let ok: Bool
+            let verificationMethod: KfrRdVerificationMethod
+        }
+        let json = try Self.json(Parameters(verification_method: method))
+        let result: Reply = try call("set_approve_mode", json: json)
+        guard result.ok, result.verificationMethod == method else {
+            throw KfrRdBridgeError.rejected("更新密码验证方式")
+        }
+    }
+
+    func listAudioDevices() throws -> KfrRdAudioDeviceList {
+        try call("list_audio_devices")
+    }
+
+    func setAudioDevice(_ deviceId: String) throws -> String {
+        struct Parameters: Encodable { let device_id: String }
+        struct Reply: Decodable {
+            let ok: Bool
+            let selected: String
+        }
+        let result: Reply = try call("set_audio_device", json: Self.json(Parameters(device_id: deviceId)))
+        guard result.ok else { throw KfrRdBridgeError.rejected("选择音频设备") }
+        return result.selected
+    }
+
     func setPermanentPassword(_ password: String, verificationMethod: KfrRdVerificationMethod) throws {
         guard !password.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
         struct Parameters: Encodable {
@@ -320,6 +377,16 @@ final class KfrRdBridge: @unchecked Sendable {
         guard result.ok else { throw KfrRdBridgeError.rejected("保存同账号免密设置") }
     }
 
+    func setClipboard(_ sessionHandle: UInt64, text: String) throws {
+        struct Parameters: Encodable {
+            let session_handle: UInt64
+            let text: String
+        }
+        let json = try Self.json(Parameters(session_handle: sessionHandle, text: text))
+        let result: KfrRdAcknowledgment = try call("set_clipboard", json: json)
+        guard result.ok else { throw KfrRdBridgeError.rejected("同步剪贴板") }
+    }
+
     func call<T: Decodable>(_ method: String, json: String = "{}") throws -> T {
         guard !method.utf8.contains(0), !json.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
         let operation = switch method {
@@ -328,10 +395,17 @@ final class KfrRdBridge: @unchecked Sendable {
         case "bootstrap_server": "同步服务器配置"
         case "set_stream_preset": "切换串流档位"
         case "set_preferred_codec": "设置优先编码器"
+        case "set_clipboard": "同步剪贴板"
         case "get_local_identity": "读取本机 ID"
         case "refresh_one_time_password": "刷新一次性密码"
         case "get_permanent_password_status": "读取固定密码设置"
         case "set_permanent_password": "保存固定密码"
+        case "clear_permanent_password": "清除固定密码"
+        case "set_approve_mode": "更新密码验证方式"
+        case "get_remote_assist_enabled": "读取远程协助设置"
+        case "set_remote_assist_enabled": "更新远程协助设置"
+        case "list_audio_devices": "读取音频设备列表"
+        case "set_audio_device": "选择音频设备"
         case "list_peers": "读取设备列表"
         case "set_peer_alias": "修改设备别名"
         case "set_peer_favorite": "更新收藏"
@@ -379,10 +453,6 @@ final class KfrRdBridge: @unchecked Sendable {
         guard !json.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
         try Self.check(sendSessionInput(session, json), "发送输入")
     }
-    func sendFiles(_ session: UInt64, _ paths: [String]) throws {
-        try Self.check(sendSessionFiles(session, Self.json(paths)), "发送文件")
-    }
-
     func incoming(_ action: KfrRdIncomingAction, connectionId: UInt32) throws {
         let function = switch action {
         case .accept: acceptIncoming

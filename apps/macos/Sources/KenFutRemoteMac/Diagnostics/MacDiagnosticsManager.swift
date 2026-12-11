@@ -71,7 +71,7 @@ public struct DiagnosticLogEntry: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-private struct ExportedDiagnosticBundle: Encodable {
+private struct ExportedDiagnosticBundle: Encodable, Sendable {
     let schemaVersion: Int
     let appVersion: String
     let signingSummary: String
@@ -95,11 +95,13 @@ public final class MacDiagnosticsManager {
     private let osLog = Logger(subsystem: "com.iskenkenya.kfremote", category: "diagnostics")
     @ObservationIgnored
     private let fileQueue = DispatchQueue(label: "com.iskenkenya.kfremote.diagnostics.io", qos: .utility)
+    @ObservationIgnored
+    private let defaults: UserDefaults
 
     /// Manual opt-in toggle (OFF by default so normal streaming pays zero disk I/O or CPU cost).
     public var verboseLoggingEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(verboseLoggingEnabled, forKey: Self.enabledKey)
+            defaults.set(verboseLoggingEnabled, forKey: Self.enabledKey)
             if verboseLoggingEnabled {
                 log(level: "INFO", category: "diagnostics", "用户已手动开启详细诊断日志记录")
             }
@@ -109,7 +111,7 @@ public final class MacDiagnosticsManager {
     /// Manual opt-in toggle for periodic stream performance telemetry recording (OFF by default).
     public var perfRecordingEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(perfRecordingEnabled, forKey: Self.perfEnabledKey)
+            defaults.set(perfRecordingEnabled, forKey: Self.perfEnabledKey)
             if perfRecordingEnabled {
                 log(level: "INFO", category: "perf", "用户已手动开启串流性能指标记录（2Hz 低频采样）")
             }
@@ -123,21 +125,17 @@ public final class MacDiagnosticsManager {
 
     public let logDirectoryURL: URL
 
-    public init() {
-        self.verboseLoggingEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
-        self.perfRecordingEnabled = UserDefaults.standard.bool(forKey: Self.perfEnabledKey)
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.verboseLoggingEnabled = defaults.bool(forKey: Self.enabledKey)
+        self.perfRecordingEnabled = defaults.bool(forKey: Self.perfEnabledKey)
         let libraryLogs = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.logDirectoryURL = libraryLogs.appendingPathComponent("Logs/KenFutRemote", isDirectory: true)
     }
 
-    public func refreshHardwareProfile(engineAbiVersion: UInt32?) {
-        let device = MTLCreateSystemDefaultDevice()
-        let gpuName = device?.name ?? "Unknown GPU"
-        let unified = device?.hasUnifiedMemory ?? false
-        let workingSetMiB = Double(device?.recommendedMaxWorkingSetSize ?? 0) / (1024.0 * 1024.0)
-        let vt = Self.probeVideoToolboxCapabilities()
-
+    @discardableResult
+    public func refreshHardwareProfile(engineAbiVersion: UInt32?) async -> HardwareProfileSnapshot {
         let displays = NSScreen.screens.map { screen in
             DisplayDiagnosticInfo(
                 name: screen.localizedName,
@@ -148,16 +146,29 @@ public final class MacDiagnosticsManager {
             )
         }
 
-        hardwareProfile = HardwareProfileSnapshot(
+        let snapshot: HardwareProfileSnapshot = await withCheckedContinuation { continuation in
+            fileQueue.async {
+                continuation.resume(returning: Self.probeHardware(engineAbiVersion: engineAbiVersion, displays: displays))
+            }
+        }
+        hardwareProfile = snapshot
+        return snapshot
+    }
+
+    private nonisolated static func probeHardware(
+        engineAbiVersion: UInt32?, displays: [DisplayDiagnosticInfo]
+    ) -> HardwareProfileSnapshot {
+        let device = MTLCreateSystemDefaultDevice()
+        return HardwareProfileSnapshot(
             capturedAtISO8601: ISO8601DateFormatter().string(from: Date()),
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             cpuCores: ProcessInfo.processInfo.processorCount,
             memoryGiB: Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0),
             processFootprintMiB: Self.currentFootprintMiB(),
-            gpuName: gpuName,
-            gpuUnifiedMemory: unified,
-            gpuRecommendedMaxWorkingSetMiB: workingSetMiB,
-            videoToolbox: vt,
+            gpuName: device?.name ?? "Unknown GPU",
+            gpuUnifiedMemory: device?.hasUnifiedMemory ?? false,
+            gpuRecommendedMaxWorkingSetMiB: Double(device?.recommendedMaxWorkingSetSize ?? 0) / (1024.0 * 1024.0),
+            videoToolbox: Self.probeVideoToolboxCapabilities(),
             engineAbiVersion: engineAbiVersion,
             displays: displays
         )
@@ -237,22 +248,8 @@ public final class MacDiagnosticsManager {
     public func exportDiagnosticBundle(
         permissions: MacPermissionsManager,
         engineAbiVersion: UInt32?
-    ) throws -> URL {
-        refreshHardwareProfile(engineAbiVersion: engineAbiVersion)
-        guard let hw = hardwareProfile else {
-            throw NSError(domain: "KenFutRemote.Diagnostics", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "无法采集硬件配置快照",
-            ])
-        }
-
-        let fm = FileManager.default
-        try fm.createDirectory(at: logDirectoryURL, withIntermediateDirectories: true)
-
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let filename = "kfr-diagnostic-\(formatter.string(from: Date())).json"
-        let outURL = logDirectoryURL.appendingPathComponent(filename)
-
+    ) async throws -> URL {
+        let hw = await refreshHardwareProfile(engineAbiVersion: engineAbiVersion)
         var permDict: [String: String] = [:]
         for kind in MacPermissionKind.allCases {
             permDict[kind.rawValue] = (permissions.states[kind] ?? .unknown).rawValue
@@ -270,10 +267,24 @@ public final class MacDiagnosticsManager {
             recentLogs: recentLogs
         )
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(bundle)
-        try data.write(to: outURL, options: .atomic)
+        let directory = logDirectoryURL
+        let outURL: URL = try await withCheckedThrowingContinuation { continuation in
+            fileQueue.async {
+                do {
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let formatter = DateFormatter()
+                    formatter.dateFormat = "yyyyMMdd-HHmmss"
+                    let filename = "kfr-diagnostic-\(formatter.string(from: Date())).json"
+                    let url = directory.appendingPathComponent(filename)
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    try encoder.encode(bundle).write(to: url, options: .atomic)
+                    continuation.resume(returning: url)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
         lastExportedURL = outURL
         return outURL
     }
@@ -332,7 +343,7 @@ public final class MacDiagnosticsManager {
         }
     }
 
-    private static func probeVideoToolboxCapabilities() -> VideoToolboxCodecSupport {
+    private nonisolated static func probeVideoToolboxCapabilities() -> VideoToolboxCodecSupport {
         let h264Dec = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)
         let hevcDec = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
         let av1Dec = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
@@ -366,7 +377,7 @@ public final class MacDiagnosticsManager {
         )
     }
 
-    private static func currentFootprintMiB() -> Double {
+    private nonisolated static func currentFootprintMiB() -> Double {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(
             MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride
