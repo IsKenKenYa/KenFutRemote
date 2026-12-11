@@ -176,8 +176,60 @@ jobs:
           dotnet-version: "10.0.x"
       - run: dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Debug -r win-x64
 
+  kfrs-server:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add "${ARCH}-unknown-linux-musl"
+      - run: cargo clippy -p kfr-server --all-targets -- -D warnings
+      - run: cargo test -p kfr-server
+      - run: bash -n deploy/install-kfrs.sh
+      - name: Build and package static kfrs
+        shell: bash
+        run: |
+          target="${ARCH}-unknown-linux-musl"
+          cargo_target="${target//-/_}"
+          env "CC_${cargo_target}=musl-gcc" \
+            "CARGO_TARGET_${cargo_target^^}_LINKER=musl-gcc" \
+            "CARGO_TARGET_${cargo_target^^}_RUSTFLAGS=-C target-feature=+crt-static" \
+            cargo build --locked --release -p kfr-server --bin kfrs --target "$target"
+          binary="target/$target/release/kfrs"
+          elf_headers=$(readelf -l -d "$binary")
+          if grep -E 'INTERP|NEEDED' <<< "$elf_headers"; then
+            echo "kfrs must be statically linked" >&2
+            exit 1
+          fi
+          "$binary" --version
+          mkdir -p dist
+          archive="kfrs-linux-${ARCH}.tar.gz"
+          tar -czf "dist/$archive" -C "target/$target/release" kfrs \
+            -C "${GITHUB_WORKSPACE}/deploy" Dockerfile docker-compose.yml
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kfrs-linux-${{ matrix.arch }}
+          path: dist/kfrs-linux-${{ matrix.arch }}.tar.gz*
+          retention-days: 7
+          if-no-files-found: error
+
   release:
-    needs: [rustdesk-engine]
+    needs: [rustdesk-engine, kfrs-server]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -195,6 +247,14 @@ jobs:
         with:
           name: KenFutRemote-macOS-arm64
           path: release-stage/macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: kfrs-linux-x86_64
+          path: release-stage/kfrs
+      - uses: actions/download-artifact@v4
+        with:
+          name: kfrs-linux-aarch64
+          path: release-stage/kfrs
       - name: Publish GitHub Release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -213,7 +273,12 @@ jobs:
           if [[ -f release-stage/macos/KenFutRemote-macOS-arm64.dmg ]]; then
             cp release-stage/macos/KenFutRemote-macOS-arm64.dmg "release-assets/KenFutRemote-${TAG}-macOS-arm64.dmg"
           fi
-          (cd release-assets && sha256sum KenFutRemote-* > SHA256SUMS.txt)
+          for arch in x86_64 aarch64; do
+            archive="kfrs-linux-${arch}.tar.gz"
+            (cd release-stage/kfrs && sha256sum --check "$archive.sha256")
+            cp "release-stage/kfrs/$archive" "release-assets/kfrs-${TAG}-linux-${arch}.tar.gz"
+          done
+          (cd release-assets && sha256sum KenFutRemote-* kfrs-*.tar.gz > SHA256SUMS.txt)
           flags=(--generate-notes)
           if [[ "$TAG" == *-* ]]; then
             flags+=(--prerelease)
@@ -225,7 +290,7 @@ jobs:
           fi
 
   prune-artifacts:
-    needs: [rustdesk-engine]
+    needs: [rustdesk-engine, kfrs-server]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

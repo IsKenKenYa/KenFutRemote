@@ -1,0 +1,10 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!migrations/
+!migrations/**
+!web-admin/
+!web-admin/dist/
+!web-admin/dist/**

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KenFutRemote Server</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+  body { max-width: 38rem; margin: 12vh auto 2rem; padding: 0 1.5rem; }
+  h1 { font-size: 1.75rem; }
+  p, nav { line-height: 1.6; }
+  nav { display: flex; gap: 1.25rem; }
+</style>
+<main>
+  <h1>KenFutRemote Server</h1>
+  <p>The admin UI assets are unavailable. Use <code>kfrs admin info</code> to view server access information.</p>
+  <nav aria-label="Server information">
+    <a href="/healthz">Health status</a>
+    <a href="/api/v1/bootstrap">Client configuration</a>
+  </nav>
+</main>
+</html>

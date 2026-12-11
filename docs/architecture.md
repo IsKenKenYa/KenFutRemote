@@ -1,5 +1,62 @@
 # KenFutRemote 架构设计
 
+## kfrs Server
+
+```bash
+cargo build --locked --release -p kfr-server
+./target/release/kfrs serve --public-host example.test --tls-auto
+./target/release/kfrs admin info --json
+./target/release/kfrs admin reset-password --json
+./target/release/kfrs invite create --uses 1 --ttl-hours 24 --json
+```
+
+| Default port | Service |
+| --- | --- |
+| TCP 21114 | HTTP API and `/admin` |
+| TCP 21115 | RustDesk NAT and online-status queries |
+| TCP and UDP 21116 | RustDesk rendezvous and peer registration |
+| TCP 21117 | RustDesk relay |
+
+Set the client's ID Server, Relay Server, API Server, and Key to the corresponding values from `/api/v1/bootstrap`. RustDesk derives the NAT port from the ID port minus one, which is also the server default when `--id-port` changes. The bootstrap fields `stun_addr` and `derp_ws_url` are null. The server handles classic RustDesk rendezvous and TCP relay.
+
+The HTTP API defaults to loopback when `--public-host` is `localhost`. Use `--http-bind` or `KFR_HTTP_BIND` to set the HTTP listener IP explicitly. `--public-host` sets the published addresses. With `--tls-auto`, the server creates a self-signed HTTPS certificate for that host. Trust the certificate on each client or configure a reverse proxy with a trusted certificate. The rendezvous and relay listeners use the RustDesk wire protocol on their own ports.
+
+On first startup, `kfrs` creates `admin`. Set `KFR_ADMIN_PASSWORD` to supply the initial password. A direct `kfrs serve` shows the initial password once. The Docker and systemd deployments set `KFR_HIDE_INITIAL_PASSWORD=true` to keep it out of service logs. For a background service with no configured password, use `kfrs admin reset-password` to generate and display a new one. `admin-info.json` holds addresses, ports, the public key, and a recovery hint. The `admin-token` file contains a separate bearer token for the admin API. The default data directory is `./data`. Pass the same `--data-dir` to administrative CLI commands when using a custom directory.
+
+Registration starts invite-only. The admin settings API persists changes to public registration and the shared per-session relay rate limit. `--relay-max-mbps-per-session` seeds the rate on a new database. Paired TCP streams share the rate, and the admin API reports byte counts and sampled bit rates in each direction.
+
+The admin invites API reports the original limit and redemption count for new invites. Older rows only record remaining uses, so their displayed limit and redemption count are minimum estimates.
+
+`POST /api/v1/devices/heartbeat` accepts `peer_id`, optional `name` and `platform`, and the RustDesk base64 `uuid` when linking a peer already known to rendezvous. `POST /api/v1/sessions/trust-ticket` signs the compact UTF-8 JSON object `{"nonce":…,"caller_user_id":…,"target_peer_id":…,"exp":…}` with fields in that order and no whitespace. The signature is detached Ed25519 in standard base64. Verify it with the server key from bootstrap and reject expired tickets. The expiration is Unix seconds, 120 seconds after issue.
+
+Supply the built admin UI through `--web-admin-dir` or `./web-admin/dist`. The binary includes a status and setup page for installations without the UI bundle.
+
+### Linux deployment
+
+Run the installer on x86_64 or aarch64 Linux. It uses systemd by default and verifies the automatic GitHub release download against `SHA256SUMS.txt`.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/IsKenKenYa/KenFutRemote/main/deploy/install-kfrs.sh | sudo bash -s -- install --public-host example.test
+sudo -u kfrs /usr/local/bin/kfrs admin reset-password --data-dir /var/lib/kfrs
+```
+
+Omit `--public-host` for automatic public IP detection. Use `--mode docker` on a host with Docker and the Compose plugin. Use `--bin` or `--url` to install a specific binary. Repeat the same install command to resume or upgrade. The `status`, `logs`, `info`, `reset-password`, and `uninstall` subcommands manage the installed service. Uninstall preserves both the data and configuration.
+
+The systemd service reads `/etc/kfrs/kfrs.env` and stores data in `/var/lib/kfrs`. Run `sudo systemctl restart kfrs` after editing that file. The installer’s Compose deployment reads `/opt/kfrs/.env` and stores data in `/opt/kfrs/data`. After editing its `.env` file, run `sudo docker compose --env-file /opt/kfrs/.env -f /opt/kfrs/docker-compose.yml up -d`. Both deployments support `PUBLIC_HOST`, `KFR_TLS_AUTO`, `KFR_RELAY_MAX_MBPS_PER_SESSION`, and optional `KFR_ADMIN_PASSWORD`.
+
+To build the Compose image from a checkout, copy `deploy/.env.example` to `deploy/.env` and set `PUBLIC_HOST`. Create the bind-mount directory and start the service from the repository root.
+
+```bash
+sudo install -d -m 0700 -o 10001 -g 10001 deploy/data
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+```
+
+The Docker build includes `web-admin/dist` when it has already been built. The release archive uses the admin page embedded in the binary. When replacing an older Compose deployment, stop its services before starting `kfrs` on the same ports. Existing data directories are preserved. Accounts from the old API service require separate migration.
+
+## Archived handrolled architecture
+
+The sections below describe the design archived at `archive/kfr-v1-handrolled`.
+
 KenFutRemote 采用 **Shared Rust Core + Thin Native UI Shell**：认证、配对、会话状态机、媒体传输与权限仲裁全部在 `crates/kfr-core` 内实现，Windows（WinUI 3 + Win32/D3D11）、macOS（SwiftUI/AppKit + Metal/VideoToolbox）只做视图与平台编解码适配。
 
 当前数据面是 **单一 QUIC 端口 `:52888` + 单一内存 TLS 1.3 证书 + ALPN 复用**，由 `kfr-core` 统一宿主承载认证引导（`kfr-lan-direct-v1`）、加密媒体流（`kfr-media-v1`）、Sidecar 文件/剪贴板/PTY 终端（`kfr-sidecar-v1`）与 TCP 端口映射（`kfr-portfwd-v1`）；`kfr-daemon`（`kfrd`）承担系统服务态 `:52888` 认证与控制面、Session 0 桌面切换/SendSAS、隐私屏 helper 托管、macOS 虚拟显示器控制与经调用者 UID/PID 校验的本地 IPC。

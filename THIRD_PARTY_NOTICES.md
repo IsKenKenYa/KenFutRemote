@@ -20,6 +20,8 @@ The bundled libraries come from that checkout and its pinned `hbb_common` submod
 
 Rust dependencies are pinned in `engine/rustdesk/Cargo.lock`. Native vcpkg dependencies are declared in `engine/rustdesk/vcpkg.json`.
 
+The unified `kfrs` server implements the rendezvous protobuf subset, TCP frame format, address encoding, signed `IdPk`, and TCP key exchange from these vendored RustDesk and `hbb_common` revisions.
+
 ## Other upstream projects
 
 | Project | Repository | Reference | Upstream license | Use |

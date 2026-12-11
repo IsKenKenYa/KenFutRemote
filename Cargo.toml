@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = []
+members = ["crates/kfr-server"]
 exclude = ["engine/rustdesk", "examples/d3d11-overlay"]
 
 [workspace.package]

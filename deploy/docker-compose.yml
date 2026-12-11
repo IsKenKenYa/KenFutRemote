@@ -1,50 +1,23 @@
-# 将 .env.example 复制为 .env，填写 PUBLIC_HOST 后，在本目录运行 docker compose up -d。
-# 防火墙需放行 21114-21119/tcp 和 21116/udp。
-# 启动后在本目录运行 cat ./data/id_ed25519.pub，将输出填入客户端的公钥 Key。
-# 客户端同时填写 ID 服务器（主机:21116）、中继服务器（主机:21117）和 API 服务器（http://主机:21114）。
 name: kenfutremote
 services:
-  hbbs:
-    image: rustdesk/rustdesk-server:latest
-    command: hbbs
-    restart: unless-stopped
-    ports:
-      - "21115:21115/tcp"
-      - "21116:21116/tcp"
-      - "21116:21116/udp"
-      - "21118:21118/tcp"
-    volumes:
-      - ./data:/root
-    environment:
-      ALWAYS_USE_RELAY: "N"
-      ENCRYPTED_ONLY: "1"
-
-  hbbr:
-    image: rustdesk/rustdesk-server:latest
-    command: hbbr
-    restart: unless-stopped
-    ports:
-      - "21117:21117/tcp"
-      - "21119:21119/tcp"
-    volumes:
-      - ./data:/root
-    environment:
-      SINGLE_BANDWIDTH: "1024"
-
-  rustdesk-api:
-    image: lejianwen/rustdesk-api:latest
+  kfrs:
+    image: kenfutremote/kfrs:local
+    build:
+      context: ${KFR_BUILD_CONTEXT:-..}
+      dockerfile: ${KFR_DOCKERFILE:-deploy/Dockerfile}
+      target: ${KFR_BUILD_TARGET:-runtime}
     restart: unless-stopped
     ports:
       - "21114:21114/tcp"
+      - "21115:21115/tcp"
+      - "21116:21116/tcp"
+      - "21116:21116/udp"
+      - "21117:21117/tcp"
     volumes:
-      - ./api-data:/app/data
-      - ./data:/data:ro
+      - ./data:/var/lib/kfrs
     environment:
-      TZ: Asia/Shanghai
-      RUSTDESK_API_LANG: zh-CN
-      RUSTDESK_API_APP_WEB_CLIENT: "1"
-      RUSTDESK_API_APP_REGISTER: "${RUSTDESK_API_APP_REGISTER:-false}"
-      RUSTDESK_API_RUSTDESK_ID_SERVER: "${PUBLIC_HOST:?请在 .env 中配置 PUBLIC_HOST}:21116"
-      RUSTDESK_API_RUSTDESK_RELAY_SERVER: "${PUBLIC_HOST}:21117"
-      RUSTDESK_API_RUSTDESK_API_SERVER: "http://${PUBLIC_HOST}:21114"
-      RUSTDESK_API_RUSTDESK_KEY_FILE: /data/id_ed25519.pub
+      - PUBLIC_HOST=${PUBLIC_HOST:?Set PUBLIC_HOST in .env}
+      - KFR_HTTP_BIND=${KFR_HTTP_BIND:-0.0.0.0}
+      - KFR_TLS_AUTO=${KFR_TLS_AUTO:-true}
+      - KFR_RELAY_MAX_MBPS_PER_SESSION=${KFR_RELAY_MAX_MBPS_PER_SESSION:-200}
+      - KFR_ADMIN_PASSWORD
