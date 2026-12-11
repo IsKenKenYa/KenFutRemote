@@ -12,9 +12,24 @@ namespace KenFutRemote.WinUI.Views;
 
 public sealed class StreamVideoInputGrid : Grid
 {
-    internal void SetRemoteCursor(string shape)
+    private string? _cursorShape;
+    private InputSystemCursor? _systemCursor;
+    private bool _cursorVisible = true;
+
+    internal void SetRemoteCursor(string shape, bool visible)
     {
-        var cursor = shape switch
+        if (_cursorShape == shape && _cursorVisible == visible) return;
+        if (_cursorShape != shape)
+        {
+            _systemCursor = InputSystemCursor.Create(ToSystemCursorShape(shape));
+            _cursorShape = shape;
+        }
+        _cursorVisible = visible;
+        ProtectedCursor = visible ? _systemCursor : null!;
+    }
+
+    private static InputSystemCursorShape ToSystemCursorShape(string shape) =>
+        shape switch
         {
             "ibeam" => InputSystemCursorShape.IBeam,
             "pointingHand" or "hand" => InputSystemCursorShape.Hand,
@@ -25,8 +40,6 @@ public sealed class StreamVideoInputGrid : Grid
             "operationNotAllowed" => InputSystemCursorShape.UniversalNo,
             _ => InputSystemCursorShape.Arrow,
         };
-        ProtectedCursor = InputSystemCursor.Create(cursor);
-    }
 }
 
 public interface IStreamInputSink
@@ -35,6 +48,7 @@ public interface IStreamInputSink
     void SendMouseButton(int button, bool pressed);
     void SendMouseWheel(int x, int y);
     void SendKey(ushort scancode, bool pressed, byte modifiers);
+    void SendText(string text);
 }
 
 internal sealed class StreamInputRouter
@@ -42,12 +56,12 @@ internal sealed class StreamInputRouter
     private readonly FrameworkElement _surface;
     private readonly DevicePlatform _targetPlatform;
     private bool _leftHeld, _rightHeld, _middleHeld;
-    private readonly Dictionary<ushort, ushort> _pressedKeys = new();
+    private readonly StreamPressedKeys _pressedKeys = new();
     private KeyboardMapping _mapping;
 
     public bool IsViewOnly { get; private set; }
-    public int RemoteVideoWidth { get; set; } = 1920;
-    public int RemoteVideoHeight { get; set; } = 1080;
+    public int RemoteVideoWidth { get; set; }
+    public int RemoteVideoHeight { get; set; }
 
     public StreamInputRouter(FrameworkElement surface, DevicePlatform targetPlatform, KeyboardMapping mapping, bool isViewOnly)
     {
@@ -72,29 +86,33 @@ internal sealed class StreamInputRouter
 
     private bool TryMapPointer(Point pt, bool isDragging, out double normX, out double normY)
     {
+        bool mapped = TryMapPointer(pt.X, pt.Y, _surface.ActualWidth, _surface.ActualHeight,
+            RemoteVideoWidth, RemoteVideoHeight, isDragging, out normX, out normY);
+        if (mapped && isDragging)
+        {
+            const double dragMargin = 0.004;
+            normX = Math.Clamp(normX, dragMargin, 1 - dragMargin);
+            normY = Math.Clamp(normY, dragMargin, 1 - dragMargin);
+        }
+        return mapped;
+    }
+
+    internal static bool TryMapPointer(
+        double x, double y, double surfaceWidth, double surfaceHeight, double videoWidth, double videoHeight,
+        bool isDragging, out double normX, out double normY)
+    {
         normX = normY = 0;
-        double surfW = _surface.ActualWidth, surfH = _surface.ActualHeight;
-        if (surfW <= 1 || surfH <= 1) return false;
+        if (surfaceWidth <= 1 || surfaceHeight <= 1 || videoWidth <= 0 || videoHeight <= 0) return false;
 
-        double srcAspect = (double)Math.Max(1, RemoteVideoWidth) / Math.Max(1, RemoteVideoHeight);
-        double dstAspect = surfW / surfH;
-        double vidW, vidH, vidLeft, vidTop;
-        if (dstAspect > srcAspect)
-        {
-            vidH = surfH; vidW = surfH * srcAspect; vidLeft = (surfW - vidW) * 0.5; vidTop = 0;
-        }
-        else
-        {
-            vidW = surfW; vidH = surfW / srcAspect; vidLeft = 0; vidTop = (surfH - vidH) * 0.5;
-        }
-
-        double rawX = (pt.X - vidLeft) / vidW;
-        double rawY = (pt.Y - vidTop) / vidH;
+        double scale = Math.Min(surfaceWidth / videoWidth, surfaceHeight / videoHeight);
+        double fittedWidth = videoWidth * scale;
+        double fittedHeight = videoHeight * scale;
+        double rawX = (x - (surfaceWidth - fittedWidth) * 0.5) / fittedWidth;
+        double rawY = (y - (surfaceHeight - fittedHeight) * 0.5) / fittedHeight;
         if (!isDragging && (rawX < 0 || rawX > 1 || rawY < 0 || rawY > 1)) return false;
 
-        double margin = isDragging ? 0.004 : 0.0;
-        normX = Math.Clamp(rawX, margin, 1.0 - margin);
-        normY = Math.Clamp(rawY, margin, 1.0 - margin);
+        normX = Math.Clamp(rawX, 0, 1);
+        normY = Math.Clamp(rawY, 0, 1);
         return true;
     }
 
@@ -109,7 +127,6 @@ internal sealed class StreamInputRouter
     public void OnPointerPressed(IStreamInputSink client, PointerRoutedEventArgs e)
     {
         if (IsViewOnly) return;
-        _surface.Focus(FocusState.Pointer);
         var pt = e.GetCurrentPoint(_surface);
         if (!TryMapPointer(pt.Position, isDragging: false, out double nx, out double ny)) return;
 
@@ -167,14 +184,36 @@ internal sealed class StreamInputRouter
 
     public void OnKey(IStreamInputSink client, ushort scancode, bool pressed)
     {
-        if (IsViewOnly || scancode == 0) return;
+        if (!IsViewOnly) _pressedKeys.Send(client, _mapping, _targetPlatform, scancode, pressed);
+    }
+
+    public void ReleaseAllInputs(IStreamInputSink client)
+    {
+        OnPointerCaptureLost(client);
+        _surface.ReleasePointerCaptures();
+        ReleaseKeys(client);
+    }
+
+    public void ReleaseKeys(IStreamInputSink client) => _pressedKeys.Release(client);
+}
+
+internal sealed class StreamPressedKeys
+{
+    private readonly Dictionary<ushort, ushort> _pressedKeys = [];
+
+    public void Send(IStreamInputSink client, KeyboardMapping mapping, DevicePlatform platform, ushort scancode, bool pressed)
+    {
+        if (scancode == 0) return;
         ushort mapped;
         if (pressed)
         {
-            mapped = _mapping.Map(scancode, _targetPlatform);
-            if (_pressedKeys.TryAdd(scancode, mapped) &&
-                KeyboardMapping.Flag(mapped) != 0 &&
-                _pressedKeys.Values.Count(code => code == mapped) > 1) return;
+            if (!_pressedKeys.TryGetValue(scancode, out mapped))
+            {
+                mapped = mapping.Map(scancode, platform);
+                bool alreadyHeld = _pressedKeys.ContainsValue(mapped);
+                _pressedKeys.Add(scancode, mapped);
+                if (alreadyHeld) return;
+            }
         }
         else if (!_pressedKeys.Remove(scancode, out mapped) || _pressedKeys.ContainsValue(mapped))
         {
@@ -187,15 +226,7 @@ internal sealed class StreamInputRouter
         client.SendKey(mapped, pressed, modifiers);
     }
 
-    /// 窗口失焦（Alt-Tab / Win 键切走）或会话关闭时主动释放所有已按下键鼠，避免远端修饰键粘住。
-    public void ReleaseAllInputs(IStreamInputSink client)
-    {
-        OnPointerCaptureLost(client);
-        _surface.ReleasePointerCaptures();
-        ReleaseKeys(client);
-    }
-
-    private void ReleaseKeys(IStreamInputSink client)
+    public void Release(IStreamInputSink client)
     {
         foreach (ushort code in _pressedKeys.Values.Distinct())
             client.SendKey(code, false, 0);

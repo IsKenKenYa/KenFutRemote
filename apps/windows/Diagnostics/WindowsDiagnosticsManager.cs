@@ -48,7 +48,9 @@ public sealed record WindowsPerfSampleRecord(
     int Height,
     string PixelFormat,
     string JankCause,
-    double FootprintMiB);
+    double FootprintMiB,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RttMs = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? BitrateKbps = null);
 
 public sealed record WindowsDiagnosticLogEntry(
     string Id,
@@ -121,7 +123,7 @@ public sealed partial class WindowsDiagnosticsManager
         {
             if (_perfRecordingEnabled == value) return;
             _perfRecordingEnabled = value;
-            if (value) Log("INFO", "perf", "用户已开启串流性能采样（2Hz）");
+            if (value) Log("INFO", "perf", "用户已开启串流性能采样");
         }
     }
 
@@ -186,10 +188,10 @@ public sealed partial class WindowsDiagnosticsManager
         return snapshot;
     }
 
-    private void Log(string level, string category, string rawMessage)
+    public void Log(string level, string category, string rawMessage)
     {
         bool isHighPriority = level is "ERROR" or "WARN";
-        if (!_verboseLoggingEnabled && !isHighPriority) return;
+        if (!_verboseLoggingEnabled && !isHighPriority && category != "connection") return;
 
         string sanitized = RedactSecrets(rawMessage);
         var entry = new WindowsDiagnosticLogEntry(
@@ -222,7 +224,9 @@ public sealed partial class WindowsDiagnosticsManager
         int width,
         int height,
         string pixelFormat,
-        string jankCause)
+        string jankCause,
+        double? rttMs = null,
+        double? bitrateKbps = null)
     {
         if (!_perfRecordingEnabled) return;
 
@@ -237,7 +241,9 @@ public sealed partial class WindowsDiagnosticsManager
             height,
             pixelFormat,
             jankCause,
-            ramMiB);
+            ramMiB,
+            rttMs,
+            bitrateKbps);
 
         lock (_ringLock)
         {
@@ -250,6 +256,9 @@ public sealed partial class WindowsDiagnosticsManager
 
         if (_verboseLoggingEnabled)
         {
+            string remoteMetrics = rttMs is { } rtt && bitrateKbps is { } bitrate
+                ? FormattableString.Invariant($" rtt={rtt:F2}ms bitrate={bitrate:F0}kbps")
+                : "";
             var logEntry = new WindowsDiagnosticLogEntry(
                 Guid.NewGuid().ToString("D"),
                 sample.TimestampISO8601,
@@ -258,7 +267,7 @@ public sealed partial class WindowsDiagnosticsManager
                 string.Format(
                     CultureInfo.InvariantCulture,
                     "render={0:F1} capture={1:F1} renderMs={2:F2}ms captureMs={3:F2}ms {4}x{5} {6} cause={7} ram={8:F1}MiB",
-                    renderFps, captureFps, renderMs, captureMs, width, height, pixelFormat, jankCause, ramMiB));
+                    renderFps, captureFps, renderMs, captureMs, width, height, pixelFormat, jankCause, ramMiB) + remoteMetrics);
             AppendRotatingJsonl(logEntry);
         }
     }

@@ -4,6 +4,7 @@ using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 
@@ -26,8 +27,12 @@ internal sealed class StreamFloatingCapsuleBar
     private static readonly SolidColorBrush OrangeDot = UiFactory.OverlayWarning;
 
     private readonly Grid _root = new();
+    private readonly FrameworkElement _host;
+    private readonly TranslateTransform _dockOffset = new();
     private readonly Border _collapsedPill;
     private readonly Border _expandedDock;
+    private readonly Button _hiddenHandle;
+    private readonly Button _fullscreenButton;
     private readonly Ellipse _collapsedDot;
     private readonly Ellipse _expandedDot;
     private readonly TextBlock _collapsedText;
@@ -35,6 +40,8 @@ internal sealed class StreamFloatingCapsuleBar
     private string? _collapsedMetrics;
     private readonly TextBlock _expandedTelemetry;
     private readonly TextBlock _notice;
+    private readonly TextBlock _keyboardCaptureNotice;
+    private readonly TextBlock _keyboardCaptureBadge;
     private readonly Button? _displayButton;
     private readonly MenuFlyout? _displayMenu;
     private readonly Button? _fpsPresetBtn;
@@ -51,14 +58,22 @@ internal sealed class StreamFloatingCapsuleBar
     private readonly Action<uint> _onSelectDisplay;
 
     private bool _isExpanded;
+    private bool _isHidden;
     private bool _isPointerInside;
     private bool _menuOpen;
+    private bool _connected;
+    private double _preferredOffset;
+    private uint? _dragPointerId;
+    private double _dragStartX;
+    private double _dragStartOffset;
+    private bool _dragged;
     private readonly bool _localPreview;
 
     public UIElement RootElement => _root;
     public string RouteLabel => _routeBadge.Text;
 
     public StreamFloatingCapsuleBar(
+        FrameworkElement host,
         string deviceName,
         string initialRouteLabel,
         string initialPreset,
@@ -88,6 +103,11 @@ internal sealed class StreamFloatingCapsuleBar
         _onMenuOpenChanged = onMenuOpenChanged;
         _onSelectDisplay = onSelectDisplay;
         _localPreview = isLocalPreview;
+        _host = host;
+        _root.HorizontalAlignment = HorizontalAlignment.Center;
+        _root.RenderTransform = _dockOffset;
+        _root.SizeChanged += OnDockSizeChanged;
+        _host.SizeChanged += OnDockSizeChanged;
 
         _autoCollapseTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.2) };
         _collapsedDot = new Ellipse { Width = 6, Height = 6, Fill = OrangeDot, VerticalAlignment = VerticalAlignment.Center };
@@ -109,7 +129,12 @@ internal sealed class StreamFloatingCapsuleBar
             MaxWidth = 140, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center,
         });
         pillStack.Children.Add(_collapsedText);
-        pillStack.Children.Add(UiFactory.Icon("\uE70D", 10, UiFactory.OverlayMuted));
+        _keyboardCaptureBadge = new TextBlock
+        {
+            Text = "本机键盘", FontSize = 12, Foreground = OrangeDot,
+            VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed,
+        };
+        pillStack.Children.Add(_keyboardCaptureBadge);
 
         var pillBtn = new Button
         {
@@ -130,6 +155,9 @@ internal sealed class StreamFloatingCapsuleBar
             _onReturnFocus();
         };
 
+        var pill = new StackPanel { Orientation = Orientation.Horizontal };
+        pill.Children.Add(MakeDragHandle(() => SetExpanded(true)));
+        pill.Children.Add(pillBtn);
         _collapsedPill = new Border
         {
             Background = UiFactory.OverlayBg,
@@ -138,7 +166,7 @@ internal sealed class StreamFloatingCapsuleBar
             CornerRadius = new CornerRadius(15),
             Height = 30,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Child = pillBtn,
+            Child = pill,
         };
 
         var dockStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
@@ -202,6 +230,7 @@ internal sealed class StreamFloatingCapsuleBar
             SetExpanded(false);
             _onReturnFocus();
         };
+        dockStack.Children.Add(MakeDragHandle(() => SetExpanded(false)));
         dockStack.Children.Add(collapseBtn);
         dockStack.Children.Add(MakeDivider());
         dockStack.Children.Add(MakePillButton("连接质量", onToggleQuality));
@@ -224,6 +253,7 @@ internal sealed class StreamFloatingCapsuleBar
 
             var keyboardMenu = SettingsView.BuildKeyboardMenu(readMapping, onMappingChanged, isTabStop: false);
             _mappingButton = MakeFlyoutButton("键盘映射", keyboardMenu);
+            ToolTipService.SetToolTip(_mappingButton, "双击右 Ctrl 或按 Ctrl+Alt+Pause 切换键盘控制");
             dockStack.Children.Add(_mappingButton);
 
             _privacyBtn = MakePillButton("隐私屏", () => { onTogglePrivacy(); _onReturnFocus(); });
@@ -257,14 +287,26 @@ internal sealed class StreamFloatingCapsuleBar
             dockStack.Children.Add(_excludeSelfBtn);
         }
 
-        dockStack.Children.Add(MakePillButton(isLocalPreview ? "独立显示窗口" : "独立观看窗口",
+        dockStack.Children.Add(MakePillButton("独立低延迟窗口",
             () => { onOpenDirectFlip(); _onReturnFocus(); }, ActiveBlueBg));
-        dockStack.Children.Add(MakePillButton("全屏", () => { onToggleFullscreen(); _onReturnFocus(); }));
+        _fullscreenButton = MakePillButton("全屏", onToggleFullscreen);
+        dockStack.Children.Add(_fullscreenButton);
+        dockStack.Children.Add(MakePillButton("隐藏", () =>
+        {
+            _isHidden = true;
+            SetExpanded(false);
+        }));
         var disconnect = MakePillButton("断开", onDisconnect, UiFactory.OverlayDanger, FontWeights.SemiBold);
 
         _notice = new TextBlock
         {
             Foreground = WhiteBrush, FontSize = 12, TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(6, 2, 6, 1), Visibility = Visibility.Collapsed,
+        };
+        _keyboardCaptureNotice = new TextBlock
+        {
+            Text = "键盘已释放至本机（双击右 Ctrl 或 Ctrl+Alt+Pause 恢复远控）",
+            Foreground = OrangeDot, FontSize = 12, TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(6, 2, 6, 1), Visibility = Visibility.Collapsed,
         };
         var controls = new Grid { ColumnSpacing = 4 };
@@ -290,15 +332,30 @@ internal sealed class StreamFloatingCapsuleBar
             Padding = new Thickness(5),
             HorizontalAlignment = HorizontalAlignment.Center,
             Visibility = Visibility.Collapsed,
-            Child = new StackPanel { Spacing = 4, Children = { controls, _notice } },
+            Child = new StackPanel { Spacing = 4, Children = { controls, _notice, _keyboardCaptureNotice } },
         };
 
+        _hiddenHandle = MakePillButton("⌄", () =>
+        {
+            _isHidden = false;
+            SetExpanded(true);
+        });
+        _hiddenHandle.MinWidth = 0;
+        _hiddenHandle.Height = 14;
+        _hiddenHandle.Width = 46;
+        _hiddenHandle.Padding = new Thickness(0);
+        _hiddenHandle.HorizontalContentAlignment = HorizontalAlignment.Center;
+        _hiddenHandle.HorizontalAlignment = HorizontalAlignment.Center;
+        _hiddenHandle.Visibility = Visibility.Collapsed;
+        ToolTipService.SetToolTip(_hiddenHandle, "展开远控控制栏");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_hiddenHandle, "展开远控控制栏");
+        _root.Children.Add(_hiddenHandle);
         _root.Children.Add(_collapsedPill);
         _root.Children.Add(_expandedDock);
         _autoCollapseTimer.Tick += (_, _) =>
         {
             _autoCollapseTimer.Stop();
-            if (!_isPointerInside && !_menuOpen)
+            if (!_isPointerInside && !_menuOpen && _dragPointerId is null)
                 SetExpanded(false);
         };
 
@@ -306,12 +363,11 @@ internal sealed class StreamFloatingCapsuleBar
         {
             _isPointerInside = true;
             _autoCollapseTimer.Stop();
-            if (!_isExpanded) SetExpanded(true);
         };
         _root.PointerExited += (_, _) =>
         {
             _isPointerInside = false;
-            if (!_menuOpen)
+            if (_isExpanded && !_menuOpen)
             {
                 _autoCollapseTimer.Stop();
                 _autoCollapseTimer.Start();
@@ -322,7 +378,12 @@ internal sealed class StreamFloatingCapsuleBar
     public void Stop()
     {
         _autoCollapseTimer.Stop();
+        _root.SizeChanged -= OnDockSizeChanged;
+        _host.SizeChanged -= OnDockSizeChanged;
     }
+
+    public void SetFullscreen(bool isFullScreen) =>
+        _fullscreenButton.Content = isFullScreen ? "退出全屏" : "全屏";
 
     public void SetViewOnly(bool value)
     {
@@ -337,6 +398,12 @@ internal sealed class StreamFloatingCapsuleBar
     {
         if (_mappingButton is not null)
             ToolTipService.SetToolTip(_mappingButton, "系统快捷键透传不可用。重新打开串流窗口可重试。");
+    }
+
+    public void SetKeyboardCapturePaused(bool paused)
+    {
+        var visibility = paused ? Visibility.Visible : Visibility.Collapsed;
+        _keyboardCaptureBadge.Visibility = _keyboardCaptureNotice.Visibility = visibility;
     }
 
     public void SetControlAvailable(bool enabled)
@@ -369,6 +436,7 @@ internal sealed class StreamFloatingCapsuleBar
 
     public void SetStatusText(string text, bool isHealthy = false)
     {
+        _connected = isHealthy;
         _collapsedMetrics = null;
         var dot = isHealthy ? GreenDot : OrangeDot;
         _collapsedDot.Fill = dot;
@@ -377,14 +445,16 @@ internal sealed class StreamFloatingCapsuleBar
         _expandedTelemetry.Text = text;
     }
 
-    public void UpdateTelemetry(double renderFps, double latencyMs, string? extraDetail = null)
+    public void UpdateTelemetry(double renderFps, double latencyMs, string? extraDetail = null, string? bitrate = null)
     {
-        bool healthy = renderFps >= 25;
+        bool healthy = (_localPreview || _connected) && latencyMs < 150;
         var dot = healthy ? GreenDot : OrangeDot;
         _collapsedDot.Fill = dot;
         _expandedDot.Fill = dot;
         string latencyPart = latencyMs > 0 ? $"{latencyMs:F1} ms" : "— ms";
-        _collapsedMetrics = $"{renderFps:F0} FPS · {latencyPart}";
+        _collapsedMetrics = bitrate is null
+            ? $"{renderFps:F0} FPS · {latencyPart}"
+            : $"{renderFps:F0} FPS · {latencyPart} · {bitrate}";
         UpdateCollapsedTelemetry();
         _expandedTelemetry.Text = string.IsNullOrWhiteSpace(extraDetail)
             ? $"{renderFps:F0} FPS · {latencyPart}"
@@ -445,10 +515,73 @@ internal sealed class StreamFloatingCapsuleBar
 
     private void SetExpanded(bool expanded)
     {
+        _autoCollapseTimer.Stop();
         _isExpanded = expanded;
-        _collapsedPill.Visibility = expanded ? Visibility.Collapsed : Visibility.Visible;
+        _hiddenHandle.Visibility = _isHidden ? Visibility.Visible : Visibility.Collapsed;
+        _collapsedPill.Visibility = expanded || _isHidden ? Visibility.Collapsed : Visibility.Visible;
         _expandedDock.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
     }
+
+    private Border MakeDragHandle(Action onClick)
+    {
+        var handle = new Border
+        {
+            Width = 22, Height = 28, Background = UiFactory.Transparent,
+            Child = UiFactory.Icon("\uE700", 10, UiFactory.OverlayMuted),
+        };
+        ToolTipService.SetToolTip(handle, "左右拖动控制栏");
+        handle.PointerPressed += (_, e) =>
+        {
+            var point = e.GetCurrentPoint(_host);
+            if (_dragPointerId is not null || !point.Properties.IsLeftButtonPressed ||
+                !handle.CapturePointer(e.Pointer)) return;
+            _dragPointerId = e.Pointer.PointerId;
+            _dragStartX = point.Position.X;
+            _dragStartOffset = _dockOffset.X;
+            _dragged = false;
+            _autoCollapseTimer.Stop();
+            e.Handled = true;
+        };
+        handle.PointerMoved += (_, e) =>
+        {
+            if (_dragPointerId != e.Pointer.PointerId) return;
+            double delta = e.GetCurrentPoint(_host).Position.X - _dragStartX;
+            if (!_dragged && Math.Abs(delta) < 4) return;
+            _dragged = true;
+            _preferredOffset = ClampOffset(_dragStartOffset + delta);
+            _dockOffset.X = _preferredOffset;
+            e.Handled = true;
+        };
+        handle.PointerReleased += (_, e) =>
+        {
+            if (_dragPointerId != e.Pointer.PointerId) return;
+            var point = e.GetCurrentPoint(handle).Position;
+            bool clicked = !_dragged && point.X >= 0 && point.X <= handle.ActualWidth &&
+                point.Y >= 0 && point.Y <= handle.ActualHeight;
+            _dragPointerId = null;
+            handle.ReleasePointerCapture(e.Pointer);
+            if (clicked) onClick();
+            else if (_isExpanded && !_isPointerInside && !_menuOpen) _autoCollapseTimer.Start();
+            _onReturnFocus();
+            e.Handled = true;
+        };
+        handle.PointerCaptureLost += (_, e) =>
+        {
+            if (_dragPointerId != e.Pointer.PointerId) return;
+            _dragPointerId = null;
+            if (_isExpanded && !_isPointerInside && !_menuOpen) _autoCollapseTimer.Start();
+        };
+        return handle;
+    }
+
+    private double ClampOffset(double offset)
+    {
+        double limit = Math.Max(0, (_host.ActualWidth - _root.ActualWidth) / 2);
+        return Math.Clamp(offset, -limit, limit);
+    }
+
+    private void OnDockSizeChanged(object sender, SizeChangedEventArgs args) =>
+        _dockOffset.X = ClampOffset(_preferredOffset);
 
     private MenuFlyout BuildQualityFlyout(Action<string> onSelectPreset)
     {

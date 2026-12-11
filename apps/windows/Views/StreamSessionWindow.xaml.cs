@@ -2,7 +2,6 @@
 // 串流窗口负责装配视频画布、悬浮工具与输入路由。
 
 using System.Runtime.InteropServices;
-using System.Threading.Channels;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Diagnostics;
 using KenFutRemote.WinUI.Models;
@@ -35,6 +34,9 @@ public sealed partial class StreamSessionWindow : Window
     [DllImport("user32.dll")]
     private static extern IntPtr SetCursor(IntPtr hCursor);
 
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindowExW(
         IntPtr hWndParent, IntPtr hWndChildAfter, string? lpszClass, string? lpszWindow);
@@ -62,6 +64,7 @@ public sealed partial class StreamSessionWindow : Window
     private readonly WindowsDiagnosticsManager _diagnostics;
     private RustDeskStreamFrames? _rdFrames;
     private RustDeskInput? _rdInput;
+    private RemoteClipboardSync? _clipboard;
     private ulong _rdSession;
     private IStreamInputSink? InputSink => _rdInput;
     private readonly Action<StreamSessionWindow> _onDisconnected;
@@ -88,8 +91,13 @@ public sealed partial class StreamSessionWindow : Window
     private readonly SubclassProc _cursorSubclassProc;
     private IntPtr _cursorSubclassHwnd = IntPtr.Zero;
     private IntPtr _activeHardwareCursor = IntPtr.Zero;
+    private RemoteCursorState _remoteCursor = new();
     private bool _pointerOverVideo;
     private bool _pollingStreamMetrics;
+    private long? _lastRemotePerfSampleMs;
+    private string _liveRouteTag = "";
+    private volatile bool _reconnecting;
+    private int _renderGeneration = 1;
     private bool _excludeSelfFromCapture = true;
     private bool _showTelemetryOsd;
     private bool _remotePrivacyEnabled;
@@ -112,7 +120,9 @@ public sealed partial class StreamSessionWindow : Window
     private bool _remoteAllowsInput = true;
     private bool MayControl => _target?.Mode == KfrRdSessionMode.Control && _remoteAllowsInput;
     private bool IsViewOnly => _inputRouter.IsViewOnly;
-    private bool AllowRemoteInput => !_disconnectNotified && MayControl && !IsViewOnly && _mediaReady;
+    private bool AllowRemoteInput =>
+        !_disconnectNotified && !_reconnecting && _authDialog is null && MayControl && !IsViewOnly && _mediaReady;
+    private bool AllowMainRemoteInput => _directFlipWindow is null && AllowRemoteInput;
 
     private bool _hudMenuOpen;
 
@@ -136,7 +146,7 @@ public sealed partial class StreamSessionWindow : Window
             VideoInputSurface, session.Device.Platform, shell.KeyboardMapping,
             !MayControl);
         _activePreset = shell.StreamPreset;
-        _activeTargetFps = AppShellController.PresetTargetFps(_activePreset);
+        _activeTargetFps = shell.TargetFps > 0 ? shell.TargetFps : AppShellController.PresetTargetFps(_activePreset);
 
         Title = _target?.Mode switch
         {
@@ -158,9 +168,10 @@ public sealed partial class StreamSessionWindow : Window
                 hwnd,
                 (sc, down) =>
                 {
-                    if (AllowRemoteInput && InputSink is { } client)
+                    if (AllowMainRemoteInput && InputSink is { } client)
                         _inputRouter.OnKey(client, sc, down);
-                })
+                },
+                () => { if (InputSink is { } client) _inputRouter.ReleaseKeys(client); })
             {
                 IsViewOnly = IsViewOnly,
                 CaptureSystemShortcuts = shell.KeyboardMapping.PassSystemShortcuts,
@@ -174,6 +185,7 @@ public sealed partial class StreamSessionWindow : Window
         }
         if (!IsTool) _qualityPanel = new StreamConnectionQualityPanel(IsLocalPreview, RestoreVideoFocus);
         _capsuleBar = new StreamFloatingCapsuleBar(
+            FloatingCapsuleHost,
             deviceName: session.Device.DisplayName,
             initialRouteLabel: IsLocalPreview ? "本机预览" : "等待连接",
             initialPreset: _activePreset,
@@ -199,11 +211,20 @@ public sealed partial class StreamSessionWindow : Window
             onMappingChanged: _shell.SetKeyboardMapping,
             onMenuOpenChanged: SetHudMenuOpen);
         FloatingCapsuleHost.Children.Add(_capsuleBar.RootElement);
-        _dragDrop = new StreamDragDropOverlay(VideoInputSurface, TransferProgressHost, GetRustDeskDropSender);
+        AppWindow.Changed += OnAppWindowChanged;
+        SyncFullscreen();
+        _dragDrop = new StreamDragDropOverlay(VideoInputSurface, TransferProgressHost, _shell.RustDesk, GetDropSession);
         _shell.KeyboardMappingChanged += ApplyKeyboardMapping;
         if (!IsLocalPreview) _shell.RustDesk.EventReceived += OnRustDeskEvent;
         if (MayControl && _keyboardHook is null)
             _capsuleBar.SetShortcutCaptureUnavailable();
+        if (_keyboardHook is { } keyboardHook)
+            keyboardHook.CapturePausedChanged += paused => DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_disconnectNotified) return;
+                _capsuleBar.SetKeyboardCapturePaused(paused);
+                RestoreVideoFocus();
+            });
 
         if (IsTool)
         {
@@ -226,8 +247,7 @@ public sealed partial class StreamSessionWindow : Window
         {
             if (args.WindowActivationState == WindowActivationState.Deactivated)
             {
-                if (InputSink is { } client) _inputRouter.ReleaseAllInputs(client);
-                if (_keyboardHook is { } hook) hook.InputActive = false;
+                ReleaseMainWindowInput();
             }
             else RestoreVideoFocus();
         };
@@ -257,7 +277,11 @@ public sealed partial class StreamSessionWindow : Window
     {
         ErrorOverlay.Visibility = Visibility.Collapsed;
         _qualityPanel?.Reset("等待中");
-        if (!IsLocalPreview) SetLiveRoute("");
+        if (!IsLocalPreview)
+        {
+            SetLiveRoute("");
+            _diagnostics.Log("INFO", "connection", $"connect_start mode={_target?.Mode}");
+        }
         try
         {
             if (IsLocalPreview) await StartPreviewAsync();
@@ -269,7 +293,11 @@ public sealed partial class StreamSessionWindow : Window
         }
         catch (Exception ex)
         {
-            if (!_disconnectNotified) ShowConnectionError(ex.Message);
+            if (!_disconnectNotified)
+            {
+                _diagnostics.Log("ERROR", "connection", $"connect_failed type={ex.GetType().Name}");
+                ShowConnectionError(ex.Message);
+            }
         }
         finally { _startingStream = false; }
     }
@@ -325,45 +353,67 @@ public sealed partial class StreamSessionWindow : Window
         _capsuleBar.SetStatusText("正在连接 RustDesk 设备…");
         var surface = await PrepareSurfaceAsync(local: false);
         if (surface is null) return;
-        var frames = new RustDeskStreamFrames(surface);
+        var frames = new RustDeskStreamFrames(surface, error => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_disconnectNotified && attempt == _mediaAttempt)
+                _capsuleBar.SetNotice($"无法更新串流画面。{error.Message}");
+        }));
         var bridge = _shell.RustDesk;
         ulong handle = 0;
-        int firstFrame = 0;
+        int firstFrameGeneration = 0;
         int frameError = 0;
         try
         {
             handle = await Task.Run(() => bridge.Connect(target, (data, width, height, luid) =>
             {
+                int generation = Volatile.Read(ref _renderGeneration);
                 frames.Present(data, width, height, luid);
                 bool recovered = Interlocked.Exchange(ref frameError, 0) != 0;
-                if (Interlocked.Exchange(ref firstFrame, 1) != 0 && !recovered) return;
+                if (_reconnecting || generation != Volatile.Read(ref _renderGeneration)) return;
+                if (Interlocked.Exchange(ref firstFrameGeneration, generation) == generation && !recovered) return;
                 DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (_disconnectNotified || attempt != _mediaAttempt) return;
+                    if (_disconnectNotified || attempt != _mediaAttempt || _reconnecting ||
+                        generation != Volatile.Read(ref _renderGeneration)) return;
                     Volatile.Write(ref _mediaReady, true);
                     _inputRouter.RemoteVideoWidth = (int)width;
                     _inputRouter.RemoteVideoHeight = (int)height;
                     ErrorOverlay.Visibility = Visibility.Collapsed;
                     _capsuleBar.SetStatusText("远端画面已连接", isHealthy: true);
+                    UpdateRemoteControlAvailability();
                     RestoreVideoFocus();
                 });
             }, error =>
             {
-                if (Interlocked.Exchange(ref frameError, 1) != 0) return;
+                int generation = Volatile.Read(ref _renderGeneration);
+                if (_reconnecting || Interlocked.Exchange(ref frameError, 1) != 0) return;
                 DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (_disconnectNotified || attempt != _mediaAttempt) return;
+                    if (_disconnectNotified || attempt != _mediaAttempt || _reconnecting ||
+                        generation != Volatile.Read(ref _renderGeneration)) return;
                     Volatile.Write(ref _mediaReady, false);
+                    SuspendRemoteInput();
+                    _diagnostics.Log("ERROR", "connection", $"frame_error type={error.GetType().Name}");
                     ShowConnectionError(error.Message);
                 });
             }));
             if (_disconnectNotified) return;
             _rdFrames = frames;
+            OnSwapChainPanelScaleChanged(StreamSwapChainPanel, EventArgs.Empty);
             _rdSession = handle;
             _rdInput = new RustDeskInput(bridge, handle, message => DispatcherQueue.TryEnqueue(() =>
             {
                 if (_rdSession == handle) _capsuleBar.SetNotice(message);
             }));
+            try
+            {
+                _clipboard = new RemoteClipboardSync(DispatcherQueue, bridge, handle, _capsuleBar.SetNotice);
+                _clipboard.SetEnabled(AllowRemoteInput);
+            }
+            catch (COMException)
+            {
+                _capsuleBar.SetNotice("无法监听剪贴板，请检查系统剪贴板状态。");
+            }
             _timingPollTimer.Start();
             RestoreVideoFocus();
         }
@@ -377,11 +427,11 @@ public sealed partial class StreamSessionWindow : Window
         }
     }
 
-    private Action<string[]>? GetRustDeskDropSender()
+    private ulong? GetDropSession()
     {
         ulong handle = _rdSession;
         if (handle == 0 || IsViewOnly || !Volatile.Read(ref _mediaReady)) return null;
-        return paths => _shell.RustDesk.SendFiles(handle, paths);
+        return handle;
     }
 
     private void OnRustDeskEvent(KfrRdEvent message)
@@ -398,14 +448,48 @@ public sealed partial class StreamSessionWindow : Window
             {
                 case "session_2fa_required":
                 case "session_password_required":
+                case "session_state" when message.State is "auth_required" or "two_factor_required":
+                    _diagnostics.Log("INFO", "connection",
+                        IsTwoFactorChallenge(message) ? "two_factor_required" : "auth_required");
+                    SuspendRemoteInput();
+                    if (_directFlipWindow is { } authWindow)
+                    {
+                        authWindow.Close();
+                        Activate();
+                    }
+                    ErrorOverlay.Visibility = Visibility.Collapsed;
                     if (_authDialog is not null) _pendingChallenge = message;
-                    else await PromptForAuthenticationAsync(message.Type == "session_2fa_required", message.IsRetry == true);
+                    else await PromptForAuthenticationAsync(message);
+                    break;
+                case "session_state" when message.State == "reconnecting":
+                    _dragDrop.ConnectionLost();
+                    _reconnecting = true;
+                    _mediaReady = false;
+                    SuspendRemoteInput();
+                    ErrorOverlay.Visibility = Visibility.Collapsed;
+                    string reconnecting = message.Attempt is { } retry && message.MaxAttempts is { } max
+                        ? $"正在重新连接（{retry}/{max}）…" : "正在重新连接…";
+                    _diagnostics.Log("INFO", "connection", $"reconnecting attempt={message.Attempt} max_attempts={message.MaxAttempts}");
+                    if (IsTool)
+                    {
+                        ClearTool();
+                        _toolStatus.Text = reconnecting;
+                    }
+                    else _capsuleBar.SetStatusText(reconnecting);
                     break;
                 case "session_state" when message.State == "connected":
+                    _diagnostics.Log("INFO", "connection", "connected");
+                    if (_reconnecting) Interlocked.Increment(ref _renderGeneration);
+                    _reconnecting = false;
+                    ErrorOverlay.Visibility = Visibility.Collapsed;
                     if (IsTool) ShowConnectedTool(handle);
                     else
                     {
-                        if (!_mediaReady) _capsuleBar.SetStatusText("已连接，正在等待远端画面…");
+                        _capsuleBar.SetStatusText(_mediaReady ? "远端画面已连接" : "已连接，正在等待远端画面…",
+                            isHealthy: _mediaReady);
+                        UpdateRemoteControlAvailability();
+                        _timingPollTimer.Start();
+                        RestoreVideoFocus();
                         string preset = _activePreset;
                         string codec = _shell.PreferredCodec;
                         string? peerId = _target?.PeerId is { Length: > 0 } rawPeerId && !rawPeerId.Contains(':')
@@ -424,14 +508,22 @@ public sealed partial class StreamSessionWindow : Window
                     }
                     break;
                 case "session_state" when message.State is "closed" or "disconnected" or "error" or "failed":
+                    _dragDrop.ConnectionLost();
+                    _diagnostics.Log(message.State is "error" or "failed" ? "ERROR" : "INFO", "connection",
+                        $"disconnect state={message.State}");
                     _mediaAttempt++;
                     _mediaReady = false;
+                    _reconnecting = false;
                     _remoteAllowsInput = false;
+                    UpdateRemoteCursor(new());
+                    _clipboard?.Dispose();
+                    _clipboard = null;
                     if (_rdInput is { } input)
                     {
                         input.DiscardPendingActions();
-                        _inputRouter.ReleaseAllInputs(input);
                     }
+                    SuspendRemoteInput();
+                    _directFlipWindow?.Close();
                     _capsuleBar.SetControlAvailable(false);
                     if (_authDialog is { Tag: true } prompt)
                     {
@@ -439,9 +531,12 @@ public sealed partial class StreamSessionWindow : Window
                         _authDialog = null;
                         prompt.Hide();
                     }
+                    if (_authDialog is not null && message.State == "error" &&
+                        string.IsNullOrWhiteSpace(message.ErrorMessage) && string.IsNullOrWhiteSpace(message.ErrorCode))
+                        break;
                     ClearTool();
                     ShowConnectionError(
-                        message.ErrorMessage ?? "远端会话已断开，请检查对方设备状态后重试。",
+                        message.ErrorMessage ?? message.Error ?? "远端会话已断开，请检查对方设备状态后重试。",
                         "已断开",
                         message.ErrorCode,
                         message.ErrorDetail,
@@ -452,55 +547,45 @@ public sealed partial class StreamSessionWindow : Window
                     SetLiveRoute(route);
                     break;
                 case "displays" when message.Displays is { } displays && message.ActiveIndex is { } active:
+                    _diagnostics.Log("INFO", "connection", $"displays count={displays.Length} active_index={active}");
                     _remoteDisplays = displays;
                     _activeDisplayIndex = active;
                     _capsuleBar.SetRemoteDisplays(displays.Select(display =>
                         (display.Index, FormatDisplayLabel(display))).ToArray(), active);
                     UpdateHighFpsWarning();
                     break;
-                case "cursor" when message.Cursor is { } shape:
-                    if (long.TryParse(shape, out long cachedCursorId))
-                    {
-                        if (_cursorCache.TryGet(cachedCursorId, out IntPtr cached))
-                            ApplyHardwareCursor(cached);
-                    }
-                    else
-                    {
-                        ClearHardwareCursor();
-                        VideoInputSurface.SetRemoteCursor(shape);
-                    }
+                case "cursor_visibility" when message.Visible is { } visible:
+                    UpdateRemoteCursor(_remoteCursor with { Visible = visible });
+                    break;
+                case "cursor":
+                    var cursor = _remoteCursor with { Visible = message.Visible ?? _remoteCursor.Visible };
+                    if (message.Cursor is { } shape)
+                        cursor = long.TryParse(shape, out long cachedCursorId)
+                            ? cursor with { Bitmap = _cursorCache.FindBitmap(cachedCursorId) ?? cursor.Bitmap }
+                            : cursor with { Shape = shape, Bitmap = null };
+                    UpdateRemoteCursor(cursor);
                     break;
                 case "cursor_shape" when message.CursorId is { } cursorId &&
                     message.CursorWidth is { } cursorWidth &&
                     message.CursorHeight is { } cursorHeight &&
                     message.ColorsBase64 is { } colorsBase64:
-                    IntPtr hCursor = _cursorCache.GetOrCreate(
+                    var bitmap = _cursorCache.FindBitmap(cursorId) ?? RemoteHardwareCursorCache.Decode(
                         cursorId,
                         cursorWidth,
                         cursorHeight,
                         message.CursorHotX ?? 0,
                         message.CursorHotY ?? 0,
                         colorsBase64);
-                    if (hCursor != IntPtr.Zero) ApplyHardwareCursor(hCursor);
+                    if (bitmap is not null)
+                        UpdateRemoteCursor(_remoteCursor with { Bitmap = bitmap });
                     break;
-                case "clipboard" when _mediaReady && message.Text is { } text && !IsViewOnly:
-                    try
-                    {
-                        var clipboard = new Windows.ApplicationModel.DataTransfer.DataPackage();
-                        clipboard.SetText(text);
-                        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(clipboard);
-                    }
-                    catch (COMException) { _capsuleBar.SetNotice("无法写入剪贴板，请检查系统剪贴板状态。"); }
-                    break;
-                case "file_progress" when message.Percent is >= 0 and <= 100:
-                    _dragDrop.UpdateRustDeskProgress(message.Percent.Value);
-                    break;
-                case "file_progress" when message.State == "error":
-                    _dragDrop.ReportTransferFailed();
+                case "clipboard" when message.Text is { } text:
+                    _clipboard?.ApplyRemoteText(text);
                     break;
                 case "fs_dir_list":
                 case "fs_job_progress":
                 case "fs_override_confirm":
+                    _dragDrop.ApplyEvent(message);
                     _files?.ApplyEvent(message);
                     break;
                 case "terminal_output":
@@ -524,7 +609,11 @@ public sealed partial class StreamSessionWindow : Window
     private void ClearTool()
     {
         if (!IsTool) return;
-        if (_files is { } files) ToolSessionHost.Children.Remove(files);
+        if (_files is { } files)
+        {
+            ToolSessionHost.Children.Remove(files);
+            files.ConnectionLost();
+        }
         if (_terminal is { } terminal) ToolSessionHost.Children.Remove(terminal);
         _files = null;
         _terminal = null;
@@ -543,6 +632,7 @@ public sealed partial class StreamSessionWindow : Window
         bool? verboseMode = null)
     {
         if (IsTool) _toolStatus.Text = "";
+        else _capsuleBar.SetStatusText(status);
         _qualityPanel?.Reset(status);
         bool incomingSpecific = !string.IsNullOrEmpty(errorCode) && errorCode != "KFR-CONN-1000";
         if (ErrorOverlay.Visibility == Visibility.Visible && !string.IsNullOrEmpty(_lastErrorCode) && _lastErrorCode != "KFR-CONN-1000" && !incomingSpecific)
@@ -603,8 +693,12 @@ public sealed partial class StreamSessionWindow : Window
         }
     }
 
-    private async Task PromptForAuthenticationAsync(bool twoFactor, bool isRetry, bool closeOnCancel = true)
+    private static bool IsTwoFactorChallenge(KfrRdEvent message) =>
+        message.Type == "session_2fa_required" || message.State == "two_factor_required";
+
+    private async Task PromptForAuthenticationAsync(KfrRdEvent challenge)
     {
+        bool twoFactor = IsTwoFactorChallenge(challenge);
         var secret = new PasswordBox
         {
             Header = twoFactor ? "6 位数字验证码" : "设备密码",
@@ -612,9 +706,12 @@ public sealed partial class StreamSessionWindow : Window
         };
         var trust = new CheckBox { Content = "信任此设备" };
         var body = new StackPanel { Spacing = 8 };
-        if (isRetry) body.Children.Add(UiFactory.Caption("密码验证失败，请重新输入。"));
+        if (!string.IsNullOrWhiteSpace(challenge.Prompt))
+            body.Children.Add(UiFactory.Caption(challenge.Prompt));
+        else if (challenge.IsRetry == true)
+            body.Children.Add(UiFactory.Caption("密码验证失败，请重新输入。"));
         body.Children.Add(secret);
-        if (twoFactor) body.Children.Add(trust);
+        if (twoFactor && challenge.CanRemember != false) body.Children.Add(trust);
         var feedback = UiFactory.Caption("");
         body.Children.Add(feedback);
         var dialog = new ContentDialog
@@ -662,7 +759,7 @@ public sealed partial class StreamSessionWindow : Window
         }
         if (result != ContentDialogResult.Primary)
         {
-            if (closeOnCancel) await RequestCloseAsync();
+            await RequestCloseAsync();
             return;
         }
         if (!twoFactor && _target is { } target)
@@ -674,7 +771,12 @@ public sealed partial class StreamSessionWindow : Window
         else if (_pendingChallenge is { } pending)
         {
             _pendingChallenge = null;
-            await PromptForAuthenticationAsync(pending.Type == "session_2fa_required", pending.IsRetry == true);
+            await PromptForAuthenticationAsync(pending);
+        }
+        else
+        {
+            UpdateRemoteControlAvailability();
+            RestoreVideoFocus();
         }
         secret.Password = "";
     }
@@ -682,16 +784,17 @@ public sealed partial class StreamSessionWindow : Window
     private async void OnTimingPollTick(object? sender, object e)
     {
         ulong handle = _rdSession;
-        if (handle == 0 || _pollingStreamMetrics || !_mediaReady) return;
+        if (handle == 0 || _pollingStreamMetrics || !_mediaReady || _reconnecting) return;
         _pollingStreamMetrics = true;
         try
         {
             var stats = await Task.Run(() => _shell.RustDesk.GetStats(handle));
-            if (_rdSession != handle || !_mediaReady) return;
+            if (_rdSession != handle || !_mediaReady || _reconnecting) return;
             if (!string.IsNullOrWhiteSpace(stats.RouteTag)) SetLiveRoute(stats.RouteTag);
             _qualityPanel?.UpdateRemote(stats);
+            string bitrate = StreamConnectionQualityPanel.FormatBitrate(stats.BitrateKbps);
             _capsuleBar.UpdateTelemetry(stats.Fps, stats.RttMs,
-                $"{stats.Codec} · {stats.Width}×{stats.Height} · {stats.BitrateKbps:F0} kbps");
+                $"{stats.Codec} · {stats.Width}×{stats.Height} · {bitrate}", bitrate);
             if (stats.Width > 0 && stats.Height > 0)
             {
                 _inputRouter.RemoteVideoWidth = (int)stats.Width;
@@ -701,12 +804,21 @@ public sealed partial class StreamSessionWindow : Window
             {
                 OsdFpsLine.Text = $"{stats.Fps:F1} FPS · RTT {stats.RttMs:F1} ms";
                 OsdTimingLine.Text = $"{stats.Codec} · {stats.Width}×{stats.Height}";
-                OsdBottleneckLine.Text = $"{stats.BitrateKbps:F0} kbps";
+                OsdBottleneckLine.Text = bitrate;
+            }
+            long now = Environment.TickCount64;
+            if (_lastRemotePerfSampleMs is not { } previous || now - previous >= 1000)
+            {
+                _lastRemotePerfSampleMs = now;
+                _ = Task.Run(() => _diagnostics.RecordPerfSample(stats.Fps, 0, 0, 0,
+                    (int)stats.Width, (int)stats.Height, stats.Codec, "remote",
+                    rttMs: stats.RttMs, bitrateKbps: stats.BitrateKbps));
             }
         }
         catch (KfrRdBridgeException error)
         {
-            if (_rdSession != handle || !_mediaReady) return;
+            if (_rdSession != handle || !_mediaReady || _reconnecting) return;
+            _diagnostics.Log("WARN", "connection", "stats_unavailable");
             _timingPollTimer.Stop();
             _qualityPanel?.Reset("统计不可用");
             _capsuleBar.SetNotice(error.Message);
@@ -716,6 +828,9 @@ public sealed partial class StreamSessionWindow : Window
 
     private void SetLiveRoute(string tag)
     {
+        if (_liveRouteTag == tag) return;
+        _liveRouteTag = tag;
+        if (tag.Length > 0) _diagnostics.Log("INFO", "connection", $"route_changed route={tag}");
         _capsuleBar.SetLiveRouteTag(tag);
         _qualityPanel?.SetRoute(_capsuleBar.RouteLabel);
     }
@@ -787,9 +902,19 @@ public sealed partial class StreamSessionWindow : Window
     private void StopRemoteClient()
     {
         _timingPollTimer.Stop();
+        if (!_disconnectNotified)
+        {
+            UpdateRemoteCursor(new());
+            _cursorCache.Dispose();
+        }
         _mediaReady = false;
-        if (_keyboardHook is { } hook) hook.InputActive = false;
-        _directFlipWindow?.Close();
+        _reconnecting = false;
+        _lastRemotePerfSampleMs = null;
+        _inputRouter.RemoteVideoWidth = _inputRouter.RemoteVideoHeight = 0;
+        var directFlip = _directFlipWindow;
+        directFlip?.Close();
+        _clipboard?.Dispose();
+        _clipboard = null;
         ClearTool();
         ulong handle = _rdSession;
         if (handle == 0) return;
@@ -798,13 +923,15 @@ public sealed partial class StreamSessionWindow : Window
         if (input is not null)
         {
             input.DiscardPendingActions();
-            _inputRouter.ReleaseAllInputs(input);
         }
+        SuspendRemoteInput();
         _rdSession = 0;
         _rdInput = null;
         _rdFrames = null;
         _streamCleanup = Task.Run(async () =>
         {
+            _diagnostics.Log("INFO", "connection", "disconnect_requested");
+            if (directFlip is not null) await directFlip.Completion;
             if (input is not null) await input.StopAsync();
             try { _shell.RustDesk.Disconnect(handle); }
             finally { frames?.Dispose(); }
@@ -826,54 +953,26 @@ public sealed partial class StreamSessionWindow : Window
         uint h = (uint)Math.Max(64, Math.Round(sender.ActualHeight * sender.CompositionScaleY));
         _preview?.RequestResize(w, h, sender.CompositionScaleX, sender.CompositionScaleY);
         _rdFrames?.Resize(w, h, sender.CompositionScaleX, sender.CompositionScaleY);
+        if (_remoteCursor.Bitmap is not null) RefreshHardwareCursor();
     }
 
     private void OnVideoPointerEntered(object sender, PointerRoutedEventArgs e)
     {
         _pointerOverVideo = true;
-        IntPtr hCursor = Volatile.Read(ref _activeHardwareCursor);
-        if (hCursor != IntPtr.Zero) SetCursor(hCursor);
+        if (!_remoteCursor.Visible || _activeHardwareCursor != IntPtr.Zero)
+            SetCursor(_remoteCursor.Visible ? _activeHardwareCursor : IntPtr.Zero);
     }
 
     private void OnVideoPointerExited(object sender, PointerRoutedEventArgs e) => _pointerOverVideo = false;
-    private void OnVideoPointerMoved(object sender, PointerRoutedEventArgs e) { if (AllowRemoteInput && InputSink is { } sink) _inputRouter.OnPointerMoved(sink, e); }
+    private void OnVideoPointerMoved(object sender, PointerRoutedEventArgs e) { if (AllowMainRemoteInput && InputSink is { } sink) _inputRouter.OnPointerMoved(sink, e); }
     private void OnVideoPointerPressed(object sender, PointerRoutedEventArgs e)
     {
         RestoreVideoFocus();
-        if (AllowRemoteInput && InputSink is { } client) _inputRouter.OnPointerPressed(client, e);
+        if (AllowMainRemoteInput && InputSink is { } client) _inputRouter.OnPointerPressed(client, e);
     }
-    private void OnVideoPointerReleased(object sender, PointerRoutedEventArgs e) { if (AllowRemoteInput && InputSink is { } sink) _inputRouter.OnPointerReleased(sink, e); }
-    private void OnVideoPointerCaptureLost(object sender, PointerRoutedEventArgs e) { if (AllowRemoteInput && InputSink is { } sink) _inputRouter.OnPointerCaptureLost(sink); }
-    private void OnVideoPointerWheelChanged(object sender, PointerRoutedEventArgs e) { if (AllowRemoteInput && InputSink is { } sink) _inputRouter.OnPointerWheelChanged(sink, e); }
-    private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
-    {
-        if (_hudMenuOpen || VideoInputSurface.FocusState == FocusState.Unfocused ||
-            !AllowRemoteInput || InputSink is not { } client) return;
-        e.Handled = true;
-        _inputRouter.OnKey(client, e, true);
-    }
-
-    private void OnRootPreviewKeyUp(object sender, KeyRoutedEventArgs e)
-    {
-        if (_hudMenuOpen || VideoInputSurface.FocusState == FocusState.Unfocused ||
-            !AllowRemoteInput || InputSink is not { } client) return;
-        e.Handled = true;
-        _inputRouter.OnKey(client, e, false);
-    }
-
-    private void RestoreVideoFocus()
-    {
-        if (_hudMenuOpen || _disconnectNotified || IsTool || _authDialog is not null) return;
-        bool focused = VideoInputSurface.Focus(FocusState.Programmatic);
-        if (_keyboardHook is { } hook) hook.InputActive = focused && InputSink is not null;
-    }
-
-    private void OnVideoLostFocus(object sender, RoutedEventArgs e)
-    {
-        if (InputSink is { } client) _inputRouter.ReleaseAllInputs(client);
-        if (_keyboardHook is { } hook && VideoInputSurface.FocusState == FocusState.Unfocused)
-            hook.InputActive = false;
-    }
+    private void OnVideoPointerReleased(object sender, PointerRoutedEventArgs e) { if (AllowMainRemoteInput && InputSink is { } sink) _inputRouter.OnPointerReleased(sink, e); }
+    private void OnVideoPointerCaptureLost(object sender, PointerRoutedEventArgs e) { if (InputSink is { } sink) _inputRouter.OnPointerCaptureLost(sink); }
+    private void OnVideoPointerWheelChanged(object sender, PointerRoutedEventArgs e) { if (AllowMainRemoteInput && InputSink is { } sink) _inputRouter.OnPointerWheelChanged(sink, e); }
 
     private void SetHudMenuOpen(bool open)
     {
@@ -893,13 +992,17 @@ public sealed partial class StreamSessionWindow : Window
         if (!value && !MayControl) return;
         _inputRouter.SetViewOnly(value, InputSink);
         if (_keyboardHook is { } hook) hook.IsViewOnly = IsViewOnly;
+        UpdateRemoteControlAvailability();
         _capsuleBar.SetViewOnly(IsViewOnly);
+        RestoreVideoFocus();
     }
 
     private void ApplyKeyboardMapping(KeyboardMapping mapping)
     {
+        Volatile.Write(ref _directFlipMapping, mapping);
         _inputRouter.SetMapping(mapping, InputSink);
         if (_keyboardHook is { } hook) hook.CaptureSystemShortcuts = mapping.PassSystemShortcuts;
+        RestoreVideoFocus();
     }
 
     private async void SendLiveReconfigure(string? preset = null, uint? displayIndex = null)
@@ -917,8 +1020,7 @@ public sealed partial class StreamSessionWindow : Window
             {
                 _activePreset = selectedPreset;
                 _activeTargetFps = AppShellController.PresetTargetFps(selectedPreset);
-                _shell.StreamPreset = selectedPreset;
-                _shell.TargetFps = _activeTargetFps;
+                _shell.SetStreamPreference(selectedPreset, _activeTargetFps);
                 _capsuleBar.SetTargetPreset(selectedPreset);
                 _dismissedWarningKey = null;
                 UpdateHighFpsWarning();
@@ -927,11 +1029,12 @@ public sealed partial class StreamSessionWindow : Window
                     ? rawPeerId
                     : null;
                 var result = await _shell.RustDesk.SetStreamPresetAsync(selectedPreset, peerId, handle);
-                if (_rdSession != handle) return;
+                if (_rdSession != handle || _activePreset != selectedPreset) return;
                 if (result.TargetFps > 0)
                 {
                     _activeTargetFps = result.TargetFps;
-                    _shell.TargetFps = result.TargetFps;
+                    if (_shell.StreamPreset == selectedPreset)
+                        _shell.SetStreamPreference(selectedPreset, result.TargetFps);
                 }
             }
             if (displayIndex is { } display)
@@ -1022,28 +1125,33 @@ public sealed partial class StreamSessionWindow : Window
     {
         if (uMsg == WM_SETCURSOR && ((int)(lParam.ToInt64() & 0xFFFF)) == HTCLIENT)
         {
-            IntPtr hCursor = Volatile.Read(ref _activeHardwareCursor);
-            if (_pointerOverVideo && hCursor != IntPtr.Zero)
+            if (_pointerOverVideo && (!_remoteCursor.Visible || _activeHardwareCursor != IntPtr.Zero))
             {
-                SetCursor(hCursor);
+                SetCursor(_remoteCursor.Visible ? _activeHardwareCursor : IntPtr.Zero);
                 return (IntPtr)1;
             }
         }
         return DefSubclassProc(hWnd, uMsg, wParam, lParam);
     }
 
-    private void ApplyHardwareCursor(IntPtr hCursor)
+    private void UpdateRemoteCursor(RemoteCursorState cursor)
     {
-        Volatile.Write(ref _activeHardwareCursor, hCursor);
-        if (_pointerOverVideo && hCursor != IntPtr.Zero) SetCursor(hCursor);
-        _directFlipWindow?.SetRemoteCursor(hCursor);
+        if (_remoteCursor == cursor) return;
+        _remoteCursor = cursor;
+        VideoInputSurface.SetRemoteCursor(cursor.Shape, cursor.Visible);
+        RefreshHardwareCursor();
+        _directFlipWindow?.SetRemoteCursor(cursor);
     }
 
-    private void ClearHardwareCursor()
+    private void RefreshHardwareCursor()
     {
-        Volatile.Write(ref _activeHardwareCursor, IntPtr.Zero);
-        _cursorCache.ClearActive();
-        _directFlipWindow?.SetRemoteCursor(IntPtr.Zero);
+        _activeHardwareCursor = _remoteCursor.Bitmap is { } bitmap
+            ? _cursorCache.GetOrCreate(bitmap, GetDpiForWindow(WindowNative.GetWindowHandle(this)))
+            : IntPtr.Zero;
+        if (!_pointerOverVideo) return;
+        if (!_remoteCursor.Visible) SetCursor(IntPtr.Zero);
+        else SetCursor(_activeHardwareCursor != IntPtr.Zero
+            ? _activeHardwareCursor : RemoteHardwareCursorCache.GetSystemCursor(_remoteCursor.Shape));
     }
 
     private async void TogglePrivacy()
@@ -1111,8 +1219,19 @@ public sealed partial class StreamSessionWindow : Window
 
     private void ToggleFullScreen()
     {
-        _isFullScreen = !_isFullScreen;
-        AppWindow.SetPresenter(_isFullScreen ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped);
+        AppWindow.SetPresenter(_isFullScreen ? AppWindowPresenterKind.Overlapped : AppWindowPresenterKind.FullScreen);
+        SyncFullscreen();
+    }
+
+    private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
+    {
+        if (args.DidPresenterChange) SyncFullscreen();
+    }
+
+    private void SyncFullscreen()
+    {
+        _isFullScreen = AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
+        _capsuleBar.SetFullscreen(_isFullScreen);
     }
 
     private void ToggleOsd()
@@ -1170,35 +1289,45 @@ public sealed partial class StreamSessionWindow : Window
 
     private void LaunchDirectFlipHwnd()
     {
-        _directFlipWindow = new DirectFlipStreamWindow();
-        _directFlipWindow.Closed += () =>
+        var window = new DirectFlipStreamWindow();
+        _directFlipWindow = window;
+        ReleaseMainWindowInput();
+        DirectFlipActiveOverlay.Visibility = Visibility.Visible;
+        Volatile.Write(ref _directFlipMapping, _shell.KeyboardMapping);
+        window.Closed += () =>
         {
             DispatcherQueue.TryEnqueue(() =>
             {
+                if (!ReferenceEquals(_directFlipWindow, window)) return;
                 _directFlipWindow = null;
-                if (!_disconnectNotified && IsLocalPreview) StartStream();
+                DirectFlipActiveOverlay.Visibility = Visibility.Collapsed;
+                if (_disconnectNotified) return;
+                Activate();
+                RestoreVideoFocus();
+                if (window.FailureMessage is { } failure)
+                {
+                    _diagnostics.Log("ERROR", "connection", "direct_flip_init_failed");
+                    _capsuleBar.SetNotice(failure);
+                }
+                if (IsLocalPreview) StartStream();
             });
         };
-        _directFlipWindow.Launch(_session.Device.DisplayName, _activeTargetFps, _allowTearing,
-            IsLocalPreview && _excludeSelfFromCapture, _diagnostics, _rdFrames);
-        IntPtr currentCursor = Volatile.Read(ref _activeHardwareCursor);
-        if (currentCursor != IntPtr.Zero) _directFlipWindow.SetRemoteCursor(currentCursor);
+        window.SetRemoteInputEnabled(AllowRemoteInput);
+        window.SetRemoteCursor(_remoteCursor);
+        window.Launch(_session.Device.DisplayName, _activeTargetFps, _allowTearing,
+            IsLocalPreview && _excludeSelfFromCapture, _diagnostics, _rdFrames,
+            InputSink, () => Volatile.Read(ref _directFlipMapping), _session.Device.Platform);
     }
 
-    private async void OnRetryCaptureClick(object sender, RoutedEventArgs e)
+    private void OnReturnFromDirectFlipClick(object sender, RoutedEventArgs e) => _directFlipWindow?.Close();
+
+    private void OnRetryCaptureClick(object sender, RoutedEventArgs e)
     {
         if (_startingStream || _authDialog is not null || _disconnectNotified) return;
-        if (IsLocalPreview)
-        {
-            _lastErrorCode = null;
-            _lastDiagnosticReport = null;
-            ErrorOverlay.Visibility = Visibility.Collapsed;
-            StartStream();
-        }
-        else
-        {
-            await PromptForAuthenticationAsync(twoFactor: false, isRetry: false, closeOnCancel: false);
-        }
+        _lastErrorCode = null;
+        _lastDiagnosticReport = null;
+        ErrorOverlay.Visibility = Visibility.Collapsed;
+        StartStream();
     }
 
     internal Task RequestCloseAsync() => _closing ??= CloseStreamAsync();
@@ -1210,16 +1339,16 @@ public sealed partial class StreamSessionWindow : Window
         await Task.Yield();
         _shell.KeyboardMappingChanged -= ApplyKeyboardMapping;
         _shell.RustDesk.EventReceived -= OnRustDeskEvent;
+        AppWindow.Changed -= OnAppWindowChanged;
         _dragDrop.Dispose();
         _capsuleBar.Stop();
         _keyboardHook?.Dispose(); _keyboardHook = null;
         _authDialog?.Hide();
-        Volatile.Write(ref _activeHardwareCursor, IntPtr.Zero);
         RemoveCursorSubclass();
-        _directFlipWindow?.SetRemoteCursor(IntPtr.Zero);
-        _directFlipWindow?.Close(); _directFlipWindow = null;
+        var directFlip = _directFlipWindow;
+        directFlip?.Close();
         StopPreview(); StopRemoteClient();
-        try { await Task.WhenAll(_streamStart, _streamCleanup); }
+        try { await Task.WhenAll(_streamStart, _streamCleanup, directFlip?.Completion ?? Task.CompletedTask); }
         catch (Exception ex) { System.Diagnostics.Trace.TraceError(ex.Message); }
         _cursorCache.Dispose();
         _onDisconnected(this);
@@ -1246,43 +1375,4 @@ public sealed partial class StreamSessionWindow : Window
     }
 
 
-    private sealed class RustDeskInput : IStreamInputSink
-    {
-        private readonly Channel<(object Payload, bool Release)> _events =
-            Channel.CreateUnbounded<(object, bool)>(new() { SingleReader = true });
-        private readonly Task _worker;
-        private volatile bool _discardActions;
-
-        internal RustDeskInput(KfrRdBridgeClient bridge, ulong handle, Action<string> onError)
-        {
-            _worker = Task.Run(async () =>
-            {
-                bool reported = false;
-                await foreach (var (payload, release) in _events.Reader.ReadAllAsync())
-                {
-                    if (_discardActions && !release) continue;
-                    try { bridge.SendInput(handle, payload); reported = false; }
-                    catch (KfrRdBridgeException error)
-                    {
-                        if (!reported) onError(error.Message);
-                        reported = true;
-                    }
-                }
-            });
-        }
-
-        internal Task StopAsync()
-        {
-            _events.Writer.TryComplete();
-            return _worker;
-        }
-
-        internal void DiscardPendingActions() => _discardActions = true;
-
-        public void SendMouseAbs(double x, double y) => _events.Writer.TryWrite((new { type = "mouse_move", x, y }, false));
-        public void SendMouseButton(int button, bool pressed) => _events.Writer.TryWrite((new { type = "mouse_button", button, pressed }, !pressed));
-        public void SendMouseWheel(int x, int y) => _events.Writer.TryWrite((new { type = "mouse_wheel", x, y }, false));
-        public void SendKey(ushort scancode, bool pressed, byte modifiers) =>
-            _events.Writer.TryWrite((new { type = "key", scancode, pressed, modifiers }, !pressed));
-    }
 }

@@ -1,15 +1,18 @@
 using System.Text;
 using KenFutRemote.WinUI.Bridge;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.System;
+using Windows.UI.Core;
 
 namespace KenFutRemote.WinUI.Views;
 
 internal sealed class TerminalSessionView : Grid
 {
-    private const int ScrollbackSize = 16_384;
+    private const int ScrollbackSize = 262_144;
+    private const int DecodeChunkSize = 16_384;
     private const int CellWidth = 8;
     private const int CellHeight = 17;
 
@@ -17,6 +20,8 @@ internal sealed class TerminalSessionView : Grid
     private readonly ulong _session;
     private readonly Decoder _decoder = Encoding.UTF8.GetDecoder();
     private readonly StringBuilder _scrollback = new();
+    private enum EscapeState { Text, Escape, Csi, ControlString, ControlStringEscape }
+    private EscapeState _escapeState;
     private readonly TextBlock _status = UiFactory.Caption("正在打开远端终端…");
     private readonly TextBox _output = new()
     {
@@ -28,6 +33,7 @@ internal sealed class TerminalSessionView : Grid
     };
     private readonly TextBox _input = new() { PlaceholderText = "输入远端命令" };
     private readonly Button _send;
+    private readonly Button _interrupt;
     private readonly Button _close;
     private readonly DispatcherTimer _refresh = new() { Interval = TimeSpan.FromMilliseconds(80) };
     private int _terminalId;
@@ -59,19 +65,26 @@ internal sealed class TerminalSessionView : Grid
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _send = UiFactory.PrimaryButton("发送", async (_, _) => await SendInputAsync());
+        _interrupt = UiFactory.SecondaryButton("Ctrl+C", async (_, _) => await SendInputAsync("\x03", includeText: false));
         _close = UiFactory.SecondaryButton("关闭终端", async (_, _) => await CloseAsync());
-        _input.KeyDown += async (_, args) =>
+        _input.PreviewKeyDown += async (_, args) =>
         {
-            if (args.Key != VirtualKey.Enter || !_send.IsEnabled) return;
+            bool interrupt = args.Key == VirtualKey.C &&
+                (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control) & CoreVirtualKeyStates.Down) != 0;
+            if (!interrupt && args.Key is not (VirtualKey.Enter or VirtualKey.Tab)) return;
             args.Handled = true;
-            await SendInputAsync();
+            if (args.KeyStatus.WasKeyDown) return;
+            if (interrupt) await SendInputAsync("\x03", includeText: false);
+            else await SendInputAsync(args.Key == VirtualKey.Tab ? "\t" : "\r");
         };
-        _input.TextChanged += (_, _) => UpdateButtons();
         SetColumn(_send, 1);
-        SetColumn(_close, 2);
+        SetColumn(_interrupt, 2);
+        SetColumn(_close, 3);
         bar.Children.Add(_input);
         bar.Children.Add(_send);
+        bar.Children.Add(_interrupt);
         bar.Children.Add(_close);
         SetRow(bar, 2);
         Children.Add(bar);
@@ -115,7 +128,7 @@ internal sealed class TerminalSessionView : Grid
         {
             for (int offset = 0; offset < bytes.Length;)
             {
-                int length = Math.Min(ScrollbackSize, bytes.Length - offset);
+                int length = Math.Min(DecodeChunkSize, bytes.Length - offset);
                 AppendOutput(bytes.AsSpan(offset, length), flush: false);
                 offset += length;
             }
@@ -143,7 +156,37 @@ internal sealed class TerminalSessionView : Grid
         Span<char> chars = new char[bytes.Length + 4];
         int count = _decoder.GetChars(bytes, chars, flush);
         if (count == 0) return;
-        _scrollback.Append(chars[..count]);
+        int previousLength = _scrollback.Length;
+        foreach (char character in chars[..count])
+        {
+            switch (_escapeState)
+            {
+                case EscapeState.Text:
+                    if (character == '\x1b') _escapeState = EscapeState.Escape;
+                    else if (character == '\u009b') _escapeState = EscapeState.Csi;
+                    else if (character is '\u0090' or '\u009d' or '\u009e' or '\u009f') _escapeState = EscapeState.ControlString;
+                    else if (character is '\r' or '\n' or '\t' || !char.IsControl(character)) _scrollback.Append(character);
+                    break;
+                case EscapeState.Escape:
+                    if (character == '[') _escapeState = EscapeState.Csi;
+                    else if (character is ']' or 'P' or 'X' or '^' or '_') _escapeState = EscapeState.ControlString;
+                    else if (character is not ('\x1b' or (>= ' ' and <= '/'))) _escapeState = EscapeState.Text;
+                    break;
+                case EscapeState.Csi:
+                    if (character == '\x1b') _escapeState = EscapeState.Escape;
+                    else if (character is >= '@' and <= '~' or '\x18' or '\x1a') _escapeState = EscapeState.Text;
+                    break;
+                case EscapeState.ControlString:
+                    if (character == '\x1b') _escapeState = EscapeState.ControlStringEscape;
+                    else if (character is '\a' or '\u009c' or '\x18' or '\x1a') _escapeState = EscapeState.Text;
+                    break;
+                case EscapeState.ControlStringEscape:
+                    if (character is '\\' or '\a' or '\u009c') _escapeState = EscapeState.Text;
+                    else if (character != '\x1b') _escapeState = EscapeState.ControlString;
+                    break;
+            }
+        }
+        if (previousLength == _scrollback.Length) return;
         if (_scrollback.Length > ScrollbackSize)
         {
             int remove = _scrollback.Length - ScrollbackSize;
@@ -176,12 +219,17 @@ internal sealed class TerminalSessionView : Grid
         (Math.Clamp((int)_output.ActualWidth / CellWidth, 20, 500),
          Math.Clamp((int)_output.ActualHeight / CellHeight, 5, 200));
 
-    private async Task SendInputAsync()
+    private async Task SendInputAsync(string suffix = "\r", bool includeText = true)
     {
         if (!_send.IsEnabled) return;
         string line = _input.Text;
-        if (await SendAsync("input", new { terminal_id = _terminalId, data = line + "\r" }))
-            _input.Text = "";
+        string data = includeText ? line + suffix : suffix;
+        if (await SendAsync("input", new { terminal_id = _terminalId, data }) &&
+            _input.Text.StartsWith(line, StringComparison.Ordinal))
+        {
+            _input.Text = _input.Text[line.Length..];
+            _input.Select(_input.Text.Length, 0);
+        }
     }
 
     private async Task CloseAsync()
@@ -216,8 +264,7 @@ internal sealed class TerminalSessionView : Grid
 
     private void UpdateButtons()
     {
-        _input.IsEnabled = _openSubmitted && !_requestClose && !_busy;
-        _send.IsEnabled = _input.IsEnabled && _input.Text.Length > 0;
-        _close.IsEnabled = _input.IsEnabled;
+        _input.IsEnabled = _ready && _openSubmitted && !_requestClose;
+        _send.IsEnabled = _interrupt.IsEnabled = _close.IsEnabled = _input.IsEnabled && !_busy;
     }
 }

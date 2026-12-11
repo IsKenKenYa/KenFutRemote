@@ -11,7 +11,8 @@ internal static class DeviceStageView
     public static UIElement BuildDetail(
         DeviceItem device, ActiveStreamSession? activeSession, bool isSelfHost,
         Action<DeviceItem, KfrRdSessionMode> onConnect, Action onFocusWindow, Action onDisconnect,
-        Action<DeviceItem> onRemoveHost, Action<DeviceItem> onToggleFavorite, Action<DeviceItem> onEditAddressBook)
+        Action<DeviceItem> onRemoveHost, Action<DeviceItem> onToggleFavorite, Action<DeviceItem> onEditAddressBook,
+        string? localDeviceId = null)
     {
         var heroGrid = new Grid { Height = 240 };
         heroGrid.Children.Add(new Border
@@ -86,7 +87,9 @@ internal static class DeviceStageView
         }
 
 
-        string detail = isSelfHost ? device.ResolutionHint ?? "" : device.Id;
+        string detail = isSelfHost
+            ? string.Join(" · ", new[] { device.ResolutionHint, localDeviceId }.Where(value => !string.IsNullOrWhiteSpace(value)))
+            : device.Id;
         var heroCard = new StackPanel
         {
             Children =
@@ -111,21 +114,22 @@ internal static class DeviceStageView
     }
 
     public static UIElement BuildAllDevices(
-        IEnumerable<DeviceItem> devices, Action<string> onSelect, Action<DeviceItem, KfrRdSessionMode> onConnect)
+        IEnumerable<DeviceItem> devices, Action<string> onSelect, Action<DeviceItem, KfrRdSessionMode> onConnect,
+        string query, Action<string> onSearch, out Action<IEnumerable<DeviceItem>> update)
     {
         const double cardWidth = 220;
         const double gap = 16;
         var search = new TextBox
         {
             PlaceholderText = "搜索设备名称或 ID", MaxWidth = 280,
-            HorizontalAlignment = HorizontalAlignment.Left,
+            HorizontalAlignment = HorizontalAlignment.Left, Text = query,
         };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(search, search.PlaceholderText);
         var empty = UiFactory.Caption("没有符合条件的设备");
         var grid = new Grid { ColumnSpacing = gap, RowSpacing = gap };
         var root = new StackPanel { Spacing = gap, MaxWidth = 1120, Children = { search, grid, empty } };
-        var cards = new List<(DeviceItem Device, Border Card)>();
-        foreach (var device in devices)
+        (DeviceItem Device, Border Card)[] cards = [];
+        Border BuildCard(DeviceItem device)
         {
             bool local = device.Id == AppShellController.LocalSelfId;
             var hero = new Border
@@ -161,7 +165,7 @@ internal static class DeviceStageView
                 buttons.Children.Add(more);
             }
             metadata.Children.Add(buttons);
-            cards.Add((device, UiFactory.Card(new StackPanel { Children = { hero, metadata } }, new Thickness(0))));
+            return UiFactory.Card(new StackPanel { Children = { hero, metadata } }, new Thickness(0));
         }
 
         int ColumnsFor(double width) => Math.Max(1, (int)((width + gap) / (cardWidth + gap)));
@@ -169,25 +173,32 @@ internal static class DeviceStageView
         void LayoutCards()
         {
             columns = ColumnsFor(root.ActualWidth);
-            grid.Children.Clear();
-            grid.RowDefinitions.Clear();
-            grid.ColumnDefinitions.Clear();
-            for (int column = 0; column < columns; column++)
+            while (grid.ColumnDefinitions.Count > columns)
+                grid.ColumnDefinitions.RemoveAt(grid.ColumnDefinitions.Count - 1);
+            while (grid.ColumnDefinitions.Count < columns)
                 grid.ColumnDefinitions.Add(new ColumnDefinition { MaxWidth = 280 });
 
-            string query = search.Text.Trim();
+            string filter = search.Text.Trim();
+            var visible = new HashSet<Border>();
             int index = 0;
             foreach (var (device, card) in cards)
             {
-                if (!device.DisplayName.Contains(query, StringComparison.CurrentCultureIgnoreCase) &&
-                    !device.Id.Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!device.DisplayName.Contains(filter, StringComparison.CurrentCultureIgnoreCase) &&
+                    !device.Id.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
                 int column = index % columns;
-                if (column == 0) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                if (index / columns >= grid.RowDefinitions.Count)
+                    grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
                 Grid.SetRow(card, index / columns);
                 Grid.SetColumn(card, column);
-                grid.Children.Add(card);
+                visible.Add(card);
+                if (card.Parent != grid) grid.Children.Add(card);
                 index++;
             }
+            for (int child = grid.Children.Count - 1; child >= 0; child--)
+                if (grid.Children[child] is Border card && !visible.Contains(card)) grid.Children.RemoveAt(child);
+            int rows = (index + columns - 1) / columns;
+            while (grid.RowDefinitions.Count > rows)
+                grid.RowDefinitions.RemoveAt(grid.RowDefinitions.Count - 1);
             empty.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
             grid.Visibility = index == 0 ? Visibility.Collapsed : Visibility.Visible;
         }
@@ -195,8 +206,28 @@ internal static class DeviceStageView
         {
             if (columns != ColumnsFor(e.NewSize.Width)) LayoutCards();
         };
-        search.TextChanged += (_, _) => LayoutCards();
-        LayoutCards();
+        search.TextChanged += (_, _) =>
+        {
+            onSearch(search.Text);
+            LayoutCards();
+        };
+        void UpdateDevices(IEnumerable<DeviceItem> next)
+        {
+            var previous = cards.ToDictionary(entry => entry.Device.Id);
+            var updated = next.Select(device =>
+            {
+                if (previous.TryGetValue(device.Id, out var entry) &&
+                    entry.Device.DisplayName == device.DisplayName && entry.Device.Platform == device.Platform &&
+                    entry.Device.IsOnline == device.IsOnline && entry.Device.ResolutionHint == device.ResolutionHint)
+                    return entry;
+                return (Device: device, Card: BuildCard(device));
+            }).ToArray();
+            if (cards.SequenceEqual(updated)) return;
+            cards = updated;
+            LayoutCards();
+        }
+        update = UpdateDevices;
+        UpdateDevices(devices);
         return root;
     }
 

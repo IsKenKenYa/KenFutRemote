@@ -12,7 +12,6 @@ namespace KenFutRemote.WinUI.Views;
 internal static class SettingsView
 {
     private static readonly string[] TabLabels = ["常规", "安全", "串流", "键盘", "网络", "诊断", "关于"];
-    private static readonly string[] ResolutionOptions = ["原始分辨率", "1080p", "720p"];
     private static readonly string[] StreamPresetKeys = ["balanced_60", "smooth_144", "ultra_240"];
     private static readonly string[] StreamPresetLabels = ["均衡 60Hz", "流畅高刷 120/144Hz", "极速原画 165/240Hz"];
     private static readonly string[] CodecKeys = ["auto", "h265", "h264", "av1"];
@@ -20,7 +19,8 @@ internal static class SettingsView
     private static readonly string[] ThemeLabels = ["跟随系统", "浅色", "深色"];
     private static readonly string[] ModifierLabels = ["Ctrl", "Cmd / Win", "Alt / Opt"];
 
-    internal static UIElement Build(int selectedTab, AppShellController shell, Action<int> selectTab)
+    internal static UIElement Build(int selectedTab, AppShellController shell, Action<int> selectTab,
+        Action? onServerConfigSaved = null)
     {
         int activeTab = Math.Clamp(selectedTab, 0, TabLabels.Length - 1);
         var root = new StackPanel { Spacing = 14, MaxWidth = 840, HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -72,7 +72,7 @@ internal static class SettingsView
             1 => BuildSecurityTab(shell.RustDesk),
             2 => BuildStreamTab(shell),
             3 => BuildKeyboardTab(shell),
-            4 => BuildNetworkTab(shell.RustDesk),
+            4 => BuildNetworkTab(shell.RustDesk, onServerConfigSaved),
             5 => BuildDiagnosticsTab(shell),
             _ => BuildAboutTab(),
         });
@@ -133,9 +133,32 @@ internal static class SettingsView
 
         panel.Children.Add(UiFactory.SettingsGroupTitle("启动", isFirst: true));
         var autoStart = UiFactory.SettingsToggle(shell.AutoStartEnabled);
-        autoStart.Toggled += (_, _) => shell.AutoStartEnabled = autoStart.IsOn;
+        var startupStatus = UiFactory.Caption("", UiFactory.DangerRed);
+        bool changingStartup = false;
+        autoStart.Toggled += async (_, _) =>
+        {
+            if (changingStartup || autoStart.IsOn == shell.AutoStartEnabled) return;
+            changingStartup = true;
+            autoStart.IsEnabled = false;
+            startupStatus.Text = "";
+            try { await shell.SetAutoStartEnabledAsync(autoStart.IsOn); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                startupStatus.Text = "无法更新开机启动，请检查注册表权限后重试。";
+            }
+            finally
+            {
+                autoStart.IsOn = shell.AutoStartEnabled;
+                autoStart.IsEnabled = true;
+                changingStartup = false;
+            }
+        };
         panel.Children.Add(UiFactory.SettingsCard(
-            "\uE7E8", "开机自动启动", "登录系统后在后台启动，可随时被已配对设备连接", autoStart));
+            "\uE7E8", "开机自动启动", "登录 Windows 时启动应用", autoStart));
+        panel.Children.Add(startupStatus);
+
+        panel.Children.Add(UiFactory.SettingsGroupTitle("系统服务"));
+        panel.Children.Add(BuildSystemServiceCard(shell.RustDesk));
 
         panel.Children.Add(UiFactory.SettingsGroupTitle("外观"));
         int themeIndex = shell.AppTheme switch
@@ -160,10 +183,85 @@ internal static class SettingsView
         var privacyToggle = UiFactory.SettingsToggle(shell.BlockLocalScreenOnControl);
         privacyToggle.Toggled += (_, _) => shell.BlockLocalScreenOnControl = privacyToggle.IsOn;
         panel.Children.Add(UiFactory.SettingsCard(
-            "\uED1A", "被控时遮挡本机屏幕并静音",
-            "物理显示器显示黑屏、扬声器静音；断开或锁屏后自动恢复", privacyToggle));
+            "\uED1A", "被控时请求隐私屏",
+            "当前连接组件只记录此设置，屏幕仍可见。", privacyToggle));
 
         return panel;
+    }
+
+    private static FrameworkElement BuildSystemServiceCard(KfrRdBridgeClient bridge)
+    {
+        var status = UiFactory.Caption("正在读取服务状态…");
+        var feedback = UiFactory.Caption("");
+        feedback.TextWrapping = TextWrapping.Wrap;
+        var install = new Button { Content = "安装", IsEnabled = false };
+        var start = new Button { Content = "启动", IsEnabled = false };
+        var stop = new Button { Content = "停止", IsEnabled = false };
+        var refresh = new Button { Content = "刷新", IsEnabled = false };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        actions.Children.Add(install);
+        actions.Children.Add(start);
+        actions.Children.Add(stop);
+        actions.Children.Add(refresh);
+        var controls = new StackPanel { Spacing = 6 };
+        controls.Children.Add(status);
+        controls.Children.Add(actions);
+        controls.Children.Add(feedback);
+        var card = UiFactory.SettingsCard("\uE713", "后台服务", "支持锁屏和 UAC 控制", controls);
+
+        bool busy = false;
+        async Task UpdateAsync(string? action = null)
+        {
+            if (busy) return;
+            busy = true;
+            install.IsEnabled = start.IsEnabled = stop.IsEnabled = refresh.IsEnabled = false;
+            feedback.Text = "";
+            status.Text = action is null ? "正在读取服务状态…" : "正在等待系统服务…";
+            try
+            {
+                if (action is not null) await WindowsSystemTray.RunServiceActionAsync(action);
+            }
+            catch (Exception ex) { feedback.Text = ex.Message; }
+            finally
+            {
+                var (service, installerPresent) = await Task.Run(() =>
+                {
+                    bool hasInstaller = WindowsSystemTray.IsServiceBinaryPresent();
+                    try
+                    {
+                        var reported = bridge.GetServiceStatus();
+                        if (reported is { Backend: "windows_scm", State: not "unknown" })
+                            return (reported, hasInstaller);
+                    }
+                    catch (KfrRdBridgeException)
+                    {
+                        // 当前连接组件可能尚未提供系统服务 RPC。
+                    }
+                    return (WindowsSystemTray.QueryScmServiceStatus(), hasInstaller);
+                });
+                status.Text = service.State switch
+                {
+                    "not_installed" => "未安装",
+                    "stopped" => "已停止",
+                    "starting" => "正在启动",
+                    "running" => "运行中",
+                    "stopping" => "正在停止",
+                    _ => "无法读取服务状态",
+                };
+                install.IsEnabled = service.State == "not_installed" && installerPresent;
+                start.IsEnabled = service.State == "stopped";
+                stop.IsEnabled = service.Running;
+                refresh.IsEnabled = true;
+                busy = false;
+            }
+        }
+
+        card.Loaded += async (_, _) => await UpdateAsync();
+        install.Click += async (_, _) => await UpdateAsync("install");
+        start.Click += async (_, _) => await UpdateAsync("start");
+        stop.Click += async (_, _) => await UpdateAsync("stop");
+        refresh.Click += async (_, _) => await UpdateAsync();
+        return card;
     }
 
     private static FrameworkElement BuildSecurityTab(KfrRdBridgeClient bridge)
@@ -172,8 +270,8 @@ internal static class SettingsView
         var panel = new StackPanel { Spacing = 4 };
         var feedback = UiFactory.Caption("");
         bool busy = false;
-        bool loaded = false;
         bool syncing = false;
+        KfrRdPasswordStatus? current = null;
 
         panel.Children.Add(UiFactory.SettingsGroupTitle("访问权限", isFirst: true));
         var sameAccountToggle = UiFactory.SettingsToggle(true);
@@ -195,9 +293,12 @@ internal static class SettingsView
         var saveButton = UiFactory.PrimaryButton("保存");
         saveButton.IsEnabled = false;
         var refreshButton = UiFactory.SecondaryButton("刷新");
+        var clearButton = UiFactory.SecondaryButton("清除固定密码");
+        clearButton.Visibility = Visibility.Collapsed;
         var passwordControls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         passwordControls.Children.Add(passwordBox);
         passwordControls.Children.Add(saveButton);
+        passwordControls.Children.Add(clearButton);
         passwordControls.Children.Add(refreshButton);
 
         var passwordCard = UiFactory.SettingsCard(
@@ -219,57 +320,50 @@ internal static class SettingsView
 
         void UpdateEnabled()
         {
-            sameAccountToggle.IsEnabled = loaded && !busy;
-            passwordBox.IsEnabled = methodCombo.IsEnabled = loaded && !busy;
+            bool ready = current is not null && !busy;
+            sameAccountToggle.IsEnabled = passwordBox.IsEnabled = methodCombo.IsEnabled = ready;
             refreshButton.IsEnabled = !busy;
-            saveButton.IsEnabled = loaded && !busy && passwordBox.Password.Length > 0 && methodCombo.SelectedIndex >= 0;
+            saveButton.IsEnabled = ready && passwordBox.Password.Length > 0 && methodCombo.SelectedIndex >= 0;
+            clearButton.Visibility = current?.HasPassword == true ? Visibility.Visible : Visibility.Collapsed;
+            clearButton.IsEnabled = ready;
         }
 
-        async Task SyncStatusAsync(bool writePassword)
+        void ApplyStatus()
+        {
+            var result = current;
+            if (result is null) return;
+            SetPasswordDescription(result.HasPassword ? "已设置 · 用于无人值守连接" : "尚未设置 · 用于无人值守连接");
+            syncing = true;
+            try
+            {
+                sameAccountToggle.IsOn = result.AllowSameAccount;
+                methodCombo.SelectedIndex = Array.IndexOf(methods, result.VerificationMethod);
+            }
+            finally { syncing = false; }
+        }
+
+        async Task UpdateAsync(Func<KfrRdPasswordStatus> operation, string success = "", bool clearInput = false)
         {
             if (busy) return;
-            string secret = passwordBox.Password;
-            int selected = methodCombo.SelectedIndex;
-            if (writePassword && (!loaded || secret.Length == 0 || selected < 0)) return;
             busy = true;
-            feedback.Text = writePassword ? "正在保存…" : "";
+            feedback.Text = "";
             UpdateEnabled();
             try
             {
-                if (writePassword)
-                {
-                    await Task.Run(() => bridge.SetPermanentPassword(secret, methods[selected]));
-                    passwordBox.Password = "";
-                    feedback.Text = "已保存固定密码与验证方式。";
-                    feedback.Foreground = UiFactory.SuccessText;
-                }
-                var result = await Task.Run(bridge.GetPermanentPasswordStatus);
-                SetPasswordDescription(result.HasPassword ? "已设置 · 用于无人值守连接" : "尚未设置 · 用于无人值守连接");
-                int index = Array.IndexOf(methods, result.VerificationMethod);
-                syncing = true;
-                try
-                {
-                    sameAccountToggle.IsOn = result.AllowSameAccount;
-                    methodCombo.SelectedIndex = result.VerificationMethod.Length == 0 ? 2 : index;
-                }
-                finally { syncing = false; }
-
-                if (methodCombo.SelectedIndex < 0)
-                {
-                    feedback.Text = "当前验证方式无法识别，请选择上方验证方式。";
-                    feedback.Foreground = UiFactory.MutedText;
-                }
-                loaded = true;
+                current = await Task.Run(operation);
+                if (clearInput) passwordBox.Password = "";
+                feedback.Text = success;
+                feedback.Foreground = UiFactory.SuccessText;
             }
             catch (KfrRdBridgeException error)
             {
-                loaded = false;
-                SetPasswordDescription("固定密码状态不可用");
+                if (current is null) SetPasswordDescription("固定密码状态不可用");
                 feedback.Text = error.Message;
                 feedback.Foreground = UiFactory.DangerRed;
             }
             finally
             {
+                ApplyStatus();
                 busy = false;
                 UpdateEnabled();
             }
@@ -277,36 +371,53 @@ internal static class SettingsView
 
         sameAccountToggle.Toggled += async (_, _) =>
         {
-            if (syncing || !loaded || busy) return;
-            bool next = sameAccountToggle.IsOn;
-            busy = true;
-            UpdateEnabled();
-            try
+            bool enabled = sameAccountToggle.IsOn;
+            if (syncing || current is not { } previous || enabled == previous.AllowSameAccount) return;
+            await UpdateAsync(() =>
             {
-                await Task.Run(() => bridge.SetAllowSameAccount(next));
-                feedback.Text = next ? "已开启同账号设备免密控制。" : "已关闭同账号设备免密控制。";
-                feedback.Foreground = UiFactory.SuccessText;
-            }
-            catch (KfrRdBridgeException error)
+                bridge.SetAllowSameAccount(enabled);
+                return previous with { AllowSameAccount = enabled };
+            }, enabled ? "已开启同账号设备免密控制。" : "已关闭同账号设备免密控制。");
+        };
+        methodCombo.SelectionChanged += async (_, _) =>
+        {
+            int selected = methodCombo.SelectedIndex;
+            if (syncing || current is not { } previous || selected < 0 || methods[selected] == previous.VerificationMethod) return;
+            await UpdateAsync(() =>
             {
-                syncing = true;
-                try { sameAccountToggle.IsOn = !next; }
-                finally { syncing = false; }
-                feedback.Text = error.Message;
-                feedback.Foreground = UiFactory.DangerRed;
-            }
-            finally
+                var result = bridge.SetApproveMode(methods[selected]);
+                if (!result.Ok) throw new KfrRdBridgeException("验证方式未保存，请重试。");
+                return previous with { VerificationMethod = result.VerificationMethod };
+            }, "已保存验证方式。");
+        };
+        clearButton.Click += async (_, _) =>
+        {
+            if (current is not { HasPassword: true } previous) return;
+            await UpdateAsync(() =>
             {
-                busy = false;
-                UpdateEnabled();
-            }
+                var result = bridge.ClearPermanentPassword();
+                if (!result.Ok || result.HasPassword) throw new KfrRdBridgeException("固定密码未清除，请重试。");
+                return previous with { HasPassword = false };
+            }, "已清除固定密码。", clearInput: true);
         };
 
-        refreshButton.Click += async (_, _) => await SyncStatusAsync(false);
-        saveButton.Click += async (_, _) => await SyncStatusAsync(true);
+        async Task SavePasswordAsync()
+        {
+            if (!saveButton.IsEnabled || current is not { } previous) return;
+            string secret = passwordBox.Password;
+            string method = methods[methodCombo.SelectedIndex];
+            await UpdateAsync(() =>
+            {
+                bridge.SetPermanentPassword(secret, method);
+                return previous with { HasPassword = true };
+            }, "已保存固定密码。", clearInput: true);
+        }
+
+        refreshButton.Click += async (_, _) => await UpdateAsync(bridge.GetPermanentPasswordStatus);
+        saveButton.Click += async (_, _) => await SavePasswordAsync();
+        UiFactory.SubmitOnEnter(passwordBox, SavePasswordAsync);
         passwordBox.PasswordChanged += (_, _) => UpdateEnabled();
-        methodCombo.SelectionChanged += (_, _) => UpdateEnabled();
-        panel.Loaded += async (_, _) => await SyncStatusAsync(false);
+        panel.Loaded += async (_, _) => await UpdateAsync(bridge.GetPermanentPasswordStatus);
         return panel;
     }
 
@@ -316,20 +427,6 @@ internal static class SettingsView
         var feedback = UiFactory.Caption("");
 
         panel.Children.Add(UiFactory.SettingsGroupTitle("画面", isFirst: true));
-        var resolutionCombo = new ComboBox
-        {
-            Width = 180,
-            ItemsSource = ResolutionOptions,
-            SelectedIndex = Math.Max(0, Array.IndexOf(ResolutionOptions, shell.CaptureResolution)),
-        };
-        resolutionCombo.SelectionChanged += (_, _) =>
-        {
-            if (resolutionCombo.SelectedIndex is >= 0 and int idx && idx < ResolutionOptions.Length)
-                shell.CaptureResolution = ResolutionOptions[idx];
-        };
-        panel.Children.Add(UiFactory.SettingsCard(
-            "\uE740", "采集分辨率", "降低分辨率可减少带宽占用", resolutionCombo));
-
         var presetWarning = new InfoBar
         {
             Severity = InfoBarSeverity.Warning,
@@ -344,15 +441,15 @@ internal static class SettingsView
         var presetSegment = UiFactory.SegmentedControl(StreamPresetLabels, presetIndex >= 0 ? presetIndex : 0, async index =>
         {
             string preset = StreamPresetKeys[index];
-            shell.StreamPreset = preset;
-            shell.TargetFps = AppShellController.PresetTargetFps(preset);
+            shell.SetStreamPreference(preset, AppShellController.PresetTargetFps(preset));
             presetWarning.IsOpen = preset == "ultra_240";
             feedback.Text = "正在保存串流预设…";
             feedback.Foreground = UiFactory.MutedText;
             try
             {
                 var result = await shell.RustDesk.SetStreamPresetAsync(preset);
-                shell.TargetFps = result.TargetFps > 0 ? result.TargetFps : AppShellController.PresetTargetFps(preset);
+                if (shell.StreamPreset != preset) return;
+                if (result.TargetFps > 0) shell.SetStreamPreference(preset, result.TargetFps);
                 feedback.Text = $"已切换为「{StreamPresetLabels[index]}」（目标 {shell.TargetFps} FPS）。";
                 feedback.Foreground = UiFactory.SuccessText;
             }
@@ -409,6 +506,7 @@ internal static class SettingsView
             try
             {
                 await shell.RustDesk.SetPreferredCodecAsync(codec);
+                if (shell.PreferredCodec != codec) return;
                 feedback.Text = $"首选视频编码器已设为「{CodecLabels[idx]}」。";
                 feedback.Foreground = UiFactory.SuccessText;
             }
@@ -432,7 +530,68 @@ internal static class SettingsView
         };
         panel.Children.Add(advancedExpander);
         panel.Children.Add(feedback);
+        panel.Children.Add(UiFactory.SettingsGroupTitle("音频"));
+        panel.Children.Add(BuildAudioCard(shell.RustDesk));
         return panel;
+    }
+
+    private static FrameworkElement BuildAudioCard(KfrRdBridgeClient bridge)
+    {
+        var status = UiFactory.Caption("正在读取音频设备…");
+        var devices = new ComboBox { MinWidth = 200, Visibility = Visibility.Collapsed };
+        var card = UiFactory.SettingsCard("\uE767", "音频设备", null,
+            new StackPanel { Spacing = 4, Children = { devices, status } });
+        bool updating = false;
+        string? selected = null;
+        void ApplySelection() => devices.SelectedItem =
+            (devices.ItemsSource as KfrRdAudioDevice[])?.FirstOrDefault(device => device.Id == selected);
+
+        card.Loaded += async (_, _) =>
+        {
+            if (updating) return;
+            updating = true;
+            devices.IsEnabled = false;
+            try
+            {
+                var result = await Task.Run(bridge.ListAudioDevices);
+                selected = result.Selected;
+                devices.ItemsSource = result.Devices;
+                ApplySelection();
+                devices.Visibility = result.Devices.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                status.Text = result.Devices.Length > 0 ? "" : "未找到音频设备";
+            }
+            catch (KfrRdBridgeException)
+            {
+                devices.Visibility = Visibility.Collapsed;
+                status.Text = "由当前连接组件提供";
+            }
+            finally
+            {
+                devices.IsEnabled = true;
+                updating = false;
+            }
+        };
+        devices.SelectionChanged += async (_, _) =>
+        {
+            if (updating || devices.SelectedItem is not KfrRdAudioDevice device || device.Id == selected) return;
+            updating = true;
+            devices.IsEnabled = false;
+            status.Text = "";
+            try
+            {
+                var result = await Task.Run(() => bridge.SetAudioDevice(device.Id));
+                if (!result.Ok) throw new KfrRdBridgeException("音频设备未切换，请重试。");
+                selected = result.Selected;
+            }
+            catch (KfrRdBridgeException error) { status.Text = error.Message; }
+            finally
+            {
+                ApplySelection();
+                devices.IsEnabled = true;
+                updating = false;
+            }
+        };
+        return card;
     }
 
     private static FrameworkElement BuildKeyboardTab(AppShellController shell)
@@ -488,7 +647,7 @@ internal static class SettingsView
         return panel;
     }
 
-    private static FrameworkElement BuildNetworkTab(KfrRdBridgeClient bridge)
+    private static FrameworkElement BuildNetworkTab(KfrRdBridgeClient bridge, Action? onServerConfigSaved)
     {
         var panel = new StackPanel { Spacing = 4 };
         panel.Children.Add(UiFactory.SettingsGroupTitle("服务器", isFirst: true));
@@ -556,6 +715,7 @@ internal static class SettingsView
                     ? ""
                     : $"（v{result.ServerVersion}）";
                 ShowStatus($"已同步并应用服务器配置{versionSuffix}。", success: true);
+                onServerConfigSaved?.Invoke();
             }
             catch (Exception error) { ShowStatus(error.Message, isError: true); }
             finally { SetBusy(false); }
@@ -573,6 +733,7 @@ internal static class SettingsView
                 var result = await Task.Run(() => save ? bridge.SetServerConfig(draft) : bridge.GetServerConfig());
                 Apply(result);
                 ShowStatus(save ? "已保存服务器配置。" : "已读取服务器配置。", success: true);
+                if (save) onServerConfigSaved?.Invoke();
             }
             catch (Exception error) { ShowStatus(error.Message, isError: true); }
             finally { SetBusy(false); }
@@ -602,6 +763,9 @@ internal static class SettingsView
             catch (Exception error) { ShowStatus(error.Message, isError: true); }
         });
         saveButton = UiFactory.PrimaryButton("保存", async (_, _) => await UpdateManualAsync(true));
+        UiFactory.SubmitOnEnter(serverUrl, SyncBootstrapAsync);
+        foreach (var field in new[] { idServer, relayServer, apiServer, key })
+            UiFactory.SubmitOnEnter(field, () => UpdateManualAsync(true));
         var actionButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         actionButtons.Children.Add(pasteButton);
         actionButtons.Children.Add(saveButton);
@@ -642,7 +806,7 @@ internal static class SettingsView
         {
             bool enabled = verboseToggle.IsOn;
             verboseToggle.IsEnabled = false;
-            try { await Task.Run(() => diag.VerboseLoggingEnabled = enabled); }
+            try { await shell.SetDiagnosticsPreferenceAsync(enabled, performance: false); }
             finally { verboseToggle.IsEnabled = true; }
         };
         panel.Children.Add(UiFactory.SettingsCard(
@@ -653,7 +817,7 @@ internal static class SettingsView
         {
             bool enabled = perfToggle.IsOn;
             perfToggle.IsEnabled = false;
-            try { await Task.Run(() => diag.PerfRecordingEnabled = enabled); }
+            try { await shell.SetDiagnosticsPreferenceAsync(enabled, performance: true); }
             finally { perfToggle.IsEnabled = true; }
         };
         panel.Children.Add(UiFactory.SettingsCard(

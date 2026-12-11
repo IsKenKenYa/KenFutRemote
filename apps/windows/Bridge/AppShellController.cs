@@ -8,21 +8,101 @@ namespace KenFutRemote.WinUI.Bridge;
 internal sealed class AppShellController : IDisposable
 {
     public const string LocalSelfId = "local-this-windows";
+    private WinUiPreferences _preferences;
+    private Task _pendingSave = Task.CompletedTask;
+    private readonly SemaphoreSlim _startupChange = new(1);
 
     public KfrRdBridgeClient RustDesk { get; } = new();
     public GpuDiagnosticReport GpuReport { get; } = IntelGpuDiagnostics.Run();
     public WindowsDiagnosticsManager Diagnostics { get; } = new();
     public IReadOnlyList<DeviceItem> RustDeskPeers { get; private set; } = [];
-    public KeyboardMapping KeyboardMapping { get; private set; } = new();
-    public ElementTheme AppTheme { get; private set; } = ElementTheme.Default;
-    public bool AutoStartEnabled { get; set; } = true;
-    public bool BlockLocalScreenOnControl { get; set; }
-    public string CaptureResolution { get; set; } = "原始分辨率";
-    public string StreamPreset { get; set; } = "balanced_60";
-    public string PreferredCodec { get; set; } = "auto";
-    public int TargetFps { get; set; } = 60;
+    public string? LocalDeviceId { get; private set; }
+    public KeyboardMapping KeyboardMapping => _preferences.KeyboardMapping;
+    public ElementTheme AppTheme => _preferences.AppTheme;
+    public bool AutoStartEnabled { get; private set; }
+    public bool BlockLocalScreenOnControl
+    {
+        get => _preferences.BlockLocalScreenOnControl;
+        set
+        {
+            if (BlockLocalScreenOnControl == value) return;
+            SavePreferences(_preferences with { BlockLocalScreenOnControl = value });
+            IncomingPrivacyPreferenceChanged?.Invoke();
+        }
+    }
+    public string StreamPreset => _preferences.StreamPreset;
+    public string PreferredCodec
+    {
+        get => _preferences.PreferredCodec;
+        set => SavePreferences(_preferences with { PreferredCodec = value });
+    }
+    public int TargetFps => _preferences.TargetFps;
+    public string? StartupPreferenceError { get; }
     public event Action<KeyboardMapping>? KeyboardMappingChanged;
     public event Action<ElementTheme>? ThemeChanged;
+    public event Action? PreferenceSaveFailed;
+    public event Action? IncomingPrivacyPreferenceChanged;
+
+    public AppShellController()
+    {
+        _preferences = new WinUiPreferences
+        {
+            VerboseLoggingEnabled = Diagnostics.VerboseLoggingEnabled,
+            PerfRecordingEnabled = Diagnostics.PerfRecordingEnabled,
+        };
+        try
+        {
+            _preferences = WinUiPreferences.Load();
+            Diagnostics.VerboseLoggingEnabled = _preferences.VerboseLoggingEnabled;
+            Diagnostics.PerfRecordingEnabled = _preferences.PerfRecordingEnabled;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            StartupPreferenceError = "无法读取 Windows 设置，请检查设置文件后重启应用。";
+        }
+        try { AutoStartEnabled = WinUiPreferences.ReadAutoStart(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            StartupPreferenceError = $"{StartupPreferenceError} 无法读取开机启动设置，请检查注册表权限。".Trim();
+        }
+    }
+
+    private Task SavePreferences(WinUiPreferences next, Action? apply = null)
+    {
+        if (_preferences == next) return _pendingSave;
+        _preferences = next;
+        // 在后台按界面变更顺序保存完整设置。
+        _pendingSave = _pendingSave.ContinueWith(_ =>
+        {
+            apply?.Invoke();
+            try { next.Save(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                PreferenceSaveFailed?.Invoke();
+            }
+        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        return _pendingSave;
+    }
+
+    public async Task SetAutoStartEnabledAsync(bool enabled)
+    {
+        await _startupChange.WaitAsync();
+        try { AutoStartEnabled = await Task.Run(() => WinUiPreferences.WriteAutoStart(enabled)); }
+        finally { _startupChange.Release(); }
+    }
+
+    public Task SetDiagnosticsPreferenceAsync(bool enabled, bool performance) =>
+        SavePreferences(performance
+            ? _preferences with { PerfRecordingEnabled = enabled }
+            : _preferences with { VerboseLoggingEnabled = enabled },
+            () =>
+            {
+                if (performance) Diagnostics.PerfRecordingEnabled = enabled;
+                else Diagnostics.VerboseLoggingEnabled = enabled;
+            });
+
+    public void SetStreamPreference(string preset, int targetFps) =>
+        SavePreferences(_preferences with { StreamPreset = preset, TargetFps = targetFps });
 
     public static int PresetTargetFps(string preset) => preset switch
     {
@@ -34,14 +114,14 @@ internal sealed class AppShellController : IDisposable
     public void SetKeyboardMapping(KeyboardMapping mapping)
     {
         if (KeyboardMapping == mapping) return;
-        KeyboardMapping = mapping;
+        SavePreferences(_preferences with { KeyboardMapping = mapping });
         KeyboardMappingChanged?.Invoke(mapping);
     }
 
     public void SetAppTheme(ElementTheme theme)
     {
         if (AppTheme == theme) return;
-        AppTheme = theme;
+        SavePreferences(_preferences with { AppTheme = theme });
         ThemeChanged?.Invoke(theme);
     }
 
@@ -56,8 +136,7 @@ internal sealed class AppShellController : IDisposable
 
     public async Task RefreshRustDeskPeersAsync()
     {
-        var result = await Task.Run(() => RustDesk.Call<RustDeskPeerList>("list_peers", "读取设备列表"));
-        RustDeskPeers = result.Peers.Select(peer =>
+        RustDeskPeers = await Task.Run(() => RustDesk.Call<RustDeskPeerList>("list_peers", "读取设备列表").Peers.Select(peer =>
         {
             if (string.IsNullOrWhiteSpace(peer.Id)) throw new InvalidDataException("设备列表包含空设备 ID。");
             return new DeviceItem
@@ -65,7 +144,14 @@ internal sealed class AppShellController : IDisposable
                 Id = peer.Id, DisplayName = peer.Label, Platform = ParsePlatform(peer.Platform),
                 IsOnline = peer.Online,
             };
-        }).ToArray();
+        }).ToArray());
+    }
+
+    public async Task<KfrRdLocalIdentity> RefreshLocalIdentityAsync()
+    {
+        var identity = await Task.Run(RustDesk.GetLocalIdentity);
+        LocalDeviceId = identity.DeviceId;
+        return identity;
     }
 
     public async Task ChangeRustDeskPeerAsync(string method, object parameters)
@@ -91,6 +177,12 @@ internal sealed class AppShellController : IDisposable
         "harmonyos" or "harmony os" or "openharmony" or "hmos" => DevicePlatform.HarmonyOs,
         _ => DevicePlatform.Windows,
     };
+
+    public async Task CloseAsync()
+    {
+        await _pendingSave;
+        await Task.Run(Dispose);
+    }
 
     public void Dispose() => RustDesk.Dispose();
 }

@@ -12,6 +12,7 @@
             Background="#0A0D12"
             IsTabStop="True"
             AllowDrop="True"
+            CharacterReceived="OnVideoCharacterReceived"
             LostFocus="OnVideoLostFocus"
             PointerEntered="OnVideoPointerEntered"
             PointerExited="OnVideoPointerExited"
@@ -26,6 +27,21 @@
                 VerticalAlignment="Stretch"
                 SizeChanged="OnSwapChainPanelSizeChanged"
                 CompositionScaleChanged="OnSwapChainPanelScaleChanged" />
+
+            <TextBox
+                x:Name="ImeInput"
+                AutomationProperties.Name="远程文字输入"
+                Width="20"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Opacity="0"
+                IsHitTestVisible="False"
+                IsTabStop="False"
+                IsSpellCheckEnabled="False"
+                IsTextPredictionEnabled="False"
+                TextChanged="OnImeTextChanged"
+                TextCompositionStarted="OnImeCompositionStarted"
+                TextCompositionEnded="OnImeCompositionEnded" />
 
             <!-- Collapsible 6-Stage Telemetry OSD (OFF by default, non-hit-testable) -->
             <Border
@@ -68,6 +84,23 @@
             </Border>
 
         </local:StreamVideoInputGrid>
+
+        <Border
+            x:Name="DirectFlipActiveOverlay"
+            Visibility="Collapsed"
+            Background="{ThemeResource KfrCanvasBrush}">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12">
+                <TextBlock
+                    Text="独立低延迟窗口运行中"
+                    FontSize="17"
+                    FontWeight="SemiBold"
+                    HorizontalAlignment="Center" />
+                <Button
+                    Content="点击切回主窗口"
+                    HorizontalAlignment="Center"
+                    Click="OnReturnFromDirectFlipClick" />
+            </StackPanel>
+        </Border>
 
         <Grid x:Name="ToolSessionHost" Margin="16" />
         <Grid x:Name="ConnectionQualityHost" RequestedTheme="Dark" HorizontalAlignment="Right" VerticalAlignment="Center" />

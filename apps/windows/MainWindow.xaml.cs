@@ -4,6 +4,7 @@
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Models;
 using KenFutRemote.WinUI.Views;
+using Microsoft.UI.Input;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -29,6 +30,10 @@ public sealed partial class MainWindow : Window
     private RouteKind _route = RouteKind.DeviceDetail;
     private string _selectedDeviceId = AppShellController.LocalSelfId;
     private int _settingsTab;
+    private string _allDevicesSearchQuery = "";
+    private Action<IEnumerable<DeviceItem>>? _updateAllDevices;
+    private Action<KfrRdLocalIdentity>? _updateAssistIdentity;
+    private bool _incomingPrivacyRequested;
     private bool _ownedExpanded = true, _sharedExpanded = true, _assistExpanded = true;
     private ActiveStreamSession? _activeSession;
     private StreamSessionWindow? _streamWindow;
@@ -38,6 +43,9 @@ public sealed partial class MainWindow : Window
         _ctrl = controller;
         InitializeComponent();
         ConfigureWindowChrome();
+        ShellRoot.RequestedTheme = _ctrl.AppTheme;
+        UiFactory.ActiveTheme = _ctrl.AppTheme == ElementTheme.Default ? ShellRoot.ActualTheme : _ctrl.AppTheme;
+        if (_ctrl.StartupPreferenceError is { } preferenceError) ShowPreferenceError(preferenceError);
         _tray = new WindowsSystemTray(
             onShow: () => DispatcherQueue.TryEnqueue(() =>
             {
@@ -52,12 +60,9 @@ public sealed partial class MainWindow : Window
         RefreshAll();
         _ctrl.RustDesk.EventReceived += OnRustDeskEvent;
         _ctrl.ThemeChanged += ApplyRequestedTheme;
-        ShellRoot.Loaded += async (_, _) =>
-        {
-            await RefreshRustDeskPeersAsync(showError: true);
-            try { await Task.Run(_ctrl.RustDesk.GetLocalIdentity); }
-            catch (KfrRdBridgeException) { /* 冷启动预取登录态允许桥接尚未就绪时静默跳过 */ }
-        };
+        _ctrl.PreferenceSaveFailed += OnPreferenceSaveFailed;
+        _ctrl.IncomingPrivacyPreferenceChanged += UpdateIncomingPrivacy;
+        ShellRoot.Loaded += async (_, _) => await RefreshServerStateAsync(showPeerError: true);
         AppWindow.Closing += async (_, args) =>
         {
             if (_allowClose) return;
@@ -73,12 +78,14 @@ public sealed partial class MainWindow : Window
             _tray.Dispose();
             _ctrl.RustDesk.EventReceived -= OnRustDeskEvent;
             _ctrl.ThemeChanged -= ApplyRequestedTheme;
+            _ctrl.PreferenceSaveFailed -= OnPreferenceSaveFailed;
+            _ctrl.IncomingPrivacyPreferenceChanged -= UpdateIncomingPrivacy;
             _streamWindow = null;
             var windows = _sessions.ToArray();
             try
             {
                 await Task.WhenAll(windows.Select(window => window.RequestCloseAsync()));
-                await Task.Run(_ctrl.Dispose);
+                await _ctrl.CloseAsync();
             }
             finally { _allowClose = true; Close(); }
         };
@@ -87,10 +94,32 @@ public sealed partial class MainWindow : Window
     private void ConfigureWindowChrome()
     {
         ExtendsContentIntoTitleBar = true;
-        SetTitleBar(HeaderDragSpacer);
         AppWindow.Resize(new SizeInt32(1140, 720));
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"));
         BrandLogoImage.Source = new SvgImageSource(new Uri("ms-appx:///Assets/logo.svg"));
+        var nonClient = InputNonClientPointerSource.GetForWindowId(AppWindow.Id);
+        void UpdateDragRegions()
+        {
+            if (ShellRoot.XamlRoot is not { } root) return;
+            double scale = root.RasterizationScale;
+            RectInt32 Bounds(FrameworkElement element)
+            {
+                var rect = element.TransformToVisual(ShellRoot).TransformBounds(
+                    new Windows.Foundation.Rect(0, 0, element.ActualWidth, element.ActualHeight));
+                return new RectInt32((int)Math.Round(rect.X * scale), (int)Math.Round(rect.Y * scale),
+                    (int)Math.Round(rect.Width * scale), (int)Math.Round(rect.Height * scale));
+            }
+            nonClient.SetRegionRects(NonClientRegionKind.Caption,
+                new[] { Bounds(BrandTitleBar), Bounds(HeaderDragSpacer) }.Where(rect => rect.Width > 0 && rect.Height > 0).ToArray());
+        }
+        BrandTitleBar.SizeChanged += (_, _) => UpdateDragRegions();
+        HeaderDragSpacer.SizeChanged += (_, _) => UpdateDragRegions();
+        HeaderLeftHost.SizeChanged += (_, _) => UpdateDragRegions();
+        ShellRoot.Loaded += (_, _) =>
+        {
+            ShellRoot.XamlRoot.Changed += (_, _) => UpdateDragRegions();
+            UpdateDragRegions();
+        };
         UiFactory.ActiveTheme = ShellRoot.ActualTheme;
         ShellRoot.ActualThemeChanged += (_, _) =>
         {
@@ -168,6 +197,8 @@ public sealed partial class MainWindow : Window
 
     private void RenderStage()
     {
+        _updateAllDevices = null;
+        _updateAssistIdentity = null;
         HeaderLeftHost.Children.Clear();
         MainStageHost.Children.Clear();
         switch (_route)
@@ -185,13 +216,14 @@ public sealed partial class MainWindow : Window
                     item => _ = ChangeRustDeskPeerAsync("remove_peer", new { id = item.Id }),
                     item => _ = ChangeRustDeskPeerAsync("set_peer_favorite",
                         new { id = item.Id, favorite = !item.DisplayName.StartsWith("★ ", StringComparison.Ordinal) }),
-                    item => _ = EditRustDeskAliasAsync(item)));
+                    item => _ = EditRustDeskAliasAsync(item), _ctrl.LocalDeviceId));
                 break;
             case RouteKind.AllDevices:
                 HeaderLeftHost.Children.Add(UiFactory.Title("全部设备", 16));
                 MainStageHost.Children.Add(DeviceStageView.BuildAllDevices(
                     _ctrl.RustDeskPeers.Prepend(_ctrl.LocalDeviceItem), SelectDevice,
-                    (item, mode) => _ = ConnectDeviceAsync(item, mode)));
+                    (item, mode) => _ = ConnectDeviceAsync(item, mode),
+                    _allDevicesSearchQuery, query => _allDevicesSearchQuery = query, out _updateAllDevices));
                 break;
             case RouteKind.RemoteAssist:
                 HeaderLeftHost.Children.Add(UiFactory.Title("远程协助", 16));
@@ -201,12 +233,13 @@ public sealed partial class MainWindow : Window
                         new DeviceItem { Id = id, DisplayName = id, Platform = platform };
                     OpenSession(_ctrl.CreateSession(peer, password,
                         viewOnly ? KfrRdSessionMode.ViewOnly : KfrRdSessionMode.Control));
-                }));
+                }, out _updateAssistIdentity));
                 break;
             case RouteKind.Settings:
                 HeaderLeftHost.Children.Add(UiFactory.Title("设置", 16));
                 MainStageHost.Children.Add(SettingsView.Build(_settingsTab, _ctrl,
-                    tab => { _settingsTab = tab; RenderStage(); }));
+                    tab => { _settingsTab = tab; RenderStage(); },
+                    () => _ = RefreshServerStateAsync(showPeerError: true)));
                 break;
         }
     }
@@ -318,10 +351,12 @@ public sealed partial class MainWindow : Window
             case "incoming_connected":
                 if (_pendingRequestDialogs.TryGetValue(id, out var pending)) pending.Hide();
                 _incomingConnected[id] = message;
+                UpdateIncomingPrivacy();
                 RebuildIncomingBanner();
                 break;
             case "incoming_closed":
                 _incomingConnected.Remove(id);
+                UpdateIncomingPrivacy();
                 if (_pendingRequestDialogs.TryGetValue(id, out var dialog))
                 {
                     _remoteClosedRequests.Add(id);
@@ -330,6 +365,28 @@ public sealed partial class MainWindow : Window
                 RebuildIncomingBanner();
                 break;
         }
+    }
+
+    private void UpdateIncomingPrivacy()
+    {
+        bool requested = _incomingConnected.Count > 0 && _ctrl.BlockLocalScreenOnControl;
+        if (_incomingPrivacyRequested == requested) return;
+        _incomingPrivacyRequested = requested;
+        var diagnostics = _ctrl.Diagnostics;
+        _ = Task.Run(() => diagnostics.Log(requested ? "WARN" : "INFO", "connection", requested
+            ? "入站远控已请求隐私屏，当前连接组件无法遮挡本机屏幕。"
+            : "入站远控的隐私屏请求已结束。"));
+    }
+
+    private void OnPreferenceSaveFailed() => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!_closed) ShowPreferenceError("无法保存 Windows 设置，请检查设置文件夹权限。");
+    });
+
+    private void ShowPreferenceError(string message)
+    {
+        PreferenceStatus.Message = message;
+        PreferenceStatus.IsOpen = true;
     }
 
     private void RebuildIncomingBanner()
@@ -482,7 +539,9 @@ public sealed partial class MainWindow : Window
             if (!_closed)
             {
                 RebuildSidebar();
-                if (_route is RouteKind.AllDevices or RouteKind.DeviceDetail) RenderStage();
+                if (_updateAllDevices is { } update)
+                    update(_ctrl.RustDeskPeers.Prepend(_ctrl.LocalDeviceItem));
+                else if (_route == RouteKind.DeviceDetail) RenderStage();
             }
         }
         catch (Exception error)
@@ -491,6 +550,24 @@ public sealed partial class MainWindow : Window
                 await UiFactory.ShowMessageAsync(xamlRoot, "同步设备失败", error.Message);
             else System.Diagnostics.Debug.WriteLine($"读取 RustDesk 设备失败（{error.GetType().Name}）。");
         }
+    }
+
+    private async Task RefreshServerStateAsync(bool showPeerError)
+    {
+        if (_closed) return;
+        var peers = RefreshRustDeskPeersAsync(showPeerError);
+        try
+        {
+            var identity = await _ctrl.RefreshLocalIdentityAsync();
+            if (!_closed && _route == RouteKind.DeviceDetail && _selectedDeviceId == AppShellController.LocalSelfId)
+                RenderStage();
+            if (!_closed) _updateAssistIdentity?.Invoke(identity);
+        }
+        catch (KfrRdBridgeException error)
+        {
+            System.Diagnostics.Debug.WriteLine($"读取本机 ID 失败（{error.GetType().Name}）。");
+        }
+        await peers;
     }
 
     private async Task ChangeRustDeskPeerAsync(string method, object parameters)

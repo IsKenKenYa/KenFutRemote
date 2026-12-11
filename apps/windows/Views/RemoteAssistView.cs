@@ -11,12 +11,15 @@ namespace KenFutRemote.WinUI.Views;
 
 internal static class RemoteAssistView
 {
-    internal static UIElement BuildRustDesk(KfrRdBridgeClient bridge, Action<string, string, DevicePlatform, bool> connect)
+    internal static UIElement BuildRustDesk(KfrRdBridgeClient bridge, Action<string, string, DevicePlatform, bool> connect,
+        out Action<KfrRdLocalIdentity> updateIdentity)
     {
         string rawId = "";
         string rawPassword = "";
         bool passwordVisible = false;
-        bool allowAssist = true;
+        bool allowAssist = false;
+        bool assistLoaded = false;
+        bool updatingAssist = false;
         bool loading = false;
 
         // ===== 上半卡：本设备 =====
@@ -30,7 +33,8 @@ internal static class RemoteAssistView
         localTitle.VerticalAlignment = VerticalAlignment.Center;
         localHeader.Children.Add(localTitle);
 
-        var assistToggle = UiFactory.SettingsToggle(true);
+        var assistToggle = UiFactory.SettingsToggle(false);
+        assistToggle.IsEnabled = false;
         var headerRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
         var allowLabel = UiFactory.Caption("允许他人远程协助", UiFactory.SubtleText, wrap: false);
         allowLabel.VerticalAlignment = VerticalAlignment.Center;
@@ -116,6 +120,15 @@ internal static class RemoteAssistView
             eyeIcon.Glyph = showPlain ? "\uED1A" : "\uE7B3";
         }
 
+        void ApplyIdentity(KfrRdLocalIdentity identity)
+        {
+            rawId = identity.DeviceId;
+            rawPassword = identity.OneTimePassword;
+            identityText.Text = UiFactory.FormatDeviceId(rawId);
+            UpdatePasswordDisplay();
+        }
+        updateIdentity = ApplyIdentity;
+
         async Task LoadIdentityAsync(bool rotate)
         {
             if (loading) return;
@@ -129,10 +142,7 @@ internal static class RemoteAssistView
                 }
                 else
                 {
-                    var local = await Task.Run(bridge.GetLocalIdentity);
-                    rawId = local.DeviceId;
-                    rawPassword = local.OneTimePassword;
-                    identityText.Text = UiFactory.FormatDeviceId(rawId);
+                    ApplyIdentity(await Task.Run(bridge.GetLocalIdentity));
                 }
                 UpdatePasswordDisplay();
                 status.Text = "";
@@ -211,15 +221,53 @@ internal static class RemoteAssistView
         localBody.Children.Add(status);
         localCardRoot.Children.Add(localBody);
 
-        assistToggle.Toggled += (_, _) =>
+        var assistStatus = UiFactory.Caption("", UiFactory.DangerRed);
+        localCardRoot.Children.Add(assistStatus);
+
+        void ApplyAssistState()
         {
-            allowAssist = assistToggle.IsOn;
+            assistToggle.IsOn = allowAssist;
             if (!allowAssist) passwordVisible = false;
-            localBody.Opacity = allowAssist ? 1.0 : 0.45;
-            localBody.IsHitTestVisible = allowAssist;
-            eyeButton.IsEnabled = refreshButton.IsEnabled = shareButton.IsEnabled = allowAssist;
+            eyeButton.IsEnabled = shareButton.IsEnabled = allowAssist;
+            refreshButton.IsEnabled = allowAssist && !loading;
             UpdatePasswordDisplay();
+        }
+
+        async Task UpdateAssistAsync(bool? enabled)
+        {
+            if (updatingAssist) return;
+            updatingAssist = true;
+            assistToggle.IsEnabled = false;
+            assistStatus.Text = "";
+            try
+            {
+                if (enabled is { } desired)
+                {
+                    var result = await Task.Run(() => bridge.SetRemoteAssistEnabled(desired));
+                    if (!result.Ok) throw new KfrRdBridgeException("远程协助设置未保存，请重试。");
+                    allowAssist = result.Enabled;
+                }
+                else
+                {
+                    allowAssist = (await Task.Run(bridge.GetRemoteAssistEnabled)).Enabled;
+                    assistLoaded = true;
+                }
+            }
+            catch (KfrRdBridgeException error) { assistStatus.Text = error.Message; }
+            finally
+            {
+                ApplyAssistState();
+                assistToggle.IsEnabled = assistLoaded;
+                updatingAssist = false;
+            }
+        }
+
+        assistToggle.Toggled += async (_, _) =>
+        {
+            if (assistLoaded && assistToggle.IsOn != allowAssist)
+                await UpdateAssistAsync(assistToggle.IsOn);
         };
+        ApplyAssistState();
 
         // ===== 下半卡：连接伙伴设备 =====
         var partnerCardRoot = new StackPanel { Spacing = 0 };
@@ -258,6 +306,13 @@ internal static class RemoteAssistView
             IsEnabled = false,
         };
         viewOnlyButton.Click += (_, _) => DispatchConnect(viewOnly: true);
+        Task ConnectAsync()
+        {
+            DispatchConnect(viewOnly: false);
+            return Task.CompletedTask;
+        }
+        UiFactory.SubmitOnEnter(peerBox, ConnectAsync);
+        UiFactory.SubmitOnEnter(secretBox, ConnectAsync);
 
         peerBox.TextChanged += (_, _) =>
         {
@@ -283,7 +338,8 @@ internal static class RemoteAssistView
         partnerBody.Children.Add(inputGrid);
         partnerCardRoot.Children.Add(partnerBody);
 
-        localCardRoot.Loaded += async (_, _) => await LoadIdentityAsync(false);
+        localCardRoot.Loaded += async (_, _) =>
+            await Task.WhenAll(UpdateAssistAsync(null), LoadIdentityAsync(false));
 
         return new StackPanel
         {

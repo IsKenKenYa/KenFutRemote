@@ -106,6 +106,16 @@ public sealed record KfrRdSessionStats(
     [property: JsonPropertyName("height")] uint Height,
     [property: JsonPropertyName("bitrate_kbps")] double BitrateKbps);
 
+public sealed record KfrRdServiceStatus(
+    [property: JsonPropertyName("installed")] bool Installed,
+    [property: JsonPropertyName("running")] bool Running,
+    [property: JsonPropertyName("state")] string State,
+    [property: JsonPropertyName("backend")] string Backend);
+
+public sealed record KfrRdServiceControlResult(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("state")] string State);
+
 public enum KfrRdSessionMode { Control = 0, ViewOnly = 1, FileTransfer = 2, Terminal = 3, PortForward = 4 }
 public enum KfrRdVideoFrameKind { H264 = 0, H265 = 1, PixelBuffer = 2, D3D11SharedHandle = 3 }
 
@@ -163,7 +173,13 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("hoty")] int? CursorHotY = null,
     [property: JsonPropertyName("width")] int? CursorWidth = null,
     [property: JsonPropertyName("height")] int? CursorHeight = null,
-    [property: JsonPropertyName("colors_base64")] string? ColorsBase64 = null)
+    [property: JsonPropertyName("colors_base64")] string? ColorsBase64 = null,
+    [property: JsonPropertyName("can_remember")] bool? CanRemember = null,
+    [property: JsonPropertyName("prompt")] string? Prompt = null,
+    [property: JsonPropertyName("attempt")] int? Attempt = null,
+    [property: JsonPropertyName("max_attempts")] int? MaxAttempts = null,
+    [property: JsonPropertyName("reason")] string? Reason = null,
+    [property: JsonPropertyName("visible")] bool? Visible = null)
 {
     internal ulong? Handle => FeatureHandle ?? SessionHandle;
     [JsonIgnore] internal byte[]? TerminalBytes { get; init; }
@@ -172,10 +188,28 @@ internal sealed record KfrRdEvent(
 internal sealed record KfrRdFileEntry(
     string Name, string Path, bool IsDir, ulong Size, long Modified)
 {
-    public override string ToString() => IsDir ? $"[文件夹] {Name}" : $"{Name}　{Size:N0} 字节";
+    public override string ToString() => IsDir ? $"[文件夹] {Name}" : $"{Name}　{FormatSize(Size)}";
+
+    internal static string FormatSize(double bytes) => bytes switch
+    {
+        >= 1_073_741_824 => $"{bytes / 1_073_741_824:0.##} GB",
+        >= 1_048_576 => $"{bytes / 1_048_576:0.##} MB",
+        >= 1_024 => $"{bytes / 1_024:0.##} KB",
+        _ => $"{bytes:0} B",
+    };
 }
 
 internal sealed record KfrRdPasswordStatus(bool HasPassword, string VerificationMethod, bool AllowSameAccount = true);
+internal sealed record KfrRdRemoteAssistState(bool Enabled);
+internal sealed record KfrRdRemoteAssistResult(bool Ok, bool Enabled);
+internal sealed record KfrRdClearPasswordResult(bool Ok, bool HasPassword);
+internal sealed record KfrRdApproveModeResult(bool Ok, string VerificationMethod);
+internal sealed record KfrRdAudioDevice(string Id, string Name, bool IsDefault)
+{
+    public override string ToString() => IsDefault ? $"{Name}（默认）" : Name;
+}
+internal sealed record KfrRdAudioDevices(KfrRdAudioDevice[] Devices, string Selected);
+internal sealed record KfrRdAudioSelection(bool Ok, string Selected);
 internal sealed record KfrRdFileReply(bool Ok, int? JobId = null);
 
 public sealed record KfrRdBootstrapResult(
@@ -230,6 +264,12 @@ public sealed class KfrRdBridgeClient : IDisposable
     public RustDeskServerConfig SetServerConfig(RustDeskServerConfig config) =>
         Call<RustDeskServerConfig>("set_server_config", "保存服务器配置", config);
 
+    public KfrRdServiceStatus GetServiceStatus() =>
+        Call<KfrRdServiceStatus>("get_service_status", "读取系统服务状态");
+
+    public KfrRdServiceControlResult ControlService(string action) =>
+        Call<KfrRdServiceControlResult>("control_service", "控制系统服务", new { action });
+
     public Task<KfrRdBootstrapResult> BootstrapServerAsync(string serverUrl)
     {
         string trimmed = serverUrl.Trim();
@@ -276,6 +316,25 @@ public sealed class KfrRdBridgeClient : IDisposable
 
     internal KfrRdPasswordStatus GetPermanentPasswordStatus() =>
         Call<KfrRdPasswordStatus>("get_permanent_password_status", "读取固定密码状态");
+
+    internal KfrRdRemoteAssistState GetRemoteAssistEnabled() =>
+        Call<KfrRdRemoteAssistState>("get_remote_assist_enabled", "读取远程协助设置");
+
+    internal KfrRdRemoteAssistResult SetRemoteAssistEnabled(bool enabled) =>
+        Call<KfrRdRemoteAssistResult>("set_remote_assist_enabled", "保存远程协助设置", new { enabled });
+
+    internal KfrRdClearPasswordResult ClearPermanentPassword() =>
+        Call<KfrRdClearPasswordResult>("clear_permanent_password", "清除固定密码");
+
+    internal KfrRdApproveModeResult SetApproveMode(string verificationMethod) =>
+        Call<KfrRdApproveModeResult>("set_approve_mode", "保存密码验证方式",
+            new { verification_method = verificationMethod });
+
+    internal KfrRdAudioDevices ListAudioDevices() =>
+        Call<KfrRdAudioDevices>("list_audio_devices", "读取音频设备");
+
+    internal KfrRdAudioSelection SetAudioDevice(string deviceId) =>
+        Call<KfrRdAudioSelection>("set_audio_device", "选择音频设备", new { device_id = deviceId });
 
     internal void SetPermanentPassword(string password, string verificationMethod)
     {
@@ -393,6 +452,16 @@ public sealed class KfrRdBridgeClient : IDisposable
     public void SendSas(ulong session) => Command(session, () => KfrRdBridgeNative.SendSas(session), "发送安全按键");
     public void SendInput(ulong session, object input) => Command(session,
         () => KfrRdBridgeNative.SendInput(session, JsonSerializer.Serialize(input)), "发送输入");
+    public void SetClipboard(ulong session, string text) =>
+        SetClipboard(session, text, static () => true);
+
+    internal bool SetClipboard(ulong session, string text, Func<bool> canSend) =>
+        WithSession(session, () =>
+        {
+            if (!canSend()) return false;
+            Call<CommandResponse>("set_clipboard", "同步剪贴板", new { session_handle = session, text });
+            return true;
+        });
     public void SendFiles(ulong session, IReadOnlyList<string> paths) => Command(session,
         () => KfrRdBridgeNative.SendFiles(session, JsonSerializer.Serialize(paths)), "发送文件");
 
@@ -483,16 +552,42 @@ public sealed class KfrRdBridgeClient : IDisposable
             string json = Marshal.PtrToStringUTF8(pointer) ?? throw new JsonException();
             using var document = JsonDocument.Parse(json);
             JsonElement value = document.RootElement;
+            if (value.ValueKind == JsonValueKind.String)
+                throw new KfrRdBridgeException(ReadErrorText(value) ??
+                    $"{operation}未完成，请检查服务器配置或权限后重试。");
             if (value.ValueKind != JsonValueKind.Object) throw new JsonException();
-            if (value.TryGetProperty("error", out var rpcError) && rpcError.ValueKind == JsonValueKind.String &&
-                rpcError.GetString() is "unsupported_method" or "Unknown RPC method")
-                throw new KfrRdBridgeException("当前连接组件不支持此功能，请更新应用后重试。");
             if ((value.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.False) ||
-                (value.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null))
-                throw new KfrRdBridgeException($"{operation}未完成，请检查服务器配置或权限后重试。");
-            return value.Deserialize<T>(JsonOptions) ?? throw new JsonException();
+                (value.TryGetProperty("error", out var error) && error.ValueKind is not (JsonValueKind.Null or JsonValueKind.False)) ||
+                (value.TryGetProperty("error_message", out var errorMessage) && ReadErrorText(errorMessage) is not null))
+                throw new KfrRdBridgeException(ReadErrorText(value) ??
+                    $"{operation}未完成，请检查服务器配置或权限后重试。");
+            try { return value.Deserialize<T>(JsonOptions) ?? throw new JsonException(); }
+            catch (JsonException decodeError) when (ReadErrorText(value) is { } message)
+            {
+                throw new KfrRdBridgeException(message, decodeError);
+            }
         }
         catch (JsonException error) { throw new KfrRdBridgeException($"无法读取{operation}的结果。", error); }
         finally { KfrRdBridgeNative.FreeString(pointer); }
+    }
+
+    private static string? ReadErrorText(JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.String)
+        {
+            string? message = value.GetString();
+            return string.IsNullOrWhiteSpace(message) ? null : message;
+        }
+        if (value.ValueKind != JsonValueKind.Object) return null;
+        foreach (string name in new[] { "error_message", "message", "detail", "error" })
+        {
+            if (value.TryGetProperty(name, out var field) && ReadErrorText(field) is { } message &&
+                message is not ("unsupported_method" or "Unknown RPC method"))
+                return message;
+        }
+        return value.TryGetProperty("error", out var error) &&
+            ReadErrorText(error) is "unsupported_method" or "Unknown RPC method"
+            ? "当前连接组件不支持此功能，请更新应用后重试。"
+            : null;
     }
 }

@@ -7,9 +7,9 @@ namespace KenFutRemote.WinUI.Views;
 
 internal sealed class FileTransferSplitView : Grid
 {
-    private sealed record Entry(string Name, string Path, bool Directory)
+    private sealed record Entry(string Name, string Path, bool Directory, long Size)
     {
-        public override string ToString() => Directory ? $"[文件夹] {Name}" : Name;
+        public override string ToString() => Directory ? $"[文件夹] {Name}" : $"{Name}　{KfrRdFileEntry.FormatSize(Size)}";
     }
 
     private readonly KfrRdBridgeClient _bridge;
@@ -19,6 +19,8 @@ internal sealed class FileTransferSplitView : Grid
     private readonly TextBox _remotePath = new() { Header = "远端目录", PlaceholderText = "远端主目录" };
     private readonly ListView _localList = new();
     private readonly ListView _remoteList = new();
+    private readonly ComboBox _localDrives = new() { PlaceholderText = "本机盘符", MinWidth = 110 };
+    private readonly ComboBox _remoteDrives = new() { PlaceholderText = "远端盘符", MinWidth = 110 };
     private readonly TextBlock _localStatus = UiFactory.Caption("");
     private readonly TextBlock _remoteStatus = UiFactory.Caption("");
     private readonly TextBlock _transferStatus = UiFactory.Caption("");
@@ -28,28 +30,31 @@ internal sealed class FileTransferSplitView : Grid
     private readonly Button _cancel;
     private readonly Button _create;
     private readonly Button _remove;
+    private readonly FileTransferBatch _batch;
     private string? _localDirectory;
     private string? _remoteDirectory;
     private bool _readingLocal;
     private bool _readingRemote;
     private bool _sending;
-    private int? _job;
-    private bool _jobIsUpload;
-    private bool _cancelRequested;
-    private readonly List<KfrRdEvent> _earlyJobEvents = [];
+    private bool _loadingRemoteDrives;
+    private bool _loaded;
 
     internal FileTransferSplitView(KfrRdBridgeClient bridge, ulong session, string deviceName, DevicePlatform platform)
     {
         _bridge = bridge;
         _session = session;
         _platform = platform;
+        _batch = new FileTransferBatch(bridge, session, UpdateButtons);
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        AddPane(0, "本机", _localPath, _localList, _localStatus, NavigateLocalAsync);
-        AddPane(1, deviceName, _remotePath, _remoteList, _remoteStatus, NavigateRemoteAsync, () =>
+        AddPane(0, "本机", _localPath, _localList, _localStatus, _localDrives, NavigateLocalAsync, () =>
+            _localDirectory is { } path && Path.GetDirectoryName(path) is { } parent
+                ? NavigateLocalAsync(parent) : Task.CompletedTask);
+        AddPane(1, deviceName, _remotePath, _remoteList, _remoteStatus,
+            _platform == DevicePlatform.Windows ? _remoteDrives : null, NavigateRemoteAsync, () =>
             _remoteDirectory is { } path && RemoteParent(path) is { } parent
                 ? NavigateRemoteAsync(parent) : Task.CompletedTask);
         _localPath.Text = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -60,13 +65,8 @@ internal sealed class FileTransferSplitView : Grid
         _download = UiFactory.SecondaryButton("下载至本机", async (_, _) => await TransferAsync(false));
         _cancel = UiFactory.SecondaryButton("取消传输", async (_, _) =>
         {
-            if (_job is not { } id) return;
-            _cancelRequested = true;
-            if (await SendAsync("cancel", new { job_id = id }, "正在取消传输…") is null && _job == id)
-            {
-                _cancelRequested = false;
-                UpdateButtons();
-            }
+            try { await _batch.CancelAsync(); }
+            catch (KfrRdBridgeException error) { _transferStatus.Text = error.Message; }
         });
         _create = UiFactory.SecondaryButton("新建远端文件夹", async (_, _) => await CreateDirectoryAsync());
         _remove = UiFactory.SecondaryButton("删除远端项目", async (_, _) => await RemoveEntryAsync());
@@ -86,35 +86,56 @@ internal sealed class FileTransferSplitView : Grid
         SetColumnSpan(_overwritePrompt, 2);
         Children.Add(_overwritePrompt);
         UpdateButtons();
-        Loaded += async (_, _) => await Task.WhenAll(NavigateLocalAsync(_localPath.Text), NavigateRemoteAsync(""));
+        Loaded += async (_, _) =>
+        {
+            if (_loaded) return;
+            _loaded = true;
+            await Task.WhenAll(LoadLocalAsync(), LoadRemoteAsync());
+        };
     }
 
     private void AddPane(int column, string title, TextBox path, ListView list, TextBlock status,
-        Func<string, Task> navigate, Func<Task>? navigateUp = null)
+        ComboBox? drives, Func<string, Task> navigate, Func<Task> navigateUp)
     {
         var pane = new Grid { Margin = new Thickness(8), RowSpacing = 8 };
         pane.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         pane.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         pane.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         pane.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        pane.Children.Add(UiFactory.Title(title, 16));
+        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        header.Children.Add(UiFactory.Title(title, 16));
+        if (drives is not null)
+        {
+            header.Children.Add(drives);
+            drives.SelectionChanged += async (_, _) =>
+            {
+                if (drives.SelectedItem is not string drive) return;
+                drives.SelectedIndex = -1;
+                await navigate(drive);
+            };
+        }
+        pane.Children.Add(header);
         var address = new Grid { ColumnSpacing = 8 };
         address.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         address.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         address.Children.Add(path);
         var navigation = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom, Spacing = 4 };
-        if (navigateUp is not null)
-            navigation.Children.Add(UiFactory.SecondaryButton("上一级", async (_, _) => await navigateUp()));
+        navigation.Children.Add(UiFactory.SecondaryButton(".. 返回上级", async (_, _) => await navigateUp()));
         navigation.Children.Add(UiFactory.SecondaryButton("打开", async (_, _) => await navigate(path.Text)));
         SetColumn(navigation, 1);
         address.Children.Add(navigation);
         SetRow(address, 1);
         pane.Children.Add(address);
-        list.IsItemClickEnabled = true;
-        list.DoubleTapped += async (_, _) =>
+        list.SelectionMode = ListViewSelectionMode.Extended;
+        list.DoubleTapped += async (_, args) =>
         {
-            if (list.SelectedItem is Entry { Directory: true } entry) await navigate(entry.Path);
-            if (list.SelectedItem is KfrRdFileEntry { IsDir: true } remote) await navigate(remote.Path);
+            var element = args.OriginalSource as DependencyObject;
+            while (element is not null && element is not ListViewItem && element != list)
+                element = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(element);
+            if (element is not ListViewItem container) return;
+            if (list.ItemFromContainer(container) is Entry { Directory: true } entry) await navigate(entry.Path);
+            else if (list.ItemFromContainer(container) is KfrRdFileEntry { IsDir: true } remote)
+                await navigate(remote.Path);
         };
         path.KeyDown += async (_, args) =>
         {
@@ -128,6 +149,33 @@ internal sealed class FileTransferSplitView : Grid
         Children.Add(pane);
     }
 
+    private async Task LoadLocalAsync()
+    {
+        await NavigateLocalAsync(_localPath.Text);
+        try { _localDrives.ItemsSource = await Task.Run(() => DriveInfo.GetDrives().Select(drive => drive.Name).ToArray()); }
+        catch (IOException) { _localStatus.Text = "无法读取本机盘符，请输入要打开的目录。"; }
+    }
+
+    private async Task LoadRemoteAsync()
+    {
+        if (_platform != DevicePlatform.Windows)
+        {
+            await NavigateRemoteAsync("");
+            return;
+        }
+        _loadingRemoteDrives = true;
+        await NavigateRemoteAsync("/");
+        if (!_readingRemote && _loadingRemoteDrives)
+            await FinishRemoteDriveLookupAsync([]);
+    }
+
+    private Task FinishRemoteDriveLookupAsync(string[] drives)
+    {
+        _loadingRemoteDrives = false;
+        _remoteDrives.ItemsSource = drives.Length > 0 ? drives : new[] { "C:\\", "D:\\" };
+        return NavigateRemoteAsync("");
+    }
+
     private async Task NavigateLocalAsync(string path)
     {
         if (_readingLocal) return;
@@ -139,10 +187,10 @@ internal sealed class FileTransferSplitView : Grid
             var (directory, entries) = await Task.Run(() =>
             {
                 var folder = new DirectoryInfo(path);
-                IEnumerable<Entry> children = folder.EnumerateFileSystemInfos().Select(item =>
-                    new Entry(item.Name, item.FullName, (item.Attributes & FileAttributes.Directory) != 0));
-                if (folder.Parent is { } parent) children = children.Prepend(new Entry("..", parent.FullName, true));
-                return (folder.FullName, children.ToArray());
+                var children = folder.EnumerateFileSystemInfos().Select(item => item is FileInfo file
+                    ? new Entry(file.Name, file.FullName, false, file.Length)
+                    : new Entry(item.Name, item.FullName, true, 0)).ToArray();
+                return (folder.FullName, children);
             });
             _localDirectory = _localPath.Text = directory;
             _localList.ItemsSource = entries;
@@ -184,58 +232,54 @@ internal sealed class FileTransferSplitView : Grid
             case "fs_dir_list" when _readingRemote && string.IsNullOrEmpty(message.Error) &&
                 message.Path is { } path && message.Entries is { } entries:
                 _readingRemote = false;
+                if (_loadingRemoteDrives)
+                {
+                    var drives = entries.Where(entry => entry.IsDir && entry.Path.Length == 3 &&
+                        Path.IsPathFullyQualified(entry.Path)).Select(entry => entry.Path).ToArray();
+                    _ = FinishRemoteDriveLookupAsync(drives);
+                    return;
+                }
                 _remoteDirectory = _remotePath.Text = path;
                 _remoteList.ItemsSource = entries;
                 _remoteStatus.Text = "";
                 UpdateButtons();
                 break;
             case "fs_dir_list" when _readingRemote:
+            case "fs_job_progress" when _readingRemote && message.JobId == 0 && !string.IsNullOrEmpty(message.Error):
                 _readingRemote = false;
+                if (_loadingRemoteDrives)
+                {
+                    _ = FinishRemoteDriveLookupAsync([]);
+                    return;
+                }
                 _remotePath.Text = _remoteDirectory ?? "";
                 _remoteStatus.Text = "无法读取远端目录，请检查路径和访问权限后重试。";
                 UpdateButtons();
                 break;
-            case "fs_job_progress" when _job is { } id && message.JobId == id:
-                UpdateProgress(message);
-                break;
-            case "fs_override_confirm" when _job is { } job && message.JobId == job &&
-                message.FileNumber is { } number && message.Path is { } filePath:
-                PromptOverwrite(job, number, filePath);
-                break;
-            case "fs_job_progress" or "fs_override_confirm" when _sending && _job is null:
-                _earlyJobEvents.Add(message);
+            case "fs_job_progress" or "fs_override_confirm":
+                _batch.ApplyEvent(message);
                 break;
         }
     }
 
-    private void UpdateProgress(KfrRdEvent message)
-    {
-        if (message.Done == true || !string.IsNullOrEmpty(message.Error))
-        {
-            _job = null;
-            _cancelRequested = false;
-            _overwritePrompt.Visibility = Visibility.Collapsed;
-            _transferStatus.Text = string.IsNullOrEmpty(message.Error)
-                ? "传输已结束。" : "传输未完成，请检查文件和目标目录权限。";
-            UpdateButtons();
-            if (_jobIsUpload && _remoteDirectory is { } remote) _ = NavigateRemoteAsync(remote);
-            else if (!_jobIsUpload && _localDirectory is { } local) _ = NavigateLocalAsync(local);
-            return;
-        }
-        _transferStatus.Text = $"{message.FinishedSize:N0} / {message.TotalSize:N0} 字节 · {message.Speed:N0} 字节/秒";
-    }
+    internal void ConnectionLost() => _batch.ConnectionLost();
 
-    private void PromptOverwrite(int job, int fileNumber, string path)
+    private void PromptOverwrite(int job, int fileNumber, string path, bool upload)
     {
         var text = UiFactory.Caption($"目标已有同名项目。是否覆盖？\n{path}");
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var body = new StackPanel { Padding = new Thickness(8), Spacing = 6, Children = { text, buttons } };
         async Task AnswerAsync(bool overwrite)
         {
-            if (_job != job) return;
-            var reply = await SendAsync("confirm_override",
-                new { job_id = job, file_num = fileNumber, need_override = overwrite, is_upload = _jobIsUpload }, "正在提交处理方式…");
-            if (reply is not null && ReferenceEquals(_overwritePrompt.Child, body)) _overwritePrompt.Visibility = Visibility.Collapsed;
+            if (_batch.JobId != job) return;
+            buttons.IsHitTestVisible = false;
+            try
+            {
+                await _batch.ConfirmOverwriteAsync(job, fileNumber, overwrite, upload);
+                if (ReferenceEquals(_overwritePrompt.Child, body)) _overwritePrompt.Visibility = Visibility.Collapsed;
+            }
+            catch (KfrRdBridgeException error) { _transferStatus.Text = error.Message; }
+            finally { buttons.IsHitTestVisible = true; }
         }
         buttons.Children.Add(UiFactory.SecondaryButton("跳过", async (_, _) => await AnswerAsync(false)));
         buttons.Children.Add(UiFactory.SecondaryButton("覆盖", async (_, _) => await AnswerAsync(true), UiFactory.DangerRed));
@@ -245,31 +289,54 @@ internal sealed class FileTransferSplitView : Grid
 
     private async Task TransferAsync(bool upload)
     {
-        if (_job is not null || _sending || _localDirectory is not { } local || _remoteDirectory is not { } remote) return;
-        Entry? entry = upload ? _localList.SelectedItem as Entry :
-            _remoteList.SelectedItem is KfrRdFileEntry remoteEntry ? new Entry(remoteEntry.Name, remoteEntry.Path, remoteEntry.IsDir) : null;
-        if (entry is null || entry.Name == "..") return;
-        if (!ValidFileName(entry.Name))
+        if (_batch.IsRunning || _sending || _localDirectory is not { } local || _remoteDirectory is not { } remote) return;
+        var selected = upload
+            ? _localList.SelectedItems.OfType<Entry>().Select(entry => (entry.Name, entry.Path)).ToArray()
+            : _remoteList.SelectedItems.OfType<KfrRdFileEntry>().Select(entry => (entry.Name, entry.Path)).ToArray();
+        if (selected.Length == 0) return;
+        if (selected.Any(entry => !ValidFileName(entry.Name)))
         {
             _transferStatus.Text = "目标文件名含有无效字符。";
             return;
         }
 
-        _earlyJobEvents.Clear();
-        _jobIsUpload = upload;
-        var reply = await SendAsync(upload ? "upload" : "download", new
+        var items = selected.Select(entry => new FileTransferBatch.Item(entry.Name, entry.Path,
+            upload ? AppendRemote(remote, entry.Name) : Path.Combine(local, entry.Name))).ToArray();
+        string itemStatus = "";
+        void OnJobEvent(KfrRdEvent message)
         {
-            path = entry.Path,
-            to = upload ? AppendRemote(remote, entry.Name) : Path.Combine(local, entry.Name),
-        }, "正在提交传输请求…");
-        if (reply is not null)
-        {
-            _job = reply.JobId;
-            _transferStatus.Text = _job is not null ? "已提交传输请求，等待进度。" : "连接组件未返回任务编号。";
+            if (message.Type == "fs_override_confirm" && message.JobId is { } job &&
+                message.FileNumber is { } number && message.Path is { } path)
+            {
+                PromptOverwrite(job, number, path, upload);
+                return;
+            }
+            if (message.Type != "fs_job_progress") return;
+            _transferStatus.Text = $"{itemStatus} · {KfrRdFileEntry.FormatSize(message.FinishedSize ?? 0)} / " +
+                $"{KfrRdFileEntry.FormatSize(message.TotalSize ?? 0)} · {KfrRdFileEntry.FormatSize(message.Speed ?? 0)}/s";
         }
-        foreach (var message in _earlyJobEvents) ApplyEvent(message);
-        _earlyJobEvents.Clear();
-        UpdateButtons();
+
+        _batch.JobEvent += OnJobEvent;
+        try
+        {
+            await _batch.RunAsync(items, upload, (item, index) =>
+            {
+                _overwritePrompt.Visibility = Visibility.Collapsed;
+                itemStatus = $"{index + 1}/{items.Length} · {item.Name}";
+                _transferStatus.Text = $"{itemStatus} · 正在传输…";
+            });
+            _transferStatus.Text = $"已传输 {items.Length} 项。";
+        }
+        catch (OperationCanceledException) { _transferStatus.Text = "已取消传输。"; }
+        catch (KfrRdBridgeException error) { _transferStatus.Text = error.Message; }
+        finally
+        {
+            _batch.JobEvent -= OnJobEvent;
+            _overwritePrompt.Visibility = Visibility.Collapsed;
+        }
+        if (XamlRoot is null) return;
+        if (upload && _remoteDirectory == remote) await NavigateRemoteAsync(remote);
+        else if (!upload && _localDirectory == local) await NavigateLocalAsync(local);
     }
 
     private async Task<KfrRdFileReply?> SendAsync(string op, object parameters, string pending)
@@ -331,10 +398,10 @@ internal sealed class FileTransferSplitView : Grid
 
     private void UpdateButtons()
     {
-        bool ready = !_sending && !_readingLocal && !_readingRemote && _job is null;
-        _upload.IsEnabled = ready && _remoteDirectory is not null && _localList.SelectedItem is Entry { Name: not ".." };
-        _download.IsEnabled = ready && _localDirectory is not null && _remoteList.SelectedItem is KfrRdFileEntry { Name: not ".." };
-        _cancel.IsEnabled = !_sending && !_cancelRequested && _job is not null;
+        bool ready = !_sending && !_readingLocal && !_readingRemote && !_batch.IsRunning;
+        _upload.IsEnabled = ready && _remoteDirectory is not null && _localList.SelectedItems.Count > 0;
+        _download.IsEnabled = ready && _localDirectory is not null && _remoteList.SelectedItems.Count > 0;
+        _cancel.IsEnabled = _batch.CanCancel;
         _create.IsEnabled = ready && _remoteDirectory is not null;
         _remove.IsEnabled = ready && _remoteList.SelectedItem is KfrRdFileEntry { Name: not ".." };
     }
