@@ -76,10 +76,10 @@ impl LogStore {
         );
         if self.written_bytes.saturating_add(line.len() as u64) > MAX_LOG_FILE_BYTES {
             if let Some(path) = self.file_path.as_ref() {
+                let _ = std::fs::write(path, b"");
                 self.file = OpenOptions::new()
                     .create(true)
-                    .write(true)
-                    .truncate(true)
+                    .append(true)
                     .open(path)
                     .ok();
                 self.written_bytes = 0;
