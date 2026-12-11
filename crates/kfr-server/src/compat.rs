@@ -38,6 +38,7 @@ async fn login(
     Ok(Json(json!({
         "type": if result.requires_totp { "tfa_check" } else { "access_token" },
         "tfa_type": if result.requires_totp { "totp" } else { "" },
+        "totp_required": result.totp_required,
         "access_token": result.token.unwrap_or_default(),
         "user": { "id": user.id, "name": user.username, "display_name": user.username, "status": 1, "info": {}, "is_admin": user.role == "admin" },
     })))

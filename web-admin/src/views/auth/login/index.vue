@@ -77,7 +77,11 @@
             </ElButton>
 
             <p class="mt-6 text-xs text-g-500 text-center">
-              首次部署密码可通过
+              首次部署或忘记密码请运行
+              <code class="font-mono-kfr px-1.5 py-0.5 rounded bg-g-200">
+                kfrs admin reset-password
+              </code>
+              设置密码，服务端地址与公钥可通过
               <code class="font-mono-kfr px-1.5 py-0.5 rounded bg-g-200">kfrs admin info</code>
               查看
             </p>
@@ -128,7 +132,7 @@
       const { token, user } = await kfrApi.login({
         username: formData.username,
         password: formData.password,
-        totp_code: showTotp.value ? formData.totp_code : undefined
+        totp_code: showTotp.value ? formData.totp_code.trim() || undefined : undefined
       })
 
       userStore.setToken(token)
@@ -147,13 +151,10 @@
       await router.replace(redirect)
     } catch (err) {
       if (err instanceof ApiError) {
-        if (err.totpRequired && !showTotp.value) {
+        errorMessage.value = err.message
+        if (err.totpRequired) {
           showTotp.value = true
-          errorMessage.value = err.message
-          await nextTick()
-          totpInputRef.value?.focus()
-        } else {
-          errorMessage.value = err.message
+          void nextTick(() => totpInputRef.value?.focus())
         }
       } else {
         errorMessage.value = '登录失败，请检查账号凭据或服务端状态'

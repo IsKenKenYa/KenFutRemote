@@ -11,6 +11,7 @@ export interface LoginResponse {
   role?: string
   is_admin?: boolean
   totp_required?: boolean
+  requires_totp?: boolean
   message?: string
 }
 
@@ -77,14 +78,14 @@ export interface CreateUserRequest {
   username: string
   password: string
   is_admin?: boolean
-  role?: string
+  role?: 'admin' | 'member'
 }
 
 export interface PatchUserRequest {
   disabled?: boolean
   enabled?: boolean
   is_admin?: boolean
-  role?: string
+  role?: 'admin' | 'member'
 }
 
 export interface AdminInvite {

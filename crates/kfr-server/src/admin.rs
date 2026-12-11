@@ -196,12 +196,12 @@ async fn create_user(
     Json(req): Json<CreateUser>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     validate_credentials(&req.username, &req.password)?;
-    let role = req
-        .role
-        .as_deref()
-        .or(req.is_admin.map(admin_role))
-        .unwrap_or("member");
-    validate_role(role)?;
+    let role = normalize_role(
+        req.role
+            .as_deref()
+            .or(req.is_admin.map(admin_role))
+            .unwrap_or("member"),
+    )?;
     let hash = hash_password(req.password).await?;
     let mut tx = state.db.begin().await?;
     let user = storage::insert_user(&mut tx, &req.username, &hash, role).await?;
@@ -225,11 +225,13 @@ async fn update_user(
     Path(id): Path<String>,
     Json(req): Json<UserUpdate>,
 ) -> ApiResult<Json<Value>> {
-    let role = req.role.as_deref().or(req.is_admin.map(admin_role));
+    let role = req
+        .role
+        .as_deref()
+        .or(req.is_admin.map(admin_role))
+        .map(normalize_role)
+        .transpose()?;
     let disabled = req.disabled.or(req.enabled.map(|enabled| !enabled));
-    if let Some(role) = role {
-        validate_role(role)?;
-    }
     let hash = if let Some(password) = req.password {
         if !storage::valid_password(&password) {
             return Err(ApiError::bad("Use a password of 8–1024 bytes"));
@@ -284,11 +286,12 @@ fn admin_role(is_admin: bool) -> &'static str {
     if is_admin { "admin" } else { "member" }
 }
 
-fn validate_role(role: &str) -> ApiResult<()> {
-    if !matches!(role, "admin" | "member") {
-        return Err(ApiError::bad("Role must be admin or member"));
+fn normalize_role(role: &str) -> ApiResult<&'static str> {
+    match role {
+        "admin" => Ok("admin"),
+        "member" | "user" => Ok("member"),
+        _ => Err(ApiError::bad("Role must be admin or member")),
     }
-    Ok(())
 }
 
 #[derive(Default, Deserialize)]

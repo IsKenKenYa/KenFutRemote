@@ -494,6 +494,42 @@ async fn bridge_contract_and_static_assets() {
 }
 
 #[tokio::test]
+async fn admin_create_user_persists_canonical_member_role() {
+    let dir = directory();
+    let state = State::open(dir.path(), "example.test", ports(), false, 200, ADMIN_TOKEN)
+        .await
+        .unwrap();
+    let router = state.router(None);
+    let path = "/api/v1/admin/users";
+    let token = Some(ADMIN_TOKEN);
+    for (username, role) in [("canonical", "member"), ("legacy", "user")] {
+        let created = json_request(
+            &router,
+            "POST",
+            path,
+            token,
+            json!({"username": username, "password": PASSWORD, "role": role}),
+            S::CREATED,
+        )
+        .await;
+        assert_eq!(created["role"], "member");
+    }
+    json_request(
+        &router,
+        "POST",
+        path,
+        token,
+        json!({"username": "invalid", "password": PASSWORD, "role": "guest"}),
+        S::BAD_REQUEST,
+    )
+    .await;
+    let stored = json_request(&router, "GET", path, token, Value::Null, S::OK).await;
+    let stored = stored.as_array().unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|user| user["role"] == "member"));
+}
+
+#[tokio::test]
 async fn totp_challenges_then_rejects_the_same_code() {
     let dir = directory();
     let state = State::open(dir.path(), "example.test", ports(), false, 200, ADMIN_TOKEN)
@@ -526,8 +562,21 @@ async fn totp_challenges_then_rejects_the_same_code() {
         S::OK,
     )
     .await;
+    assert_eq!(challenge["totp_required"], true);
     assert_eq!(challenge["requires_totp"], true);
     assert!(challenge["token"].is_null());
+    let compat_challenge = json_request(
+        &router,
+        "POST",
+        "/api/login",
+        None,
+        json!({"username":"protected","password":PASSWORD}),
+        S::OK,
+    )
+    .await;
+    assert_eq!(compat_challenge["totp_required"], true);
+    assert_eq!(compat_challenge["type"], "tfa_check");
+    assert_eq!(compat_challenge["tfa_type"], "totp");
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

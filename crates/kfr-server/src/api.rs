@@ -24,6 +24,7 @@ use crate::{
 const SESSION_TTL: i64 = 24 * 60 * 60;
 const TICKET_TTL: i64 = 120;
 const INDEX: &str = include_str!("admin.html");
+const DEFAULT_WEB_ADMIN_DIR: &str = "web-admin/dist";
 
 pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
@@ -77,7 +78,17 @@ impl IntoResponse for ApiError {
 }
 
 pub(crate) fn router(state: Arc<State>, path: Option<&Path>) -> Router {
-    let dist = path.unwrap_or_else(|| Path::new("web-admin/dist"));
+    let dist = path.unwrap_or_else(|| {
+        [
+            DEFAULT_WEB_ADMIN_DIR,
+            "/opt/kfrs/web-admin/dist",
+            "/usr/share/kfrs/web-admin/dist",
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| path.join("index.html").is_file())
+        .unwrap_or_else(|| Path::new(DEFAULT_WEB_ADMIN_DIR))
+    });
     let router = Router::new()
         .route(
             "/healthz",
@@ -175,6 +186,8 @@ pub(crate) struct Login {
     pub token: Option<String>,
     pub user: User,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub totp_required: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub requires_totp: bool,
 }
 
@@ -216,6 +229,7 @@ pub(crate) async fn authenticate(state: &State, credentials: Credentials) -> Api
             return Ok(Login {
                 token: None,
                 user,
+                totp_required: true,
                 requires_totp: true,
             });
         }
@@ -263,6 +277,7 @@ pub(crate) async fn authenticate(state: &State, credentials: Credentials) -> Api
     Ok(Login {
         token: Some(token),
         user,
+        totp_required: false,
         requires_totp: false,
     })
 }

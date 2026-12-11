@@ -24,7 +24,7 @@ const DATA_DIR: &str = "./data";
 const ADMIN_INFO: &str = "admin-info.json";
 const ADMIN_TOKEN: &str = "admin-token";
 const ADMIN_HINT: &str = "Use the configured password or the one shown on interactive first startup. To set a new password, run kfrs admin reset-password.";
-const SERVICE_ADMIN_HINT: &str = "Use the configured password, or run kfrs admin reset-password.";
+const SERVICE_ADMIN_HINT: &str = "Use the password set in the service configuration or shown by the installer. To set a new password, run kfrs admin reset-password.";
 const RESET_HINT: &str =
     "Use the password from the latest reset, or run kfrs admin reset-password.";
 

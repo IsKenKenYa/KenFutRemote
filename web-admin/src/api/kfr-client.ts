@@ -105,6 +105,7 @@ async function request<T>(path: string, init: RequestInit = {}, auth = true): Pr
 
     const totpRequired =
       Boolean(obj?.totp_required) ||
+      Boolean(obj?.requires_totp) ||
       obj?.code === 'totp_required' ||
       /totp|2fa|二步验证|两步验证/i.test(message)
 
@@ -156,7 +157,7 @@ export const api = {
       false,
     )
 
-    if (res.totp_required) {
+    if (res.totp_required || res.requires_totp) {
       throw new ApiError('该账号已启用两步验证，请输入 6 位动态验证码', 401, {
         code: 'totp_required',
         totpRequired: true,
@@ -178,10 +179,21 @@ export const api = {
   },
 
   async logout(): Promise<void> {
-    try {
-      await request<unknown>('/api/v1/auth/logout', { method: 'POST' }, true)
-    } finally {
+    const token = getAuthToken()
+    if (!token) {
       clearAuthSession()
+      return
+    }
+
+    try {
+      await request<unknown>(
+        '/api/v1/auth/logout',
+        { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+        false,
+      )
+    } finally {
+      // 退出请求返回时，用户可能已经重新登录。
+      if (getAuthToken() === token) clearAuthSession()
     }
   },
 

@@ -289,7 +289,7 @@
         username: userForm.username,
         password: userForm.password,
         is_admin: userForm.is_admin,
-        role: userForm.is_admin ? 'admin' : 'user'
+        role: userForm.is_admin ? 'admin' : 'member'
       })
       ElMessage.success(`已创建用户 ${userForm.username}`)
       userDialogOpen.value = false
