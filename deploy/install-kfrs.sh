@@ -12,6 +12,7 @@ usage() {
     printf '%s\n' \
         'Usage: install-kfrs.sh [install|status|logs|info|reset-password|uninstall] [options]' \
         '  --mode systemd|docker   Default: systemd on a new host' \
+        '  --image IMAGE          Docker image to pull in docker mode (default: iskenkenya/kfrs:dev)' \
         '  --bin PATH             Install a local kfrs binary' \
         '  --url HTTPS_URL        Install a kfrs binary or release tar.gz from this URL' \
         '  --public-host HOST     Publish this IP address or domain' \
@@ -104,13 +105,16 @@ configure() {
     fi
     {
         if [[ -f $env_file ]]; then
-            awk '!/^PUBLIC_HOST=/' "$env_file"
+            awk '!/^(PUBLIC_HOST|KFR_IMAGE)=/' "$env_file"
         else
             printf '%s\n' 'KFR_TLS_AUTO=true' 'KFR_RELAY_MAX_MBPS_PER_SESSION=200'
-            if [[ $mode == docker ]]; then
+            if [[ $mode == docker && -n ${bin}${url} ]]; then
                 printf '%s\n' 'KFR_BUILD_CONTEXT=./image' 'KFR_DOCKERFILE=Dockerfile' \
                     'KFR_BUILD_TARGET=release-runtime'
             fi
+        fi
+        if [[ $mode == docker && -z ${bin}${url} ]]; then
+            printf 'KFR_IMAGE=%s\n' "$image"
         fi
         printf 'PUBLIC_HOST=%s\n' "$public_host"
     } > "$stage/kfrs.env"
@@ -143,11 +147,16 @@ install_systemd() {
 
 install_docker() {
     install -d -m 0700 -o 10001 -g 10001 "$data_dir"
-    install -d -m 0700 "$docker_dir/image"
-    install -m 0755 "$stage/kfrs" "$docker_dir/image/kfrs"
-    install -m 0644 "$stage/Dockerfile" "$docker_dir/image/Dockerfile"
     install -m 0644 "$stage/docker-compose.yml" "$docker_dir/docker-compose.yml"
-    compose up -d --build
+    if [[ -n ${bin}${url} ]]; then
+        install -d -m 0700 "$docker_dir/image"
+        install -m 0755 "$stage/kfrs" "$docker_dir/image/kfrs"
+        install -m 0644 "$stage/Dockerfile" "$docker_dir/image/Dockerfile"
+        compose up -d --build
+    else
+        compose pull
+        compose up -d --no-build
+    fi
 }
 
 wait_for_server() {
@@ -168,11 +177,15 @@ install_server() (
     install -d -m 0700 "$config_dir"
     stage=$(mktemp -d "$config_dir/.install.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
-    stage_binary
-    "$stage/kfrs" --version
-    if [[ $mode == docker ]]; then
-        stage_template Dockerfile
+    if [[ $mode == docker && -z ${bin}${url} ]]; then
         stage_template docker-compose.yml
+    else
+        stage_binary
+        "$stage/kfrs" --version
+        if [[ $mode == docker ]]; then
+            stage_template Dockerfile
+            stage_template docker-compose.yml
+        fi
     fi
     configure
     if [[ $mode == docker ]]; then
@@ -201,6 +214,7 @@ uninstall_server() {
 
 main() {
     local command=install mode='' bin='' url='' public_host=${PUBLIC_HOST:-}
+    local image=${KFR_IMAGE:-iskenkenya/kfrs:dev}
     local arch config_dir data_dir env_file stage bundled=false downloaded_archive=false
     local -a admin_args=()
     case ${1:-} in
@@ -209,10 +223,11 @@ main() {
     while (($#)); do
         case $1 in
             --help|-h) usage; return ;;
-            --mode|--bin|--url|--public-host)
+            --mode|--image|--bin|--url|--public-host)
                 (($# >= 2)) && [[ -n $2 ]] || die "Missing value for $1."
                 case $1 in
                     --mode) mode=$2 ;;
+                    --image) image=$2 ;;
                     --bin) bin=$2 ;;
                     --url) url=$2 ;;
                     --public-host) public_host=$2 ;;
