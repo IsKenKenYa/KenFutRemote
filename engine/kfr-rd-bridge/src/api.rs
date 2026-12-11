@@ -1,6 +1,7 @@
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use hbb_common::config::{Ab, AbEntry, AbPeer, Config, LocalConfig};
+use librustdesk::embedded_cm::{self, ALLOW_SAME_ACCOUNT_OPTION, SessionCredential, TrustTicket};
 use reqwest::{
     StatusCode, Url,
     blocking::{Client, RequestBuilder, Response},
@@ -17,10 +18,92 @@ const ACCOUNT_SERVER: &str = "kfr-account-server";
 const ACCOUNT_ID_SERVER: &str = "kfr-account-id-server";
 const ACCOUNT_USERNAME: &str = "kfr-account-username";
 const ACCOUNT_AB_GUID: &str = "kfr-account-ab-guid";
-const ALLOW_SAME_ACCOUNT: &str = "kfr-allow-same-account";
 const USER_INFO: &str = "user_info";
 const REQUEST_ERROR: &str = "RustDesk API request failed";
 const RESPONSE_ERROR: &str = "Invalid RustDesk API response";
+
+#[derive(Deserialize)]
+pub(crate) struct BootstrapResponse {
+    pub(crate) api_url: String,
+    pub(crate) id_server: String,
+    pub(crate) relay_server: String,
+    pub(crate) public_key: String,
+    #[allow(dead_code)]
+    pub(crate) stun_addr: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) derp_ws_url: Option<String>,
+    pub(crate) allow_register: Option<bool>,
+    pub(crate) server_version: Option<String>,
+}
+
+pub(crate) fn parse_bootstrap_response(body: &str) -> Result<BootstrapResponse, &'static str> {
+    let mut response: BootstrapResponse = serde_json::from_str(body).map_err(|_| RESPONSE_ERROR)?;
+    for value in [
+        &response.api_url,
+        &response.id_server,
+        &response.relay_server,
+        &response.public_key,
+    ] {
+        if value.trim().is_empty() || value.contains('\0') || value.len() > 4096 {
+            return Err("Invalid bootstrap server configuration");
+        }
+    }
+    response.api_url = bootstrap_url(&response.api_url)?
+        .as_str()
+        .trim_end_matches('/')
+        .to_owned();
+    Ok(response)
+}
+
+pub(crate) fn bootstrap_server(server_url: &str) -> Result<Value, &'static str> {
+    let server = bootstrap_url(server_url)?;
+    let body = http_client()?
+        .get(endpoint(&server, "/api/v1/bootstrap"))
+        .send()
+        .map_err(|_| REQUEST_ERROR)?;
+    if !body.status().is_success() {
+        return Err(REQUEST_ERROR);
+    }
+    let response = parse_bootstrap_response(&body.text().map_err(|_| RESPONSE_ERROR)?)?;
+    let saved = ServerConfig {
+        id_server: response.id_server,
+        relay_server: response.relay_server,
+        api_server: response.api_url,
+        key: response.public_key,
+    }
+    .save()?;
+    let mut result = serde_json::to_value(saved).map_err(|_| RESPONSE_ERROR)?;
+    if let Some(allow_register) = response.allow_register {
+        result["allow_register"] = json!(allow_register);
+    }
+    if let Some(server_version) = response.server_version {
+        result["server_version"] = json!(server_version);
+    }
+    Ok(result)
+}
+
+fn bootstrap_url(server: &str) -> Result<Url, &'static str> {
+    let server = server.trim();
+    if !server.starts_with("https://") && !server.starts_with("http://") {
+        return Err("Server URL must start with https:// or http://");
+    }
+    let server = parse_server(server)?;
+    if !allows_trust_ticket_api(&server) {
+        return Err("Use HTTPS for a server outside loopback");
+    }
+    Ok(server)
+}
+
+fn allows_trust_ticket_api(server: &Url) -> bool {
+    server.scheme() == "https"
+        || server.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        })
+}
 
 #[derive(Deserialize)]
 pub(crate) struct Credentials {
@@ -71,8 +154,10 @@ pub(crate) fn login(credentials: Credentials) -> Result<Value, &'static str> {
             credentials.username.trim().to_owned(),
         );
         options.insert(USER_INFO.to_owned(), response["user"].to_string());
+        options.remove(ACCOUNT_AB_GUID);
     })
     .map_err(|_| "Could not save RustDesk account")?;
+    sync_same_account_secret()?;
     register_self_device(&client, &server, token);
     Ok(json!({"access_token": token}))
 }
@@ -166,10 +251,18 @@ fn register_self_device(client: &Client, server: &Url, token: &str) {
         return;
     };
     if let Some(guid) = profile["guid"].as_str().filter(|value| !value.is_empty()) {
-        let _ = LocalConfig::update_options(|options, _| {
-            options.insert(ACCOUNT_AB_GUID.to_owned(), guid.to_owned());
-        });
-        sync_same_account_secret();
+        if let Err(error) = LocalConfig::update_options(|options, _| {
+            if options.get(TOKEN).is_some_and(|current| current == token) {
+                options.insert(ACCOUNT_AB_GUID.to_owned(), guid.to_owned());
+            }
+        }) {
+            hbb_common::log::warn!("Could not save same-account settings: {error}");
+            return;
+        }
+        if let Err(error) = sync_same_account_secret() {
+            hbb_common::log::warn!("{error}");
+            return;
+        }
         let peer_payload = json!({
             "id": id,
             "hostname": hostname,
@@ -190,32 +283,28 @@ fn register_self_device(client: &Client, server: &Url, token: &str) {
 }
 
 pub(crate) fn allow_same_account() -> bool {
-    Config::get_option(ALLOW_SAME_ACCOUNT) != "N"
+    Config::get_option(ALLOW_SAME_ACCOUNT_OPTION) != "N"
 }
 
 pub(crate) fn set_allow_same_account(enabled: bool) -> Result<bool, &'static str> {
     let value = if enabled { "Y" } else { "N" };
-    Config::update_options(&[(ALLOW_SAME_ACCOUNT, value)])
+    Config::update_options(&[(ALLOW_SAME_ACCOUNT_OPTION, value)])
         .map_err(|_| "Could not save same-account setting")?;
-    sync_same_account_secret();
+    sync_same_account_secret()?;
     Ok(allow_same_account())
 }
 
 pub(crate) fn same_account_secret() -> Option<String> {
-    let token = LocalConfig::get_option(TOKEN);
-    if token.is_empty() {
-        return None;
-    }
-    let server = LocalConfig::get_option(ACCOUNT_SERVER);
+    let (server, _) = signed_in_server()?;
     let username = current_account()?;
     let guid = LocalConfig::get_option(ACCOUNT_AB_GUID);
-    if server.is_empty() || guid.is_empty() {
+    if guid.is_empty() {
         return None;
     }
     use hbb_common::sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(b"kfr-same-account-v1|");
-    hasher.update(server.as_bytes());
+    hasher.update(server.as_str().as_bytes());
     hasher.update(b"|");
     hasher.update(username.as_bytes());
     hasher.update(b"|");
@@ -229,13 +318,97 @@ pub(crate) fn same_account_secret() -> Option<String> {
     Some(format!("kfr-sa:{hex}"))
 }
 
-pub(crate) fn sync_same_account_secret() {
-    let secret = if allow_same_account() {
-        same_account_secret()
+pub(crate) fn sync_same_account_secret() -> Result<(), &'static str> {
+    if !allow_same_account() {
+        return embedded_cm::set_same_account(None, None);
+    }
+    let Some((server, _)) = signed_in_server() else {
+        return embedded_cm::set_same_account(None, None);
+    };
+    let user_id = if allows_trust_ticket_api(&server) {
+        let user_info = serde_json::from_str::<Value>(&LocalConfig::get_option(USER_INFO)).ok();
+        user_info
+            .as_ref()
+            .and_then(|user| user["user_id"].as_str().or_else(|| user["id"].as_str()))
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
     } else {
         None
     };
-    librustdesk::embedded_cm::set_same_account_secret(secret);
+    embedded_cm::set_same_account(same_account_secret(), user_id)
+}
+
+pub(crate) async fn session_credential(
+    peer_id: &str,
+    password: String,
+) -> Result<SessionCredential, &'static str> {
+    if !password.is_empty() {
+        return Ok(SessionCredential::Password(password));
+    }
+    let Some((server, token)) = signed_in_server() else {
+        return Ok(SessionCredential::Password(password));
+    };
+    let legacy = || SessionCredential::Password(same_account_secret().unwrap_or_default());
+    if librustdesk::common::is_direct_ip_access(peer_id) || !allows_trust_ticket_api(&server) {
+        return Ok(legacy());
+    }
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(Policy::none())
+        .timeout(TIMEOUT)
+        .build()
+        .map_err(|_| REQUEST_ERROR)?;
+    let response = client
+        .post(endpoint(&server, "/api/v1/sessions/trust-ticket"))
+        .bearer_auth(&token)
+        .json(&json!({"target_peer_id": peer_id}))
+        .send()
+        .await;
+    if signed_in_server().as_ref() != Some(&(server, token)) {
+        return Ok(SessionCredential::Password(password));
+    }
+    let response = match response {
+        Ok(response) => response,
+        Err(error) if error.is_request() || error.is_timeout() => return Ok(legacy()),
+        Err(_) => return Err(REQUEST_ERROR),
+    };
+    match response.status() {
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
+            Ok(legacy())
+        }
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            Ok(SessionCredential::Password(password))
+        }
+        status if status.is_success() => {
+            let ticket: TrustTicket = response.json().await.map_err(|_| RESPONSE_ERROR)?;
+            if ticket.payload.target_peer_id != peer_id {
+                return Err(RESPONSE_ERROR);
+            }
+            Ok(SessionCredential::TrustTicket {
+                ticket: ticket.encode()?,
+                legacy_password: same_account_secret().unwrap_or_default(),
+            })
+        }
+        status if status.is_server_error() => {
+            hbb_common::log::trace!("Trust-ticket API returned HTTP {status}");
+            Ok(SessionCredential::Password(password))
+        }
+        _ => Err(REQUEST_ERROR),
+    }
+}
+
+fn signed_in_server() -> Option<(Url, String)> {
+    let [token, account_server, account_id_server] =
+        LocalConfig::get_options([TOKEN, ACCOUNT_SERVER, ACCOUNT_ID_SERVER]).ok()?;
+    if token.is_empty() {
+        return None;
+    }
+    let config = ServerConfig::get();
+    let server = parse_server(&config.api_server).ok()?;
+    if account_server != server.as_str() || account_id_server != config.id_server {
+        return None;
+    }
+    Some((server, token))
 }
 
 pub(crate) fn logout() -> Result<Value, &'static str> {
@@ -244,15 +417,6 @@ pub(crate) fn logout() -> Result<Value, &'static str> {
         return Ok(json!({"ok": true}));
     }
     let server = LocalConfig::get_option(ACCOUNT_SERVER);
-    let remote = parse_server(&server).and_then(|server| {
-        http_client()?
-            .post(endpoint(&server, "/api/logout"))
-            .bearer_auth(token)
-            .json(&identity())
-            .send()
-            .and_then(Response::error_for_status)
-            .map_err(|_| REQUEST_ERROR)
-    });
     LocalConfig::update_options(|options, _| {
         for key in [
             TOKEN,
@@ -267,8 +431,17 @@ pub(crate) fn logout() -> Result<Value, &'static str> {
     })
     .map_err(|_| "Could not clear RustDesk account")?;
     Ab::remove();
-    sync_same_account_secret();
-    // 本地退出无需等服务器恢复。远端退出请求失败时也要清除本地凭据。
+    sync_same_account_secret()?;
+    // 先撤销本地凭据与同账号免密授权，再通知远端注销，避免网络等待期间继续放行入站连接。
+    let remote = parse_server(&server).and_then(|server| {
+        http_client()?
+            .post(endpoint(&server, "/api/logout"))
+            .bearer_auth(token)
+            .json(&identity())
+            .send()
+            .and_then(Response::error_for_status)
+            .map_err(|_| REQUEST_ERROR)
+    });
     if remote.is_err() {
         hbb_common::log::warn!("RustDesk API logout request failed");
     }

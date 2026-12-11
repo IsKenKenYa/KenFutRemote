@@ -851,6 +851,8 @@ pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
         .iter()
         .map(|d| {
             let display_name = d.name();
+            #[cfg(any(windows, target_os = "macos"))]
+            let (refresh_rate_hz, is_virtual) = crate::platform::display_metadata(&display_name);
             #[allow(unused_assignments)]
             #[allow(unused_mut)]
             let mut scale = 1.0;
@@ -876,9 +878,13 @@ pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
                 height: d.height() as _,
                 name: display_name,
                 online: d.is_online(),
-                cursor_embedded: false,
+                cursor_embedded: capture_cursor_embedded(),
                 original_resolution,
                 scale,
+                #[cfg(any(windows, target_os = "macos"))]
+                refresh_rate_hz,
+                #[cfg(any(windows, target_os = "macos"))]
+                is_virtual,
                 ..Default::default()
             }
         })

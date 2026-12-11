@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::{
     api,
     config::{self, RPC, STATE, ServerConfig},
+    session,
 };
 
 type Response = Result<Value, &'static str>;
@@ -55,6 +56,31 @@ struct PeerId {
 }
 
 #[derive(Deserialize)]
+struct BootstrapServer {
+    server_url: String,
+}
+
+#[derive(Deserialize)]
+struct StreamPreset {
+    preset: String,
+    #[serde(flatten)]
+    target: StreamTarget,
+}
+
+#[derive(Deserialize)]
+struct PreferredCodec {
+    codec: String,
+    #[serde(flatten)]
+    target: StreamTarget,
+}
+
+#[derive(Deserialize)]
+struct StreamTarget {
+    peer_id: Option<String>,
+    session_handle: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct PeerAlias {
     id: String,
     alias: String,
@@ -93,6 +119,23 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
     let response = match method {
         "get_server_config" => encode(ServerConfig::get()),
         "set_server_config" => encode(parse::<ServerConfig>(parameters)?.save()?),
+        "bootstrap_server" => {
+            api::bootstrap_server(&parse::<BootstrapServer>(parameters)?.server_url)
+        }
+        "set_stream_preset" => {
+            let StreamPreset { preset, target } = parse(parameters)?;
+            let target_fps = session::set_stream_preset(
+                &preset,
+                target.peer_id.as_deref(),
+                target.session_handle,
+            )?;
+            Ok(json!({"ok": true, "preset": preset, "target_fps": target_fps}))
+        }
+        "set_preferred_codec" => {
+            let PreferredCodec { codec, target } = parse(parameters)?;
+            session::set_preferred_codec(&codec, target.peer_id.as_deref(), target.session_handle)?;
+            Ok(json!({"ok": true, "codec": codec}))
+        }
         "get_local_identity" => Ok(json!({
             "device_id": Config::get_id(),
             "one_time_password": password_security::temporary_password(),

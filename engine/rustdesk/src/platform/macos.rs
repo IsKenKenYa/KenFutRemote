@@ -131,6 +131,7 @@ extern "C" {
     ) -> BOOL;
     fn majorVersion() -> u32;
     fn MacGetMode(display: u32, width: *mut u32, height: *mut u32) -> BOOL;
+    fn MacIsNamedVirtualDisplay(display: u32) -> bool;
     fn MacSetMode(display: u32, width: u32, height: u32, tryHiDPI: bool) -> BOOL;
     fn CGWarpMouseCursorPosition(newCursorPosition: CGPoint) -> CGError;
     fn CGAssociateMouseAndMouseCursorPosition(connected: BooleanT) -> CGError;
@@ -2071,6 +2072,18 @@ pub fn current_resolution(name: &str) -> ResultType<Resolution> {
             ..Default::default()
         })
     }
+}
+
+pub(crate) fn display_metadata(name: &str) -> (u32, bool) {
+    let Ok(id) = name.parse::<u32>() else {
+        return (0, false);
+    };
+    let display = core_graphics::display::CGDisplay::new(id);
+    let refresh_rate_hz = display
+        .display_mode()
+        .map_or(0, |mode| mode.refresh_rate().round() as u32);
+    let is_virtual = !display.is_builtin() && unsafe { MacIsNamedVirtualDisplay(id) };
+    (refresh_rate_hz, is_virtual)
 }
 
 pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> ResultType<()> {

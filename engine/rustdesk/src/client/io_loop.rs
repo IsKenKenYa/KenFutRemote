@@ -1578,7 +1578,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let custom_fps = custom_fps.filter(|fps| (5..=120).contains(fps)).unwrap_or(30);
         #[cfg(feature = "kfr-high-fps")]
         let custom_fps = custom_fps
-            .unwrap_or(30)
+            .unwrap_or(crate::server::video_qos::FAST_START_FPS as usize)
             .clamp(1, crate::server::video_qos::MAX_FPS as usize);
         let inactive_threshold = 15;
         let max_queue_len = self

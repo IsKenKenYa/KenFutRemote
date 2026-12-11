@@ -45,6 +45,8 @@ message DisplayInfo {
   bool cursor_embedded = 7;
   Resolution original_resolution = 8;
   double scale = 9;
+  uint32 refresh_rate_hz = 10;
+  bool is_virtual = 11;
 }
 
 message PortForward {
@@ -86,6 +88,7 @@ message LoginRequest {
   string avatar = 17;
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
+  string kfr_trust_ticket = 20;
 }
 
 message Terminal {
@@ -333,6 +336,7 @@ message CursorPosition {
 message Hash {
   string salt = 1;
   string challenge = 2;
+  bool kfr_trust_ticket_supported = 3;
 }
 
 enum ClipboardFormat {

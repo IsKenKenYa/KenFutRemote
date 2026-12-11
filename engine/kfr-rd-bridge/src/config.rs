@@ -96,6 +96,7 @@ impl ServerConfig {
             return Err("Invalid server configuration");
         }
         Config::update_options(&options).map_err(|_| "Could not save server configuration")?;
+        crate::api::sync_same_account_secret()?;
         Config::reset_online();
         RendezvousMediator::restart();
         Ok(Self::get())
@@ -144,6 +145,7 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
     if Config::get_id().is_empty() {
         return Err(UNAVAILABLE);
     }
+    crate::api::sync_same_account_secret().map_err(|_| UNAVAILABLE)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -194,7 +196,6 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
                 hbb_common::log::debug!("Initial LAN discovery failed: {err}");
             }
         });
-    crate::api::sync_same_account_secret();
     runtime.spawn_blocking(crate::api::sync_self_device_if_logged_in);
     #[cfg(windows)]
     {

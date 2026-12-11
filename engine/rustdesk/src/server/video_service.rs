@@ -1123,6 +1123,9 @@ fn get_encoder_config(
                 .lock()
                 .expect("video QoS lock poisoned")
                 .encoder_fps();
+            // hwcodec 已关闭 B 帧。直播按目标帧率设置一秒的关键帧间隔，供客户端从丢帧中恢复。
+            #[cfg(all(feature = "kfr-high-fps", any(feature = "hwcodec", feature = "vram")))]
+            let keyframe_interval = keyframe_interval.or(Some(fps as usize));
             #[cfg(feature = "vram")]
             if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
                 return EncoderCfg::VRAM(VRamEncoderConfig {

@@ -231,6 +231,22 @@ extern "C" bool MacGetMode(CGDirectDisplayID display, uint32_t *width, uint32_t 
     return true;
 }
 
+extern "C" bool MacIsNamedVirtualDisplay(CGDirectDisplayID display) {
+    @autoreleasepool {
+        for (NSScreen *screen in [NSScreen screens]) {
+            NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
+            if (number == nil || number.unsignedIntValue != display) {
+                continue;
+            }
+            if (@available(macOS 10.15, *)) {
+                return [screen.localizedName localizedCaseInsensitiveContainsString:@"Virtual"];
+            }
+            break;
+        }
+    }
+    return false;
+}
+
 static bool setDisplayToMode(CGDirectDisplayID display, CGDisplayModeRef mode) {
     CGError rc;
     CGDisplayConfigRef config;

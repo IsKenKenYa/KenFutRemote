@@ -2012,16 +2012,39 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
 #[cfg(feature = "kfr-embedded")]
 #[tokio::main(flavor = "current_thread")]
 pub async fn run_embedded_session<T: InvokeUiSession>(
-    handler: Session<T>,
+    mut handler: Session<T>,
     round: u32,
     sender: mpsc::UnboundedSender<Data>,
     receiver: mpsc::UnboundedReceiver<Data>,
     token: String,
     pending_connect: hbb_common::tokio_util::sync::CancellationToken,
+    credential: impl std::future::Future<
+        Output = Result<crate::embedded_cm::SessionCredential, &'static str>,
+    >,
 ) {
     tokio::select! {
+        biased;
         _ = pending_connect.cancelled() => {}
-        _ = run_session(handler, round, sender, receiver, token) => {}
+        _ = async {
+            use crate::embedded_cm::SessionCredential;
+
+            match credential.await {
+                Ok(SessionCredential::Password(password)) => handler.password = password,
+                Ok(SessionCredential::TrustTicket { ticket, legacy_password }) => {
+                    let Ok(mut login) = handler.lc.write() else {
+                        handler.on_error("Login settings are unavailable");
+                        return;
+                    };
+                    login.set_trust_ticket(ticket);
+                    handler.password = legacy_password;
+                }
+                Err(error) => {
+                    handler.on_error(error);
+                    return;
+                }
+            }
+            run_session(handler, round, sender, receiver, token).await;
+        } => {}
     }
 }
 

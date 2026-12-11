@@ -315,6 +315,8 @@ enum ConnAuditPrimaryAuth {
     TemporaryPassword = 2,
     PermanentPassword = 3,
     SwitchSides = 4,
+    #[cfg(feature = "kfr-embedded")]
+    SameAccountTrustTicket = 5,
 }
 
 impl ConnAuditPrimaryAuth {
@@ -460,6 +462,8 @@ pub struct Connection {
     tx_post_seq: mpsc::UnboundedSender<(String, Value)>,
     conn_audit_primary_auth: ConnAuditPrimaryAuth,
     conn_audit_two_factor: ConnAuditTwoFactor,
+    #[cfg(feature = "kfr-embedded")]
+    trust_ticket_grant: Option<crate::embedded_cm::TrustTicketGrant>,
     // Tracks read job IDs delegated to CM process.
     // When a read job is delegated to CM (via FS::ReadFile), the job id is added here.
     // Used to filter stale responses (FileBlockFromCM, FileReadDone, etc.) for
@@ -558,6 +562,7 @@ impl Connection {
         let hash = Hash {
             salt,
             challenge: Config::get_auto_password(6),
+            kfr_trust_ticket_supported: cfg!(feature = "kfr-embedded") && stream.is_secured(),
             ..Default::default()
         };
         let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
@@ -684,6 +689,8 @@ impl Connection {
             terminal_generic_service: None,
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
             conn_audit_two_factor: ConnAuditTwoFactor::None,
+            #[cfg(feature = "kfr-embedded")]
+            trust_ticket_grant: None,
         };
         let addr = hbb_common::try_into_v4(addr);
         if !conn.on_open(addr).await {
@@ -1908,6 +1915,10 @@ impl Connection {
         if self.authorized {
             return true;
         }
+        #[cfg(feature = "kfr-embedded")]
+        if !self.check_trust_ticket_grant().await {
+            return false;
+        }
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
@@ -1957,6 +1968,10 @@ impl Connection {
             return false;
         }
         if !self.check_trusted_device().await {
+            return false;
+        }
+        #[cfg(feature = "kfr-embedded")]
+        if !self.check_trust_ticket_grant().await {
             return false;
         }
         self.lr.trusted_device_v2_token.clear();
@@ -2728,6 +2743,41 @@ impl Connection {
         state.failures = 0;
     }
 
+    #[cfg(feature = "kfr-embedded")]
+    async fn login_with_trust_ticket(&mut self, peer_id: String, peer_name: String, ticket: &str) -> bool {
+        if !self.stream.is_secured() || !self.lr.password.is_empty() {
+            self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
+                .await;
+            return true;
+        }
+        let Ok(grant) = crate::embedded_cm::consume_trust_ticket(ticket) else {
+            self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
+                .await;
+            return true;
+        };
+        self.trust_ticket_grant = Some(grant);
+        self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::SameAccountTrustTicket);
+        if !self.send_logon_response_and_keep_alive().await {
+            return false;
+        }
+        self.try_start_cm(peer_id, peer_name, self.authorized);
+        true
+    }
+
+    #[cfg(feature = "kfr-embedded")]
+    async fn check_trust_ticket_grant(&mut self) -> bool {
+        if self
+            .trust_ticket_grant
+            .as_ref()
+            .is_some_and(|grant| !grant.is_current())
+        {
+            self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
+                .await;
+            return false;
+        }
+        true
+    }
+
     fn validate_password(&mut self, allow_permanent_password: bool) -> bool {
         if password::temporary_enabled() {
             let password = password::temporary_password();
@@ -3028,7 +3078,12 @@ impl Connection {
             }
         }
         // After handling CloseReason messages, proceed to process other message types
-        if let Some(message::Union::LoginRequest(lr)) = msg.union {
+        if let Some(message::Union::LoginRequest(mut lr)) = msg.union {
+            let trust_ticket = std::mem::take(&mut lr.kfr_trust_ticket);
+            #[cfg(feature = "kfr-embedded")]
+            {
+                self.trust_ticket_grant = None;
+            }
             #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
             self.embedded_cm.reset_request();
             if !self.check_login_scope(&lr).await {
@@ -3184,6 +3239,13 @@ impl Connection {
                         .await;
                 }
                 return true;
+            } else if !trust_ticket.is_empty() {
+                #[cfg(feature = "kfr-embedded")]
+                return self
+                    .login_with_trust_ticket(lr.my_id, lr.my_name, &trust_ticket)
+                    .await;
+                #[cfg(not(feature = "kfr-embedded"))]
+                return false;
             } else if self.is_recent_session(false) {
                 if !self.send_logon_response_and_keep_alive().await {
                     return false;

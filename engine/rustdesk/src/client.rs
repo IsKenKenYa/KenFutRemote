@@ -25,6 +25,8 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(not(all(target_os = "macos", feature = "kfr-zero-copy")))]
+use crate::ui_interface::use_texture_render;
 use crate::{
     check_port,
     common::input::{MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_TYPE_DOWN, MOUSE_TYPE_UP},
@@ -32,7 +34,7 @@ use crate::{
     is_keyboard_mode_supported,
     kcp_stream::KcpStream,
     secure_tcp, secure_tcp_required,
-    ui_interface::{get_builtin_option, resolve_avatar_url, use_texture_render},
+    ui_interface::{get_builtin_option, resolve_avatar_url},
     ui_session_interface::{InvokeUiSession, Session},
 };
 #[cfg(feature = "unix-file-copy-paste")]
@@ -3108,6 +3110,8 @@ pub struct LoginConfigHandler {
     pub is_terminal_admin: bool,
     hash: Hash,
     password: Vec<u8>, // remember password for reconnect
+    #[cfg(feature = "kfr-embedded")]
+    trust_ticket: Option<String>,
     pub remember: bool,
     login_method: login_method::LoginMethod,
     config: PeerConfig,
@@ -3168,9 +3172,42 @@ impl Deref for LoginConfigHandler {
 }
 
 impl LoginConfigHandler {
+    #[cfg(feature = "kfr-embedded")]
+    pub(crate) fn set_trust_ticket(&mut self, ticket: String) {
+        self.trust_ticket = Some(ticket);
+    }
+
+    #[cfg(feature = "kfr-embedded")]
+    fn take_trust_ticket_login(&mut self, can_send: bool) -> Option<Message> {
+        let ticket = self.trust_ticket.take()?;
+        if !can_send || self.skips_saved_password() || self.is_terminal_admin {
+            return None;
+        }
+        let mut message = self.create_login_msg(String::new(), String::new(), Vec::new());
+        message.mut_login_request().kfr_trust_ticket = ticket;
+        Some(message)
+    }
+
+    #[cfg(feature = "kfr-embedded")]
+    pub fn set_embedded_stream_profile(&mut self, fps: i32, quality: &str) -> Option<Message> {
+        let image_quality = self.get_image_quality_enum(quality, false)?;
+        let mut message = self.set_custom_fps(fps, false);
+        self.config
+            .options
+            .insert("custom-fps".to_owned(), fps.to_string());
+        self.config.image_quality = quality.to_owned();
+        message.mut_misc().mut_option().image_quality = image_quality.into();
+        Some(message)
+    }
+
     #[cfg(feature = "kfr-zero-copy")]
     pub fn set_session_view_only(&mut self) {
         self.config.view_only.v = true;
+    }
+
+    #[cfg(feature = "kfr-embedded")]
+    pub fn show_session_remote_cursor(&mut self) {
+        self.config.show_remote_cursor.v = true;
     }
 
     pub(crate) fn set_hash(&mut self, hash: Hash) {
@@ -3659,8 +3696,16 @@ impl LoginConfigHandler {
                 return None;
             }
         }
-        let q = self.image_quality.clone();
-        if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
+        let q = self.image_quality.as_str();
+        #[cfg(feature = "kfr-embedded")]
+        let preset = if self.options.contains_key(keys::OPTION_KFR_STREAM_PRESET) {
+            None
+        } else {
+            base::config::stream_preset(&Config::get_option(keys::OPTION_KFR_STREAM_PRESET))
+        };
+        #[cfg(feature = "kfr-embedded")]
+        let q = preset.map_or(q, |(_, quality)| quality);
+        if let Some(q) = self.get_image_quality_enum(q, ignore_default) {
             msg.image_quality = q.into();
         } else if q == "custom" {
             let config = self.load_config();
@@ -3686,18 +3731,23 @@ impl LoginConfigHandler {
             }
         }
         #[cfg(feature = "kfr-high-fps")]
-        if let Some(fps) = self
-            .options
-            .get("custom-fps")
-            .and_then(|fps| fps.parse().ok())
         {
-            let fps = if !crate::using_public_server() || self.direct == Some(true) {
-                clamp_custom_fps(fps)
-            } else {
-                clamp_custom_fps(fps).min(30)
-            };
-            msg.custom_fps = fps;
-            *self.custom_fps.lock().expect("custom FPS lock poisoned") = Some(fps as usize);
+            let fps = self
+                .options
+                .get(keys::OPTION_CUSTOM_FPS)
+                .and_then(|fps| fps.parse().ok());
+            #[cfg(feature = "kfr-embedded")]
+            let fps = preset.map(|(fps, _)| fps).or(fps);
+            if let Some(fps) = fps {
+                let fps = if !crate::using_public_server() || self.direct == Some(true) {
+                    clamp_custom_fps(fps)
+                } else {
+                    clamp_custom_fps(fps).min(30)
+                };
+                msg.custom_fps = fps;
+                *self.custom_fps.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(fps as usize);
+            }
         }
         let view_only = self.get_toggle_option("view-only");
         if view_only {
@@ -3732,52 +3782,33 @@ impl LoginConfigHandler {
     }
 
     pub fn get_supported_decoding(&self) -> SupportedDecoding {
-        let adapter_luid = self.adapter_luid;
-        let use_texture = use_texture_render();
-        #[allow(unused_mut)]
-        let mut decoding = Decoder::supported_decodings(
-            Some(&self.id),
-            use_texture,
-            adapter_luid,
-            &self.mark_unsupported,
-        );
-        #[cfg(all(
-            feature = "kfr-zero-copy",
-            any(target_os = "macos", all(windows, feature = "vram"))
-        ))]
+        #[cfg(all(target_os = "macos", feature = "kfr-zero-copy"))]
         {
-            use base::message_proto::supported_decoding::PreferCodec;
-
-            #[cfg(target_os = "macos")]
-            let use_egress = scrap::codec::egress::hook_for(self.session_id)
+            let annex_b_egress = scrap::codec::egress::hook_for(self.session_id)
                 .is_some_and(|hook| hook.target() == VideoEgressTarget::AnnexB);
-            #[cfg(all(windows, feature = "vram"))]
-            let use_egress = if let Some(luid) = egress_adapter_luid(self.session_id) {
-                decoding = Decoder::supported_decodings_for_d3d11(
-                    Some(&self.id), luid, &self.mark_unsupported,
-                );
-                true
-            } else {
-                false
-            };
-            if use_egress {
-                #[cfg(target_os = "macos")]
-                {
-                    decoding.ability_h264 =
-                        i32::from(!self.mark_unsupported.contains(&CodecFormat::H264));
-                    decoding.ability_h265 =
-                        i32::from(!self.mark_unsupported.contains(&CodecFormat::H265));
-                }
-                if decoding.prefer.enum_value_or(PreferCodec::Auto) == PreferCodec::Auto {
-                    if decoding.ability_h264 > 0 {
-                        decoding.prefer = PreferCodec::H264.into();
-                    } else if decoding.ability_h265 > 0 {
-                        decoding.prefer = PreferCodec::H265.into();
-                    }
-                }
-            }
+            Decoder::supported_decodings_for_macos(
+                Some(&self.id),
+                &self.mark_unsupported,
+                annex_b_egress,
+            )
         }
-        decoding
+        #[cfg(not(all(target_os = "macos", feature = "kfr-zero-copy")))]
+        {
+            #[cfg(all(windows, feature = "vram", feature = "kfr-zero-copy"))]
+            if let Some(luid) = egress_adapter_luid(self.session_id) {
+                return Decoder::supported_decodings_for_d3d11(
+                    Some(&self.id),
+                    luid,
+                    &self.mark_unsupported,
+                );
+            }
+            Decoder::supported_decodings(
+                Some(&self.id),
+                use_texture_render(),
+                self.adapter_luid,
+                &self.mark_unsupported,
+            )
+        }
     }
 
     /// Parse the image quality option.
@@ -5067,6 +5098,25 @@ pub async fn handle_hash(
             return false;
         }
     }
+    #[cfg(feature = "kfr-embedded")]
+    {
+        let message = match lc.write() {
+            Ok(mut login) => login.take_trust_ticket_login(
+                peer.is_secured() && hash.kfr_trust_ticket_supported,
+            ),
+            Err(_) => {
+                interface.on_error("Login settings are unavailable");
+                return false;
+            }
+        };
+        if let Some(message) = message {
+            if let Err(error) = peer.send(&message).await {
+                interface.on_error(&error.to_string());
+                return false;
+            }
+            return true;
+        }
+    }
     // last password
     let mut password = lc.read().unwrap().password.clone();
     // preset password
@@ -6244,6 +6294,27 @@ mod kfr_high_fps_tests {
 mod kfr_egress_tests {
     use super::*;
     use scrap::codec::egress::hook_for;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kfr_macos_advertises_native_codecs_with_auto_preference() {
+        use base::message_proto::supported_decoding::PreferCodec;
+
+        let session_id = 413;
+        let _registration =
+            register_video_egress(Some(session_id), VideoEgressTarget::AnnexB, |_, _| true);
+        let mut login = LoginConfigHandler {
+            session_id,
+            ..Default::default()
+        };
+        let decoding = login.get_supported_decoding();
+        assert_eq!((decoding.ability_h265, decoding.ability_h264), (1, 1));
+        assert_eq!(decoding.prefer.enum_value(), Ok(PreferCodec::Auto));
+
+        login.mark_unsupported.push(CodecFormat::H265);
+        let decoding = login.get_supported_decoding();
+        assert_eq!((decoding.ability_h265, decoding.ability_h264), (0, 1));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
