@@ -69,6 +69,8 @@ impl EncoderApi for VRamEncoder {
                     config.height,
                     config.quality,
                 );
+                #[cfg(feature = "kfr-high-fps")]
+                let bitrate = crate::hwcodec::bitrate_at_fps(bitrate, config.fps);
                 let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
                 let ctx = EncodeContext {
                     f: config.feature.clone(),
@@ -175,10 +177,13 @@ impl EncoderApi for VRamEncoder {
             self.ctx.d.height as _,
             ratio,
         );
+        #[cfg(feature = "kfr-high-fps")]
+        let bitrate = crate::hwcodec::bitrate_at_fps(bitrate, self.ctx.d.framerate as u32);
         if bitrate > 0 {
-            if self.encoder.set_bitrate((bitrate) as _).is_ok() {
-                self.bitrate = bitrate;
-            }
+            self.encoder.set_bitrate(bitrate as _).map_err(|code| {
+                anyhow!("failed to set VRAM encoder bitrate to {bitrate} kbps: {code}")
+            })?;
+            self.bitrate = bitrate;
         }
         Ok(())
     }

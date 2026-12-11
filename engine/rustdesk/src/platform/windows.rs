@@ -3154,23 +3154,57 @@ pub fn resolutions(name: &str) -> Vec<Resolution> {
 }
 
 pub fn current_resolution(name: &str) -> ResultType<Resolution> {
-    let device_name = str_to_device_name(name);
+    let dm = current_display_mode(&str_to_device_name(name)).ok_or_else(|| {
+        anyhow!(
+            "failed to get current resolution, error {}",
+            io::Error::last_os_error()
+        )
+    })?;
+    Ok(Resolution {
+        width: dm.dmPelsWidth as _,
+        height: dm.dmPelsHeight as _,
+        ..Default::default()
+    })
+}
+
+fn current_display_mode(device_name: &[u16; 32]) -> Option<DEVMODEW> {
     unsafe {
-        let mut dm: DEVMODEW = std::mem::zeroed();
+        let mut dm: DEVMODEW = mem::zeroed();
         dm.dmSize = std::mem::size_of::<DEVMODEW>() as _;
-        if EnumDisplaySettingsW(device_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
-            bail!(
-                "failed to get current resolution, error {}",
-                io::Error::last_os_error()
-            );
-        }
-        let r = Resolution {
-            width: dm.dmPelsWidth as _,
-            height: dm.dmPelsHeight as _,
-            ..Default::default()
-        };
-        Ok(r)
+        (EnumDisplaySettingsW(device_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0)
+            .then_some(dm)
     }
+}
+
+pub(crate) fn display_metadata(name: &str) -> (u32, bool) {
+    let device_name = str_to_device_name(name);
+    let refresh_rate_hz = current_display_mode(&device_name)
+        .map(|mode| mode.dmDisplayFrequency)
+        // Windows 用 0 或 1 表示驱动未提供频率。
+        .filter(|&hz| hz > 1)
+        .unwrap_or_default();
+    if crate::virtual_display_manager::rustdesk_idd::is_virtual_display(name) {
+        return (refresh_rate_hz, true);
+    }
+    let mut device: DISPLAY_DEVICEW = unsafe { mem::zeroed() };
+    device.cb = mem::size_of::<DISPLAY_DEVICEW>() as _;
+    let mut index = 0;
+    while unsafe { EnumDisplayDevicesW(std::ptr::null(), index, &mut device, 0) } != 0 {
+        let end = device
+            .DeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(device.DeviceName.len());
+        if device.DeviceName[..end] == device_name[..end] && device_name.get(end) == Some(&0) {
+            let description = String::from_utf16_lossy(&device.DeviceString).to_ascii_lowercase();
+            let is_virtual = ["rustdesk", "iddsample", "parsec", "virtual display", "virtualdisplay"]
+                .into_iter()
+                .any(|marker| description.contains(marker));
+            return (refresh_rate_hz, is_virtual);
+        }
+        index += 1;
+    }
+    (refresh_rate_hz, false)
 }
 
 pub(super) fn change_resolution_directly(

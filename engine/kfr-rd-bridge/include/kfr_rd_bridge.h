@@ -39,6 +39,10 @@ void kfr_rd_shutdown(void);
 /* rpc_call 与 stats_json 返回的字符串由调用方交给 free_string 释放。 */
 void kfr_rd_free_string(char *ptr);
 char *kfr_rd_rpc_call(const char *method, const char *params_json);
+/* displays 列出各显示器的 refresh_rate_hz（0 表示未知）、refresh_hz 和 is_virtual。
+ * cursor_shape 包含 session_handle、cursor_id、hotx、hoty、width、height 和
+ * colors_base64（逐行排列的 RGBA 像素）。cursor_position 包含 session_handle、x 和 y。
+ * cursor 事件继续通过 shape 字符串选择已收到的形状。 */
 void kfr_rd_set_event_callback(KfrRdEventCallback cb, void *user_data);
 
 uint64_t kfr_rd_session_connect(const char *peer_id, const char *password, int32_t mode);

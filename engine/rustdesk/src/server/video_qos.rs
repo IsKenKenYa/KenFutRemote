@@ -55,10 +55,15 @@ pub const MAX_FPS: u32 = 120;
 #[cfg(feature = "kfr-high-fps")]
 pub const MAX_FPS: u32 = 240;
 pub const INIT_FPS: u32 = 15;
+#[cfg(feature = "kfr-high-fps")]
+pub const FAST_START_FPS: u32 = 60;
 const MIN_AUTO_FPS: u32 = 5;
 
 // Bitrate ratio constants for different quality levels
-const BR_MAX: f32 = 40.0; // 2000 * 2 / 100
+#[cfg(not(feature = "kfr-high-fps"))]
+const BR_MAX: f32 = 40.0;
+#[cfg(feature = "kfr-high-fps")]
+const BR_MAX: f32 = 200.0;
 const BR_MIN: f32 = 0.2;
 const BR_MIN_HIGH_RESOLUTION: f32 = 0.1; // For high resolution, BR_MIN is still too high, so we set a lower limit
 const MAX_BR_MULTIPLE: f32 = 1.0;
@@ -284,13 +289,21 @@ impl UserData {
 
     // The frame rate this viewer asked for, from its custom or auto-adjust limit.
     fn fps_cap(&self) -> u32 {
-        let mut fps = self.custom_fps.unwrap_or(FPS);
+        let mut fps = self.requested_fps();
         if let Some(auto_adjust_fps) = self.auto_adjust_fps {
             if fps == 0 || auto_adjust_fps < fps {
                 fps = auto_adjust_fps;
             }
         }
         fps.clamp(MIN_FPS, MAX_FPS)
+    }
+
+    fn requested_fps(&self) -> u32 {
+        #[cfg(feature = "kfr-high-fps")]
+        if self.fast_start {
+            return self.custom_fps.unwrap_or(FAST_START_FPS);
+        }
+        self.custom_fps.unwrap_or(FPS)
     }
 }
 
@@ -715,7 +728,7 @@ impl VideoQoS {
     pub fn encoder_fps(&self) -> u32 {
         self.users
             .values()
-            .map(|user| user.custom_fps.unwrap_or(FPS))
+            .map(UserData::requested_fps)
             .min()
             .unwrap_or(FPS)
     }
@@ -948,6 +961,9 @@ mod tests {
         assert_eq!(MAX_FPS, 240);
         let mut qos = VideoQoS::default();
         qos.open_viewer(1, true);
+        assert_eq!(qos.fps(), 60);
+        qos.user_custom_fps(1, 24);
+        assert_eq!(qos.fps(), 24);
         qos.user_custom_fps(1, 165);
         assert_eq!(qos.fps(), 165);
         qos.user_custom_fps(1, 240);
@@ -958,6 +974,8 @@ mod tests {
         qos.user_custom_fps(1, 165);
         assert_eq!(qos.fps(), 165);
         assert!(scrap::codec::base_bitrate(3840, 2160) >= 10_000);
+        qos.user_image_quality(1, 4000 << 8);
+        assert_eq!(qos.ratio(), 80.0);
     }
 
     #[cfg(feature = "kfr-high-fps")]

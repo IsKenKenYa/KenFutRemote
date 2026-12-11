@@ -181,7 +181,8 @@ impl SessionUi {
     pub(crate) fn video_frame(&self, display: usize, frame: VideoEgressFrame<'_>) -> bool {
         let callback = self.video.read().unwrap();
         let Some((callback, user_data)) = *callback else {
-            return false;
+            // 原生解码器尚未接入时丢弃 Annex B 帧，保留已协商的编解码器。
+            return matches!(frame, VideoEgressFrame::AnnexB { .. });
         };
         let user_data = user_data as *mut _;
         match frame {
@@ -194,7 +195,7 @@ impl SessionUi {
                 let (width, height) = {
                     let data = self.telemetry.read().unwrap();
                     if display != data.active {
-                        return false;
+                        return true;
                     }
                     data.displays
                         .get(display)
@@ -252,9 +253,11 @@ impl SessionUi {
                 } else {
                     display.name.clone()
                 };
-                // RustDesk DisplayInfo 未提供刷新率。
-                json!({"index": index, "name": name, "width": width, "height": height,
-                "refresh_hz": 0, "is_primary": display.x == 0 && display.y == 0})
+                json!({
+                    "index": index, "name": name, "width": width, "height": height,
+                    "refresh_hz": display.refresh_rate_hz, "refresh_rate_hz": display.refresh_rate_hz,
+                    "is_virtual": display.is_virtual, "is_primary": display.x == 0 && display.y == 0
+                })
             })
             .collect();
         self.events.emit(json!({
@@ -388,6 +391,11 @@ impl InvokeUiSession for SessionUi {
 
     fn set_cursor_data(&self, data: CursorData) {
         self.set_cursor_id(data.id.to_string());
+        self.events.emit(json!({
+            "type": "cursor_shape", "session_handle": self.handle, "cursor_id": data.id,
+            "hotx": data.hotx, "hoty": data.hoty, "width": data.width, "height": data.height,
+            "colors_base64": STANDARD.encode(&data.colors),
+        }));
     }
 
     fn set_cursor_id(&self, shape: String) {
@@ -567,8 +575,13 @@ impl InvokeUiSession for SessionUi {
         }
     }
 
+    fn set_cursor_position(&self, cp: CursorPosition) {
+        self.events.emit(json!({
+            "type": "cursor_position", "session_handle": self.handle, "x": cp.x, "y": cp.y,
+        }));
+    }
+
     // C ABI 没有其余界面操作的入口。
-    fn set_cursor_position(&self, _: CursorPosition) {}
     fn set_display(&self, _: i32, _: i32, _: i32, _: i32, _: bool, _: f64) {}
     fn set_platform_additions(&self, _: &str) {}
     fn update_privacy_mode(&self) {}

@@ -1880,6 +1880,30 @@ impl PeerConfig {
         self.store_(id);
     }
 
+    pub fn update_stream_options(
+        id: &str,
+        options: &[(&str, &str)],
+        image_quality: Option<&str>,
+    ) -> crate::ResultType<()> {
+        let _lock = PEER_CONFIG_WRITE_LOCK
+            .lock()
+            .map_err(|_| anyhow!("Peer settings are unavailable"))?;
+        let path = Self::path(id);
+        let mut config: Self = try_load_path(path.clone())?;
+        for &(key, value) in options {
+            config.options.insert(key.to_owned(), value.to_owned());
+        }
+        if let Some(image_quality) = image_quality {
+            config.image_quality = image_quality.to_owned();
+        }
+        store_path(path, config)?;
+        NEW_STORED_PEER_CONFIG
+            .lock()
+            .map_err(|_| anyhow!("Peer change notifications are unavailable"))?
+            .insert(id.to_owned());
+        Ok(())
+    }
+
     fn store_(&self, id: &str) {
         let mut config = self.clone();
         config.password =
@@ -2097,7 +2121,10 @@ impl PeerConfig {
             .iter()
             .map(|(id, t, p)| {
                 let c = PeerConfig::load(&id);
-                if c.info.platform.is_empty() {
+                if c.info.platform.is_empty()
+                    && !c.options.contains_key(keys::OPTION_KFR_STREAM_PRESET)
+                    && !c.options.contains_key(keys::OPTION_KFR_CODEC_OVERRIDE)
+                {
                     fs::remove_file(p).ok();
                 }
                 (id.clone(), t.clone(), c)
@@ -2333,6 +2360,21 @@ pub struct LocalConfig {
 }
 
 impl LocalConfig {
+    pub fn get_options<const N: usize>(keys: [&str; N]) -> crate::ResultType<[String; N]> {
+        let config = LOCAL_CONFIG
+            .read()
+            .map_err(|_| anyhow!("Local settings are unavailable"))?;
+        Ok(keys.map(|key| {
+            get_or(
+                &OVERWRITE_LOCAL_SETTINGS,
+                &config.options,
+                &DEFAULT_LOCAL_SETTINGS,
+                key,
+            )
+            .unwrap_or_default()
+        }))
+    }
+
     pub fn update_options(
         update: impl FnOnce(&mut HashMap<String, String>, &mut Vec<String>),
     ) -> crate::ResultType<()> {
@@ -3060,6 +3102,8 @@ pub mod keys {
     pub const OPTION_CUSTOM_IMAGE_QUALITY: &str = "custom_image_quality";
     pub const OPTION_CUSTOM_FPS: &str = "custom-fps";
     pub const OPTION_CODEC_PREFERENCE: &str = "codec-preference";
+    pub const OPTION_KFR_CODEC_OVERRIDE: &str = "kfr-codec-override";
+    pub const OPTION_KFR_STREAM_PRESET: &str = "kfr-stream-preset";
     pub const OPTION_LANGUAGE: &str = "lang";
     pub const OPTION_ALLOW_NUMERNIC_ONE_TIME_PASSWORD: &str = "allow-numeric-one-time-password";
     pub const OPTION_DIRECT_SERVER: &str = "direct-server";

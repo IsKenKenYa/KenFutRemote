@@ -1,10 +1,17 @@
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use hbb_common::tokio::sync::mpsc::UnboundedSender;
+use hbb_common::{
+    base64::{Engine as _, engine::general_purpose::STANDARD},
+    config::Config,
+    sodiumoxide::crypto::sign::{PublicKey, Signature, verify_detached},
+    tokio::sync::mpsc::UnboundedSender,
+};
+use serde::{Deserialize, Serialize};
 
 use crate::ipc::Data;
 
@@ -44,14 +51,178 @@ pub(crate) async fn serve_files(
 }
 
 static MANAGER: Mutex<Option<Arc<Manager>>> = Mutex::new(None);
-static SAME_ACCOUNT_SECRET: Mutex<Option<String>> = Mutex::new(None);
+static SAME_ACCOUNT: Mutex<SameAccount> = Mutex::new(SameAccount {
+    secret: None,
+    user_id: None,
+});
+static TRUST_TICKET_REPLAY: LazyLock<Mutex<TrustTicketReplay>> = LazyLock::new(Mutex::default);
 
-pub fn set_same_account_secret(secret: Option<String>) {
-    *SAME_ACCOUNT_SECRET.lock().unwrap() = secret.filter(|s| !s.is_empty());
+pub const ALLOW_SAME_ACCOUNT_OPTION: &str = "kfr-allow-same-account";
+const TRUST_TICKET_PREFIX: &str = "kfr-tt:";
+const MAX_TRUST_TICKET_LEN: usize = 4096;
+const MAX_USED_NONCES: usize = 4096;
+const INVALID_TRUST_TICKET: &str = "Invalid same-account trust ticket";
+
+pub enum SessionCredential {
+    Password(String),
+    TrustTicket {
+        ticket: String,
+        legacy_password: String,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct TrustTicketPayload {
+    nonce: String,
+    caller_user_id: String,
+    pub target_peer_id: String,
+    exp: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct TrustTicket {
+    #[serde(flatten)]
+    pub payload: TrustTicketPayload,
+    signature: String,
+    public_key: String,
+}
+
+impl TrustTicket {
+    pub fn encode(&self) -> Result<String, &'static str> {
+        let body = serde_json::to_vec(self).map_err(|_| INVALID_TRUST_TICKET)?;
+        let token = format!("{TRUST_TICKET_PREFIX}{}", STANDARD.encode(body));
+        if token.len() > MAX_TRUST_TICKET_LEN {
+            return Err(INVALID_TRUST_TICKET);
+        }
+        Ok(token)
+    }
+}
+
+#[derive(Default)]
+pub struct TrustTicketReplay(HashMap<String, i64>);
+
+pub(crate) struct TrustTicketGrant {
+    server_key: String,
+    peer_id: String,
+    user_id: String,
+    exp: i64,
+}
+
+impl TrustTicketGrant {
+    pub(crate) fn is_current(&self) -> bool {
+        Config::get_option(ALLOW_SAME_ACCOUNT_OPTION) != "N"
+            && unix_time().is_ok_and(|now| self.exp > now)
+            && Config::get_option("key") == self.server_key
+            && Config::get_id() == self.peer_id
+            && SAME_ACCOUNT
+                .lock()
+                .is_ok_and(|account| account.user_id.as_deref() == Some(self.user_id.as_str()))
+    }
+}
+
+struct SameAccount {
+    secret: Option<String>,
+    user_id: Option<String>,
+}
+
+pub fn set_same_account(
+    secret: Option<String>,
+    user_id: Option<String>,
+) -> Result<(), &'static str> {
+    let mut account = SAME_ACCOUNT
+        .lock()
+        .map_err(|_| "Same-account settings are unavailable")?;
+    *account = SameAccount { secret, user_id };
+    Ok(())
 }
 
 pub fn same_account_secret() -> Option<String> {
-    SAME_ACCOUNT_SECRET.lock().unwrap().clone()
+    SAME_ACCOUNT.lock().ok()?.secret.clone()
+}
+
+pub fn verify_trust_ticket(
+    token: &str,
+    server_key: &str,
+    local_peer_id: &str,
+    local_user_id: &str,
+    now: i64,
+    allow_same_account: bool,
+    replay: &mut TrustTicketReplay,
+) -> Result<i64, &'static str> {
+    if !allow_same_account {
+        return Err("Same-account access is disabled");
+    }
+    if local_user_id.is_empty() || local_peer_id.is_empty() || token.len() > MAX_TRUST_TICKET_LEN {
+        return Err(INVALID_TRUST_TICKET);
+    }
+    let body = token
+        .strip_prefix(TRUST_TICKET_PREFIX)
+        .ok_or(INVALID_TRUST_TICKET)?;
+    let body = STANDARD.decode(body).map_err(|_| INVALID_TRUST_TICKET)?;
+    let ticket: TrustTicket = serde_json::from_slice(&body).map_err(|_| INVALID_TRUST_TICKET)?;
+    let payload = ticket.payload;
+    if payload.target_peer_id != local_peer_id
+        || payload.caller_user_id != local_user_id
+        || payload.nonce.is_empty()
+        || payload.exp <= now
+    {
+        return Err(INVALID_TRUST_TICKET);
+    }
+    let key = STANDARD
+        .decode(server_key)
+        .map_err(|_| INVALID_TRUST_TICKET)?;
+    let key = PublicKey::from_slice(&key).ok_or(INVALID_TRUST_TICKET)?;
+    let signature = STANDARD
+        .decode(ticket.signature)
+        .map_err(|_| INVALID_TRUST_TICKET)?;
+    let signature = Signature::from_bytes(&signature).map_err(|_| INVALID_TRUST_TICKET)?;
+    let signed = serde_json::to_vec(&payload).map_err(|_| INVALID_TRUST_TICKET)?;
+    if !verify_detached(&signature, &signed, &key) {
+        return Err(INVALID_TRUST_TICKET);
+    }
+
+    replay.0.retain(|_, exp| *exp > now);
+    if replay.0.len() >= MAX_USED_NONCES || replay.0.contains_key(&payload.nonce) {
+        return Err("Same-account trust ticket cannot be used again");
+    }
+    replay.0.insert(payload.nonce, payload.exp);
+    Ok(payload.exp)
+}
+
+pub(crate) fn consume_trust_ticket(token: &str) -> Result<TrustTicketGrant, &'static str> {
+    if Config::get_option(ALLOW_SAME_ACCOUNT_OPTION) == "N" {
+        return Err("Same-account access is disabled");
+    }
+    let account = SAME_ACCOUNT.lock().map_err(|_| INVALID_TRUST_TICKET)?;
+    let user_id = account.user_id.as_deref().ok_or(INVALID_TRUST_TICKET)?;
+    let now = unix_time()?;
+    let mut replay = TRUST_TICKET_REPLAY
+        .lock()
+        .map_err(|_| INVALID_TRUST_TICKET)?;
+    let server_key = Config::get_option("key");
+    let peer_id = Config::get_id();
+    let exp = verify_trust_ticket(
+        token,
+        &server_key,
+        &peer_id,
+        user_id,
+        now,
+        true,
+        &mut replay,
+    )?;
+    Ok(TrustTicketGrant {
+        server_key,
+        peer_id,
+        user_id: user_id.to_owned(),
+        exp,
+    })
+}
+
+fn unix_time() -> Result<i64, &'static str> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| INVALID_TRUST_TICKET)?;
+    i64::try_from(elapsed.as_secs()).map_err(|_| INVALID_TRUST_TICKET)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

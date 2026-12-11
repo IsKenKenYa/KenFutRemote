@@ -12,9 +12,103 @@ use serde_json::{Value, json};
 
 use crate::*;
 
+const BOOTSTRAP_PAYLOAD: &str = r#"{
+    "api_url":"https://api.example.test/", "id_server":"id.example.test:21116",
+    "relay_server":"relay.example.test:21117", "public_key":"TEST_KEY",
+    "stun_addr":"stun.example.test:3478", "derp_ws_url":"wss://relay.example.test/derp",
+    "allow_register":false, "server_version":"1.2.3"
+}"#;
+
+#[test]
+fn bootstrap_parses_required_and_optional_server_fields() {
+    let parsed = api::parse_bootstrap_response(BOOTSTRAP_PAYLOAD).unwrap();
+    assert_eq!(parsed.api_url, "https://api.example.test");
+    assert_eq!(parsed.id_server, "id.example.test:21116");
+    assert_eq!(parsed.relay_server, "relay.example.test:21117");
+    assert_eq!(parsed.public_key, "TEST_KEY");
+    assert_eq!(parsed.stun_addr.as_deref(), Some("stun.example.test:3478"));
+    assert_eq!(parsed.derp_ws_url.as_deref(), Some("wss://relay.example.test/derp"));
+    assert_eq!(parsed.allow_register, Some(false));
+    assert_eq!(parsed.server_version.as_deref(), Some("1.2.3"));
+
+    let mut body: Value = serde_json::from_str(BOOTSTRAP_PAYLOAD).unwrap();
+    for field in ["stun_addr", "derp_ws_url", "allow_register", "server_version"] {
+        body.as_object_mut().unwrap().remove(field);
+    }
+    assert_eq!(api::parse_bootstrap_response(&body.to_string()).unwrap().allow_register, None);
+    for field in ["api_url", "id_server", "relay_server", "public_key"] {
+        let mut invalid = body.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(api::parse_bootstrap_response(&invalid.to_string()).is_err());
+        invalid[field] = json!(" ");
+        assert!(api::parse_bootstrap_response(&invalid.to_string()).is_err());
+    }
+    body["api_url"] = json!("api.example.test");
+    assert!(api::parse_bootstrap_response(&body.to_string()).is_err());
+    assert!(api::parse_bootstrap_response("{").is_err());
+}
+
+#[test]
+fn trust_ticket_uses_server_signature_and_checks_local_policy_and_replay() {
+    use hbb_common::{
+        base64::{Engine as _, engine::general_purpose::STANDARD},
+        sodiumoxide::crypto::sign,
+    };
+    use librustdesk::embedded_cm::{TrustTicket, TrustTicketReplay, verify_trust_ticket};
+
+    hbb_common::sodiumoxide::init().unwrap();
+    let (key, secret) = sign::gen_keypair();
+    let (other_key, other_secret) = sign::gen_keypair();
+    let key = STANDARD.encode(key.as_ref());
+    // 服务端按这个字段顺序生成签名。
+    let canonical = br#"{"nonce":"nonce-1","caller_user_id":"user-1","target_peer_id":"peer-1","exp":110}"#;
+    let signature = sign::sign_detached(canonical, &secret);
+    let mut body: Value = serde_json::from_slice(canonical).unwrap();
+    body["signature"] = json!(STANDARD.encode(signature.to_bytes()));
+    body["public_key"] = json!(STANDARD.encode(other_key.as_ref()));
+    let encode = |body: Value| serde_json::from_value::<TrustTicket>(body).unwrap().encode().unwrap();
+    let token = encode(body.clone());
+    let mut replay = TrustTicketReplay::default();
+    for (server_key, peer, user, now, allow) in [
+        (STANDARD.encode(other_key.as_ref()), "peer-1", "user-1", 100, true),
+        (key.clone(), "peer-2", "user-1", 100, true),
+        (key.clone(), "peer-1", "user-2", 100, true),
+        (key.clone(), "peer-1", "user-1", 110, true),
+        (key.clone(), "peer-1", "user-1", 100, false),
+    ] {
+        assert!(verify_trust_ticket(&token, &server_key, peer, user, now, allow, &mut replay).is_err());
+    }
+    let mut tampered = body.clone();
+    tampered["exp"] = json!(120);
+    assert!(verify_trust_ticket(&encode(tampered), &key, "peer-1", "user-1", 100, true, &mut replay).is_err());
+    let mut forged = body.clone();
+    forged["signature"] = json!(STANDARD.encode(sign::sign_detached(canonical, &other_secret).to_bytes()));
+    assert!(verify_trust_ticket(&encode(forged), &key, "peer-1", "user-1", 100, true, &mut replay).is_err());
+
+    assert_eq!(verify_trust_ticket(&token, &key, "peer-1", "user-1", 100, true, &mut replay), Ok(110));
+    assert!(verify_trust_ticket(&token, &key, "peer-1", "user-1", 100, true, &mut replay).is_err());
+    let renewed = br#"{"nonce":"nonce-1","caller_user_id":"user-1","target_peer_id":"peer-1","exp":120}"#;
+    body["exp"] = json!(120);
+    body["signature"] = json!(STANDARD.encode(sign::sign_detached(renewed, &secret).to_bytes()));
+    assert_eq!(verify_trust_ticket(&encode(body), &key, "peer-1", "user-1", 110, true, &mut replay), Ok(120));
+}
+
 #[test]
 fn reports_abi_version_one() {
     assert_eq!(kfr_rd_abi_version(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_annex_b_advertises_h264_and_h265_unless_marked_unsupported() {
+    use scrap::{CodecFormat, codec::Decoder};
+
+    let initial = Decoder::supported_decodings_for_macos(None, &vec![], true);
+    assert_eq!((initial.ability_h264, initial.ability_h265), (1, 1));
+    for (blocked, expected) in [(CodecFormat::H264, (0, 1)), (CodecFormat::H265, (1, 0))] {
+        let caps = Decoder::supported_decodings_for_macos(None, &vec![blocked], true);
+        assert_eq!((caps.ability_h264, caps.ability_h265), expected);
+    }
 }
 
 #[test]
@@ -75,6 +169,7 @@ fn bridge_lifecycle_through_public_abi() {
     });
     assert_eq!(initial["id_server"], "127.0.0.1:1");
     verify_permanent_password();
+    verify_bootstrap_rpc();
     assert_eq!(rpc("set_server_config", wanted.clone()), wanted);
     assert!(server_file.metadata().unwrap().len() > 0);
     assert_eq!(rpc("get_server_config", json!({})), wanted);
@@ -107,6 +202,7 @@ fn bridge_lifecycle_through_public_abi() {
     let mut local_peer = PeerConfig::default();
     local_peer.info.platform = "Linux".into();
     local_peer.store("123456789");
+    verify_stream_preferences();
     let config_dir = Config::file().parent().unwrap().canonicalize().unwrap();
     assert!(config_dir.starts_with(temporary.path().canonicalize().unwrap()));
     let peer_id = json!({"id":"123456789"});
@@ -140,6 +236,8 @@ fn bridge_lifecycle_through_public_abi() {
     assert_eq!(rpc("remove_peer", peer_id.clone())["ok"], true);
     assert_eq!(rpc("remove_peer", peer_id)["ok"], true);
     assert_eq!(rpc("list_peers", json!({}))["peers"], json!([]));
+    #[cfg(target_os = "macos")]
+    verify_live_stream_preferences(&observed);
 
     unsafe {
         for invalid in [c"{", c"null", c"[]"] {
@@ -164,6 +262,7 @@ fn bridge_lifecycle_through_public_abi() {
 
     verify_session(&observed);
     verify_full_duplex(&observed, temporary.path());
+    verify_encrypted_trust_ticket_login();
     kfr_rd_set_event_callback(None, ptr::null_mut());
     let count = observed.lock().unwrap().len();
     assert_eq!(
@@ -180,6 +279,305 @@ fn bridge_lifecycle_through_public_abi() {
     assert_eq!(unsafe { kfr_rd_init(directory.as_ptr()) }, 0);
     assert_eq!(rpc("get_server_config", json!({})), wanted);
     assert_eq!(rpc("list_peers", json!({}))["peers"][0]["favorite"], true);
+}
+
+fn verify_bootstrap_rpc() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let before = rpc("get_server_config", json!({}));
+    for bad in [
+        "example.test",
+        "https:example.test",
+        "ftp://example.test",
+        "http://example.test",
+        "https://example.test?x=1",
+    ] {
+        assert_eq!(
+            rpc("bootstrap_server", json!({"server_url":bad}))["ok"],
+            false
+        );
+    }
+    assert_eq!(rpc("get_server_config", json!({})), before);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let worker = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("bootstrap test listener: {error}"),
+            }
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        assert_eq!(request.trim_end(), "GET /api/v1/bootstrap HTTP/1.1");
+        loop {
+            request.clear();
+            assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+            if request == "\r\n" {
+                break;
+            }
+        }
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BOOTSTRAP_PAYLOAD}",
+            BOOTSTRAP_PAYLOAD.len(),
+        )
+        .unwrap();
+    });
+    let result = rpc("bootstrap_server", json!({"server_url":format!("http://{address}///")}));
+    worker.join().unwrap();
+    let saved = json!({
+        "api_server": "https://api.example.test",
+        "id_server": "id.example.test:21116",
+        "relay_server": "relay.example.test:21117",
+        "key": "TEST_KEY",
+    });
+    let mut response = saved.clone();
+    response["allow_register"] = json!(false);
+    response["server_version"] = json!("1.2.3");
+    assert_eq!(result, response);
+    assert_eq!(rpc("get_server_config", json!({})), saved);
+}
+
+fn verify_stream_preferences() {
+    use base::message_proto::supported_decoding::PreferCodec;
+    use scrap::codec::Decoder;
+
+    let peer = "123456789";
+    for (preset, fps, quality) in [
+        ("balanced_60", 60, "balanced"),
+        ("smooth_144", 144, "balanced"),
+        ("ultra_240", 240, "best"),
+    ] {
+        assert_eq!(
+            rpc("set_stream_preset", json!({"preset":preset, "peer_id":peer})),
+            json!({"ok":true, "preset":preset, "target_fps":fps}),
+        );
+        let config = PeerConfig::load(peer);
+        assert_eq!(config.options["kfr-stream-preset"], preset);
+        assert_eq!(config.options["custom-fps"], fps.to_string());
+        assert_eq!(config.image_quality, quality);
+    }
+    assert_eq!(
+        rpc("set_stream_preset", json!({"preset":"smooth_144"})),
+        json!({"ok":true, "preset":"smooth_144", "target_fps":144}),
+    );
+    assert_eq!(Config::get_option("custom-fps"), "144");
+    assert_eq!(PeerConfig::load(peer).options["custom-fps"], "240");
+    for (codec, expected) in [
+        ("h265", PreferCodec::H265),
+        ("h264", PreferCodec::H264),
+        ("av1", PreferCodec::AV1),
+        ("auto", PreferCodec::Auto),
+    ] {
+        assert_eq!(
+            rpc("set_preferred_codec", json!({"codec":codec, "peer_id":peer})),
+            json!({"ok":true, "codec":codec}),
+        );
+        assert_eq!(Config::get_option("codec-preference"), codec);
+        assert_eq!(PeerConfig::load(peer).options["codec-preference"], codec);
+        for id in [peer, "peer-without-override"] {
+            let capabilities = Decoder::supported_decodings(Some(id), false, None, &vec![]);
+            assert_eq!(capabilities.prefer.enum_value().unwrap(), expected);
+        }
+    }
+    let legacy_peer = "legacy-auto-peer";
+    PeerConfig::default().store(legacy_peer);
+    assert_eq!(rpc("set_preferred_codec", json!({"codec":"h265"}))["ok"], true);
+    for (id, expected) in [(legacy_peer, PreferCodec::H265), (peer, PreferCodec::Auto)] {
+        let capabilities = Decoder::supported_decodings(Some(id), false, None, &vec![]);
+        assert_eq!(capabilities.prefer.enum_value().unwrap(), expected);
+    }
+    let future_peer = "future-peer";
+    assert_eq!(
+        rpc("set_stream_preset", json!({"preset":"balanced_60", "peer_id":future_peer}))["ok"],
+        true,
+    );
+    assert_eq!(
+        rpc("set_preferred_codec", json!({"codec":"av1", "peer_id":future_peer}))["ok"],
+        true,
+    );
+    rpc("list_peers", json!({}));
+    let saved = PeerConfig::load(future_peer);
+    assert_eq!(saved.options["kfr-stream-preset"], "balanced_60");
+    assert_eq!(saved.options["codec-preference"], "av1");
+    assert_eq!(rpc("set_preferred_codec", json!({"codec":"auto"}))["ok"], true);
+    for (method, invalid) in [
+        ("set_stream_preset", json!({"preset":"240"})),
+        ("set_stream_preset", json!({"preset":"balanced_60", "peer_id":"../peer"})),
+        ("set_stream_preset", json!({"preset":"balanced_60", "session_handle":0})),
+        ("set_preferred_codec", json!({"codec":"hevc"})),
+        ("set_preferred_codec", json!({"codec":"h265", "peer_id":""})),
+        ("set_preferred_codec", json!({"codec":"h265", "session_handle":0})),
+    ] {
+        assert_eq!(rpc(method, invalid)["ok"], false);
+    }
+    assert_eq!(Config::get_option("custom-fps"), "144");
+    assert_eq!(Config::get_option("codec-preference"), "auto");
+}
+
+#[cfg(target_os = "macos")]
+fn verify_live_stream_preferences(observed: &Mutex<Vec<Value>>) {
+    use base::message_proto::{
+        DisplayInfo, Hash, ImageQuality, LoginResponse, Message, PeerInfo, message, misc,
+        supported_decoding::PreferCodec,
+    };
+    use hbb_common::{
+        Stream, protobuf::Message as _, tcp::FramedStream, tokio::{self, net::TcpListener as AsyncListener},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let target = CString::new(listener.local_addr().unwrap().to_string()).unwrap();
+    let runtime = config::STATE.lock().unwrap().as_ref().unwrap().runtime.handle().clone();
+    let peer = runtime.spawn(async move {
+        tokio::time::timeout(Duration::from_secs(8), async move {
+            let listener = AsyncListener::from_std(listener).unwrap();
+            let (socket, address) = listener.accept().await.unwrap();
+            let mut client = Stream::Tcp(FramedStream::from(socket, address));
+            let mut message = Message::new();
+            message.set_hash(Hash::new());
+            client.send(&message).await.unwrap();
+            let login = Message::parse_from_bytes(&client.next().await.unwrap().unwrap()).unwrap();
+            assert_eq!(login.login_request().option.custom_fps, 144);
+            let mut response = LoginResponse::new();
+            response.set_peer_info(PeerInfo {
+                username: "test-user".into(),
+                platform: "Mac OS".into(),
+                version: "1.5.3".into(),
+                displays: vec![DisplayInfo {
+                    width: 1920,
+                    height: 1080,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            message.set_login_response(response);
+            client.send(&message).await.unwrap();
+            let (mut got_preset, mut got_codec) = (false, false);
+            while !got_preset || !got_codec {
+                let frame = client.next().await.unwrap().unwrap();
+                let message = Message::parse_from_bytes(&frame).unwrap();
+                let Some(message::Union::Misc(misc)) = message.union else {
+                    continue;
+                };
+                let Some(misc::Union::Option(option)) = misc.union else {
+                    continue;
+                };
+                got_preset |= option.custom_fps == 240
+                    && option.image_quality.enum_value() == Ok(ImageQuality::Best);
+                got_codec |= option.supported_decoding.prefer.enum_value() == Ok(PreferCodec::H265);
+            }
+        }).await.unwrap();
+    });
+    let handle = unsafe { kfr_rd_session_connect(target.as_ptr(), c"TEST_PASSWORD".as_ptr(), 1) };
+    assert_ne!(handle, 0);
+    wait_connected(observed, handle);
+    assert_eq!(
+        rpc("set_stream_preset", json!({"preset":"ultra_240", "session_handle":handle})),
+        json!({"ok":true, "preset":"ultra_240", "target_fps":240}),
+    );
+    assert_eq!(
+        rpc("set_preferred_codec", json!({"codec":"h265", "session_handle":handle})),
+        json!({"ok":true, "codec":"h265"}),
+    );
+    runtime.block_on(peer).unwrap();
+    kfr_rd_session_disconnect(handle);
+}
+
+fn verify_encrypted_trust_ticket_login() {
+    use base::message_proto::{FileTransfer, LoginRequest, Message, login_response};
+    use hbb_common::{
+        Stream,
+        base64::{Engine as _, engine::general_purpose::STANDARD},
+        protobuf::Message as _,
+        sodiumoxide::crypto::{secretbox, sign},
+        tcp::FramedStream,
+        tokio::{self, net::{TcpListener as AsyncListener, TcpStream}},
+    };
+    use librustdesk::{Connection, admit_unauthorized, embedded_cm::{TrustTicket, set_same_account}};
+
+    let server_config = config::ServerConfig::get();
+    hbb_common::sodiumoxide::init().unwrap();
+    let (public_key, secret_key) = sign::gen_keypair();
+    let public_key = STANDARD.encode(public_key.as_ref());
+    Config::update_options(&[("key", &public_key)]).unwrap();
+    set_same_account(None, Some("user-1".to_owned())).unwrap();
+    let peer_id = Config::get_id();
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() + 60;
+    let payload = format!(
+        r#"{{"nonce":"wire-test","caller_user_id":"user-1","target_peer_id":"{peer_id}","exp":{exp}}}"#
+    );
+    let signature = sign::sign_detached(payload.as_bytes(), &secret_key);
+    let mut response: Value = serde_json::from_str(&payload).unwrap();
+    response["signature"] = json!(STANDARD.encode(signature.to_bytes()));
+    response["public_key"] = json!(public_key);
+    let ticket = serde_json::from_value::<TrustTicket>(response).unwrap().encode().unwrap();
+
+    let runtime = config::STATE.lock().unwrap().as_ref().unwrap().runtime.handle().clone();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (host, remote)) = tokio::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let mut host = Stream::Tcp(FramedStream::from(host, remote));
+            let mut client = Stream::Tcp(FramedStream::from(client, address));
+            let key = secretbox::gen_key();
+            client.set_key(key.clone());
+            host.set_key(key);
+            let server = librustdesk::new();
+            let id = server.write().unwrap().get_new_id();
+            let unauthorized = admit_unauthorized(id, remote.ip()).unwrap();
+            let serving = Connection::start(
+                remote, host, id, std::sync::Arc::downgrade(&server), Default::default(), unauthorized,
+            );
+            let login = async move {
+                let challenge = Message::parse_from_bytes(&client.next().await.unwrap().unwrap()).unwrap();
+                assert!(challenge.hash().kfr_trust_ticket_supported);
+                let mut request = LoginRequest {
+                    username: peer_id,
+                    my_id: "test-controller".to_owned(),
+                    my_name: "Test controller".to_owned(),
+                    kfr_trust_ticket: ticket,
+                    ..Default::default()
+                };
+                request.set_file_transfer(FileTransfer::new());
+                let mut message = Message::new();
+                message.set_login_request(request);
+                client.send(&message).await.unwrap();
+                loop {
+                    let frame = client.next().await.unwrap().unwrap();
+                    let message = Message::parse_from_bytes(&frame).unwrap();
+                    if message.has_login_response() {
+                        match message.login_response().union.as_ref() {
+                            Some(login_response::Union::PeerInfo(_)) => break,
+                            Some(login_response::Union::Error(error)) => {
+                                panic!("Encrypted trust-ticket login failed: {error}");
+                            }
+                            _ => panic!("Empty login response"),
+                        }
+                    }
+                }
+            };
+            tokio::join!(serving, login);
+        }).await.unwrap();
+    });
+    server_config.save().unwrap();
 }
 
 fn verify_full_duplex(observed: &Mutex<Vec<Value>>, directory: &std::path::Path) {
@@ -580,6 +978,49 @@ fn authentication_prompt_events_preserve_legacy_password_state() {
 }
 
 #[test]
+fn display_and_cursor_events_carry_native_metadata() {
+    use base::message_proto::{CursorData, CursorPosition, DisplayInfo};
+    use librustdesk::InvokeUiSession;
+
+    let (events, mut receiver) = config::Events::channel();
+    let ui = session_ui::SessionUi::new(37, "123456789".to_owned(), events);
+    ui.set_displays(&vec![DisplayInfo {
+        width: 2560,
+        height: 1440,
+        refresh_rate_hz: 144,
+        is_virtual: true,
+        ..Default::default()
+    }]);
+    let event = receiver.try_recv().unwrap();
+    assert_eq!(event["displays"][0]["refresh_rate_hz"], 144);
+    assert_eq!(event["displays"][0]["refresh_hz"], 144);
+    assert_eq!(event["displays"][0]["is_virtual"], true);
+
+    ui.set_cursor_data(CursorData {
+        id: 23,
+        width: 1,
+        height: 1,
+        colors: vec![255, 0, 0, 255].into(),
+        ..Default::default()
+    });
+    assert_eq!(receiver.try_recv().unwrap()["shape"], "23");
+    assert_eq!(
+        receiver.try_recv().unwrap(),
+        json!({"type":"cursor_shape", "session_handle":37, "cursor_id":23, "hotx":0,
+               "hoty":0, "width":1, "height":1, "colors_base64":"/wAA/w=="})
+    );
+    ui.set_cursor_position(CursorPosition {
+        x: -20,
+        y: 45,
+        ..Default::default()
+    });
+    assert_eq!(
+        receiver.try_recv().unwrap(),
+        json!({"type":"cursor_position", "session_handle":37, "x":-20, "y":45})
+    );
+}
+
+#[test]
 fn callback_events_keep_transfer_sizes_and_binary_terminal_output() {
     use base::message_proto::{TerminalClosed, TerminalData, TerminalResponse};
     use librustdesk::InvokeUiSession;
@@ -781,6 +1222,14 @@ fn verify_session(observed: &Mutex<Vec<Value>>) {
         assert!(stats[key].is_string());
     }
     // 真实连接尚未通过登录，且文件传输会话不允许桌面控制。
+    assert_eq!(
+        rpc("set_stream_preset", json!({"preset":"smooth_144","session_handle":handle}))["ok"],
+        false,
+    );
+    assert_eq!(
+        rpc("set_preferred_codec", json!({"codec":"av1","session_handle":handle}))["ok"],
+        false,
+    );
     assert!(kfr_rd_session_set_fps(handle, 60) < 0);
     assert!(kfr_rd_session_switch_display(handle, 0) < 0);
     assert!(kfr_rd_session_set_privacy_mode(handle, 1) < 0);

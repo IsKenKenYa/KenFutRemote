@@ -8,9 +8,21 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use base::fs::JobType;
+use base::{
+    config::{
+        keys::{
+            OPTION_CODEC_PREFERENCE, OPTION_CUSTOM_FPS, OPTION_KFR_CODEC_OVERRIDE,
+            OPTION_KFR_STREAM_PRESET,
+        },
+        stream_preset,
+    },
+    fs::JobType,
+};
 use hbb_common::{
-    rendezvous_proto::ConnType, tokio::sync::mpsc, tokio_util::sync::CancellationToken,
+    config::{Config, PeerConfig},
+    rendezvous_proto::ConnType,
+    tokio::sync::mpsc,
+    tokio_util::sync::CancellationToken,
 };
 use librustdesk::{
     Data, Session, VideoEgressRegistration, VideoEgressTarget, register_video_egress,
@@ -30,6 +42,7 @@ use crate::{
 mod commands;
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+const STREAM_UNAVAILABLE: &str = "Video session is unavailable";
 
 type Command = Result<(), i32>;
 
@@ -72,14 +85,8 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     let ui = SessionUi::new(handle, id.to_owned(), bridge.events.clone());
     let (sender, receiver) = mpsc::unbounded_channel();
-    let effective_password = if password.is_empty() {
-        crate::api::same_account_secret().unwrap_or_default()
-    } else {
-        password.to_owned()
-    };
     let session = Session {
         ui_handler: ui.clone(),
-        password: effective_password,
         sender: Arc::new(std::sync::RwLock::new(Some(sender.clone()))),
         server_keyboard_enabled: Arc::new(std::sync::RwLock::new(true)),
         server_file_transfer_enabled: Arc::new(std::sync::RwLock::new(true)),
@@ -110,6 +117,9 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
         if mode == Mode::ViewOnly {
             login.set_session_view_only();
         }
+        if video_target.is_some() {
+            login.show_session_remote_cursor();
+        }
         if mode == Mode::PortForward && login.port_forwards.is_empty() {
             return Err(INVALID);
         }
@@ -133,17 +143,18 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
         hbb_common::log::Level::Info,
         "kfr_rd_bridge::session",
         format!(
-            "session_connect handle={handle} peer={id} mode={mode:?} explicit_pwd={} same_account_auth={}",
+            "session_connect handle={handle} peer={id} mode={mode:?} explicit_pwd={}",
             !password.is_empty(),
-            password.is_empty() && !session.password.is_empty(),
         ),
     );
+    let (id, password) = (id.to_owned(), password.to_owned());
     ui.state("connecting");
     let task = thread::Builder::new()
         .name(format!("kfr-rd-session-{handle}"))
         .spawn(move || {
             boundary((), || {
-                run_embedded_session(active, round, tx, receiver, token, stop_connect)
+                let credential = crate::api::session_credential(&id, password);
+                run_embedded_session(active, round, tx, receiver, token, stop_connect, credential)
             });
             ui.finished();
         })
@@ -185,7 +196,111 @@ pub(crate) fn disconnect(handle: u64) {
     }
 }
 
+pub(crate) fn set_stream_preset(
+    preset: &str,
+    peer_id: Option<&str>,
+    session_handle: Option<u64>,
+) -> Result<i32, &'static str> {
+    let (fps, quality) = stream_preset(preset).ok_or("Unknown stream preset")?;
+    let session = video_session(peer_id, session_handle)?;
+    let fps_option = fps.to_string();
+    let options = [
+        (OPTION_KFR_STREAM_PRESET, preset),
+        (OPTION_CUSTOM_FPS, fps_option.as_str()),
+    ];
+    if let Some(peer_id) = peer_id {
+        PeerConfig::update_stream_options(peer_id, &options, Some(quality))
+            .map_err(|_| "Could not save peer stream preset")?;
+    } else {
+        Config::update_options(&options).map_err(|_| "Could not save stream preset")?;
+    }
+    if let Some(session) = session {
+        session
+            .command(|| {
+                let mut login = session.session.lc.write().map_err(|_| UNAVAILABLE)?;
+                let message = login
+                    .set_embedded_stream_profile(fps, quality)
+                    .ok_or(INVALID)?;
+                session
+                    .sender
+                    .send(Data::Message(message))
+                    .map_err(|_| UNAVAILABLE)
+            })
+            .map_err(|_| STREAM_UNAVAILABLE)?;
+    }
+    Ok(fps)
+}
+
+pub(crate) fn set_preferred_codec(
+    codec: &str,
+    peer_id: Option<&str>,
+    session_handle: Option<u64>,
+) -> Result<(), &'static str> {
+    if !matches!(codec, "auto" | "h265" | "h264" | "av1") {
+        return Err("Unknown preferred codec");
+    }
+    let session = video_session(peer_id, session_handle)?;
+    let session_peer = session
+        .as_ref()
+        .map(|session| session.peer_id())
+        .transpose()?;
+    let options = [(OPTION_CODEC_PREFERENCE, codec)];
+    if let Some(peer_id) = peer_id.or(session_peer.as_deref()) {
+        let peer_options = [options[0], (OPTION_KFR_CODEC_OVERRIDE, "Y")];
+        PeerConfig::update_stream_options(peer_id, &peer_options, None)
+            .map_err(|_| "Could not save peer codec preference")?;
+    }
+    Config::update_options(&options).map_err(|_| "Could not save codec preference")?;
+    if let Some(session) = session {
+        session
+            .command(|| {
+                let message = session
+                    .session
+                    .lc
+                    .read()
+                    .map_err(|_| UNAVAILABLE)?
+                    .update_supported_decodings();
+                session
+                    .sender
+                    .send(Data::Message(message))
+                    .map_err(|_| UNAVAILABLE)
+            })
+            .map_err(|_| STREAM_UNAVAILABLE)?;
+    }
+    Ok(())
+}
+
+fn video_session(
+    peer_id: Option<&str>,
+    handle: Option<u64>,
+) -> Result<Option<Arc<Connection>>, &'static str> {
+    if let Some(peer_id) = peer_id {
+        validate_peer(peer_id)?;
+    }
+    let Some(handle) = handle else {
+        return Ok(None);
+    };
+    let session = get(handle).map_err(|_| STREAM_UNAVAILABLE)?;
+    if !session.session.ui_handler.connected() {
+        return Err(STREAM_UNAVAILABLE);
+    }
+    session
+        .command(|| session.require_video())
+        .map_err(|_| STREAM_UNAVAILABLE)?;
+    if let Some(peer_id) = peer_id {
+        if peer_id != session.peer_id()? {
+            return Err("Video session belongs to a different peer");
+        }
+    }
+    Ok(Some(session))
+}
+
 impl Connection {
+    fn peer_id(&self) -> Result<String, &'static str> {
+        let login = self.session.lc.read().map_err(|_| STREAM_UNAVAILABLE)?;
+        Ok(login.get_id().to_owned())
+    }
+
     pub(crate) fn stop(&self) {
         {
             let _commands = self.commands.lock().unwrap();

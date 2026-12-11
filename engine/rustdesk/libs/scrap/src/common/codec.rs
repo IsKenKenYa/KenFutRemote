@@ -400,8 +400,13 @@ impl Encoder {
             .unwrap_or((PreferCodec::Auto.into(), 0));
         let preference = most_frequent.enum_value_or(PreferCodec::Auto);
 
-        // auto: h265 > h264 > av1/vp9/vp8
-        let av1_test = Config::get_option(base::config::keys::OPTION_AV1_TEST) != "N";
+        // Auto 优先使用硬件编码。高帧率模式下，软件 AV1 只在测试选项开启时自动选用。
+        let av1_test = Config::get_option(base::config::keys::OPTION_AV1_TEST);
+        let av1_test = if cfg!(feature = "kfr-high-fps") {
+            av1_test == "Y"
+        } else {
+            av1_test != "N"
+        };
         let mut auto_codec = if av1_useable && av1_test {
             CodecFormat::AV1
         } else {
@@ -564,8 +569,25 @@ impl Decoder {
             _use_texture_render,
             _luid,
             mark_unsupported,
+            #[cfg(all(target_os = "macos", feature = "kfr-zero-copy"))]
+            true,
             #[cfg(all(windows, feature = "vram", feature = "kfr-zero-copy"))]
             false,
+        )
+    }
+
+    #[cfg(all(target_os = "macos", feature = "kfr-zero-copy"))]
+    pub fn supported_decodings_for_macos(
+        id_for_prefer: Option<&str>,
+        mark_unsupported: &Vec<CodecFormat>,
+        annex_b_egress: bool,
+    ) -> SupportedDecoding {
+        Self::supported_decodings_for_target(
+            id_for_prefer,
+            false,
+            None,
+            mark_unsupported,
+            annex_b_egress,
         )
     }
 
@@ -589,6 +611,7 @@ impl Decoder {
         _use_texture_render: bool,
         _luid: Option<i64>,
         mark_unsupported: &Vec<CodecFormat>,
+        #[cfg(all(target_os = "macos", feature = "kfr-zero-copy"))] annex_b_egress: bool,
         #[cfg(all(windows, feature = "vram", feature = "kfr-zero-copy"))] d3d11_egress: bool,
     ) -> SupportedDecoding {
         let (prefer, prefer_chroma) = Self::preference(id_for_perfer);
@@ -608,6 +631,12 @@ impl Decoder {
             prefer_chroma: prefer_chroma.into(),
             ..Default::default()
         };
+        #[cfg(all(target_os = "macos", feature = "kfr-zero-copy"))]
+        if annex_b_egress {
+            // 原生桥接的 VideoToolbox 接收 Annex B 帧。
+            decoding.ability_h264 = 1;
+            decoding.ability_h265 = 1;
+        }
         #[cfg(feature = "hwcodec")]
         {
             decoding.ability_h264 |= if HwRamDecoder::try_get(CodecFormat::H264).is_some() {
@@ -1050,9 +1079,21 @@ impl Decoder {
             return (PreferCodec::Auto, Chroma::I420);
         }
         let options = PeerConfig::load(id).options;
-        let codec = options
-            .get("codec-preference")
-            .map_or("".to_owned(), |c| c.to_owned());
+        let default_codec;
+        use base::config::keys::{OPTION_CODEC_PREFERENCE, OPTION_KFR_CODEC_OVERRIDE};
+
+        let codec = match options.get(OPTION_CODEC_PREFERENCE).map(String::as_str) {
+            Some(codec)
+                if !codec.is_empty()
+                    && (codec != "auto" || options.contains_key(OPTION_KFR_CODEC_OVERRIDE)) =>
+            {
+                codec
+            }
+            _ => {
+                default_codec = Config::get_option(OPTION_CODEC_PREFERENCE);
+                default_codec.as_str()
+            }
+        };
         let codec = if codec == "vp8" {
             PreferCodec::VP8
         } else if codec == "vp9" {

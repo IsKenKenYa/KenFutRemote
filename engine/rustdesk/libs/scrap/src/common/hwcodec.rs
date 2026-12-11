@@ -70,9 +70,11 @@ impl EncoderApi for HwRamEncoder {
         match cfg {
             EncoderCfg::HWRAM(config) => {
                 let rc = Self::rate_control(&config);
-                let mut bitrate =
+                let bitrate =
                     Self::bitrate(&config.name, config.width, config.height, config.quality);
-                bitrate = Self::check_bitrate_range(&config, bitrate);
+                #[cfg(feature = "kfr-high-fps")]
+                let bitrate = bitrate_at_fps(bitrate, config.fps);
+                let bitrate = Self::check_bitrate_range(&config, bitrate);
                 let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
                 let ctx = EncodeContext {
                     name: config.name.clone(),
@@ -179,15 +181,19 @@ impl EncoderApi for HwRamEncoder {
     }
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
-        let mut bitrate = Self::bitrate(
+        let bitrate = Self::bitrate(
             &self.config.name,
             self.config.width,
             self.config.height,
             ratio,
         );
+        #[cfg(feature = "kfr-high-fps")]
+        let bitrate = bitrate_at_fps(bitrate, self.config.fps);
         if bitrate > 0 {
-            bitrate = Self::check_bitrate_range(&self.config, bitrate);
-            self.encoder.set_bitrate(bitrate as _).ok();
+            let bitrate = Self::check_bitrate_range(&self.config, bitrate);
+            self.encoder
+                .set_bitrate(bitrate as _)
+                .map_err(|()| anyhow!("failed to set hardware encoder bitrate to {bitrate} kbps"))?;
             self.bitrate = bitrate;
         }
         self.config.quality = ratio;
@@ -215,6 +221,15 @@ impl EncoderApi for HwRamEncoder {
     fn disable(&self) {
         HwCodecConfig::clear(false, true);
     }
+}
+
+#[cfg(feature = "kfr-high-fps")]
+pub(crate) fn bitrate_at_fps(bitrate: u32, fps: u32) -> u32 {
+    const BASE_FPS: u32 = 60;
+    const MAX_BITRATE_KBPS: u64 = 200_000;
+    // 码率随目标帧率增加，网络拥塞时仍使用 QoS 给出的比例。
+    (u64::from(bitrate) * u64::from(fps.max(BASE_FPS)) / u64::from(BASE_FPS))
+        .min(MAX_BITRATE_KBPS) as u32
 }
 
 impl HwRamEncoder {
