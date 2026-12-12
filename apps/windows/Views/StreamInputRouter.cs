@@ -45,21 +45,24 @@ public sealed class StreamVideoInputGrid : Grid
 public interface IStreamInputSink
 {
     void SendMouseAbs(double x, double y);
+    void SendMouseRel(double dx, double dy);
     void SendMouseButton(int button, bool pressed);
     void SendMouseWheel(int x, int y);
     void SendKey(ushort scancode, bool pressed, byte modifiers);
     void SendText(string text);
+    void SendReleaseAll();
 }
 
 internal sealed class StreamInputRouter
 {
     private readonly FrameworkElement _surface;
     private readonly DevicePlatform _targetPlatform;
-    private bool _leftHeld, _rightHeld, _middleHeld;
+    private int _heldButtons;
     private readonly StreamPressedKeys _pressedKeys = new();
     private KeyboardMapping _mapping;
 
     public bool IsViewOnly { get; private set; }
+    public bool RelativeMouseLocked { get; set; }
     public int RemoteVideoWidth { get; set; }
     public int RemoteVideoHeight { get; set; }
 
@@ -119,50 +122,64 @@ internal sealed class StreamInputRouter
     public void OnPointerMoved(IStreamInputSink client, PointerRoutedEventArgs e)
     {
         if (IsViewOnly) return;
-        bool dragging = _leftHeld || _rightHeld || _middleHeld;
-        if (TryMapPointer(e.GetCurrentPoint(_surface).Position, dragging, out double nx, out double ny))
+        var point = e.GetCurrentPoint(_surface);
+        bool withinVideo = RelativeMouseLocked;
+        if (!RelativeMouseLocked && TryMapPointer(point.Position, _heldButtons != 0, out double nx, out double ny))
+        {
             client.SendMouseAbs(nx, ny);
+            withinVideo = true;
+        }
+        // WinUI 将组合按键的中间变化送到 PointerMoved。
+        if ((withinVideo || _heldButtons != 0) &&
+            point.Properties.PointerUpdateKind != PointerUpdateKind.Other)
+            UpdatePointerButtons(client, e, point.Properties);
     }
 
     public void OnPointerPressed(IStreamInputSink client, PointerRoutedEventArgs e)
     {
         if (IsViewOnly) return;
         var pt = e.GetCurrentPoint(_surface);
-        if (!TryMapPointer(pt.Position, isDragging: false, out double nx, out double ny)) return;
-
-        client.SendMouseAbs(nx, ny);
-        _surface.CapturePointer(e.Pointer);
-        var props = pt.Properties;
-        if (props.IsLeftButtonPressed && !_leftHeld) { _leftHeld = true; client.SendMouseButton(0, true); }
-        if (props.IsRightButtonPressed && !_rightHeld) { _rightHeld = true; client.SendMouseButton(1, true); }
-        if (props.IsMiddleButtonPressed && !_middleHeld) { _middleHeld = true; client.SendMouseButton(2, true); }
+        if (!RelativeMouseLocked)
+        {
+            if (!TryMapPointer(pt.Position, isDragging: false, out double nx, out double ny)) return;
+            client.SendMouseAbs(nx, ny);
+        }
+        UpdatePointerButtons(client, e, pt.Properties);
     }
 
     public void OnPointerReleased(IStreamInputSink client, PointerRoutedEventArgs e)
     {
-        if (IsViewOnly || !(_leftHeld || _rightHeld || _middleHeld)) return;
+        if (IsViewOnly || _heldButtons == 0) return;
         var pt = e.GetCurrentPoint(_surface);
-        if (TryMapPointer(pt.Position, isDragging: true, out double nx, out double ny))
+        if (!RelativeMouseLocked && TryMapPointer(pt.Position, isDragging: true, out double nx, out double ny))
             client.SendMouseAbs(nx, ny);
+        UpdatePointerButtons(client, e, pt.Properties);
+    }
 
-        switch (pt.Properties.PointerUpdateKind)
+    private void UpdatePointerButtons(IStreamInputSink client, PointerRoutedEventArgs e, PointerPointProperties properties)
+    {
+        int buttons = (properties.IsLeftButtonPressed ? 1 : 0) |
+            (properties.IsRightButtonPressed ? 2 : 0) | (properties.IsMiddleButtonPressed ? 4 : 0) |
+            (properties.IsXButton1Pressed ? 8 : 0) | (properties.IsXButton2Pressed ? 16 : 0);
+        if (buttons == _heldButtons) return;
+        if (_heldButtons == 0 && buttons != 0 && !_surface.CapturePointer(e.Pointer)) return;
+        int changed = buttons ^ _heldButtons;
+        _heldButtons = buttons;
+        for (int button = 0; button < 5; button++)
         {
-            case PointerUpdateKind.LeftButtonReleased when _leftHeld:
-                _leftHeld = false; client.SendMouseButton(0, false); break;
-            case PointerUpdateKind.RightButtonReleased when _rightHeld:
-                _rightHeld = false; client.SendMouseButton(1, false); break;
-            case PointerUpdateKind.MiddleButtonReleased when _middleHeld:
-                _middleHeld = false; client.SendMouseButton(2, false); break;
+            int mask = 1 << button;
+            if ((changed & mask) != 0) client.SendMouseButton(button, (buttons & mask) != 0);
         }
-        if (!_leftHeld && !_rightHeld && !_middleHeld) _surface.ReleasePointerCapture(e.Pointer);
+        if (buttons == 0) _surface.ReleasePointerCapture(e.Pointer);
+        e.Handled = true;
     }
 
     public void OnPointerCaptureLost(IStreamInputSink client)
     {
-        if (IsViewOnly) return;
-        if (_leftHeld) { _leftHeld = false; client.SendMouseButton(0, false); }
-        if (_rightHeld) { _rightHeld = false; client.SendMouseButton(1, false); }
-        if (_middleHeld) { _middleHeld = false; client.SendMouseButton(2, false); }
+        int held = _heldButtons;
+        _heldButtons = 0;
+        for (int button = 0; button < 5; button++)
+            if ((held & (1 << button)) != 0) client.SendMouseButton(button, false);
     }
 
     public void OnPointerWheelChanged(IStreamInputSink client, PointerRoutedEventArgs e)
@@ -189,9 +206,10 @@ internal sealed class StreamInputRouter
 
     public void ReleaseAllInputs(IStreamInputSink client)
     {
-        OnPointerCaptureLost(client);
+        _heldButtons = 0;
+        _pressedKeys.Clear();
         _surface.ReleasePointerCaptures();
-        ReleaseKeys(client);
+        client.SendReleaseAll();
     }
 
     public void ReleaseKeys(IStreamInputSink client) => _pressedKeys.Release(client);
@@ -230,6 +248,8 @@ internal sealed class StreamPressedKeys
     {
         foreach (ushort code in _pressedKeys.Values.Distinct())
             client.SendKey(code, false, 0);
-        _pressedKeys.Clear();
+        Clear();
     }
+
+    public void Clear() => _pressedKeys.Clear();
 }

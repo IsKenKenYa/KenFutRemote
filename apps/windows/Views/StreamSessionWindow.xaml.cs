@@ -60,11 +60,12 @@ public sealed partial class StreamSessionWindow : Window
 
     private readonly ActiveStreamSession _session;
     private readonly bool _allowTearing;
-    private readonly int _displayRefreshHz;
+    private int _displayRefreshHz;
     private readonly WindowsDiagnosticsManager _diagnostics;
     private RustDeskStreamFrames? _rdFrames;
     private RustDeskInput? _rdInput;
     private RemoteClipboardSync? _clipboard;
+    private bool _clipboardSyncEnabled = true;
     private ulong _rdSession;
     private IStreamInputSink? InputSink => _rdInput;
     private readonly Action<StreamSessionWindow> _onDisconnected;
@@ -96,6 +97,7 @@ public sealed partial class StreamSessionWindow : Window
     private bool _pollingStreamMetrics;
     private long? _lastRemotePerfSampleMs;
     private string _liveRouteTag = "";
+    private string? _liveTransportTier;
     private volatile bool _reconnecting;
     private int _renderGeneration = 1;
     private bool _excludeSelfFromCapture = true;
@@ -146,7 +148,9 @@ public sealed partial class StreamSessionWindow : Window
             VideoInputSurface, session.Device.Platform, shell.KeyboardMapping,
             !MayControl);
         _activePreset = shell.StreamPreset;
-        _activeTargetFps = shell.TargetFps > 0 ? shell.TargetFps : AppShellController.PresetTargetFps(_activePreset);
+        _activeTargetFps = shell.TargetFps <= 0 || _activePreset == "auto"
+            ? AppShellController.PresetTargetFps("auto", _displayRefreshHz)
+            : shell.TargetFps;
 
         Title = _target?.Mode switch
         {
@@ -171,24 +175,28 @@ public sealed partial class StreamSessionWindow : Window
                     if (AllowMainRemoteInput && InputSink is { } client)
                         _inputRouter.OnKey(client, sc, down);
                 },
-                () => { if (InputSink is { } client) _inputRouter.ReleaseKeys(client); })
+                () => { if (InputSink is { } client) _inputRouter.ReleaseKeys(client); },
+                onSyncCapsLock: active => LocalCapsLockOn = active,
+                onToggleRelativeMouse: () => DispatcherQueue.TryEnqueue(ToggleRelativeMouse))
             {
                 IsViewOnly = IsViewOnly,
                 CaptureSystemShortcuts = shell.KeyboardMapping.PassSystemShortcuts,
             };
             try { _keyboardHook.Install(); }
-            catch (System.ComponentModel.Win32Exception)
+            catch (System.ComponentModel.Win32Exception error)
             {
+                System.Diagnostics.Trace.TraceWarning(error.Message);
                 _keyboardHook.Dispose();
                 _keyboardHook = null;
             }
         }
-        if (!IsTool) _qualityPanel = new StreamConnectionQualityPanel(IsLocalPreview, RestoreVideoFocus);
+        if (!IsTool) _qualityPanel = new StreamConnectionQualityPanel(IsLocalPreview);
         _capsuleBar = new StreamFloatingCapsuleBar(
             FloatingCapsuleHost,
             deviceName: session.Device.DisplayName,
             initialRouteLabel: IsLocalPreview ? "本机预览" : "等待连接",
             initialPreset: _activePreset,
+            initialTargetFps: _activeTargetFps,
             isLocalPreview: IsLocalPreview,
             onSelectDisplay: index => SendLiveReconfigure(displayIndex: index),
             onSelectPreset: preset => SendLiveReconfigure(preset: preset),
@@ -209,8 +217,12 @@ public sealed partial class StreamSessionWindow : Window
             onToggleViewOnly: ToggleViewOnly,
             readMapping: () => _shell.KeyboardMapping,
             onMappingChanged: _shell.SetKeyboardMapping,
-            onMenuOpenChanged: SetHudMenuOpen);
-        FloatingCapsuleHost.Children.Add(_capsuleBar.RootElement);
+            onMenuOpenChanged: SetHudMenuOpen,
+            onSelectTransport: SetTransportMode,
+            onSelectBitrate: SetStreamBitrate,
+            onToggleClipboard: ToggleClipboardSync,
+            onToggleRelativeMouse: ToggleRelativeMouse);
+        _capsuleBar.SetClipboardSync(_clipboardSyncEnabled, available: false);
         AppWindow.Changed += OnAppWindowChanged;
         SyncFullscreen();
         _dragDrop = new StreamDragDropOverlay(VideoInputSurface, TransferProgressHost, _shell.RustDesk, GetDropSession);
@@ -223,6 +235,8 @@ public sealed partial class StreamSessionWindow : Window
             {
                 if (_disconnectNotified) return;
                 _capsuleBar.SetKeyboardCapturePaused(paused);
+                if (paused) UnlockRelativeMouse();
+                else UpdateRelativeMouseControl();
                 RestoreVideoFocus();
             });
 
@@ -247,6 +261,7 @@ public sealed partial class StreamSessionWindow : Window
         {
             if (args.WindowActivationState == WindowActivationState.Deactivated)
             {
+                _relativeShortcutDown = false;
                 ReleaseMainWindowInput();
             }
             else RestoreVideoFocus();
@@ -257,11 +272,20 @@ public sealed partial class StreamSessionWindow : Window
             args.Cancel = true;
             _ = RequestCloseAsync();
         };
-        ((FrameworkElement)Content).Loaded += (_, _) =>
+        ((FrameworkElement)Content).Loaded += async (_, _) =>
         {
             if (_started) return;
             _started = true;
             if (!IsLocalPreview && !IsTool) InstallCursorSubclass();
+            if (!IsTool)
+            {
+                int? refreshHz = await Task.Run(() => IntelGpuDiagnostics.ReadWindowRefreshHz(hwnd));
+                if (_disconnectNotified) return;
+                if (refreshHz is > 1) _displayRefreshHz = refreshHz.Value;
+                else System.Diagnostics.Trace.TraceWarning("无法读取串流窗口所在显示器的刷新率。");
+                if (_activePreset == "auto" || _shell.TargetFps <= 0)
+                    _activeTargetFps = AppShellController.PresetTargetFps("auto", _displayRefreshHz);
+            }
             StartStream();
         };
     }
@@ -279,6 +303,7 @@ public sealed partial class StreamSessionWindow : Window
         _qualityPanel?.Reset("等待中");
         if (!IsLocalPreview)
         {
+            _liveTransportTier = null;
             SetLiveRoute("");
             _diagnostics.Log("INFO", "connection", $"connect_start mode={_target?.Mode}");
         }
@@ -367,7 +392,7 @@ public sealed partial class StreamSessionWindow : Window
             handle = await Task.Run(() => bridge.Connect(target, (data, width, height, luid) =>
             {
                 int generation = Volatile.Read(ref _renderGeneration);
-                frames.Present(data, width, height, luid);
+                if (!frames.Present(data, width, height, luid)) return;
                 bool recovered = Interlocked.Exchange(ref frameError, 0) != 0;
                 if (_reconnecting || generation != Volatile.Read(ref _renderGeneration)) return;
                 if (Interlocked.Exchange(ref firstFrameGeneration, generation) == generation && !recovered) return;
@@ -408,7 +433,7 @@ public sealed partial class StreamSessionWindow : Window
             try
             {
                 _clipboard = new RemoteClipboardSync(DispatcherQueue, bridge, handle, _capsuleBar.SetNotice);
-                _clipboard.SetEnabled(AllowRemoteInput);
+                UpdateClipboardSync();
             }
             catch (COMException)
             {
@@ -490,21 +515,8 @@ public sealed partial class StreamSessionWindow : Window
                         UpdateRemoteControlAvailability();
                         _timingPollTimer.Start();
                         RestoreVideoFocus();
-                        string preset = _activePreset;
-                        string codec = _shell.PreferredCodec;
-                        string? peerId = _target?.PeerId is { Length: > 0 } rawPeerId && !rawPeerId.Contains(':')
-                            ? rawPeerId
-                            : null;
                         UpdateHighFpsWarning();
-                        _ = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                await _shell.RustDesk.SetStreamPresetAsync(preset, peerId, handle);
-                                await _shell.RustDesk.SetPreferredCodecAsync(codec, peerId, handle);
-                            }
-                            catch (KfrRdBridgeException) { /* 初始预设同步失败不阻断已建成的会话 */ }
-                        });
+                        await SyncInitialStreamProfileAsync(handle);
                     }
                     break;
                 case "session_state" when message.State is "closed" or "disconnected" or "error" or "failed":
@@ -544,7 +556,10 @@ public sealed partial class StreamSessionWindow : Window
                         message.VerboseMode);
                     break;
                 case "route_changed" when message.RouteTag is { } route:
-                    SetLiveRoute(route);
+                    SetLiveRoute(route, message.TransportTier);
+                    break;
+                case "quality" when message.TransportTier is { } tier:
+                    SetLiveRoute(message.RouteTag ?? _liveRouteTag, tier);
                     break;
                 case "displays" when message.Displays is { } displays && message.ActiveIndex is { } active:
                     _diagnostics.Log("INFO", "connection", $"displays count={displays.Length} active_index={active}");
@@ -580,7 +595,7 @@ public sealed partial class StreamSessionWindow : Window
                         UpdateRemoteCursor(_remoteCursor with { Bitmap = bitmap });
                     break;
                 case "clipboard" when message.Text is { } text:
-                    _clipboard?.ApplyRemoteText(text);
+                    if (_clipboard is { } clipboard) await clipboard.ApplyRemoteTextAsync(text);
                     break;
                 case "fs_dir_list":
                 case "fs_job_progress":
@@ -790,15 +805,16 @@ public sealed partial class StreamSessionWindow : Window
         {
             var stats = await Task.Run(() => _shell.RustDesk.GetStats(handle));
             if (_rdSession != handle || !_mediaReady || _reconnecting) return;
-            if (!string.IsNullOrWhiteSpace(stats.RouteTag)) SetLiveRoute(stats.RouteTag);
+            SetLiveRoute(string.IsNullOrWhiteSpace(stats.RouteTag) ? _liveRouteTag : stats.RouteTag, stats.TransportTier);
             _qualityPanel?.UpdateRemote(stats);
-            string bitrate = StreamConnectionQualityPanel.FormatBitrate(stats.BitrateKbps);
+            string bitrate = StreamConnectionQualityPanel.FormatBitrate(stats);
             _capsuleBar.UpdateTelemetry(stats.Fps, stats.RttMs,
                 $"{stats.Codec} · {stats.Width}×{stats.Height} · {bitrate}", bitrate);
             if (stats.Width > 0 && stats.Height > 0)
             {
                 _inputRouter.RemoteVideoWidth = (int)stats.Width;
                 _inputRouter.RemoteVideoHeight = (int)stats.Height;
+                UpdateRelativeMouseClip();
             }
             if (_showTelemetryOsd)
             {
@@ -826,13 +842,15 @@ public sealed partial class StreamSessionWindow : Window
         finally { _pollingStreamMetrics = false; }
     }
 
-    private void SetLiveRoute(string tag)
+    private void SetLiveRoute(string tag, string? tier = null)
     {
-        if (_liveRouteTag == tag) return;
+        if (_liveRouteTag != tag && tag.Length > 0)
+            _ = Task.Run(() => _diagnostics.Log("INFO", "connection", $"route_changed route={tag}"));
         _liveRouteTag = tag;
-        if (tag.Length > 0) _diagnostics.Log("INFO", "connection", $"route_changed route={tag}");
-        _capsuleBar.SetLiveRouteTag(tag);
-        _qualityPanel?.SetRoute(_capsuleBar.RouteLabel);
+        if (!string.IsNullOrWhiteSpace(tier)) _liveTransportTier = tier;
+        _capsuleBar.SetLiveRouteTag(tag, _liveTransportTier);
+        _qualityPanel?.SetRoute(StreamFloatingCapsuleBar.TransportLabel(tag));
+        _qualityPanel?.SetTransportTier(_liveTransportTier);
     }
 
     private async Task StartPreviewAsync()
@@ -931,10 +949,16 @@ public sealed partial class StreamSessionWindow : Window
         _streamCleanup = Task.Run(async () =>
         {
             _diagnostics.Log("INFO", "connection", "disconnect_requested");
-            if (directFlip is not null) await directFlip.Completion;
-            if (input is not null) await input.StopAsync();
-            try { _shell.RustDesk.Disconnect(handle); }
-            finally { frames?.Dispose(); }
+            try
+            {
+                if (directFlip is not null) await directFlip.Completion;
+                if (input is not null) await input.StopAsync();
+            }
+            finally
+            {
+                try { _shell.RustDesk.Disconnect(handle); }
+                finally { frames?.Dispose(); }
+            }
         });
     }
 
@@ -945,6 +969,7 @@ public sealed partial class StreamSessionWindow : Window
         uint h = (uint)Math.Max(64, Math.Round(e.NewSize.Height * StreamSwapChainPanel.CompositionScaleY));
         _preview?.RequestResize(w, h, StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY);
         _rdFrames?.Resize(w, h, StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY);
+        UpdateRelativeMouseClip();
     }
 
     private void OnSwapChainPanelScaleChanged(SwapChainPanel sender, object args)
@@ -953,6 +978,7 @@ public sealed partial class StreamSessionWindow : Window
         uint h = (uint)Math.Max(64, Math.Round(sender.ActualHeight * sender.CompositionScaleY));
         _preview?.RequestResize(w, h, sender.CompositionScaleX, sender.CompositionScaleY);
         _rdFrames?.Resize(w, h, sender.CompositionScaleX, sender.CompositionScaleY);
+        UpdateRelativeMouseClip();
         if (_remoteCursor.Bitmap is not null) RefreshHardwareCursor();
     }
 
@@ -979,10 +1005,9 @@ public sealed partial class StreamSessionWindow : Window
         _hudMenuOpen = open;
         if (open)
         {
-            if (_keyboardHook is { } hook) hook.InputActive = false;
-            if (InputSink is { } client) _inputRouter.ReleaseAllInputs(client);
+            ReleaseMainWindowInput();
         }
-        else RestoreVideoFocus();
+        else { RestoreVideoFocus(); UpdateRelativeMouseControl(); }
     }
 
     private void ToggleViewOnly() => SetViewOnly(!IsViewOnly);
@@ -990,7 +1015,7 @@ public sealed partial class StreamSessionWindow : Window
     internal void SetViewOnly(bool value)
     {
         if (!value && !MayControl) return;
-        _inputRouter.SetViewOnly(value, InputSink);
+        _inputRouter.SetViewOnly(value, _directFlipWindow is null ? InputSink : null);
         if (_keyboardHook is { } hook) hook.IsViewOnly = IsViewOnly;
         UpdateRemoteControlAvailability();
         _capsuleBar.SetViewOnly(IsViewOnly);
@@ -1019,23 +1044,13 @@ public sealed partial class StreamSessionWindow : Window
             if (preset is { } selectedPreset)
             {
                 _activePreset = selectedPreset;
-                _activeTargetFps = AppShellController.PresetTargetFps(selectedPreset);
-                _shell.SetStreamPreference(selectedPreset, _activeTargetFps);
+                _activeTargetFps = AppShellController.PresetTargetFps(selectedPreset, _displayRefreshHz);
+                _shell.SetStreamPreference(selectedPreset, selectedPreset == "auto" ? 0 : _activeTargetFps);
                 _capsuleBar.SetTargetPreset(selectedPreset);
                 _dismissedWarningKey = null;
                 UpdateHighFpsWarning();
 
-                string? peerId = _target?.PeerId is { Length: > 0 } rawPeerId && !rawPeerId.Contains(':')
-                    ? rawPeerId
-                    : null;
-                var result = await _shell.RustDesk.SetStreamPresetAsync(selectedPreset, peerId, handle);
-                if (_rdSession != handle || _activePreset != selectedPreset) return;
-                if (result.TargetFps > 0)
-                {
-                    _activeTargetFps = result.TargetFps;
-                    if (_shell.StreamPreset == selectedPreset)
-                        _shell.SetStreamPreference(selectedPreset, result.TargetFps);
-                }
+                await ApplyStreamPresetAsync(handle, selectedPreset, _activeTargetFps);
             }
             if (displayIndex is { } display)
             {
@@ -1060,7 +1075,7 @@ public sealed partial class StreamSessionWindow : Window
     {
         if (IsLocalPreview || IsTool) return;
         KfrRdDisplay? current = _remoteDisplays.FirstOrDefault(d => d.Index == _activeDisplayIndex);
-        int targetFps = AppShellController.PresetTargetFps(_activePreset);
+        int targetFps = _activeTargetFps;
 
         string? warningKey = null;
         string? title = null;
@@ -1109,20 +1124,38 @@ public sealed partial class StreamSessionWindow : Window
         IntPtr hwnd = WindowNative.GetWindowHandle(this);
         IntPtr xamlBridge = FindWindowExW(hwnd, IntPtr.Zero, "Microsoft.UI.Content.DesktopChildSiteBridge", null);
         IntPtr target = xamlBridge != IntPtr.Zero ? xamlBridge : hwnd;
-        if (target != IntPtr.Zero && SetWindowSubclass(target, _cursorSubclassProc, CursorSubclassId, 0))
-            _cursorSubclassHwnd = target;
+        if (target == IntPtr.Zero) return;
+        if (!SetWindowSubclass(target, _cursorSubclassProc, CursorSubclassId, 0))
+            System.Diagnostics.Trace.TraceWarning("无法安装串流光标消息处理。");
+        else _cursorSubclassHwnd = target;
+        if (hwnd == _cursorSubclassHwnd) _hotKeySubclassHwnd = hwnd;
+        else if (hwnd != target)
+        {
+            if (!SetWindowSubclass(hwnd, _cursorSubclassProc, CursorSubclassId, 0))
+                System.Diagnostics.Trace.TraceWarning("无法安装串流快捷键消息处理。");
+            else _hotKeySubclassHwnd = hwnd;
+        }
     }
 
     private void RemoveCursorSubclass()
     {
-        if (_cursorSubclassHwnd == IntPtr.Zero) return;
-        RemoveWindowSubclass(_cursorSubclassHwnd, _cursorSubclassProc, CursorSubclassId);
-        _cursorSubclassHwnd = IntPtr.Zero;
+        RemoveSubclass(_cursorSubclassHwnd);
+        if (_hotKeySubclassHwnd != _cursorSubclassHwnd) RemoveSubclass(_hotKeySubclassHwnd);
+        _cursorSubclassHwnd = _hotKeySubclassHwnd = IntPtr.Zero;
+
+        void RemoveSubclass(IntPtr hwnd)
+        {
+            if (hwnd != IntPtr.Zero && !RemoveWindowSubclass(hwnd, _cursorSubclassProc, CursorSubclassId))
+                System.Diagnostics.Trace.TraceWarning("无法移除串流窗口消息处理。");
+        }
     }
 
     private IntPtr OnCursorSubclassMessage(
         IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, nuint uIdSubclass, nuint dwRefData)
     {
+        if (uMsg == Win32KeyboardHook.WmHotKey && _keyboardHook?.HandleHotKeyMessage(wParam) == true)
+            return IntPtr.Zero;
+        if (uMsg == Win32RelativeMouseLock.WmInput && hWnd == _hotKeySubclassHwnd) ForwardRelativeMouse(lParam);
         if (uMsg == WM_SETCURSOR && ((int)(lParam.ToInt64() & 0xFFFF)) == HTCLIENT)
         {
             if (_pointerOverVideo && (!_remoteCursor.Visible || _activeHardwareCursor != IntPtr.Zero))
@@ -1219,6 +1252,7 @@ public sealed partial class StreamSessionWindow : Window
 
     private void ToggleFullScreen()
     {
+        if (AppWindow.Presenter.Kind == AppWindowPresenterKind.Overlapped) SaveWindowedBounds();
         AppWindow.SetPresenter(_isFullScreen ? AppWindowPresenterKind.Overlapped : AppWindowPresenterKind.FullScreen);
         SyncFullscreen();
     }
@@ -1226,12 +1260,23 @@ public sealed partial class StreamSessionWindow : Window
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
     {
         if (args.DidPresenterChange) SyncFullscreen();
+        if (args.DidPositionChange || args.DidSizeChange) UpdateRelativeMouseClip();
     }
 
     private void SyncFullscreen()
     {
         _isFullScreen = AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
+        RestoreWindowedBounds();
         _capsuleBar.SetFullscreen(_isFullScreen);
+        if (IsTool) return;
+        var host = _isFullScreen ? FloatingCapsuleHost : WindowedTopBarHost;
+        var oldHost = _isFullScreen ? WindowedTopBarHost : FloatingCapsuleHost;
+        if (!host.Children.Contains(_capsuleBar.RootElement))
+        {
+            oldHost.Children.Remove(_capsuleBar.RootElement);
+            host.Children.Add(_capsuleBar.RootElement);
+        }
+        _capsuleBar.SetDockedMode(!_isFullScreen);
     }
 
     private void ToggleOsd()
@@ -1259,7 +1304,12 @@ public sealed partial class StreamSessionWindow : Window
 
     private async void OpenDirectFlipHwnd()
     {
-        if (_directFlipWindow is not null || _startingStream) return;
+        if (_directFlipWindow is { } current)
+        {
+            current.Close();
+            return;
+        }
+        if (_startingStream) return;
         if (!IsLocalPreview)
         {
             if (_rdFrames is null || !_mediaReady)
@@ -1290,9 +1340,11 @@ public sealed partial class StreamSessionWindow : Window
     private void LaunchDirectFlipHwnd()
     {
         var window = new DirectFlipStreamWindow();
-        _directFlipWindow = window;
         ReleaseMainWindowInput();
-        DirectFlipActiveOverlay.Visibility = Visibility.Visible;
+        _directFlipWindow = window;
+        UpdateRelativeMouseControl();
+        _capsuleBar.SetDirectFlipActive(true);
+        if (IsLocalPreview) DirectFlipActiveOverlay.Visibility = Visibility.Visible;
         Volatile.Write(ref _directFlipMapping, _shell.KeyboardMapping);
         window.Closed += () =>
         {
@@ -1300,6 +1352,8 @@ public sealed partial class StreamSessionWindow : Window
             {
                 if (!ReferenceEquals(_directFlipWindow, window)) return;
                 _directFlipWindow = null;
+                _capsuleBar.SetDirectFlipActive(false);
+                UpdateRelativeMouseControl();
                 DirectFlipActiveOverlay.Visibility = Visibility.Collapsed;
                 if (_disconnectNotified) return;
                 Activate();
@@ -1336,6 +1390,7 @@ public sealed partial class StreamSessionWindow : Window
     {
         if (_disconnectNotified) return;
         _disconnectNotified = true;
+        UnlockRelativeMouse();
         await Task.Yield();
         _shell.KeyboardMappingChanged -= ApplyKeyboardMapping;
         _shell.RustDesk.EventReceived -= OnRustDeskEvent;
@@ -1344,10 +1399,10 @@ public sealed partial class StreamSessionWindow : Window
         _capsuleBar.Stop();
         _keyboardHook?.Dispose(); _keyboardHook = null;
         _authDialog?.Hide();
-        RemoveCursorSubclass();
         var directFlip = _directFlipWindow;
         directFlip?.Close();
         StopPreview(); StopRemoteClient();
+        RemoveCursorSubclass();
         try { await Task.WhenAll(_streamStart, _streamCleanup, directFlip?.Completion ?? Task.CompletedTask); }
         catch (Exception ex) { System.Diagnostics.Trace.TraceError(ex.Message); }
         _cursorCache.Dispose();

@@ -104,12 +104,21 @@ internal sealed class AppShellController : IDisposable
     public void SetStreamPreference(string preset, int targetFps) =>
         SavePreferences(_preferences with { StreamPreset = preset, TargetFps = targetFps });
 
-    public static int PresetTargetFps(string preset) => preset switch
+    public static int PresetTargetFps(string preset, int displayRefreshHz = 60) => preset switch
     {
+        "auto" => Math.Clamp(displayRefreshHz, 60, 240),
         "smooth_144" => 144,
         "ultra_240" => 240,
         _ => 60,
     };
+
+    public static string ResolveEffectivePreset(string preset, int displayRefreshHz) =>
+        preset != "auto" ? preset : displayRefreshHz switch
+        {
+            >= 165 => "ultra_240",
+            >= 100 => "smooth_144",
+            _ => "balanced_60",
+        };
 
     public void SetKeyboardMapping(KeyboardMapping mapping)
     {

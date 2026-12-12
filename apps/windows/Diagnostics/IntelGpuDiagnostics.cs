@@ -220,6 +220,34 @@ public static unsafe class IntelGpuDiagnostics
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern bool EnumDisplaySettingsExW(string? lpszDeviceName, int iModeNum, ref DEVMODEW lpDevMode, uint dwFlags);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFOEXW
+    {
+        public uint Size;
+        public int MonitorLeft, MonitorTop, MonitorRight, MonitorBottom;
+        public int WorkLeft, WorkTop, WorkRight, WorkBottom;
+        public uint Flags;
+        public fixed char DeviceName[32];
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool GetMonitorInfoW(IntPtr monitor, ref MONITORINFOEXW info);
+
+    internal static int? ReadWindowRefreshHz(IntPtr hwnd)
+    {
+        const uint monitorDefaultToNearest = 2;
+        var monitor = MonitorFromWindow(hwnd, monitorDefaultToNearest);
+        var info = new MONITORINFOEXW { Size = (uint)sizeof(MONITORINFOEXW) };
+        if (monitor == IntPtr.Zero || !GetMonitorInfoW(monitor, ref info)) return null;
+        var dm = new DEVMODEW { dmSize = (ushort)sizeof(DEVMODEW) };
+        return EnumDisplaySettingsExW(new string(info.DeviceName), ENUM_CURRENT_SETTINGS, ref dm, 0)
+            ? (int)dm.dmDisplayFrequency
+            : null;
+    }
+
     [DllImport("dxgi.dll")]
     private static extern int CreateDXGIFactory1(in Guid riid, out IntPtr ppFactory);
 

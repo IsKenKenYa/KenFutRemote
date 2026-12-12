@@ -7,6 +7,7 @@ namespace KenFutRemote.WinUI.Views;
 
 internal sealed class FileTransferSplitView : Grid
 {
+    private static readonly TimeSpan RemoteReadTimeout = TimeSpan.FromSeconds(15);
     private sealed record Entry(string Name, string Path, bool Directory, long Size)
     {
         public override string ToString() => Directory ? $"[文件夹] {Name}" : $"{Name}　{KfrRdFileEntry.FormatSize(Size)}";
@@ -35,6 +36,10 @@ internal sealed class FileTransferSplitView : Grid
     private string? _remoteDirectory;
     private bool _readingLocal;
     private bool _readingRemote;
+    private bool _remoteReplyMayBeLate;
+    private DispatcherTimer? _remoteReadTimer;
+    private long _remoteReadGeneration;
+    private string? _requestedRemotePath;
     private bool _sending;
     private bool _loadingRemoteDrives;
     private bool _loaded;
@@ -92,6 +97,7 @@ internal sealed class FileTransferSplitView : Grid
             _loaded = true;
             await Task.WhenAll(LoadLocalAsync(), LoadRemoteAsync());
         };
+        Unloaded += (_, _) => FinishRemoteRead();
     }
 
     private void AddPane(int column, string title, TextBox path, ListView list, TextBlock status,
@@ -165,8 +171,6 @@ internal sealed class FileTransferSplitView : Grid
         }
         _loadingRemoteDrives = true;
         await NavigateRemoteAsync("/");
-        if (!_readingRemote && _loadingRemoteDrives)
-            await FinishRemoteDriveLookupAsync([]);
     }
 
     private Task FinishRemoteDriveLookupAsync(string[] drives)
@@ -211,17 +215,58 @@ internal sealed class FileTransferSplitView : Grid
     private async Task NavigateRemoteAsync(string path)
     {
         if (_readingRemote) return;
+        long generation = ++_remoteReadGeneration;
+        _requestedRemotePath = path;
         _readingRemote = true;
         _remoteStatus.Text = "正在读取远端目录…";
+        _remoteReadTimer = new DispatcherTimer { Interval = RemoteReadTimeout };
+        _remoteReadTimer.Tick += (_, _) =>
+        {
+            if (generation == _remoteReadGeneration)
+            {
+                _remoteReplyMayBeLate = true;
+                FailRemoteRead("读取远端目录超时，请重试。");
+            }
+        };
+        _remoteReadTimer.Start();
         UpdateButtons();
         try { await Task.Run(() => _bridge.FileCall(_session, "read_dir", new { path, is_remote = true })); }
         catch (KfrRdBridgeException error)
         {
-            _readingRemote = false;
-            _remotePath.Text = _remoteDirectory ?? "";
-            _remoteStatus.Text = error.Message;
-            UpdateButtons();
+            if (generation != _remoteReadGeneration) return;
+            bool lookingUpDrives = _loadingRemoteDrives;
+            FailRemoteRead(error.Message);
+            if (lookingUpDrives) await FinishRemoteDriveLookupAsync([]);
         }
+    }
+
+    private void FinishRemoteRead()
+    {
+        ++_remoteReadGeneration;
+        _remoteReadTimer?.Stop();
+        _remoteReadTimer = null;
+        _requestedRemotePath = null;
+        _readingRemote = _loadingRemoteDrives = false;
+        _remotePath.Text = _remoteDirectory ?? "";
+        UpdateButtons();
+    }
+
+    private void FailRemoteRead(string message)
+    {
+        FinishRemoteRead();
+        _remoteStatus.Text = message;
+    }
+
+    private bool IsRemoteDirectoryReply(KfrRdEvent message)
+    {
+        if (!_readingRemote || message.IsLocal == true) return false;
+        if (message.Path is not { } path || _requestedRemotePath is not { Length: > 0 } requested)
+            return true;
+        // 远端返回目录路径，只有请求主目录时返回展开后的路径。
+        if (_platform == DevicePlatform.Windows)
+            return string.Equals(path.Replace('/', '\\').TrimEnd('\\'),
+                requested.Replace('/', '\\').TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+        return string.Equals(path.TrimEnd('/'), requested.TrimEnd('/'), StringComparison.Ordinal);
     }
 
     internal void ApplyEvent(KfrRdEvent message)
@@ -229,10 +274,11 @@ internal sealed class FileTransferSplitView : Grid
         if (message.Handle != _session) return;
         switch (message.Type)
         {
-            case "fs_dir_list" when _readingRemote && string.IsNullOrEmpty(message.Error) &&
+            case "fs_dir_list" when IsRemoteDirectoryReply(message) && string.IsNullOrEmpty(message.Error) &&
                 message.Path is { } path && message.Entries is { } entries:
-                _readingRemote = false;
-                if (_loadingRemoteDrives)
+                bool loadedDrives = _loadingRemoteDrives;
+                FinishRemoteRead();
+                if (loadedDrives)
                 {
                     var drives = entries.Where(entry => entry.IsDir && entry.Path.Length == 3 &&
                         Path.IsPathFullyQualified(entry.Path)).Select(entry => entry.Path).ToArray();
@@ -244,17 +290,17 @@ internal sealed class FileTransferSplitView : Grid
                 _remoteStatus.Text = "";
                 UpdateButtons();
                 break;
-            case "fs_dir_list" when _readingRemote:
-            case "fs_job_progress" when _readingRemote && message.JobId == 0 && !string.IsNullOrEmpty(message.Error):
-                _readingRemote = false;
-                if (_loadingRemoteDrives)
+            case "fs_dir_list" when IsRemoteDirectoryReply(message):
+            // 目录错误未携带路径，超时后无法确定旧错误对应哪次请求。
+            case "fs_job_progress" when _readingRemote && !_remoteReplyMayBeLate &&
+                message.JobId == 0 && !string.IsNullOrEmpty(message.Error):
+                bool lookingUpDrives = _loadingRemoteDrives;
+                FailRemoteRead("无法读取远端目录，请检查路径和访问权限后重试。");
+                if (lookingUpDrives)
                 {
                     _ = FinishRemoteDriveLookupAsync([]);
                     return;
                 }
-                _remotePath.Text = _remoteDirectory ?? "";
-                _remoteStatus.Text = "无法读取远端目录，请检查路径和访问权限后重试。";
-                UpdateButtons();
                 break;
             case "fs_job_progress" or "fs_override_confirm":
                 _batch.ApplyEvent(message);
@@ -262,7 +308,12 @@ internal sealed class FileTransferSplitView : Grid
         }
     }
 
-    internal void ConnectionLost() => _batch.ConnectionLost();
+    internal void ConnectionLost()
+    {
+        if (_readingRemote) FailRemoteRead("连接已断开，请重新连接后读取远端目录。");
+        else FinishRemoteRead();
+        _batch.ConnectionLost();
+    }
 
     private void PromptOverwrite(int job, int fileNumber, string path, bool upload)
     {

@@ -4,9 +4,31 @@ using System.Text.Json.Serialization;
 
 namespace KenFutRemote.WinUI.Bridge;
 
+internal enum KfrRdInputEventKind : uint
+{
+    MouseMoveAbs = 0,
+    MouseMoveRel = 1,
+    MouseButton = 2,
+    MouseWheel = 3,
+    Key = 4,
+    ReleaseAll = 5,
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct KfrRdInputEvent
+{
+    public uint Kind;
+    public uint Code;
+    public uint Flags;
+    public uint Reserved;
+    public double A;
+    public double B;
+}
+
 internal static class KfrRdBridgeNative
 {
     internal const string Library = "kfr_rd_bridge";
+    internal const double WindowsWheelDeltaPerStep = 120;
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void EventCallback(IntPtr eventJson, IntPtr userData);
@@ -85,6 +107,9 @@ internal static class KfrRdBridgeNative
     [DllImport(Library, EntryPoint = "kfr_rd_session_send_input_json", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern int SendInput(ulong session, [MarshalAs(UnmanagedType.LPUTF8Str)] string inputJson);
 
+    [DllImport(Library, EntryPoint = "kfr_rd_session_send_input_events", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern unsafe int SendInputEvents(ulong session, KfrRdInputEvent* events, nuint count);
+
     [DllImport(Library, EntryPoint = "kfr_rd_session_send_files_json", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern int SendFiles(ulong session, [MarshalAs(UnmanagedType.LPUTF8Str)] string pathsJson);
 }
@@ -104,7 +129,12 @@ public sealed record KfrRdSessionStats(
     [property: JsonPropertyName("codec")] string Codec,
     [property: JsonPropertyName("width")] uint Width,
     [property: JsonPropertyName("height")] uint Height,
-    [property: JsonPropertyName("bitrate_kbps")] double BitrateKbps);
+    [property: JsonPropertyName("bitrate_kbps")] double BitrateKbps,
+    [property: JsonPropertyName("transport_tier")] string? TransportTier = null,
+    [property: JsonPropertyName("fec_recovery_rate")] double? FecRecoveryRate = null,
+    [property: JsonPropertyName("target_bitrate_mbps")] double? TargetBitrateMbps = null,
+    [property: JsonPropertyName("actual_bitrate_mbps")] double? ActualBitrateMbps = null,
+    [property: JsonPropertyName("display_refresh_hz")] int? DisplayRefreshHz = null);
 
 public sealed record KfrRdServiceStatus(
     [property: JsonPropertyName("installed")] bool Installed,
@@ -179,7 +209,9 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("attempt")] int? Attempt = null,
     [property: JsonPropertyName("max_attempts")] int? MaxAttempts = null,
     [property: JsonPropertyName("reason")] string? Reason = null,
-    [property: JsonPropertyName("visible")] bool? Visible = null)
+    [property: JsonPropertyName("visible")] bool? Visible = null,
+    [property: JsonPropertyName("transport_tier")] string? TransportTier = null,
+    [property: JsonPropertyName("is_local")] bool? IsLocal = null)
 {
     internal ulong? Handle => FeatureHandle ?? SessionHandle;
     [JsonIgnore] internal byte[]? TerminalBytes { get; init; }
@@ -240,6 +272,27 @@ internal sealed record KfrRdDisplay(
     [property: JsonPropertyName("refresh_rate_hz")] int RefreshRateHz = 0,
     [property: JsonPropertyName("is_virtual")] bool IsVirtual = false);
 
+internal sealed record KfrRdUsbInterface(string Name, string Ip, string Kind);
+internal sealed record KfrRdTransportMode(string Mode, KfrRdUsbInterface[] UsbInterfaces);
+internal sealed record KfrRdTransportModeResult(bool Ok, string Mode);
+internal sealed record KfrRdStreamBitrate(
+    int BitrateMbps, [property: JsonPropertyName("chroma_444")] bool Chroma444);
+internal sealed record KfrRdStreamBitrateResult(
+    bool Ok, int BitrateMbps, [property: JsonPropertyName("chroma_444")] bool Chroma444);
+internal sealed record KfrRdAutoLock(bool Enabled);
+internal sealed record KfrRdAutoLockResult(bool Ok, bool Enabled);
+
+internal sealed record KfrRdTransportModeRequest(
+    [property: JsonPropertyName("mode")] string Mode,
+    [property: JsonPropertyName("peer_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PeerId,
+    [property: JsonPropertyName("session_handle"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ulong? SessionHandle);
+
+internal sealed record KfrRdStreamBitrateRequest(
+    [property: JsonPropertyName("bitrate_mbps")] int BitrateMbps,
+    [property: JsonPropertyName("chroma_444")] bool Chroma444,
+    [property: JsonPropertyName("peer_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PeerId,
+    [property: JsonPropertyName("session_handle"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ulong? SessionHandle);
+
 public sealed class KfrRdBridgeClient : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -252,6 +305,8 @@ public sealed class KfrRdBridgeClient : IDisposable
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KenFutRemote");
     private readonly object _lifecycle = new();
     private readonly Dictionary<ulong, KfrRdBridgeNative.VideoCallback?> _sessions = [];
+    private readonly Dictionary<ulong, HashSet<(KfrRdInputEventKind Kind, uint Code)>> _legacyHeldInputs = [];
+    private static volatile bool _binaryInputUnavailable;
     private KfrRdBridgeNative.EventCallback? _eventCallback;
     private bool _initialized;
     private bool _disposed;
@@ -296,6 +351,28 @@ public sealed class KfrRdBridgeClient : IDisposable
         if (sessionHandle is > 0) parameters["session_handle"] = sessionHandle.Value;
         return Task.Run(() => Call<KfrRdPreferredCodecResult>("set_preferred_codec", "切换首选视频编码器", parameters));
     }
+
+    internal Task<KfrRdTransportModeResult> SetTransportModeAsync(
+        string mode, string? peerId = null, ulong? sessionHandle = null) =>
+        Task.Run(() => Call<KfrRdTransportModeResult>("set_transport_mode", "切换传输方式",
+            new KfrRdTransportModeRequest(mode, peerId, sessionHandle)));
+
+    internal Task<KfrRdTransportMode> GetTransportModeAsync() =>
+        Task.Run(() => Call<KfrRdTransportMode>("get_transport_mode", "读取传输方式"));
+
+    internal Task<KfrRdStreamBitrateResult> SetStreamBitrateAsync(
+        int bitrateMbps, bool chroma444 = false, string? peerId = null, ulong? sessionHandle = null) =>
+        Task.Run(() => Call<KfrRdStreamBitrateResult>("set_stream_bitrate", "调整串流码率",
+            new KfrRdStreamBitrateRequest(bitrateMbps, chroma444, peerId, sessionHandle)));
+
+    internal Task<KfrRdStreamBitrate> GetStreamBitrateAsync() =>
+        Task.Run(() => Call<KfrRdStreamBitrate>("get_stream_bitrate", "读取串流码率"));
+
+    internal Task<KfrRdAutoLockResult> SetAutoLockOnDisconnectAsync(bool enabled) =>
+        Task.Run(() => Call<KfrRdAutoLockResult>("set_auto_lock_on_disconnect", "设置断开时锁屏", new { enabled }));
+
+    internal Task<KfrRdAutoLock> GetAutoLockOnDisconnectAsync() =>
+        Task.Run(() => Call<KfrRdAutoLock>("get_auto_lock_on_disconnect", "读取断开时锁屏设置"));
 
     public KfrRdLocalIdentity GetLocalIdentity()
     {
@@ -438,6 +515,7 @@ public sealed class KfrRdBridgeClient : IDisposable
             if (callback is not null) KfrRdBridgeNative.SetVideoCallback(handle, null, IntPtr.Zero);
             KfrRdBridgeNative.Disconnect(handle);
             _sessions.Remove(handle);
+            _legacyHeldInputs.Remove(handle);
             GC.KeepAlive(callback);
         }
     }
@@ -452,6 +530,74 @@ public sealed class KfrRdBridgeClient : IDisposable
     public void SendSas(ulong session) => Command(session, () => KfrRdBridgeNative.SendSas(session), "发送安全按键");
     public void SendInput(ulong session, object input) => Command(session,
         () => KfrRdBridgeNative.SendInput(session, JsonSerializer.Serialize(input)), "发送输入");
+
+    // 会话关闭前，调用方先等待输入队列发送完毕。
+    internal unsafe void SendInputEvents(ulong session, ReadOnlySpan<KfrRdInputEvent> events)
+    {
+        if (events.IsEmpty) return;
+        if (!_binaryInputUnavailable)
+        {
+            try
+            {
+                fixed (KfrRdInputEvent* pointer = events)
+                    Check(KfrRdBridgeNative.SendInputEvents(session, pointer, (nuint)events.Length), "发送输入");
+                return;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                _binaryInputUnavailable = true;
+            }
+        }
+        SendLegacyInputEvents(session, events);
+    }
+
+    private void SendLegacyInputEvents(ulong session, ReadOnlySpan<KfrRdInputEvent> events)
+    {
+        lock (_lifecycle)
+        {
+            if (!_sessions.ContainsKey(session)) throw new KfrRdBridgeException("远程会话已断开。");
+            if (!_legacyHeldInputs.TryGetValue(session, out var held))
+                _legacyHeldInputs.Add(session, held = []);
+            foreach (ref readonly var input in events)
+            {
+                var kind = (KfrRdInputEventKind)input.Kind;
+                if (kind == KfrRdInputEventKind.ReleaseAll)
+                {
+                    // 旧版 JSON 输入没有 release_all，以已发出的按键和鼠标按下记录生成松开事件。
+                    foreach (var (heldKind, code) in held.ToArray())
+                    {
+                        SendInput(session, LegacyButtonOrKey(heldKind, code, 0));
+                        held.Remove((heldKind, code));
+                    }
+                    continue;
+                }
+                object payload = kind switch
+                {
+                    KfrRdInputEventKind.MouseMoveAbs => new { type = "mouse_move", x = input.A, y = input.B },
+                    KfrRdInputEventKind.MouseWheel => new
+                    {
+                        type = "mouse_wheel",
+                        x = (int)Math.Round(input.A * KfrRdBridgeNative.WindowsWheelDeltaPerStep),
+                        y = (int)Math.Round(input.B * KfrRdBridgeNative.WindowsWheelDeltaPerStep),
+                    },
+                    KfrRdInputEventKind.MouseButton or KfrRdInputEventKind.Key => LegacyButtonOrKey(kind, input.Code, input.Flags),
+                    _ => throw new KfrRdBridgeException("当前连接组件不支持此输入，请更新应用。"),
+                };
+                SendInput(session, payload);
+                if (kind is KfrRdInputEventKind.MouseButton or KfrRdInputEventKind.Key)
+                {
+                    if ((input.Flags & 1) != 0) held.Add((kind, input.Code));
+                    else held.Remove((kind, input.Code));
+                }
+            }
+        }
+    }
+
+    private static object LegacyButtonOrKey(KfrRdInputEventKind kind, uint code, uint flags) =>
+        kind == KfrRdInputEventKind.Key
+            ? new { type = "key", scancode = code, pressed = (flags & 1) != 0, modifiers = (flags >> 8) & 0x0F }
+            : new { type = "mouse_button", button = code, pressed = (flags & 1) != 0 };
+
     public void SetClipboard(ulong session, string text) =>
         SetClipboard(session, text, static () => true);
 

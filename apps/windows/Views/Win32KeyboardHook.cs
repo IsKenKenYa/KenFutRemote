@@ -34,6 +34,11 @@ internal sealed class Win32KeyboardHook : IDisposable
     private const uint VkLMenu = 0xA4;
     private const uint VkRMenu = 0xA5;
     private const uint DoubleTapMilliseconds = 400;
+    internal const uint WmHotKey = 0x0312;
+    private const int EscapeHotKeyId = 0x4B46;
+    private const uint ModAlt = 0x0001;
+    private const uint ModControl = 0x0002;
+    private const uint ModNoRepeat = 0x4000;
 
     private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -68,12 +73,20 @@ internal sealed class Win32KeyboardHook : IDisposable
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int virtualKey);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint virtualKey);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnregisterHotKey(IntPtr hwnd, int id);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandleW(string? lpModuleName);
 
     private readonly IntPtr _targetHwnd;
     private readonly Action<ushort, bool> _onKeyEvent;
     private readonly Action _onReleaseKeys;
+    private readonly Action? _onToggleRelativeMouse;
+    private readonly Action<bool>? _onSyncCapsLock;
     private readonly LowLevelKeyboardProc _proc;
     private readonly HashSet<uint> _physicalKeys = [];
     private readonly HashSet<uint> _localKeys = [];
@@ -82,6 +95,7 @@ internal sealed class Win32KeyboardHook : IDisposable
     private IntPtr _hookHandle;
     private bool _disposed;
     private bool _inputActive;
+    private bool _hotKeyRegistered;
     public bool IsViewOnly { get; set; }
     public bool CaptureSystemShortcuts { get; set; }
     public bool CapturePaused { get; private set; }
@@ -105,8 +119,14 @@ internal sealed class Win32KeyboardHook : IDisposable
                 SyncHeldModifier(VkRControl);
                 SyncHeldModifier(VkLMenu);
                 SyncHeldModifier(VkRMenu);
+                RegisterEscapeHotKey();
+                _onSyncCapsLock?.Invoke(CapsLockOn);
             }
-            else _onReleaseKeys();
+            else
+            {
+                UnregisterEscapeHotKey();
+                _onReleaseKeys();
+            }
         }
     }
 
@@ -120,11 +140,15 @@ internal sealed class Win32KeyboardHook : IDisposable
     public Win32KeyboardHook(
         IntPtr targetHwnd,
         Action<ushort, bool> onKeyEvent,
-        Action onReleaseKeys)
+        Action onReleaseKeys,
+        Action<bool>? onSyncCapsLock = null,
+        Action? onToggleRelativeMouse = null)
     {
         _targetHwnd = targetHwnd;
         _onKeyEvent = onKeyEvent;
         _onReleaseKeys = onReleaseKeys;
+        _onSyncCapsLock = onSyncCapsLock;
+        _onToggleRelativeMouse = onToggleRelativeMouse;
         _proc = HookCallback;
     }
 
@@ -140,6 +164,29 @@ internal sealed class Win32KeyboardHook : IDisposable
         GetKeyState(VkControl) < 0 && GetKeyState(VkMenu) < 0;
 
     internal static bool IsPauseKey(uint key) => key is VkPause or VkCancel;
+
+    public bool HandleHotKeyMessage(IntPtr wParam)
+    {
+        if (wParam != (IntPtr)EscapeHotKeyId) return false;
+        if (!_disposed && InputActive && !IsViewOnly && GetForegroundWindow() == _targetHwnd)
+            SetCapturePaused(!CapturePaused);
+        return true;
+    }
+
+    private void RegisterEscapeHotKey()
+    {
+        if (_hotKeyRegistered) return;
+        _hotKeyRegistered = RegisterHotKey(_targetHwnd, EscapeHotKeyId, ModControl | ModAlt | ModNoRepeat, VkPause);
+        if (!_hotKeyRegistered)
+            System.Diagnostics.Trace.TraceWarning(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+    }
+
+    private void UnregisterEscapeHotKey()
+    {
+        if (!_hotKeyRegistered) return;
+        if (UnregisterHotKey(_targetHwnd, EscapeHotKeyId)) _hotKeyRegistered = false;
+        else System.Diagnostics.Trace.TraceWarning(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+    }
 
     public void Install()
     {
@@ -190,9 +237,20 @@ internal sealed class Win32KeyboardHook : IDisposable
             unchecked(info.time - tap) <= DoubleTapMilliseconds;
         if (key != VkRControl) _rightCtrlTap = null;
         else if (firstDown) _rightCtrlTap = info.time;
-        bool ctrlAltPause = firstDown && pauseKey &&
+        bool ctrlAlt =
             (_physicalKeys.Contains(VkLControl) || _physicalKeys.Contains(VkRControl)) &&
             (_physicalKeys.Contains(VkLMenu) || _physicalKeys.Contains(VkRMenu));
+        if (firstDown && key == 'M' && ctrlAlt && _onToggleRelativeMouse is { } toggle)
+        {
+            _toggleKey = key;
+            toggle();
+            return true;
+        }
+        bool ctrlAltPause = firstDown && pauseKey && ctrlAlt;
+        if (ctrlAltPause && key == VkPause && _hotKeyRegistered && !IsCapturing &&
+            (_localKeys.Contains(VkLControl) || _localKeys.Contains(VkRControl)) &&
+            (_localKeys.Contains(VkLMenu) || _localKeys.Contains(VkRMenu)))
+            return false;
         if (doubleTap || ctrlAltPause)
         {
             _rightCtrlTap = null;
@@ -231,6 +289,7 @@ internal sealed class Win32KeyboardHook : IDisposable
     {
         if (_disposed) return;
         InputActive = false;
+        UnregisterEscapeHotKey();
         _disposed = true;
         if (_hookHandle != IntPtr.Zero)
         {

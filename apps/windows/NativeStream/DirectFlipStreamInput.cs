@@ -20,6 +20,8 @@ internal sealed class DirectFlipStreamInput(
     private const uint WmMiddleButtonDown = 0x0207;
     private const uint WmMiddleButtonUp = 0x0208;
     private const uint WmMouseWheel = 0x020A;
+    private const uint WmXButtonDown = 0x020B;
+    private const uint WmXButtonUp = 0x020C;
     private const uint WmMouseHWheel = 0x020E;
     private readonly StreamPressedKeys _keys = new();
     private int _heldButtons;
@@ -41,6 +43,12 @@ internal sealed class DirectFlipStreamInput(
             WmLeftButtonDown or WmLeftButtonUp => 0,
             WmRightButtonDown or WmRightButtonUp => 1,
             WmMiddleButtonDown or WmMiddleButtonUp => 2,
+            WmXButtonDown or WmXButtonUp => ((wParam.ToInt64() >> 16) & 0xFFFF) switch
+            {
+                1 => 3,
+                2 => 4,
+                _ => -1,
+            },
             _ => -1,
         };
         if (!wheel && message != WmMouseMove && button < 0) return false;
@@ -62,7 +70,7 @@ internal sealed class DirectFlipStreamInput(
         if (button < 0) return true;
 
         int mask = 1 << button;
-        bool down = message is WmLeftButtonDown or WmRightButtonDown or WmMiddleButtonDown;
+        bool down = message is WmLeftButtonDown or WmRightButtonDown or WmMiddleButtonDown or WmXButtonDown;
         if (down && mapped && (_heldButtons & mask) == 0)
         {
             if (_heldButtons == 0)
@@ -85,14 +93,15 @@ internal sealed class DirectFlipStreamInput(
 
     public void ReleaseAll(IntPtr hwnd)
     {
-        _keys.Release(sink);
-        for (int button = 0; button < 3; button++)
-        {
+        _keys.Clear();
+        for (int button = 0; button < 5; button++)
             if ((_heldButtons & (1 << button)) != 0) sink.SendMouseButton(button, false);
-        }
         _heldButtons = 0;
         ReleaseMouseCapture(hwnd);
+        sink.SendReleaseAll();
     }
+
+    public static bool IsXButtonMessage(uint message) => message is WmXButtonDown or WmXButtonUp;
 
     public void OnCaptureChanged(IntPtr hwnd)
     {

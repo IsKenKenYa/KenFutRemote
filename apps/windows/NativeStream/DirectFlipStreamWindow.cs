@@ -241,7 +241,8 @@ public sealed class DirectFlipStreamWindow : IDisposable
         if (_windowThread is not null) return;
         _rustDeskFrames = rustDeskFrames;
         if (rustDeskFrames is not null && input is not null)
-            _remoteInput = new DirectFlipStreamInput(input, () => rustDeskFrames.VideoSize, readMapping, targetPlatform);
+            _remoteInput = new DirectFlipStreamInput(input, () => _remoteSurface?.PresentedVideoSize ?? default,
+                readMapping, targetPlatform);
         _windowThread = new Thread(() =>
         {
             try { WindowThreadMain(deviceName, targetFps, allowTearing, excludeFromCapture, diagnostics); }
@@ -531,7 +532,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
         if (!_closeRequested && _remoteInputEnabled && _remoteSurface is not null &&
             _remoteInput?.HandleMouse(hWnd, msg, wParam, lParam) == true)
-            return IntPtr.Zero;
+            return DirectFlipStreamInput.IsXButtonMessage(msg) ? (IntPtr)1 : IntPtr.Zero;
         return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
@@ -567,9 +568,9 @@ public sealed class DirectFlipStreamWindow : IDisposable
             if (firstDown) _showDetailedTelemetryInTitle = !_showDetailedTelemetryInTitle;
             return true;
         }
-        if (!_closeRequested && _remoteInputEnabled && _remoteSurface is not null && _remoteInput is { } input)
+        if (!_closeRequested && _remoteInputEnabled && _remoteSurface is { } surface && _remoteInput is { } input)
         {
-            input.SendKey(key, lParam, down);
+            if (!down || surface.PresentedVideoSize.Width != 0) input.SendKey(key, lParam, down);
             return true;
         }
         return false;

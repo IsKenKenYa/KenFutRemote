@@ -8,8 +8,9 @@ internal sealed class RustDeskStreamFrames : IDisposable
     private readonly Action<Exception> _onResizeError;
     private readonly object _present = new();
     private D3D11VideoSurface? _directFlip;
+    private bool _panelErrorReported;
+    private bool _directFlipErrorReported;
     private bool _disposed;
-    private long _videoSize;
 
     public RustDeskStreamFrames(D3D11VideoSurface panel, Action<Exception> onResizeError)
     {
@@ -18,22 +19,37 @@ internal sealed class RustDeskStreamFrames : IDisposable
         _panel.EnableIdleRedraw(onResizeError);
     }
 
-    public (uint Width, uint Height) VideoSize
+    public bool Present(IntPtr handle, uint width, uint height, ulong adapterLuid)
     {
-        get
-        {
-            long size = Volatile.Read(ref _videoSize);
-            return ((uint)(size >> 32), unchecked((uint)size));
-        }
-    }
-
-    public void Present(IntPtr handle, uint width, uint height, ulong adapterLuid)
-    {
+        Exception? panelError;
+        Exception? flipError = null;
+        bool accepted;
         lock (_present)
         {
-            if (_disposed) return;
-            Volatile.Write(ref _videoSize, ((long)width << 32) | height);
-            (_directFlip ?? _panel).PresentRustDeskFrame(handle, width, height, adapterLuid);
+            if (_disposed) return false;
+            accepted = PresentTo(_panel, ref _panelErrorReported, out panelError);
+            if (_directFlip is { } directFlip)
+                accepted |= PresentTo(directFlip, ref _directFlipErrorReported, out flipError);
+        }
+        if (panelError is not null) _onResizeError(panelError);
+        if (flipError is not null) _onResizeError(flipError);
+        return accepted;
+
+        bool PresentTo(D3D11VideoSurface surface, ref bool errorReported, out Exception? failure)
+        {
+            failure = null;
+            try
+            {
+                bool cached = surface.PresentRustDeskFrame(handle, width, height, adapterLuid);
+                if (cached) errorReported = false;
+                return cached;
+            }
+            catch (Exception error)
+            {
+                if (!errorReported) failure = error;
+                errorReported = true;
+                return false;
+            }
         }
     }
 
@@ -44,6 +60,7 @@ internal sealed class RustDeskStreamFrames : IDisposable
             if (_disposed) return false;
             surface.EnableIdleRedraw(_onResizeError);
             _directFlip = surface;
+            _directFlipErrorReported = false;
             return true;
         }
     }
@@ -66,7 +83,7 @@ internal sealed class RustDeskStreamFrames : IDisposable
             if (_disposed) return;
             _disposed = true;
             _directFlip = null;
-            _panel.Dispose();
         }
+        _panel.Dispose();
     }
 }
