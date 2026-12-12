@@ -90,7 +90,6 @@ struct KenFutRemoteApp: App {
                 .background(WindowChromeConfigurator(identifier: AppDelegate.mainWindowIdentifier))
                 .preferredColorScheme(preferredScheme)
         }
-        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1020, height: 660)
 
         Settings {
@@ -235,6 +234,11 @@ struct WindowChromeConfigurator: NSViewRepresentable {
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
+            if windowIdentifier == AppDelegate.mainWindowIdentifier, window.toolbar == nil {
+                // 由 AppKit 将红黄绿按钮放在主窗口顶栏的中间。
+                window.toolbarStyle = .unified
+                window.toolbar = NSToolbar(identifier: "KenFutRemote.main.titlebar")
+            }
             window.isOpaque = true
             window.backgroundColor = .windowBackgroundColor
             window.isMovableByWindowBackground = false
@@ -242,6 +246,22 @@ struct WindowChromeConfigurator: NSViewRepresentable {
             window.level = .normal
             window.sharingType = .readOnly
             onAttach?(window)
+        }
+    }
+}
+
+struct WindowDragRegion: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragView { DragView() }
+
+    func updateNSView(_ nsView: DragView, context: Context) {}
+
+    final class DragView: NSView {
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
         }
     }
 }

@@ -3,11 +3,71 @@
 
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import KenFutRemoteMac
 
 @Suite("Design System Tokens & Brand SVG Assets")
 struct DesignSystemAndIconsTests {
+    @Test("Main window dimensions match the design system")
+    func mainWindowGeometry() {
+        #expect(MainWindowGeometry.sidebarWidth == 232)
+        #expect(MainWindowGeometry.headerHeight == 52)
+        #expect(MainWindowGeometry.trafficLightSafeWidth >= 78)
+    }
+
+    @MainActor
+    @Test("Main window reserves the native controls and limits dragging to the title bar")
+    func mainWindowChrome() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 880, height: 560),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.isMovableByWindowBackground = true
+        let identifier = AppDelegate.mainWindowIdentifier
+        let suite = "kfr.tests.main-window-chrome.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(defaults: defaults)
+        store.selectedDestination = .allDevices
+        let contentView = NSHostingView(rootView: MainSidebarView(store: store) { _ in }
+            .environment(\.layoutDirection, .leftToRight)
+            .background(WindowChromeConfigurator(identifier: identifier)))
+        window.contentView = contentView
+        contentView.layoutSubtreeIfNeeded()
+
+        #expect(window.identifier == identifier)
+        #expect(window.styleMask.contains(.fullSizeContentView))
+        #expect(window.titlebarAppearsTransparent)
+        #expect(window.titleVisibility == .hidden)
+        #expect(!window.isMovableByWindowBackground)
+
+        let headerHeight = MainWindowGeometry.headerHeight
+        let safeWidth = MainWindowGeometry.trafficLightSafeWidth
+        let leadingEdge = window.windowTitlebarLayoutDirection == .rightToLeft ? window.frame.width - safeWidth : 0
+        let safeArea = NSRect(x: leadingEdge, y: window.frame.height - headerHeight, width: safeWidth, height: headerHeight)
+        let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        for buttonType in buttonTypes {
+            let button = try #require(window.standardWindowButton(buttonType))
+            let frame = button.convert(button.bounds, to: nil)
+            #expect(safeArea.contains(frame))
+            #expect(abs(frame.midY - safeArea.midY) <= 4)
+        }
+
+        let frameView = try #require(contentView.superview)
+        let headerY = safeArea.midY
+        let sidebarX = (safeWidth + MainWindowGeometry.sidebarWidth) / 2
+        let stageX = (MainWindowGeometry.sidebarWidth + window.frame.width) / 2
+        #expect(frameView.hitTest(NSPoint(x: sidebarX, y: headerY)) is WindowDragRegion.DragView)
+        #expect(frameView.hitTest(NSPoint(x: stageX, y: headerY)) is WindowDragRegion.DragView)
+        #expect(!(frameView.hitTest(NSPoint(x: stageX, y: safeArea.minY - 1)) is WindowDragRegion.DragView))
+    }
+
     @Test("All DevicePlatform cases load valid template brand SVGs and render non-empty pixels")
     func brandSvgAssetsLoadAndRender() throws {
         for platform in DevicePlatform.allCases {

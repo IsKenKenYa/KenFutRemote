@@ -4,6 +4,11 @@
 import AppKit
 import SwiftUI
 
+enum MainWindowGeometry {
+    static let sidebarWidth: CGFloat = 232
+    static let headerHeight: CGFloat = 52
+    static let trafficLightSafeWidth: CGFloat = 82
+}
 
 struct MainSidebarView: View {
     @Bindable var store: AppStore
@@ -23,16 +28,21 @@ struct MainSidebarView: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-                .frame(width: 240)
+                .frame(width: MainWindowGeometry.sidebarWidth)
                 .frame(maxHeight: .infinity)
-                .modifier(CcGlassSurface(shape: RoundedRectangle(cornerRadius: CcRadius.card), shadowRadius: 10, shadowY: 4))
-                .padding(.leading, CcSpace.s2)
-                .padding(.vertical, CcSpace.s2)
+                .background(CcPalette.bgSidebar.opacity(0.65))
+                .background(.ultraThinMaterial)
+                .overlay(alignment: .trailing) {
+                    CcPalette.borderHairline
+                        .frame(width: 1)
+                        .allowsHitTesting(false)
+                }
 
             mainStage
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(CcPalette.bgContent)
+        // 52pt 顶栏覆盖系统标题栏区域，侧栏背景延伸至窗口顶边。
         .ignoresSafeArea(.container, edges: .top)
         .onAppear {
             registerOpenWindow(openWindow)
@@ -74,7 +84,11 @@ struct MainSidebarView: View {
 
     private var sidebar: some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: 36)
+            WindowDragRegion()
+                .frame(maxWidth: .infinity)
+                .padding(.leading, MainWindowGeometry.trafficLightSafeWidth)
+                .frame(height: MainWindowGeometry.headerHeight)
+                .accessibilityHidden(true)
 
             if !store.incomingControllers.isEmpty {
                 IncomingSecurityView(store: store)
@@ -245,6 +259,8 @@ struct MainSidebarView: View {
     private var mainStage: some View {
         VStack(spacing: 0) {
             topHeaderBar
+                // 列表的滚动视图会延伸至顶栏下方，顶栏优先接收鼠标事件。
+                .zIndex(1)
 
             switch store.selectedDestination {
             case .device:
@@ -315,7 +331,9 @@ struct MainSidebarView: View {
                 }
             }
 
-            Spacer()
+            WindowDragRegion()
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityHidden(true)
 
             if store.selectedDevice != nil {
                 KfrIconButton(icon: .monitor, label: "串流参数设置") {
@@ -330,7 +348,7 @@ struct MainSidebarView: View {
         }
         .padding(.leading, CcSpace.s6)
         .padding(.trailing, CcSpace.s4)
-        .frame(height: 52)
+        .frame(height: MainWindowGeometry.headerHeight)
     }
 
     /// 右上角浮动玻璃工具栏胶囊（全部设备 / 刷新 / 账户 / 设置），对应 kfr-design-pages.html .gpill。
