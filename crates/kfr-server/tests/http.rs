@@ -6,7 +6,10 @@ use std::{
 };
 
 use axum::http::StatusCode as S;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use kfr_server::{Ports, State, decode_access_code};
 use serde_json::{Value, json};
 use sodiumoxide::crypto::sign;
@@ -29,6 +32,64 @@ fn ports() -> Ports {
         nat: 21115,
         relay: 21117,
         udp_relay: 21118,
+    }
+}
+
+#[test]
+fn rejects_malformed_access_codes() {
+    let url = "https://example.test/api/v1/bootstrap";
+    let fingerprint = "ab".repeat(32);
+    let payload = json!({"u": url, "fp": fingerprint});
+    let encoded = URL_SAFE_NO_PAD.encode(payload.to_string());
+    assert_eq!(
+        decode_access_code(&format!("kfr://{encoded}")).unwrap(),
+        (url.to_owned(), fingerprint.clone())
+    );
+
+    for (case, code) in [
+        ("missing prefix", encoded.clone()),
+        ("wrong scheme", format!("https://{encoded}")),
+        ("invalid base64url", "kfr://+/=invalid".to_owned()),
+        ("empty payload", "kfr://".to_owned()),
+        (
+            "non-JSON payload",
+            format!("kfr://{}", URL_SAFE_NO_PAD.encode("not JSON")),
+        ),
+    ] {
+        assert!(decode_access_code(&code).is_err(), "accepted {case}");
+    }
+
+    for (case, payload) in [
+        ("missing URL", json!({"fp": fingerprint})),
+        ("missing fingerprint", json!({"u": url})),
+        (
+            "FTP URL",
+            json!({"u": "ftp://example.test/bootstrap", "fp": fingerprint}),
+        ),
+        (
+            "JavaScript URL",
+            json!({"u": "javascript:void(0)", "fp": fingerprint}),
+        ),
+        ("missing host", json!({"u": "https://", "fp": fingerprint})),
+        (
+            "short fingerprint",
+            json!({"u": url, "fp": &fingerprint[..62]}),
+        ),
+        (
+            "long fingerprint",
+            json!({"u": url, "fp": format!("{fingerprint}ab")}),
+        ),
+        (
+            "non-hex fingerprint",
+            json!({"u": url, "fp": "gz".repeat(32)}),
+        ),
+        (
+            "uppercase fingerprint",
+            json!({"u": url, "fp": fingerprint.to_uppercase()}),
+        ),
+    ] {
+        let code = format!("kfr://{}", URL_SAFE_NO_PAD.encode(payload.to_string()));
+        assert!(decode_access_code(&code).is_err(), "accepted {case}");
     }
 }
 

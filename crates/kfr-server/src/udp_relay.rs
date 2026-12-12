@@ -53,7 +53,8 @@ impl UdpRelay {
         socket.writable().await?;
         let _active = ActiveCount(&self.active);
         let mut sessions = Sessions::new();
-        let mut buffer = vec![0; MAX_DATAGRAM_BYTES];
+        // 多读一个字节，用于识别超长报文，防止转发截断后的内容。
+        let mut buffer = vec![0; MAX_DATAGRAM_BYTES + 1];
         let mut gc = interval(GC_INTERVAL);
         gc.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -68,6 +69,9 @@ impl UdpRelay {
     }
 
     fn handle(&self, socket: &UdpSocket, sessions: &mut Sessions, packet: &[u8], from: SocketAddr) {
+        if packet.len() > MAX_DATAGRAM_BYTES {
+            return;
+        }
         let Some(header) = packet.first_chunk::<HEADER_BYTES>() else {
             return;
         };
@@ -223,6 +227,34 @@ fn send(socket: &UdpSocket, packet: &[u8], to: SocketAddr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accepts_datagram_at_limit_and_drops_oversized_slice() {
+        let relay = UdpRelay::new(Arc::new(AtomicU64::new(1)));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let from = peer.local_addr().unwrap();
+        let mut sessions = Sessions::new();
+        socket.writable().await.unwrap();
+
+        // 常规 UDP 报文小于 64 KiB，此处直接验证报文处理的长度边界。
+        let mut packet = vec![0; MAX_DATAGRAM_BYTES + 1];
+        packet[..4].copy_from_slice(MAGIC);
+        packet[4] = REGISTER;
+        packet[8..HEADER_BYTES].fill(1);
+        relay.handle(&socket, &mut sessions, &packet, from);
+
+        packet[8..HEADER_BYTES].fill(2);
+        relay.handle(&socket, &mut sessions, &packet[..MAX_DATAGRAM_BYTES], from);
+        let mut ack = [0; HEADER_BYTES];
+        let (size, _) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut ack))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(size, HEADER_BYTES);
+        assert_eq!(ack[4], REGISTER_ACK);
+        assert_eq!(ack[8..], [2; 16]);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn session_bucket_drops_excess_and_reads_live_rate() {

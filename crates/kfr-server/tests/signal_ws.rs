@@ -242,3 +242,72 @@ async fn authenticates_and_delivers_both_punch_starts_with_one_deadline() {
         Err(Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED));
     tasks.shutdown().await;
 }
+
+#[tokio::test]
+async fn rejects_unauthenticated_upgrades_and_recovers_after_invalid_messages() {
+    let dir = directory();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ports = Ports {
+        http: addr.port(),
+        id: 21116,
+        nat: 21115,
+        relay: 21117,
+        udp_relay: 21118,
+    };
+    let state = State::open(dir.path(), "127.0.0.1", ports, false, 200, ADMIN_TOKEN)
+        .await
+        .unwrap();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move { axum::serve(listener, state.router(None)).await.unwrap() });
+
+    for (case, query, bearer) in [
+        ("missing token", None, None),
+        ("short Bearer", None, Some("short")),
+        ("invalid Bearer", None, Some("TEST_TOKEN_unknown_bearer")),
+        (
+            "invalid query token",
+            Some("TEST_TOKEN_unknown_query"),
+            None,
+        ),
+    ] {
+        let result = timeout(Duration::from_secs(1), connect(addr, query, bearer))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Err(Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED),
+            "expected 401 for {case}"
+        );
+    }
+
+    let mut client = connect(addr, None, Some(ADMIN_TOKEN)).await.unwrap();
+    client
+        .send(Message::Text("{not-json".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut client).await,
+        json!({"type":"error","error":"invalid_message"})
+    );
+    send(&mut client, json!({"type":"ping"})).await;
+    assert_eq!(next(&mut client).await["type"], "pong");
+
+    let candidates = json!([{"kind":"lan","addr":"127.0.0.1:20001"}]);
+    let target = "peer-never-registered";
+    let session = "offline-session";
+    let punch = json!({"type":"punch_request","target_peer_id":target,"session_id":session,"candidates":candidates});
+    send(&mut client, punch.clone()).await;
+    assert_eq!(
+        next(&mut client).await,
+        json!({"type":"error","error":"peer_not_registered"})
+    );
+    register(&mut client, A, &candidates).await;
+    send(&mut client, punch).await;
+    assert_eq!(
+        next(&mut client).await,
+        json!({"type":"punch_error","session_id":session,"target_peer_id":target,"error":"peer_offline"})
+    );
+
+    drop(client);
+    tasks.shutdown().await;
+}
