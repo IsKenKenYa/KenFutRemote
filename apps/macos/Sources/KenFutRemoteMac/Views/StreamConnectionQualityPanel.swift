@@ -19,6 +19,7 @@ struct StreamConnectionQualityPanel: View {
     let peerId: String?
     let sessionHandle: UInt64?
 
+    @Environment(\.locale) private var locale
     @State private var transport: StreamTransportMode?
     @State private var bitrate: KfrRdStreamBitrateSetting?
     @State private var isSaving = false
@@ -53,9 +54,12 @@ struct StreamConnectionQualityPanel: View {
                 metric("分辨率", resolutionLabel)
                 metric("编码", rdStats.flatMap { $0.codec.isEmpty ? nil : $0.codec }
                        ?? (isLocalMacLoopback ? "\(pixelFormatLabel) · ScreenCaptureKit" : pixelFormatLabel))
-                metric("FEC 恢复率", format(rdStats?.fecRecoveryRate.map { $0 * 100 }, "%.1f%%"))
+                metric("FEC 恢复率", Self.formatFecRecoveryRate(rdStats?.fecRecoveryRate, locale: locale))
                 metric("目标码率", format(rdStats?.targetBitrateMbps ?? legacyBitrate, "%.1f Mbps"))
                 metric("实际码率", format(rdStats?.actualBitrateMbps ?? legacyBitrate, "%.1f Mbps"))
+                if !isLocalMacLoopback {
+                    metric("码率上限", Self.formatCeiling(rdStats?.effectiveCeilingMbps, reason: rdStats?.ceilingReason))
+                }
                 metric("显示刷新率", format(rdStats?.displayRefreshHz.map(Double.init) ?? positive(displayRefreshHz), "%.0f Hz"))
                 metric("GPU 渲染", format(positive(measuredGpuMs), "%.2f ms"))
                 metric("合并丢帧", "\(coalescedDrops)")
@@ -83,6 +87,31 @@ struct StreamConnectionQualityPanel: View {
     private func format(_ value: Double?, _ pattern: String) -> String {
         guard let value else { return "—" }
         return String(format: pattern, value)
+    }
+
+    nonisolated static func formatCeiling(_ mbps: UInt32?, reason: String?) -> String {
+        guard let mbps else { return "—" }
+        let label = switch reason {
+        case "usb_wired": String(localized: "USB 直连")
+        case "lan_direct": String(localized: "局域网直连")
+        case "public_relay_cap": String(localized: "公网中继")
+        case "direct_cap": String(localized: "直连限速")
+        default: ""
+        }
+        return label.isEmpty ? "\(mbps) Mbps" : "\(mbps) Mbps · \(label)"
+    }
+
+    nonisolated static func formatFecRecoveryRate(_ rate: Double?, locale: Locale) -> String {
+        guard let rate else { return "—" }
+        return rate.formatted(.percent.precision(.fractionLength(1)).locale(locale))
+    }
+
+    nonisolated static func bitrateClampHint(requested: UInt32?, ceiling: UInt32?, reason: String?) -> String? {
+        guard let requested, let ceiling, requested > ceiling else { return nil }
+        if reason == "public_relay_cap" || reason == "direct_cap" {
+            return String(localized: "当前路径上限为 \(ceiling) Mbps，使用局域网或 USB 直连可提高上限。")
+        }
+        return String(localized: "当前路径上限为 \(ceiling) Mbps。")
     }
 
     private func qualityControls(_ handle: UInt64) -> some View {
@@ -113,6 +142,13 @@ struct StreamConnectionQualityPanel: View {
                 }
             }
             .disabled(bitrate == nil || isSaving)
+            if let hint = Self.bitrateClampHint(
+                requested: bitrate?.bitrateMbps,
+                ceiling: rdStats?.effectiveCeilingMbps,
+                reason: rdStats?.ceilingReason
+            ) {
+                Text(hint).font(.caption).foregroundStyle(.secondary)
+            }
             if let bitrateError { Text(bitrateError).font(.caption).foregroundStyle(.secondary) }
         }
         .pickerStyle(.menu)

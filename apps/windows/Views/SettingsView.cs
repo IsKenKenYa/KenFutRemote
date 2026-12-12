@@ -723,7 +723,7 @@ internal static class SettingsView
         var panel = new StackPanel { Spacing = 4 };
         panel.Children.Add(UiFactory.SettingsGroupTitle("服务器", isFirst: true));
 
-        var serverUrl = new TextBox { Width = 260, PlaceholderText = "https://remote.example.test" };
+        var serverUrl = new TextBox { Width = 260, PlaceholderText = "https://remote.example.test 或 kfr://..." };
         var idServer = new TextBox { Width = 260, PlaceholderText = "id.example.test:21116" };
         var relayServer = new TextBox { Width = 260, PlaceholderText = "relay.example.test:21117" };
         var apiServer = new TextBox { Width = 260, PlaceholderText = "https://api.example.test" };
@@ -773,7 +773,7 @@ internal static class SettingsView
             string url = serverUrl.Text.Trim();
             if (string.IsNullOrEmpty(url))
             {
-                ShowStatus("请输入服务器地址（例如 https://remote.example.test）。", isError: true);
+                ShowStatus("请输入 https:// 服务器网址或单行 kfr:// 接入码。", isError: true);
                 return;
             }
             SetBusy(true);
@@ -815,7 +815,7 @@ internal static class SettingsView
         bootstrapControls.Children.Add(serverUrl);
         bootstrapControls.Children.Add(syncButton);
         panel.Children.Add(UiFactory.SettingsCard(
-            "\uE774", "服务器地址", "输入服务器网址，一键获取 ID、中继、API 与公钥", bootstrapControls));
+            "\uE774", "服务器地址 / 接入码", "输入服务器网址或单行 kfr:// 接入码，一键获取 ID、中继、信令与公钥", bootstrapControls));
 
         pasteButton = UiFactory.SecondaryButton("一键粘贴", async (_, _) =>
         {
@@ -837,7 +837,9 @@ internal static class SettingsView
         probeButton = UiFactory.SecondaryButton("连通性自检", async (_, _) =>
         {
             if (busy) return;
-            var endpoints = (Server: serverUrl.Text.Trim(), Api: apiServer.Text.Trim(),
+            string input = serverUrl.Text.Trim();
+            var endpoints = (Server: input.StartsWith("kfr://", StringComparison.Ordinal) ? "" : input,
+                Api: apiServer.Text.Trim(),
                 Id: idServer.Text.Trim(), Relay: relayServer.Text.Trim());
             SetBusy(true);
             ShowStatus("正在检查服务器连通性…");

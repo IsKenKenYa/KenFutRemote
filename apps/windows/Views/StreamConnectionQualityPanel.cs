@@ -18,6 +18,8 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
     private readonly TextBlock _rtt;
     private readonly TextBlock _bitrate;
     private readonly TextBlock? _targetBitrate;
+    private readonly TextBlock? _bitrateCeiling;
+    private readonly TextBlock? _fecRecoveryRate;
     private readonly TextBlock? _render;
     private readonly TextBlock? _drops;
     private KfrRdSessionStats? _remote;
@@ -54,17 +56,22 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
         _rtt = AddMetric(metrics, "往返延迟 RTT");
         _fps = AddMetric(metrics, "帧率");
         _bitrate = AddMetric(metrics, "实际码率");
-        if (!localPreview) _targetBitrate = AddMetric(metrics, "目标码率");
         if (localPreview)
         {
             _drops = AddMetric(metrics, "丢帧");
             _render = AddMetric(metrics, "显示耗时");
             SetRoute("本机预览");
         }
+        else
+        {
+            _targetBitrate = AddMetric(metrics, "目标码率");
+            _bitrateCeiling = AddMetric(metrics, "码率上限");
+            _fecRecoveryRate = AddMetric(metrics, "FEC 恢复率");
+        }
 
         _card = new Border
         {
-            Width = 240, Padding = new Thickness(14, 12, 14, 12),
+            Width = localPreview ? 240 : 260, Padding = new Thickness(14, 12, 14, 12),
             Margin = new Thickness(0, 0, 12, 0), CornerRadius = UiFactory.CardRadius,
             Background = UiFactory.OverlayBg, BorderBrush = UiFactory.OverlayBorder,
             BorderThickness = new Thickness(1), Child = metrics, Visibility = Visibility.Collapsed,
@@ -137,6 +144,10 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
                 { } mbps => FormatMetric(mbps, "Mbps"),
                 _ => "—",
             };
+        if (_bitrateCeiling is not null)
+            _bitrateCeiling.Text = FormatCeiling(remote?.EffectiveCeilingMbps, remote?.CeilingReason);
+        if (_fecRecoveryRate is not null)
+            _fecRecoveryRate.Text = remote?.FecRecoveryRate is { } rate ? $"{rate * 100:F1}%" : "—";
         if (_render is not null) _render.Text = FormatMetric(local?.RenderMs, "ms");
         if (_drops is not null) _drops.Text = local?.DroppedFrames.ToString() ?? "—";
     }
@@ -146,6 +157,20 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
 
     internal static string FormatBitrate(KfrRdSessionStats stats) =>
         $"{stats.ActualBitrateMbps ?? stats.BitrateKbps / 1000.0:F2} Mbps";
+
+    private static string FormatCeiling(uint? mbps, string? reason)
+    {
+        if (mbps is null) return "—";
+        string? label = reason switch
+        {
+            "usb_wired" => "USB 直连",
+            "lan_direct" => "局域网直连",
+            "public_relay_cap" => "公网中继",
+            "direct_cap" => "直连限速",
+            _ => null,
+        };
+        return label is null ? $"{mbps} Mbps" : $"{mbps} Mbps · {label}";
+    }
 
     private static TextBlock AddMetric(StackPanel metrics, string label)
     {

@@ -511,11 +511,11 @@ struct SettingsSheetView: View {
         VStack(alignment: .leading, spacing: CcSpace.s4) {
             MacSettingsGroup(title: "服务器") {
                 MacSettingsRow(
-                    title: "服务器地址",
-                    subtitle: "输入服务器地址自动同步 ID、中继、API 与公钥配置"
+                    title: "服务器地址 / 接入码",
+                    subtitle: "输入服务器网址或单行 kfr:// 接入码，自动同步全部连接与打洞配置"
                 ) {
                     HStack(spacing: CcSpace.s2) {
-                        TextField("https://remote.example.test", text: $serverUrl)
+                        TextField("https://remote.example.test 或 kfr://...", text: $serverUrl)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 220)
                             .onSubmit { Task { await syncServerConfig() } }

@@ -338,7 +338,7 @@ public sealed class KfrRdBridgeClient : IDisposable
     {
         string trimmed = serverUrl.Trim();
         if (string.IsNullOrEmpty(trimmed))
-            throw new KfrRdBridgeException("请输入服务器地址（例如 https://remote.example.test）。");
+            throw new KfrRdBridgeException("请输入 https:// 服务器网址或单行 kfr:// 接入码。");
         return Task.Run(() => Call<KfrRdBootstrapResult>(
             "bootstrap_server", "同步服务器配置", new { server_url = trimmed }));
     }

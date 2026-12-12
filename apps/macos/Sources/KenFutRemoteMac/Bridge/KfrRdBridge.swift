@@ -285,10 +285,14 @@ final class KfrRdBridge: @unchecked Sendable {
     }
 
     func bootstrapServer(_ serverUrl: String) throws -> KfrRdBootstrapServerResponse {
+        try call("bootstrap_server", json: Self.bootstrapParametersJSON(serverUrl))
+    }
+
+    static func bootstrapParametersJSON(_ serverUrl: String) throws -> String {
         let trimmed = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
         struct Parameters: Encodable { let server_url: String }
-        return try call("bootstrap_server", json: Self.json(Parameters(server_url: trimmed)))
+        return try json(Parameters(server_url: trimmed))
     }
 
     func setStreamPreset(

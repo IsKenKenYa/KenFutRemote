@@ -71,6 +71,20 @@ struct RustDeskServerConfigTests {
         ])
     }
 
+    @Test(arguments: ["kfr://AbC_def-123", "https://remote.example.test"])
+    func bootstrapRPCPreservesInput(input: String) throws {
+        let payload = try KfrRdBridge.bootstrapParametersJSON("  \(input)\n")
+        let parameters = try JSONDecoder().decode([String: String].self, from: Data(payload.utf8))
+        #expect(parameters == ["server_url": input])
+    }
+
+    @Test(arguments: [" \n", "kfr://AbC\0def"])
+    func bootstrapRPCRejectsInvalidText(input: String) {
+        #expect(throws: KfrRdBridgeError.invalidText) {
+            try KfrRdBridge.bootstrapParametersJSON(input)
+        }
+    }
+
     @Test func missingLibraryAndMissingSymbolFailExplicitly() {
         #expect(throws: KfrRdBridgeError.libraryUnavailable) {
             try KfrRdBridge(libraryPath: "/nonexistent/libkfr_rd_bridge.dylib", configDirectory: "/nonexistent")
