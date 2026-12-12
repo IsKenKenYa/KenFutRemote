@@ -205,12 +205,20 @@ impl TokenBucket {
         let elapsed = self.clock.elapsed().as_nanos().min(i64::MAX as u128) as i64;
         let cost = ((bytes as i64) * SECOND_NS + bytes_per_sec - 1) / bytes_per_sec;
         // 用纳秒记下已使用的额度，最多允许一秒流量集中发送。
-        self.available_at_ns
-            .fetch_update(Relaxed, Relaxed, |available_at| {
-                let next = available_at.max(elapsed).saturating_add(cost);
-                (next - elapsed <= SECOND_NS).then_some(next)
-            })
-            .is_ok()
+        let mut available_at = self.available_at_ns.load(Relaxed);
+        loop {
+            let next = available_at.max(elapsed).saturating_add(cost);
+            if next - elapsed > SECOND_NS {
+                return false;
+            }
+            match self
+                .available_at_ns
+                .compare_exchange_weak(available_at, next, Relaxed, Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => available_at = actual,
+            }
+        }
     }
 }
 

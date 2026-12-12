@@ -66,7 +66,7 @@ struct StreamBatchTests {
     @MainActor
     private func makePointerWindow() -> (NSWindow, PointerCaptureNSView) {
         _ = NSApplication.shared
-        let frame = NSRect(x: 100, y: 100, width: 320, height: 200)
+        let frame = NSRect(x: 0, y: 0, width: 320, height: 200)
         let window = NSWindow(contentRect: frame, styleMask: [.titled, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -87,11 +87,20 @@ struct StreamBatchTests {
     }
 
     @MainActor
-    private func sideMouseEvent(_ type: NSEvent.EventType, button: Int, window: NSWindow) throws -> NSEvent {
-        let original = try mouseEvent(type, x: 100, y: 100, window: window)
-        let cgEvent = try #require(original.cgEvent)
+    private func sideMouseEvent(_ type: NSEvent.EventType, button: Int, window _: NSWindow) throws -> NSEvent {
+        let cgType: CGEventType = switch type {
+        case .otherMouseDown: .otherMouseDown
+        case .otherMouseDragged: .otherMouseDragged
+        case .otherMouseUp: .otherMouseUp
+        default: .otherMouseDown
+        }
+        let screenHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let pos = CGPoint(x: 100, y: screenHeight > 100 ? screenHeight - 100 : 100)
+        let cgEvent = try #require(CGEvent(mouseEventSource: nil, mouseType: cgType,
+                                           mouseCursorPosition: pos, mouseButton: .center))
         cgEvent.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
         let event = try #require(NSEvent(cgEvent: cgEvent))
+        #expect(event.locationInWindow == NSPoint(x: 100, y: 100))
         #expect(event.buttonNumber == button)
         return event
     }
