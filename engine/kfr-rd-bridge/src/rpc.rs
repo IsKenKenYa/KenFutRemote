@@ -155,6 +155,8 @@ struct PeerFavorite {
 struct Peer {
     id: String,
     alias: String,
+    formatted_id: String,
+    display_name: String,
     platform: String,
     online: bool,
     favorite: bool,
@@ -253,12 +255,16 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
             )?;
             Ok(json!({"bitrate_mbps": bitrate.bitrate_mbps, "chroma_444": bitrate.chroma_444}))
         }
-        "get_local_identity" => Ok(json!({
-            "device_id": Config::get_id(),
-            "one_time_password": service::temporary_password(false)?,
-            "online_state": config::online_state(),
-            "account_username": api::current_account(),
-        })),
+        "get_local_identity" => {
+            let device_id = Config::get_id();
+            Ok(json!({
+                "formatted_id": format_device_id(&device_id),
+                "device_id": device_id,
+                "one_time_password": service::temporary_password(false)?,
+                "online_state": config::online_state(),
+                "account_username": api::current_account(),
+            }))
+        }
         "refresh_one_time_password" => {
             Ok(json!({"one_time_password": service::temporary_password(true)?}))
         }
@@ -479,8 +485,8 @@ fn list_peers() -> Response {
             id: lan_peer.id,
             alias: lan_peer.hostname.clone(),
             platform: lan_peer.platform.clone(),
-            favorite: false,
             online,
+            ..Peer::default()
         });
         if entry.alias.trim().is_empty() && !lan_peer.hostname.trim().is_empty() {
             entry.alias = lan_peer.hostname;
@@ -547,7 +553,20 @@ fn list_peers() -> Response {
             }
         }));
     }
-    Ok(json!({"peers": peers.into_values().collect::<Vec<_>>() }))
+    let peers: Vec<_> = peers
+        .into_values()
+        .map(|mut peer| {
+            peer.formatted_id = format_device_id(&peer.id);
+            let alias = peer.alias.trim();
+            peer.display_name = if alias.is_empty() {
+                peer.formatted_id.clone()
+            } else {
+                alias.to_owned()
+            };
+            peer
+        })
+        .collect();
+    Ok(json!({"peers": peers}))
 }
 
 #[derive(Serialize)]
@@ -596,6 +615,26 @@ fn update_peers(
 ) -> Response {
     LocalConfig::update_options(update).map_err(|_| "Could not save peers")?;
     Ok(json!({"ok": true}))
+}
+
+pub(crate) fn format_device_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "—".to_owned();
+    }
+    let digits = trimmed.replace(' ', "");
+    if digits.len() < 6 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return trimmed.to_owned();
+    }
+
+    let mut formatted = String::with_capacity(digits.len() + (digits.len() - 1) / 3);
+    for (index, digit) in digits.bytes().enumerate() {
+        if index > 0 && index % 3 == 0 {
+            formatted.push(' ');
+        }
+        formatted.push(char::from(digit));
+    }
+    formatted
 }
 
 pub(crate) fn validate_peer(id: &str) -> Result<(), &'static str> {

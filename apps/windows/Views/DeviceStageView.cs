@@ -78,7 +78,7 @@ internal static class DeviceStageView
             Tool("\uE7B3", "观看模式", () => onConnect(device, KfrRdSessionMode.ViewOnly));
             Tool("\uE756", "终端", () => onConnect(device, KfrRdSessionMode.Terminal));
             var menu = new MenuFlyout();
-            AddDeviceAction(menu, device.DisplayName.StartsWith("★ ", StringComparison.Ordinal) ? "取消收藏" : "收藏", () => onToggleFavorite(device));
+            AddDeviceAction(menu, device.IsFavorite ? "取消收藏" : "收藏", () => onToggleFavorite(device));
             AddDeviceAction(menu, "修改设备别名", () => onEditAddressBook(device));
             AddDeviceAction(menu, "移除设备", () => onRemoveHost(device));
             var more = Tool("\uF0E2", "");

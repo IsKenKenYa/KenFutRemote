@@ -106,7 +106,8 @@ final class AppStore {
                 id: peer.id, displayName: peer.label,
                 platform: peer.platform.flatMap { DevicePlatform.from(raw: $0) } ?? .windows,
                 isOnline: peer.online == true, route: .l1DirectUdp,
-                resolutionHint: remoteResolutionHints[peer.id] ?? ""
+                resolutionHint: remoteResolutionHints[peer.id] ?? "",
+                favorite: peer.favorite
             )
         }
     }
@@ -216,7 +217,8 @@ final class AppStore {
                     deviceId: identity.deviceId,
                     oneTimePassword: identity.oneTimePassword,
                     onlineState: state,
-                    accountUsername: identity.accountUsername
+                    accountUsername: identity.accountUsername,
+                    formattedId: identity.formattedId
                 )
             }
         default:

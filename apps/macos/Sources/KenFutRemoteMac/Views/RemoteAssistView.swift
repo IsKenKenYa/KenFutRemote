@@ -243,7 +243,7 @@ struct RemoteAssistView: View {
     }
 
     private var formattedDeviceId: String {
-        kfrFormatDeviceId(store.rdIdentity?.deviceId ?? "")
+        store.rdIdentity?.displayDeviceId ?? "—"
     }
 
     private var displayedPassword: String {

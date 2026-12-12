@@ -381,7 +381,7 @@ struct MainSidebarView: View {
             if store.rustDeskPeers.contains(where: { $0.id == device.id }) {
                 Divider()
                 Button(
-                    device.displayName.hasPrefix("★ ") ? "取消收藏" : "收藏设备",
+                    device.favorite == true ? "取消收藏" : "收藏设备",
                     systemImage: KfrIcon.favorite.rawValue
                 ) { toggleFavorite(device) }
                 Button("编辑别名…", systemImage: KfrIcon.edit.rawValue) { beginEditAddressBook(device) }
@@ -509,7 +509,7 @@ private struct KfrSidebarDeviceRow: View {
     @State private var hovering = false
 
     private var cleanName: String {
-        device.displayName.hasPrefix("★ ")
+        device.favorite == true
             ? String(device.displayName.dropFirst(2))
             : device.displayName
     }

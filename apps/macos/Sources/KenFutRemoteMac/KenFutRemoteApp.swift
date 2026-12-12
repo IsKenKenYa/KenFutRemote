@@ -127,7 +127,7 @@ private struct MenuBarStatusContent: View {
     var body: some View {
         let store = appDelegate.store
         let serviceHost = appDelegate.systemServiceHost
-        let localId = store.rdIdentity?.deviceId.isEmpty == false ? (store.rdIdentity?.deviceId ?? "") : "正在初始化…"
+        let localId = store.rdIdentity.flatMap { $0.deviceId.isEmpty ? nil : $0.displayDeviceId } ?? "正在初始化…"
         Text("本机 ID：\(localId)")
         Text(store.incomingControllers.isEmpty ? "状态：后台在线待命" : "状态：正在被 \(store.incomingControllers.count) 台设备控制")
         Divider()

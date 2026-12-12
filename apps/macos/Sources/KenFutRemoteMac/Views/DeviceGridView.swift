@@ -130,7 +130,7 @@ private struct DeviceGridCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
-    private var isFavorite: Bool { device.displayName.hasPrefix("★ ") }
+    private var isFavorite: Bool { device.favorite == true }
     private var cleanName: String { isFavorite ? String(device.displayName.dropFirst(2)) : device.displayName }
 
     var body: some View {

@@ -33,6 +33,9 @@ struct KfrRdLocalIdentity: Decodable, Sendable {
     let oneTimePassword: String
     let onlineState: KfrRdOnlineState
     let accountUsername: String?
+    let formattedId: String?
+
+    var displayDeviceId: String { formattedId ?? kfrFormatDeviceId(deviceId) }
 }
 
 enum KfrRdOnlineState: Decodable, Sendable {
@@ -65,6 +68,8 @@ struct KfrRdSessionStats: Decodable, Sendable {
     let targetBitrateMbps: Double?
     let actualBitrateMbps: Double?
     let displayRefreshHz: UInt32?
+    let effectiveCeilingMbps: UInt32?
+    let ceilingReason: String?
 
     private enum CodingKeys: String, CodingKey {
         case fps, codec, width, height
@@ -72,6 +77,7 @@ struct KfrRdSessionStats: Decodable, Sendable {
         case transportTier = "transport_tier", fecRecoveryRate = "fec_recovery_rate"
         case targetBitrateMbps = "target_bitrate_mbps", actualBitrateMbps = "actual_bitrate_mbps"
         case displayRefreshHz = "display_refresh_hz"
+        case effectiveCeilingMbps = "effective_ceiling_mbps", ceilingReason = "ceiling_reason"
     }
 }
 
@@ -94,9 +100,12 @@ struct KfrRdPeer: Decodable, Sendable {
     let platform: String?
     let online: Bool?
     let favorite: Bool?
+    let formattedId: String?
+    let displayName: String?
 
     var label: String {
-        let name = alias.flatMap { $0.isEmpty ? nil : $0 } ?? id
+        let name = displayName ?? alias.map(kfrTrimDeviceLabel).flatMap { $0.isEmpty ? nil : $0 }
+            ?? formattedId ?? kfrFormatDeviceId(id)
         return favorite == true ? "★ \(name)" : name
     }
 }
@@ -722,7 +731,8 @@ actor KfrRdService {
             deviceId: identity.deviceId,
             oneTimePassword: refreshed.oneTimePassword,
             onlineState: identity.onlineState,
-            accountUsername: identity.accountUsername
+            accountUsername: identity.accountUsername,
+            formattedId: identity.formattedId
         )
     }
 

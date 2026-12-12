@@ -275,7 +275,7 @@ struct StreamBatchTests {
     @Test
     func telemetryAcceptsLegacyAndExtendedStats() throws {
         let legacyFields = #""fps":60,"rtt_ms":12.5,"route_tag":"LAN","codec":"h265","width":1920,"height":1080,"bitrate_kbps":11000"#
-        let extendedFields = #""transport_tier":"kfr_udp_fec","fec_recovery_rate":0.6,"target_bitrate_mbps":50,"actual_bitrate_mbps":42.3,"display_refresh_hz":144"#
+        let extendedFields = #""transport_tier":"kfr_udp_fec","fec_recovery_rate":0.6,"target_bitrate_mbps":50,"actual_bitrate_mbps":42.3,"display_refresh_hz":144,"effective_ceiling_mbps":120,"ceiling_reason":"public_relay_cap""#
         let decoder = JSONDecoder()
         let legacy = try decoder.decode(KfrRdSessionStats.self, from: Data("{\(legacyFields)}".utf8))
         #expect(legacy.routeTag == "LAN")
@@ -285,6 +285,8 @@ struct StreamBatchTests {
         #expect(legacy.targetBitrateMbps == nil)
         #expect(legacy.actualBitrateMbps == nil)
         #expect(legacy.displayRefreshHz == nil)
+        #expect(legacy.effectiveCeilingMbps == nil)
+        #expect(legacy.ceilingReason == nil)
 
         let wire = #"{"type":"quality","session_handle":8,"# + legacyFields + "," + extendedFields + "}"
         let extended = try decoder.decode(KfrRdSessionStats.self, from: Data("{\(legacyFields),\(extendedFields)}".utf8))
@@ -300,6 +302,8 @@ struct StreamBatchTests {
             #expect(stats.targetBitrateMbps == 50)
             #expect(stats.actualBitrateMbps == 42.3)
             #expect(stats.displayRefreshHz == 144)
+            #expect(stats.effectiveCeilingMbps == 120)
+            #expect(stats.ceilingReason == "public_relay_cap")
         }
     }
 

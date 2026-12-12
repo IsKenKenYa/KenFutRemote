@@ -442,15 +442,26 @@ enum KfrAppearanceMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// 将 9 位纯数字设备 ID 格式化为 3-3-3 分组（如 `318 905 264`）；其他格式保持原样。
+/// 旧版引擎没有返回 formatted_id 时，按 Rust 的规则显示设备 ID。
 func kfrFormatDeviceId(_ raw: String) -> String {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmed = kfrTrimDeviceLabel(raw)
     guard !trimmed.isEmpty else { return "—" }
-    let digits = trimmed.filter(\.isNumber)
-    if digits.count == 9, digits.count == trimmed.count {
-        return "\(digits.prefix(3)) \(digits.dropFirst(3).prefix(3)) \(digits.suffix(3))"
+    let digits = trimmed.utf8.filter { $0 != 0x20 }
+    guard digits.count >= 6, digits.allSatisfy({ (0x30...0x39).contains($0) }) else { return trimmed }
+
+    var formatted: [UInt8] = []
+    for (index, digit) in digits.enumerated() {
+        if index > 0, index.isMultiple(of: 3) { formatted.append(0x20) }
+        formatted.append(digit)
     }
-    return trimmed
+    return String(decoding: formatted, as: UTF8.self)
+}
+
+func kfrTrimDeviceLabel(_ raw: String) -> String {
+    let scalars = raw.unicodeScalars
+    guard let start = scalars.firstIndex(where: { !$0.properties.isWhitespace }),
+          let end = scalars.lastIndex(where: { !$0.properties.isWhitespace }) else { return "" }
+    return String(scalars[start...end])
 }
 
 struct MacSettingsGroup<Content: View>: View {

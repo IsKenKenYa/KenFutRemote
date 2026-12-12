@@ -120,7 +120,11 @@ public sealed record KfrRdLocalIdentity(
     [property: JsonPropertyName("device_id")] string DeviceId,
     [property: JsonPropertyName("one_time_password")] string OneTimePassword,
     [property: JsonPropertyName("online_state")] JsonElement OnlineState,
-    [property: JsonPropertyName("account_username")] string? AccountUsername = null);
+    [property: JsonPropertyName("account_username")] string? AccountUsername = null,
+    [property: JsonPropertyName("formatted_id")] string? FormattedId = null)
+{
+    internal string DisplayDeviceId => FormattedId ?? KfrRdBridgeClient.FormatDeviceId(DeviceId);
+}
 
 public sealed record KfrRdSessionStats(
     [property: JsonPropertyName("fps")] double Fps,
@@ -134,7 +138,9 @@ public sealed record KfrRdSessionStats(
     [property: JsonPropertyName("fec_recovery_rate")] double? FecRecoveryRate = null,
     [property: JsonPropertyName("target_bitrate_mbps")] double? TargetBitrateMbps = null,
     [property: JsonPropertyName("actual_bitrate_mbps")] double? ActualBitrateMbps = null,
-    [property: JsonPropertyName("display_refresh_hz")] int? DisplayRefreshHz = null);
+    [property: JsonPropertyName("display_refresh_hz")] int? DisplayRefreshHz = null,
+    [property: JsonPropertyName("effective_ceiling_mbps")] uint? EffectiveCeilingMbps = null,
+    [property: JsonPropertyName("ceiling_reason")] string? CeilingReason = null);
 
 public sealed record KfrRdServiceStatus(
     [property: JsonPropertyName("installed")] bool Installed,
@@ -158,9 +164,12 @@ internal sealed record RustDeskPeer(
     [property: JsonPropertyName("alias")] string? Alias = null,
     [property: JsonPropertyName("platform")] string? Platform = null,
     [property: JsonPropertyName("online")] bool Online = false,
-    [property: JsonPropertyName("favorite")] bool Favorite = false)
+    [property: JsonPropertyName("favorite")] bool Favorite = false,
+    [property: JsonPropertyName("formatted_id")] string? FormattedId = null,
+    [property: JsonPropertyName("display_name")] string? DisplayName = null)
 {
-    internal string Label => (Favorite ? "★ " : "") + (string.IsNullOrWhiteSpace(Alias) ? Id : Alias);
+    internal string Label => (Favorite ? "★ " : "") + (DisplayName ??
+        (string.IsNullOrWhiteSpace(Alias) ? FormattedId ?? KfrRdBridgeClient.FormatDeviceId(Id) : Alias.Trim()));
 }
 
 internal sealed record KfrRdEvent(
@@ -382,6 +391,22 @@ public sealed class KfrRdBridgeClient : IDisposable
             AccountName = identity.AccountUsername;
         }
         return identity;
+    }
+
+    internal static string FormatDeviceId(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "—";
+        string trimmed = raw.Trim();
+        string compact = trimmed.Replace(" ", "");
+        if (compact.Length < 6 || !compact.All(char.IsAsciiDigit)) return trimmed;
+
+        var formatted = new System.Text.StringBuilder(compact.Length + (compact.Length - 1) / 3);
+        for (int index = 0; index < compact.Length; index++)
+        {
+            if (index > 0 && index % 3 == 0) formatted.Append(' ');
+            formatted.Append(compact[index]);
+        }
+        return formatted.ToString();
     }
 
     public string RefreshOneTimePassword() =>

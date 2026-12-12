@@ -229,23 +229,6 @@ internal static class UiFactory
         await dlg.ShowAsync();
     }
 
-    public static string FormatDeviceId(string? raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw)) return "—";
-        string compact = raw.Trim().Replace(" ", "");
-        if (compact.Length >= 6 && compact.All(char.IsAsciiDigit))
-        {
-            var sb = new System.Text.StringBuilder(compact.Length + compact.Length / 3);
-            for (int i = 0; i < compact.Length; i++)
-            {
-                if (i > 0 && i % 3 == 0) sb.Append(' ');
-                sb.Append(compact[i]);
-            }
-            return sb.ToString();
-        }
-        return raw.Trim();
-    }
-
     public static void CopyToClipboard(string text)
     {
         var package = new Windows.ApplicationModel.DataTransfer.DataPackage();

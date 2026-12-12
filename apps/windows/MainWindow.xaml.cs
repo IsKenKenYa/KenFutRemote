@@ -215,8 +215,8 @@ public sealed partial class MainWindow : Window
                     () => _streamWindow?.Activate(), DisconnectActiveSession,
                     item => _ = ChangeRustDeskPeerAsync("remove_peer", new { id = item.Id }),
                     item => _ = ChangeRustDeskPeerAsync("set_peer_favorite",
-                        new { id = item.Id, favorite = !item.DisplayName.StartsWith("★ ", StringComparison.Ordinal) }),
-                    item => _ = EditRustDeskAliasAsync(item), _ctrl.LocalDeviceId));
+                        new { id = item.Id, favorite = !item.IsFavorite }),
+                    item => _ = EditRustDeskAliasAsync(item), _ctrl.LocalDeviceDisplayId));
                 break;
             case RouteKind.AllDevices:
                 HeaderLeftHost.Children.Add(UiFactory.Title("全部设备", 16));
@@ -398,14 +398,14 @@ public sealed partial class MainWindow : Window
         if (_incomingConnected.Count == 1)
         {
             var only = _incomingConnected.Values.First();
-            string formattedId = UiFactory.FormatDeviceId(only.PeerId);
+            string formattedId = KfrRdBridgeClient.FormatDeviceId(only.PeerId);
             string who = string.IsNullOrWhiteSpace(only.Name) ? $"ID {formattedId}" : $"{only.Name}（ID {formattedId}）";
             summary = $"{who} 正在控制此电脑";
         }
         else
         {
             var names = _incomingConnected.Values.Select(item =>
-                string.IsNullOrWhiteSpace(item.Name) ? UiFactory.FormatDeviceId(item.PeerId) : item.Name);
+                string.IsNullOrWhiteSpace(item.Name) ? KfrRdBridgeClient.FormatDeviceId(item.PeerId) : item.Name);
             summary = $"{_incomingConnected.Count} 台设备正在控制此电脑（{string.Join("、", names)}）";
         }
 
@@ -446,7 +446,7 @@ public sealed partial class MainWindow : Window
     {
         if (_closed || ShellRoot.XamlRoot is not { } xamlRoot) return;
 
-        string formattedId = UiFactory.FormatDeviceId(message.PeerId);
+        string formattedId = KfrRdBridgeClient.FormatDeviceId(message.PeerId);
         string meta = string.IsNullOrWhiteSpace(message.Ip) ? $"ID {formattedId}" : $"ID {formattedId} · {message.Ip}";
 
         var callerText = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
@@ -587,8 +587,7 @@ public sealed partial class MainWindow : Window
     private async Task EditRustDeskAliasAsync(DeviceItem device)
     {
         if (ShellRoot.XamlRoot is not { } xamlRoot) return;
-        string name = device.DisplayName;
-        if (name.StartsWith("★ ", StringComparison.Ordinal)) name = name[2..];
+        string name = string.IsNullOrWhiteSpace(device.Alias) ? device.Id : device.Alias;
         var alias = new TextBox { Header = "设备别名", Text = name };
         var dialog = new ContentDialog
         {

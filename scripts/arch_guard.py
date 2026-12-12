@@ -11,6 +11,9 @@ FIRST_PARTY_DIRS = [
     "apps/windows",
 ]
 
+# macOS 通过 session_fs_call 发送文件，Windows 使用专用入口。
+PLATFORM_OPTIONAL_MACOS = {"kfr_rd_session_send_files_json"}
+
 SECRET_NEEDLES = [
     "101.96.229.199",
     "47.97.56.207",
@@ -40,17 +43,15 @@ def check_file_sizes() -> None:
         for path in base.rglob("*"):
             if path.suffix not in {".rs", ".swift", ".cs"} or not path.is_file():
                 continue
-            if path.name.endswith("_tests.rs") or path.name == "tests.rs":
-                continue
             lines = read_text(path).splitlines()
             loc = sum(
                 1
                 for line in lines
                 if line.strip() and not line.strip().startswith(("//", "/*", "*"))
             )
-            if loc > MAX_FIRST_PARTY_LOC:
+            if loc >= MAX_FIRST_PARTY_LOC:
                 errors.append(
-                    f"[LOC] {path.relative_to(ROOT)} has {loc} LOC (limit {MAX_FIRST_PARTY_LOC})"
+                    f"[LOC] {path.relative_to(ROOT)} has {loc} LOC (must be under {MAX_FIRST_PARTY_LOC})"
                 )
 
 
@@ -97,9 +98,14 @@ def check_c_abi_closure() -> None:
         read_text(p)
         for p in (ROOT / "apps/macos/Sources/KenFutRemoteMac/Bridge").glob("*.swift")
     )
+    macos_bindings = set(re.findall(r"\bkfr_rd_[a-z0-9_]+\b", macos_bridge))
+    macos_bindings.update(
+        f"kfr_rd_{name}"
+        for name in re.findall(r'\b(?:symbol|optionalSymbol)\s*\(\s*"([a-z0-9_]+)"', macos_bridge)
+    )
     win_bridge = read_text(ROOT / "apps/windows/Bridge/KfrRdBridgeNative.cs")
     for fn in header_fns:
-        if fn not in macos_bridge:
+        if fn not in macos_bindings and fn not in PLATFORM_OPTIONAL_MACOS:
             warnings.append(f"[ABI_MACOS] C ABI '{fn}' not referenced in macOS Bridge")
         if fn not in win_bridge:
             warnings.append(f"[ABI_WIN] C ABI '{fn}' not referenced in Windows Bridge")
@@ -193,7 +199,7 @@ def main() -> int:
         for item in errors:
             print(f"  ERROR {item}")
         return 1
-    print("arch_guard: OK (0 errors)")
+    print(f"arch_guard: OK (0 errors, {len(warnings)} warnings)")
     return 0
 
 

@@ -71,13 +71,43 @@ struct DesignSystemAndIconsTests {
         }
     }
 
-    @Test("Device ID grouping formats 9-digit IDs in 3-3-3 groups and preserves non-9-digit inputs")
+    @Test("Device IDs with at least six ASCII digits are grouped in threes")
     func deviceIdGrouping() {
         #expect(kfrFormatDeviceId("318905264") == "318 905 264")
+        #expect(kfrFormatDeviceId("1881846512") == "188 184 651 2")
         #expect(kfrFormatDeviceId("  482117905  ") == "482 117 905")
         #expect(kfrFormatDeviceId("") == "—")
         #expect(kfrFormatDeviceId("   ") == "—")
         #expect(kfrFormatDeviceId("192.168.1.20") == "192.168.1.20")
+        #expect(kfrFormatDeviceId("\u{85}12 3456\u{A0}") == "123 456")
+        #expect(kfrFormatDeviceId(" 12 345 ") == "12 345")
+        #expect(kfrFormatDeviceId(" １２３４５６ ") == "１２３４５６")
+    }
+
+    @Test
+    func deviceLabelsPreferEngineFieldsAndAcceptLegacyResponses() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let localFields = #""device_id":"1881846512","one_time_password":"TEST_TOKEN","online_state":"online""#
+        let legacyLocal = try decoder.decode(KfrRdLocalIdentity.self, from: Data("{\(localFields)}".utf8))
+        let localJSON = #"{"formatted_id":"Engine ID","# + localFields + "}"
+        let local = try decoder.decode(KfrRdLocalIdentity.self, from: Data(localJSON.utf8))
+        #expect(legacyLocal.displayDeviceId == "188 184 651 2")
+        #expect(local.displayDeviceId == "Engine ID")
+
+        let peerJSON = #"""
+            {"peers":[
+                {"id":"123456789","alias":"Legacy","formatted_id":"123 456 789","display_name":"Engine name","favorite":true},
+                {"id":"123456789","alias":"  Legacy alias  "},
+                {"id":"123456789","alias":" "},
+                {"id":"123456789","alias":"\u200b"},
+                {"id":"123456789","display_name":"★ Lab","favorite":false}
+            ]}
+            """#
+        let peers = try decoder.decode(KfrRdPeerList.self, from: Data(peerJSON.utf8)).peers
+        #expect(peers.first?.formattedId == "123 456 789")
+        #expect(peers.map(\.label) == ["★ Engine name", "Legacy alias", "123 456 789", "\u{200B}", "★ Lab"])
+        #expect(peers.last?.favorite == false)
     }
 
     @Test("KfrAppearanceMode maps to expected SwiftUI ColorScheme values")

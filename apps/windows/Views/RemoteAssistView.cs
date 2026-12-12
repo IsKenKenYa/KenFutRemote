@@ -124,7 +124,7 @@ internal static class RemoteAssistView
         {
             rawId = identity.DeviceId;
             rawPassword = identity.OneTimePassword;
-            identityText.Text = UiFactory.FormatDeviceId(rawId);
+            identityText.Text = identity.DisplayDeviceId;
             UpdatePasswordDisplay();
         }
         updateIdentity = ApplyIdentity;
@@ -171,7 +171,7 @@ internal static class RemoteAssistView
         shareButton.Click += (_, _) =>
         {
             if (!allowAssist || string.IsNullOrWhiteSpace(rawId)) return;
-            string formatted = UiFactory.FormatDeviceId(rawId);
+            string formatted = identityText.Text;
             string payload = string.IsNullOrWhiteSpace(rawPassword)
                 ? $"设备 ID：{formatted}"
                 : $"设备 ID：{formatted}\n一次性密码：{rawPassword}";

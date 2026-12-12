@@ -125,6 +125,7 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let ownerUsername: String?
     public let sharePermission: SharePermission?
     public let maxRelayBitrateKbps: UInt32?
+    public let favorite: Bool?
 
     public init(
         id: String,
@@ -136,7 +137,8 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
         resolutionHint: String = "",
         ownerUsername: String? = nil,
         sharePermission: SharePermission? = nil,
-        maxRelayBitrateKbps: UInt32? = nil
+        maxRelayBitrateKbps: UInt32? = nil,
+        favorite: Bool? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -148,6 +150,7 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.ownerUsername = ownerUsername
         self.sharePermission = sharePermission
         self.maxRelayBitrateKbps = maxRelayBitrateKbps
+        self.favorite = favorite
     }
 
     public var isShared: Bool {
