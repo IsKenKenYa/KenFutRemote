@@ -200,6 +200,12 @@ impl Rendezvous {
                 _ = gc.tick() => self.peers.collect(),
                 received = self.udp.recv_from(&mut buffer) => {
                     let (len, addr) = received?;
+                    if let Some(reply) = crate::stun::binding_response(&buffer[..len], addr) {
+                        if let Err(error) = self.udp.send_to(&reply, addr).await {
+                            tracing::trace!(kind = ?error.kind(), "STUN response send failed");
+                        }
+                        continue;
+                    }
                     let Ok(Some(packet)) = Packet::decode(&buffer[..len]) else { continue };
                     if let Err(error) = self.handle_udp(packet, addr).await {
                         tracing::trace!(%error, "rendezvous datagram rejected");

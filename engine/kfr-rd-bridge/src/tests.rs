@@ -16,6 +16,8 @@ const BOOTSTRAP_PAYLOAD: &str = r#"{
     "api_url":"https://api.example.test/", "id_server":"id.example.test:21116",
     "relay_server":"relay.example.test:21117", "public_key":"TEST_KEY",
     "stun_addr":"stun.example.test:3478", "derp_ws_url":"wss://relay.example.test/derp",
+    "signal_ws_url":"wss://api.example.test/api/v1/signal/ws",
+    "udp_relay_addr":"relay.example.test:21118", "access_code":"kfr://TEST_CODE",
     "allow_register":false, "server_version":"1.2.3"
 }"#;
 
@@ -27,6 +29,9 @@ fn bootstrap_parses_required_and_optional_server_fields() {
     assert_eq!(parsed.relay_server, "relay.example.test:21117");
     assert_eq!(parsed.public_key, "TEST_KEY");
     assert_eq!(parsed.stun_addr.as_deref(), Some("stun.example.test:3478"));
+    assert_eq!(parsed.signal_ws_url.as_deref(), Some("wss://api.example.test/api/v1/signal/ws"));
+    assert_eq!(parsed.udp_relay_addr.as_deref(), Some("relay.example.test:21118"));
+    assert_eq!(parsed.access_code.as_deref(), Some("kfr://TEST_CODE"));
     assert_eq!(parsed.derp_ws_url.as_deref(), Some("wss://relay.example.test/derp"));
     assert_eq!(parsed.allow_register, Some(false));
     assert_eq!(parsed.server_version.as_deref(), Some("1.2.3"));
@@ -65,7 +70,7 @@ fn trust_ticket_uses_server_signature_and_checks_local_policy_and_replay() {
     let signature = sign::sign_detached(canonical, &secret);
     let mut body: Value = serde_json::from_slice(canonical).unwrap();
     body["signature"] = json!(STANDARD.encode(signature.to_bytes()));
-    body["public_key"] = json!(STANDARD.encode(other_key.as_ref()));
+    body["public_key"] = json!(key);
     let encode = |body: Value| serde_json::from_value::<TrustTicket>(body).unwrap().encode().unwrap();
     let token = encode(body.clone());
     let mut replay = TrustTicketReplay::default();
@@ -325,6 +330,7 @@ fn verify_bootstrap_rpc() {
                 Err(error) => panic!("bootstrap test listener: {error}"),
             }
         };
+        socket.set_nonblocking(false).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -353,6 +359,10 @@ fn verify_bootstrap_rpc() {
         "id_server": "id.example.test:21116",
         "relay_server": "relay.example.test:21117",
         "key": "TEST_KEY",
+        "signal_ws_url": "wss://api.example.test/api/v1/signal/ws",
+        "udp_relay_addr": "relay.example.test:21118",
+        "stun_addr": "stun.example.test:3478",
+        "access_code": "kfr://TEST_CODE",
     });
     let mut response = saved.clone();
     response["allow_register"] = json!(false);
@@ -519,35 +529,65 @@ fn verify_encrypted_trust_ticket_login() {
     use base::message_proto::{FileTransfer, LoginRequest, Message, login_response};
     use hbb_common::{
         Stream,
-        base64::{Engine as _, engine::general_purpose::STANDARD},
         protobuf::Message as _,
-        sodiumoxide::crypto::{secretbox, sign},
+        sodiumoxide::crypto::secretbox,
         tcp::FramedStream,
         tokio::{self, net::{TcpListener as AsyncListener, TcpStream}},
     };
-    use librustdesk::{Connection, admit_unauthorized, embedded_cm::{TrustTicket, set_same_account}};
+    use librustdesk::{Connection, admit_unauthorized, embedded_cm::{SessionCredential, set_same_account}};
 
     let server_config = config::ServerConfig::get();
-    hbb_common::sodiumoxide::init().unwrap();
-    let (public_key, secret_key) = sign::gen_keypair();
-    let public_key = STANDARD.encode(public_key.as_ref());
-    Config::update_options(&[("key", &public_key)]).unwrap();
-    set_same_account(None, Some("user-1".to_owned())).unwrap();
-    let peer_id = Config::get_id();
-    let exp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() + 60;
-    let payload = format!(
-        r#"{{"nonce":"wire-test","caller_user_id":"user-1","target_peer_id":"{peer_id}","exp":{exp}}}"#
-    );
-    let signature = sign::sign_detached(payload.as_bytes(), &secret_key);
-    let mut response: Value = serde_json::from_str(&payload).unwrap();
-    response["signature"] = json!(STANDARD.encode(signature.to_bytes()));
-    response["public_key"] = json!(public_key);
-    let ticket = serde_json::from_value::<TrustTicket>(response).unwrap().encode().unwrap();
-
+    Config::set_id("bridge-test-host");
     let runtime = config::STATE.lock().unwrap().as_ref().unwrap().runtime.handle().clone();
+    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (info, serving) = runtime.block_on(async {
+        let listener = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+        let ports = kfr_server::Ports {
+            http: listener.local_addr().unwrap().port(), id: 21116, nat: 21115, relay: 21117, udp_relay: 21118,
+        };
+        let state = kfr_server::State::open(directory.path(), "127.0.0.1", ports, false, 200, "TEST_ADMIN_TOKEN_FOR_KFRS").await.unwrap();
+        let router = state.router(None);
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+        (state.info().clone(), task)
+    });
+    let client = reqwest::blocking::Client::new();
+    let credentials = json!({"username":"same-account", "password":"TEST_PASSWORD"});
+    let user: Value = client.post(format!("{}/api/v1/admin/users", info.api_url))
+        .bearer_auth("TEST_ADMIN_TOKEN_FOR_KFRS").json(&credentials).send().unwrap()
+        .error_for_status().unwrap().json().unwrap();
+
+    let invalid_code = kfr_server::encode_access_code(&info.bootstrap_url, "TEST_DIFFERENT_KEY");
+    assert_eq!(rpc("bootstrap_server", json!({"server_url": invalid_code}))["ok"], false);
+    let result = rpc("bootstrap_server", json!({"server_url": info.access_code}));
+    assert_eq!(result["signal_ws_url"], info.signal_ws_url);
+    assert_eq!(result["udp_relay_addr"], info.udp_relay_addr);
+    assert_eq!(result["stun_addr"], info.stun_addr);
+    assert_eq!(result["access_code"], info.access_code);
+    let login = rpc("api_login", credentials);
+    assert!(login["access_token"].as_str().is_some());
+    assert_eq!(api::current_account().as_deref(), Some("same-account"));
+    hbb_common::config::LocalConfig::update_options(|options, _| {
+        options.insert("user_info".into(), json!({"name":"same-account"}).to_string());
+    }).unwrap();
+    set_same_account(None, None).unwrap();
+    api::sync_self_device_if_logged_in();
+    let refreshed: Value = serde_json::from_str(&hbb_common::config::LocalConfig::get_option("user_info")).unwrap();
+    assert_eq!(refreshed["id"], user["id"]);
+    assert_eq!(refreshed["name"], "same-account");
+    let peer_id = Config::get_id();
+    let issued = runtime.block_on(api::session_credential(&peer_id, String::new()));
+    let ticket = match issued {
+        Ok(SessionCredential::TrustTicket { ticket, .. }) => ticket,
+        Ok(SessionCredential::Password(_)) => {
+            let diagnostic = diagnostics::snapshot_json()["report"].as_str().unwrap_or_default().lines()
+                .filter(|line| line.contains("trust-ticket") || line.contains("sysinfo")).collect::<Vec<_>>().join("\n");
+            panic!("Expected an account trust ticket, got password fallback\n{diagnostic}");
+        }
+        Err(api::SessionCredentialError::Transient(error) | api::SessionCredentialError::Fatal(error)) => {
+            panic!("Could not obtain trust ticket: {error}");
+        }
+    };
+
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), async {
             let listener = AsyncListener::bind("127.0.0.1:0").await.unwrap();
@@ -595,6 +635,13 @@ fn verify_encrypted_trust_ticket_login() {
             tokio::join!(serving, login);
         }).await.unwrap();
     });
+    let enrolled_server = config::ServerConfig::get();
+    server_config.save().unwrap();
+    assert_eq!(api::current_account(), None);
+    enrolled_server.save().unwrap();
+    assert_eq!(rpc("api_logout", json!({}))["ok"], true);
+    serving.abort();
+    assert!(runtime.block_on(serving).unwrap_err().is_cancelled());
     server_config.save().unwrap();
 }
 

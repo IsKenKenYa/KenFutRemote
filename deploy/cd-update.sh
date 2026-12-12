@@ -24,10 +24,23 @@ if [[ -n "$image" ]]; then
 fi
 
 echo "cd-update: pulling container image..."
-"${compose_cmd[@]}" pull --quiet
+if ! "${compose_cmd[@]}" pull --quiet >/dev/null 2>&1; then
+    echo "cd-update: image pull failed." >&2
+    exit 1
+fi
 
 echo "cd-update: recreating service..."
-"${compose_cmd[@]}" up -d --no-build --remove-orphans
+if ! "${compose_cmd[@]}" up -d --no-build --remove-orphans >/dev/null 2>&1; then
+    echo "cd-update: service recreation failed." >&2
+    exit 1
+fi
+
+if ! relay_port="$("${compose_cmd[@]}" exec -T kfrs printenv KFR_UDP_RELAY_PORT 2>/dev/null)" ||
+    [[ ! "$relay_port" =~ ^[0-9]{1,5}$ ]] ||
+    ! "${compose_cmd[@]}" port --protocol udp kfrs "$relay_port" >/dev/null 2>&1; then
+    echo "cd-update: the UDP relay port is not published." >&2
+    exit 1
+fi
 
 echo "cd-update: verifying local healthz..."
 ready=false
@@ -43,8 +56,7 @@ for _ in $(seq 1 30); do
 done
 
 if [[ "$ready" != "true" ]]; then
-    echo "cd-update: health check failed; recent non-sensitive container status:" >&2
-    "${compose_cmd[@]}" ps >&2 || true
+    echo "cd-update: health check failed." >&2
     exit 1
 fi
 

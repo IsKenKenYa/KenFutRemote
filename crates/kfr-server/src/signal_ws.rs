@@ -46,7 +46,7 @@ const CONNECTION_LIMIT: usize = 128;
 const SESSION_RECHECK: Duration = Duration::from_secs(5);
 
 pub struct SignalHub {
-    peers: Mutex<HashMap<String, Peer>>,
+    peers: Mutex<HashMap<(String, bool), Peer>>,
     next_id: AtomicU64,
     connections: Arc<Semaphore>,
 }
@@ -63,13 +63,11 @@ impl Default for SignalHub {
 
 impl SignalHub {
     pub fn remove(&self, peer_id: &str) {
-        if let Some(peer) = self
-            .peers
-            .lock()
-            .expect("signal peers lock poisoned")
-            .remove(peer_id)
-        {
-            peer.cancel.cancel();
+        let mut peers = self.peers.lock().expect("signal peers lock poisoned");
+        for host in [true, false] {
+            if let Some(peer) = peers.remove(&(peer_id.to_owned(), host)) {
+                peer.cancel.cancel();
+            }
         }
     }
 
@@ -94,7 +92,7 @@ impl SignalHub {
             });
     }
 
-    fn register(&self, id: String, peer: Peer) -> bool {
+    fn register(&self, id: (String, bool), peer: Peer) -> bool {
         let mut peers = self.peers.lock().expect("signal peers lock poisoned");
         match peers.entry(id) {
             Entry::Occupied(mut entry) => {
@@ -114,7 +112,7 @@ impl SignalHub {
         true
     }
 
-    fn punch(&self, from: &str, conn_id: u64, request: PunchRequest) -> Option<Value> {
+    fn punch(&self, from: &(String, bool), conn_id: u64, request: PunchRequest) -> Option<Value> {
         let peers = self.peers.lock().expect("signal peers lock poisoned");
         let error = |error| {
             Some(json!({
@@ -129,7 +127,7 @@ impl SignalHub {
             return error("invalid_sender");
         };
         let Some(target) = peers
-            .get(&request.target_peer_id)
+            .get(&(request.target_peer_id.clone(), true))
             .filter(|peer| peer.is_current())
         else {
             return error("peer_offline");
@@ -152,7 +150,7 @@ impl SignalHub {
             deadline: Some(deadline),
         };
         let for_source = start(&request.target_peer_id, &target.candidates);
-        let for_target = start(from, &request.candidates);
+        let for_target = start(&from.0, &request.candidates);
         source_slot.send(for_source);
         target_slot.send(for_target);
         None
@@ -261,9 +259,15 @@ enum Incoming {
     Candidates {
         peer_id: String,
         candidates: Vec<Candidate>,
+        #[serde(default = "default_host")]
+        host: bool,
     },
     PunchRequest(PunchRequest),
     Ping,
+}
+
+fn default_host() -> bool {
+    true
 }
 
 struct Peer {
@@ -291,7 +295,7 @@ struct Connection<'a> {
     state: &'a State,
     conn_id: u64,
     auth: SignalAuth,
-    peer_id: Option<String>,
+    registration: Option<(String, bool)>,
     outbound: mpsc::Sender<Outbound>,
     cancel: CancellationToken,
 }
@@ -303,14 +307,18 @@ impl Connection<'_> {
             Incoming::Candidates {
                 peer_id,
                 candidates,
-            } => self.register(peer_id, candidates).await.map(Some),
+                host,
+            } => self.register(peer_id, candidates, host).await.map(Some),
             Incoming::PunchRequest(request) => {
                 let from = self
-                    .peer_id
-                    .as_deref()
+                    .registration
+                    .as_ref()
                     .ok_or_else(|| ApiError::bad("peer_not_registered"))?;
-                if request.from_peer_id.as_deref().is_some_and(|id| id != from)
-                    || request.target_peer_id == from
+                if request
+                    .from_peer_id
+                    .as_deref()
+                    .is_some_and(|id| id != from.0)
+                    || request.target_peer_id == from.0
                     || !valid_peer_id(&request.target_peer_id)
                     || !valid_uuid(&request.session_id)
                     || !valid_candidates(&request.candidates)
@@ -323,11 +331,21 @@ impl Connection<'_> {
         }
     }
 
-    async fn register(&mut self, peer_id: String, candidates: Vec<Candidate>) -> ApiResult<Value> {
+    async fn register(
+        &mut self,
+        peer_id: String,
+        candidates: Vec<Candidate>,
+        host: bool,
+    ) -> ApiResult<Value> {
         if !valid_peer_id(&peer_id) || !valid_candidates(&candidates) {
             return Err(ApiError::bad("invalid_candidates"));
         }
-        if self.peer_id.as_ref().is_some_and(|id| *id != peer_id) {
+        let registration = (peer_id.clone(), host);
+        if self
+            .registration
+            .as_ref()
+            .is_some_and(|current| current != &registration)
+        {
             return Err(ApiError::bad("peer_id_changed"));
         }
         let _write = self.state.peers.writes.lock().await;
@@ -336,7 +354,9 @@ impl Connection<'_> {
                 "SELECT EXISTS(SELECT 1 FROM devices JOIN sessions USING(user_id)
                  JOIN users ON users.id = devices.user_id
                  WHERE peer_id = ? AND devices.user_id = ? AND sessions.token_hash = ?
-                 AND sessions.expires_at > ? AND users.disabled = 0)",
+                 AND sessions.expires_at > ? AND users.disabled = 0
+                 AND NOT EXISTS(SELECT 1 FROM rendezvous_keys k WHERE k.peer_id = devices.peer_id
+                     AND k.uuid != devices.rendezvous_uuid))",
             )
             .bind(&peer_id)
             .bind(&session.user_id)
@@ -356,19 +376,21 @@ impl Connection<'_> {
             outbound: self.outbound.clone(),
             cancel: self.cancel.clone(),
         };
-        if self.cancel.is_cancelled() || !self.state.signal.register(peer_id.clone(), peer) {
+        if self.cancel.is_cancelled() || !self.state.signal.register(registration.clone(), peer) {
             return Err(ApiError::forbidden("peer_unavailable"));
         }
-        self.state.peers.heartbeat(&peer_id);
+        if host {
+            self.state.peers.heartbeat(&peer_id);
+        }
         let reply = json!({"type":"candidates_ack", "peer_id":peer_id, "count":count});
-        self.peer_id = Some(peer_id);
+        self.registration = Some(registration);
         Ok(reply)
     }
 }
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
-        let Some(id) = &self.peer_id else { return };
+        let Some(id) = &self.registration else { return };
         let mut peers = self
             .state
             .signal
@@ -392,7 +414,7 @@ async fn serve_socket(state: Arc<State>, auth: SignalAuth, socket: WebSocket) {
         state: &state,
         conn_id: state.signal.next_id.fetch_add(1, Relaxed),
         auth,
-        peer_id: None,
+        registration: None,
         outbound,
         cancel: cancel.clone(),
     };
@@ -503,7 +525,7 @@ mod tests {
         let (target, mut target_inbox) = mpsc::channel(1);
         for (id, conn_id, outbound) in [("source", 0, source.clone()), ("target", 1, target)] {
             assert!(hub.register(
-                id.into(),
+                (id.into(), true),
                 Peer {
                     conn_id,
                     session: None,
@@ -527,8 +549,9 @@ mod tests {
             session_id: "session-1".into(),
             candidates: Vec::new(),
         };
+        let sender = ("source".into(), true);
         assert_eq!(
-            hub.punch("source", 0, request()).unwrap()["error"],
+            hub.punch(&sender, 0, request()).unwrap()["error"],
             "peer_busy"
         );
         assert!(matches!(
@@ -537,7 +560,7 @@ mod tests {
         ));
 
         assert_eq!(source_inbox.try_recv().unwrap().value["type"], "pong");
-        assert!(hub.punch("source", 0, request()).is_none());
+        assert!(hub.punch(&sender, 0, request()).is_none());
         let left = source_inbox.try_recv().unwrap();
         let right = target_inbox.try_recv().unwrap();
         assert_eq!(left.value["type"], "punch_start");

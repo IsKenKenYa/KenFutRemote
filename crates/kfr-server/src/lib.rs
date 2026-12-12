@@ -8,6 +8,7 @@ pub mod relay;
 pub mod rendezvous;
 mod signal_ws;
 mod storage;
+mod stun;
 mod tls;
 pub mod udp_relay;
 pub mod wire;

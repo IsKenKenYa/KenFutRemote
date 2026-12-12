@@ -2757,15 +2757,20 @@ impl Connection {
     #[cfg(feature = "kfr-embedded")]
     async fn login_with_trust_ticket(&mut self, peer_id: String, peer_name: String, ticket: &str) -> bool {
         if !self.stream.is_secured() || !self.lr.password.is_empty() {
+            hbb_common::throttled_log!(std::time::Duration::from_secs(5), warn, "trust-ticket rejected: insecure_stream_or_password_present");
             self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
                 .await;
             return true;
         }
-        let Ok(grant) = crate::embedded_cm::consume_trust_ticket(ticket) else {
-            self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
-                .await;
-            return true;
+        let grant = match crate::embedded_cm::consume_trust_ticket(ticket) {
+            Ok(grant) => grant,
+            Err(reason) => {
+                hbb_common::throttled_log!(std::time::Duration::from_secs(5), warn, "trust-ticket rejected: {reason}");
+                self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG).await;
+                return true;
+            }
         };
+        hbb_common::throttled_log!(std::time::Duration::from_secs(5), info, "trust-ticket accepted");
         self.trust_ticket_grant = Some(grant);
         self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::SameAccountTrustTicket);
         if !self.send_logon_response_and_keep_alive().await {

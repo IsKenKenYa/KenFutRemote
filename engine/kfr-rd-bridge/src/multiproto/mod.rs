@@ -2,6 +2,8 @@ pub mod pacer;
 pub mod rs_fec;
 pub mod udp_fec;
 pub mod usb_wired;
+pub mod ws_signal_client;
+mod udp_channel;
 
 use std::{
     collections::HashSet,
@@ -53,6 +55,7 @@ pub enum TransportTier {
     LanDirect,
     TailscaleVip,
     Ipv6Direct,
+    Ipv4Punched,
     KfrUdpFec,
     #[default]
     RustdeskCompat,
@@ -245,6 +248,7 @@ mod tests {
                 Tier::LanDirect => routes.lan_direct = false,
                 Tier::TailscaleVip => routes.tailscale_vip = false,
                 Tier::Ipv6Direct => routes.ipv6_direct = false,
+                Tier::Ipv4Punched => unreachable!("Selects from the existing RustDesk transport tiers"),
                 Tier::KfrUdpFec => routes.kfr_udp_fec = false,
                 Tier::RustdeskCompat => routes.rustdesk_compat = false,
                 Tier::Relay => routes.relay = false,

@@ -40,6 +40,11 @@ The unified `kfrs` server implements the rendezvous protobuf subset, TCP frame f
 | **Font Awesome Free 6 (Brands)** | `https://github.com/FortAwesome/Font-Awesome` | v6 (`fa6-brands` via Iconify) | CC BY 4.0 | Brand logos (`assets/icons/brands/{apple,windows,linux,android}.svg`) |
 | **Simple Icons** | `https://github.com/simple-icons/simple-icons` | `harmonyos` | CC0-1.0 | HarmonyOS brand logo (`assets/icons/brands/harmonyos.svg`) |
 | **Art Design Pro** | `https://github.com/Daymychen/art-design-pro` | `main` | MIT | Web admin dashboard scaffold and layout (`web-admin/`) |
+| **tokio-tungstenite** | `https://github.com/rustdesk-org/tokio-tungstenite` | `c241b11b03de4881faf1ecd2fe6e867c92f3013b` | MIT | Bridge WebSocket signaling over Rustls |
+| **if-addrs** | `https://github.com/messense/if-addrs` | `3cdbc8b7cfc70a328102bd8b1efdd3408c5d75b2` | MIT OR BSD-3-Clause | Local media candidate enumeration |
+| **socket2** | `https://github.com/rust-lang/socket2` | `4104b6ab46442f9de31bb8452b2d78143b0cb3ee` | MIT OR Apache-2.0 | Dual-stack media UDP sockets and socket buffers |
+| **stun_codec** | `https://github.com/sile/stun_codec` | `0f05f42dbd513851e98f0bcd44942c5c9787b45a` | MIT | STUN address discovery and binding responses |
+| **bytecodec** | `https://github.com/sile/bytecodec` | `6f71222f535118571160bd2695e323bec78fd158` | MIT | Encoding and decoding STUN messages |
 
 ## Verification before release
 

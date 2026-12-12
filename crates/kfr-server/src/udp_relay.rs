@@ -72,12 +72,15 @@ impl UdpRelay {
         if packet.len() > MAX_DATAGRAM_BYTES {
             return;
         }
+        if !packet.starts_with(MAGIC) {
+            if let Some(reply) = crate::stun::binding_response(packet, from) {
+                send(socket, &reply, from);
+            }
+            return;
+        }
         let Some(header) = packet.first_chunk::<HEADER_BYTES>() else {
             return;
         };
-        if &header[..4] != MAGIC {
-            return;
-        }
         let Ok(id) = SessionId::try_from(&header[8..]) else {
             return;
         };

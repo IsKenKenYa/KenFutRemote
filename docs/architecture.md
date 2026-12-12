@@ -12,12 +12,13 @@ cargo build --locked --release -p kfr-server
 
 | Default port | Service |
 | --- | --- |
-| TCP 21114 | HTTP API and `/admin` |
+| TCP 21114 | HTTP API, `/admin`, and authenticated WebSocket signaling |
 | TCP 21115 | RustDesk NAT and online-status queries |
-| TCP and UDP 21116 | RustDesk rendezvous and peer registration |
+| TCP and UDP 21116 | RustDesk rendezvous, peer registration, and STUN over UDP |
 | TCP 21117 | RustDesk relay |
+| UDP 21118 | KFRU media relay and STUN |
 
-Set the client's ID Server, Relay Server, API Server, and Key to the corresponding values from `/api/v1/bootstrap`. RustDesk derives the NAT port from the ID port minus one, which is also the server default when `--id-port` changes. The bootstrap fields `stun_addr` and `derp_ws_url` are null. The server handles classic RustDesk rendezvous and TCP relay.
+The client accepts a server URL or a `kfr://` access code. It saves the ID server, TCP relay, API URL, Ed25519 key, WebSocket URL, UDP relay, STUN address, and access code from `/api/v1/bootstrap`. The access code includes the expected fingerprint of the Ed25519 key. RustDesk derives the NAT port from the ID port minus one, which is also the server default when `--id-port` changes.
 
 The HTTP API defaults to loopback when `--public-host` is `localhost`. Use `--http-bind` or `KFR_HTTP_BIND` to set the HTTP listener IP explicitly. `--public-host` sets the published addresses. With `--tls-auto`, the server creates a self-signed HTTPS certificate for that host. Trust the certificate on each client or configure a reverse proxy with a trusted certificate. The rendezvous and relay listeners use the RustDesk wire protocol on their own ports.
 
@@ -27,7 +28,9 @@ Registration starts invite-only. The admin settings API persists changes to publ
 
 The admin invites API reports the original limit and redemption count for new invites. Older rows only record remaining uses, so their displayed limit and redemption count are minimum estimates.
 
-`POST /api/v1/devices/heartbeat` accepts `peer_id`, optional `name` and `platform`, and the RustDesk base64 `uuid` when linking a peer already known to rendezvous. `POST /api/v1/sessions/trust-ticket` signs the compact UTF-8 JSON object `{"nonce":…,"caller_user_id":…,"target_peer_id":…,"exp":…}` with fields in that order and no whitespace. The signature is detached Ed25519 in standard base64. Verify it with the server key from bootstrap and reject expired tickets. The expiration is Unix seconds, 120 seconds after issue.
+`POST /api/v1/devices/heartbeat` accepts `peer_id`, optional `name` and `platform`, and the RustDesk base64 `uuid` when linking a peer already known to rendezvous. Older clients can recover their stored account ID with authenticated `GET /api/v1/auth/me`. `POST /api/v1/sessions/trust-ticket` signs the compact UTF-8 JSON fields `nonce`, `caller_user_id`, `target_peer_id`, and `exp` in that order. For a device row that predates UUID binding, `bind_target_key` lets the client accept a signed payload that appends the registered `target_public_key` in standard base64. The host verifies the detached Ed25519 signature using the server key, checks the target binding, and rejects expired or replayed tickets. Tickets expire after 120 seconds.
+
+The bridge publishes USB, LAN, Tailscale, IPv6, and STUN candidates on the authenticated WebSocket. The outbound session and host receive the same punch timestamp. The UDP media channel probes directly and starts KFRU registration after 600 ms without confirmation. It authenticates KFRF shards with per-session keys before reassembly on both routes. The RustDesk video pipeline uses its existing transport until the media channel is connected to it.
 
 Supply the built admin UI through `--web-admin-dir` or `./web-admin/dist`. The binary includes a status and setup page for installations without the UI bundle.
 

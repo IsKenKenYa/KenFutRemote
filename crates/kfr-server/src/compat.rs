@@ -12,7 +12,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use crate::{
     State,
     api::{
-        ApiError, ApiResult, Authenticated, Credentials, Heartbeat, authenticate, save_heartbeat,
+        ApiError, ApiResult, Authenticated, Credentials, Heartbeat, authenticate, logout, save_heartbeat,
     },
     storage::valid_peer_id,
 };
@@ -23,6 +23,7 @@ const MAX_BOOK_PEER_BYTES: i64 = 1024 * 1024;
 pub(crate) fn router() -> Router<Arc<State>> {
     Router::new()
         .route("/login", post(login))
+        .route("/logout", post(logout))
         .route("/sysinfo", post(sysinfo))
         .route("/ab/personal", get(address_book).post(update_book))
         .route("/ab/peers", get(paged_peers).post(paged_peers))

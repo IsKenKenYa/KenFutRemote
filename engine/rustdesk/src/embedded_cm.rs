@@ -77,6 +77,8 @@ pub struct TrustTicketPayload {
     caller_user_id: String,
     pub target_peer_id: String,
     exp: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_public_key: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -88,6 +90,10 @@ pub struct TrustTicket {
 }
 
 impl TrustTicket {
+    pub fn matches_server_key(&self, server_key: &str) -> bool {
+        !server_key.is_empty() && self.public_key == server_key
+    }
+
     pub fn encode(&self) -> Result<String, &'static str> {
         let body = serde_json::to_vec(self).map_err(|_| INVALID_TRUST_TICKET)?;
         let token = format!("{TRUST_TICKET_PREFIX}{}", STANDARD.encode(body));
@@ -150,7 +156,7 @@ pub fn verify_trust_ticket(
     replay: &mut TrustTicketReplay,
 ) -> Result<i64, &'static str> {
     if !allow_same_account {
-        return Err("Same-account access is disabled");
+        return Err("disabled");
     }
     if local_user_id.is_empty() || local_peer_id.is_empty() || token.len() > MAX_TRUST_TICKET_LEN {
         return Err(INVALID_TRUST_TICKET);
@@ -160,12 +166,20 @@ pub fn verify_trust_ticket(
         .ok_or(INVALID_TRUST_TICKET)?;
     let body = STANDARD.decode(body).map_err(|_| INVALID_TRUST_TICKET)?;
     let ticket: TrustTicket = serde_json::from_slice(&body).map_err(|_| INVALID_TRUST_TICKET)?;
+    if !ticket.matches_server_key(server_key) {
+        return Err("key_mismatch");
+    }
     let payload = ticket.payload;
-    if payload.target_peer_id != local_peer_id
-        || payload.caller_user_id != local_user_id
-        || payload.nonce.is_empty()
-        || payload.exp <= now
-    {
+    if payload.target_peer_id != local_peer_id {
+        return Err("peer_id_mismatch");
+    }
+    if payload.caller_user_id != local_user_id {
+        return Err("user_id_mismatch");
+    }
+    if payload.exp <= now {
+        return Err("expired");
+    }
+    if payload.nonce.is_empty() {
         return Err(INVALID_TRUST_TICKET);
     }
     let key = STANDARD
@@ -178,12 +192,17 @@ pub fn verify_trust_ticket(
     let signature = Signature::from_bytes(&signature).map_err(|_| INVALID_TRUST_TICKET)?;
     let signed = serde_json::to_vec(&payload).map_err(|_| INVALID_TRUST_TICKET)?;
     if !verify_detached(&signature, &signed, &key) {
-        return Err(INVALID_TRUST_TICKET);
+        return Err("invalid_signature");
+    }
+    if payload.target_public_key.as_ref().is_some_and(|target_key| {
+        *target_key != STANDARD.encode(Config::get_key_pair().1)
+    }) {
+        return Err("peer_key_mismatch");
     }
 
     replay.0.retain(|_, exp| *exp > now);
     if replay.0.len() >= MAX_USED_NONCES || replay.0.contains_key(&payload.nonce) {
-        return Err("Same-account trust ticket cannot be used again");
+        return Err("replayed_or_replay_cache_full");
     }
     replay.0.insert(payload.nonce, payload.exp);
     Ok(payload.exp)
@@ -191,10 +210,10 @@ pub fn verify_trust_ticket(
 
 pub(crate) fn consume_trust_ticket(token: &str) -> Result<TrustTicketGrant, &'static str> {
     if Config::get_option(ALLOW_SAME_ACCOUNT_OPTION) == "N" {
-        return Err("Same-account access is disabled");
+        return Err("disabled");
     }
     let account = SAME_ACCOUNT.lock().map_err(|_| INVALID_TRUST_TICKET)?;
-    let user_id = account.user_id.as_deref().ok_or(INVALID_TRUST_TICKET)?;
+    let user_id = account.user_id.as_deref().ok_or("user_id_missing")?;
     let now = unix_time()?;
     let mut replay = TRUST_TICKET_REPLAY
         .lock()

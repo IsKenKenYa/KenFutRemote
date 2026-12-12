@@ -26,6 +26,11 @@ pub(crate) static LIFECYCLE: Mutex<()> = Mutex::new(());
 pub(crate) static RPC: Mutex<()> = Mutex::new(());
 pub(crate) static STATE: Mutex<Option<Bridge>> = Mutex::new(None);
 
+pub(crate) const OPTION_KFR_SIGNAL_WS_URL: &str = "kfr-signal-ws-url";
+pub(crate) const OPTION_KFR_UDP_RELAY_ADDR: &str = "kfr-udp-relay-addr";
+pub(crate) const OPTION_KFR_STUN_ADDR: &str = "kfr-stun-addr";
+const OPTION_KFR_ACCESS_CODE: &str = "kfr-access-code";
+
 pub(crate) type Callback<T> = RwLock<Option<(T, usize)>>;
 
 pub(crate) struct Bridge {
@@ -67,6 +72,14 @@ pub(crate) struct ServerConfig {
     pub(crate) relay_server: String,
     pub(crate) api_server: String,
     pub(crate) key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) signal_ws_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) udp_relay_addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) stun_addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) access_code: String,
 }
 
 impl ServerConfig {
@@ -79,15 +92,35 @@ impl ServerConfig {
             relay_server: options.remove("relay-server").unwrap_or_default(),
             api_server: options.remove("api-server").unwrap_or_default(),
             key: options.remove("key").unwrap_or_default(),
+            signal_ws_url: options.remove(OPTION_KFR_SIGNAL_WS_URL).unwrap_or_default(),
+            udp_relay_addr: options.remove(OPTION_KFR_UDP_RELAY_ADDR).unwrap_or_default(),
+            stun_addr: options.remove(OPTION_KFR_STUN_ADDR).unwrap_or_default(),
+            access_code: options.remove(OPTION_KFR_ACCESS_CODE).unwrap_or_default(),
         }
     }
 
     pub(crate) fn save(&self) -> Result<Self, String> {
+        let previous = Self::get();
+        let same_server = self.id_server.trim() == previous.id_server
+            && self.relay_server.trim() == previous.relay_server
+            && self.api_server.trim() == previous.api_server
+            && self.key.trim() == previous.key;
+        let transport = if same_server && self.signal_ws_url.is_empty() && self.udp_relay_addr.is_empty()
+            && self.stun_addr.is_empty() && self.access_code.is_empty()
+        {
+            &previous
+        } else {
+            self
+        };
         let options = [
             ("custom-rendezvous-server", self.id_server.trim()),
             ("relay-server", self.relay_server.trim()),
             ("api-server", self.api_server.trim()),
             ("key", self.key.trim()),
+            (OPTION_KFR_SIGNAL_WS_URL, transport.signal_ws_url.trim()),
+            (OPTION_KFR_UDP_RELAY_ADDR, transport.udp_relay_addr.trim()),
+            (OPTION_KFR_STUN_ADDR, transport.stun_addr.trim()),
+            (OPTION_KFR_ACCESS_CODE, transport.access_code.trim()),
         ];
         if options
             .iter()
@@ -96,6 +129,7 @@ impl ServerConfig {
             return Err("Invalid server configuration".into());
         }
         Config::update_options(&options).map_err(|_| "Could not save server configuration")?;
+        crate::multiproto::ws_signal_client::refresh();
         crate::api::sync_same_account_secret()?;
         Config::reset_online();
         RendezvousMediator::restart();
@@ -171,6 +205,7 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
         .thread_name("kfr-rd")
         .build()
         .map_err(|_| UNAVAILABLE)?;
+    crate::multiproto::ws_signal_client::start_process(runtime.handle(), !service_running);
     let (events, mut receiver) = Events::channel();
     let callback = events.callback.clone();
     runtime.spawn(async move {
@@ -218,6 +253,7 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
             runtime.spawn(async move {
                 wait_for_windows_service().await;
                 host.abort();
+                crate::multiproto::ws_signal_client::set_host_mode(false);
                 stop_lan_listener.store(true, std::sync::atomic::Ordering::Relaxed);
             });
         }
@@ -271,6 +307,7 @@ pub(crate) fn shutdown() {
     let _rpc = RPC.lock().unwrap();
     let bridge = STATE.lock().unwrap().take();
     if let Some(bridge) = bridge {
+        crate::multiproto::ws_signal_client::stop_process();
         *bridge.events.callback.write().unwrap() = None;
         embedded_cm::clear_hook();
         for session in bridge.sessions.into_values() {

@@ -1,26 +1,23 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
-    net::UdpSocket,
     time::{Duration, Instant},
 };
 
-use super::{
-    TransportTier,
-    pacer::Pacer,
-    rs_fec::{FecError, MAX_DATA_SHARDS, MAX_PARITY_SHARDS, RecoveryCounter, ReedSolomon},
-};
+use super::rs_fec::{FecError, MAX_DATA_SHARDS, RecoveryCounter, ReedSolomon};
+
+pub use super::udp_channel::{MediaEndpoint, UdpMediaChannel};
 
 pub const MAGIC: [u8; 4] = *b"KFRF";
 pub const VERSION: u8 = 1;
 pub const SESSION_TOKEN_LEN: usize = 16;
-pub const HEADER_LEN: usize = 35;
+pub const HEADER_LEN: usize = 37;
 pub const MAX_DATAGRAM_LEN: usize = 65_507;
 pub type SessionToken = [u8; SESSION_TOKEN_LEN];
 const KEYFRAME: u8 = 1;
-const END_OF_FRAME: u8 = 2;
+const END_OF_GROUP: u8 = 2;
 const FRAME_LEN_SIZE: usize = size_of::<u32>();
 const FRAME_WINDOW: u64 = 16;
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DatagramError {
@@ -33,108 +30,6 @@ pub enum DatagramError {
 impl From<FecError> for DatagramError {
     fn from(error: FecError) -> Self {
         Self::Fec(error)
-    }
-}
-
-/// 已连接的 UDP socket 既可指向对端，也可指向使用相同 token 的中转服务。
-/// 调用方负责协商 token，以及为视频内容提供加密和认证。
-pub struct VideoDatagrams {
-    socket: UdpSocket,
-    token: SessionToken,
-    datagram_len: usize,
-    pacer: Pacer,
-    reassembler: FrameReassembler,
-    receive_buffer: Vec<u8>,
-}
-
-impl VideoDatagrams {
-    pub fn new(
-        socket: UdpSocket,
-        token: SessionToken,
-        tier: TransportTier,
-        datagram_len: usize,
-        stale_after: Duration,
-    ) -> io::Result<Self> {
-        if !(HEADER_LEN + FRAME_LEN_SIZE..=MAX_DATAGRAM_LEN).contains(&datagram_len) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid UDP datagram size",
-            ));
-        }
-        socket.peer_addr()?;
-        socket.set_nonblocking(true)?;
-        let mut pacer = Pacer::default();
-        pacer.set_unpaced(tier.unpaced());
-        Ok(Self {
-            socket,
-            token,
-            datagram_len,
-            pacer,
-            reassembler: FrameReassembler::new(token, stale_after),
-            receive_buffer: vec![0; MAX_DATAGRAM_LEN],
-        })
-    }
-
-    pub fn queue_frame(
-        &mut self,
-        now: Instant,
-        frame: &VideoFrame,
-        parity_shards: usize,
-        target_bps: u64,
-        frame_interval: Duration,
-    ) -> Result<(), DatagramError> {
-        let packets = packetize(
-            &self.token,
-            frame.frame_id,
-            frame.keyframe,
-            &frame.payload,
-            parity_shards,
-            self.datagram_len,
-        )?;
-        self.pacer
-            .push_frame(now, packets, target_bps, frame_interval);
-        Ok(())
-    }
-
-    pub fn send_due(&mut self, now: Instant) -> io::Result<usize> {
-        let mut sent = 0;
-        while let Some(packet) = self.pacer.poll(now) {
-            self.socket.send(&packet)?;
-            sent += 1;
-        }
-        Ok(sent)
-    }
-
-    pub fn poll_timeout(&self) -> Option<Instant> {
-        self.pacer.poll_timeout()
-    }
-
-    pub fn receive(&mut self, now: Instant) -> io::Result<Option<VideoFrame>> {
-        for _ in 0..MAX_DATA_SHARDS + MAX_PARITY_SHARDS {
-            match self.socket.recv(&mut self.receive_buffer) {
-                Ok(size) => {
-                    let frame = self
-                        .reassembler
-                        .push(now, &self.receive_buffer[..size])
-                        .map_err(|error| {
-                            io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
-                        })?;
-                    if frame.is_some() {
-                        return Ok(frame);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.reassembler.expire(now);
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(None)
-    }
-
-    pub fn stats(&self) -> FecStats {
-        self.reassembler.stats()
     }
 }
 
@@ -155,6 +50,8 @@ pub struct VideoFrame {
 
 struct Header {
     frame_id: u64,
+    group_index: usize,
+    group_count: usize,
     shard_idx: usize,
     data_shards: usize,
     parity_shards: usize,
@@ -170,29 +67,31 @@ pub fn packetize(
     parity_shards: usize,
     datagram_len: usize,
 ) -> Result<Vec<Vec<u8>>, DatagramError> {
-    if !(HEADER_LEN + FRAME_LEN_SIZE..=MAX_DATAGRAM_LEN).contains(&datagram_len) || frame.is_empty()
+    if !(HEADER_LEN + FRAME_LEN_SIZE + 1..=MAX_DATAGRAM_LEN).contains(&datagram_len)
+        || frame.is_empty()
     {
         return Err(DatagramError::InvalidDatagram);
     }
     let capacity = datagram_len - HEADER_LEN;
-    if frame.len() > capacity * MAX_DATA_SHARDS - FRAME_LEN_SIZE {
+    let group_capacity = capacity * MAX_DATA_SHARDS - FRAME_LEN_SIZE;
+    let group_count = frame.len().div_ceil(group_capacity);
+    if frame.len() > MAX_FRAME_BYTES || group_count > u8::MAX as usize {
         return Err(DatagramError::FrameTooLarge);
     }
-    let frame_len = frame.len() + FRAME_LEN_SIZE;
-    let data_shards = frame_len.div_ceil(capacity);
-    let size = frame_len.div_ceil(data_shards);
-    let codec = ReedSolomon::new(data_shards, parity_shards)?;
-    let mut bytes = Vec::with_capacity(data_shards * size);
-    bytes.extend_from_slice(&(frame.len() as u32).to_be_bytes());
-    bytes.extend_from_slice(frame);
-    bytes.resize(data_shards * size, 0);
-    let mut shards: Vec<_> = bytes.chunks_exact(size).map(<[u8]>::to_vec).collect();
-    shards.extend(codec.encode(&shards)?);
-    let count = shards.len();
-    Ok(shards
-        .into_iter()
-        .enumerate()
-        .map(|(index, payload)| {
+    let mut packets = Vec::new();
+    for (group_index, group) in frame.chunks(group_capacity).enumerate() {
+        let group_len = group.len() + FRAME_LEN_SIZE;
+        let data_shards = group_len.div_ceil(capacity);
+        let size = group_len.div_ceil(data_shards);
+        let codec = ReedSolomon::new(data_shards, parity_shards)?;
+        let mut bytes = Vec::with_capacity(data_shards * size);
+        bytes.extend_from_slice(&(group.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(group);
+        bytes.resize(data_shards * size, 0);
+        let mut shards: Vec<_> = bytes.chunks_exact(size).map(<[u8]>::to_vec).collect();
+        shards.extend(codec.encode(&shards)?);
+        let count = shards.len();
+        for (index, payload) in shards.into_iter().enumerate() {
             let mut packet = Vec::with_capacity(HEADER_LEN + size);
             packet.extend_from_slice(&MAGIC);
             packet.push(VERSION);
@@ -201,14 +100,16 @@ pub fn packetize(
             packet.extend_from_slice(&[index as u8, data_shards as u8, parity_shards as u8]);
             packet.extend_from_slice(&(size as u16).to_be_bytes());
             packet
-                .push(u8::from(keyframe) * KEYFRAME | u8::from(index + 1 == count) * END_OF_FRAME);
+                .push(u8::from(keyframe) * KEYFRAME | u8::from(index + 1 == count) * END_OF_GROUP);
+            packet.extend_from_slice(&[group_index as u8, group_count as u8]);
             packet.extend_from_slice(&payload);
-            packet
-        })
-        .collect())
+            packets.push(packet);
+        }
+    }
+    Ok(packets)
 }
 
-/// The relay can read the session token without parsing video metadata.
+/// 重组前校验内层分片所属会话。
 pub fn session_token(packet: &[u8]) -> Result<&SessionToken, DatagramError> {
     if packet.len() < HEADER_LEN
         || packet.len() > MAX_DATAGRAM_LEN
@@ -285,20 +186,9 @@ impl FrameReassembler {
         let pending = self
             .pending
             .entry(header.frame_id)
-            .or_insert_with(|| PendingFrame::new(now, &header, payload.len()));
-        if pending.keyframe != (header.flags & KEYFRAME != 0)
-            || pending.size != payload.len()
-            || pending.data != header.data_shards
-            || pending.shards.len() != header.data_shards + header.parity_shards
-        {
-            return Err(DatagramError::InvalidDatagram);
-        }
-        if pending.shards[header.shard_idx].is_some() {
-            return Ok(None);
-        }
-        pending.shards[header.shard_idx] = Some(payload.to_vec());
-        pending.received += 1;
-        if pending.received < pending.data {
+            .or_insert_with(|| PendingFrame::new(now, &header));
+        let progress = pending.push(&header, payload);
+        if matches!(progress, Ok(None)) {
             return Ok(None);
         }
         let pending = self
@@ -306,17 +196,21 @@ impl FrameReassembler {
             .remove(&header.frame_id)
             .ok_or(DatagramError::InvalidDatagram)?;
         self.retired.insert(header.frame_id);
-        let missing = pending.missing_data();
-        match pending.finish(header.frame_id) {
-            Ok(frame) => {
+        match progress {
+            Ok(Some(payload)) => {
                 self.stats.frames_completed += 1;
-                self.stats.frames_recovered += u64::from(missing != 0);
-                self.recovery.record(missing, missing);
-                Ok(Some(frame))
+                self.stats.frames_recovered += u64::from(pending.recovered != 0);
+                self.recovery.record(pending.recovered, pending.recovered);
+                Ok(Some(VideoFrame {
+                    frame_id: header.frame_id,
+                    keyframe: pending.keyframe,
+                    payload,
+                }))
             }
+            Ok(None) => Ok(None),
             Err(error) => {
                 self.stats.frames_dropped += 1;
-                self.recovery.record(missing, 0);
+                self.recovery.record(pending.missing_data(), 0);
                 Err(error)
             }
         }
@@ -325,22 +219,112 @@ impl FrameReassembler {
 
 struct PendingFrame {
     arrival: Instant,
+    groups: Vec<Group>,
+    completed: usize,
+    recovered: usize,
+    bytes: usize,
+    keyframe: bool,
+}
+
+#[derive(Default)]
+enum Group {
+    #[default]
+    Missing,
+    Partial(PendingGroup),
+    Complete(Vec<u8>),
+}
+
+impl PendingFrame {
+    fn new(arrival: Instant, header: &Header) -> Self {
+        let mut groups = Vec::new();
+        groups.resize_with(header.group_count, Group::default);
+        Self {
+            arrival,
+            groups,
+            completed: 0,
+            recovered: 0,
+            bytes: 0,
+            keyframe: header.flags & KEYFRAME != 0,
+        }
+    }
+
+    fn missing_data(&self) -> usize {
+        self.groups
+            .iter()
+            .filter_map(|group| match group {
+                Group::Partial(group) => Some(group.missing_data()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    fn push(&mut self, header: &Header, payload: &[u8]) -> Result<Option<Vec<u8>>, DatagramError> {
+        if self.keyframe != (header.flags & KEYFRAME != 0)
+            || self.groups.len() != header.group_count
+        {
+            return Err(DatagramError::InvalidDatagram);
+        }
+        let slot = &mut self.groups[header.group_index];
+        if matches!(slot, Group::Missing) {
+            *slot = Group::Partial(PendingGroup::new(header, payload.len()));
+        }
+        let Group::Partial(group) = slot else {
+            return Ok(None);
+        };
+        if group.size != payload.len()
+            || group.data != header.data_shards
+            || group.shards.len() != header.data_shards + header.parity_shards
+        {
+            return Err(DatagramError::InvalidDatagram);
+        }
+        if group.shards[header.shard_idx].is_some() {
+            return Ok(None);
+        }
+        self.bytes += payload.len();
+        if self.bytes > MAX_FRAME_BYTES + u8::MAX as usize * (FRAME_LEN_SIZE + MAX_DATA_SHARDS) {
+            return Err(DatagramError::FrameTooLarge);
+        }
+        group.shards[header.shard_idx] = Some(payload.to_vec());
+        group.received += 1;
+        if group.received < group.data {
+            return Ok(None);
+        }
+        let Group::Partial(group) = std::mem::take(slot) else {
+            return Err(DatagramError::InvalidDatagram);
+        };
+        self.recovered += group.missing_data();
+        *slot = Group::Complete(group.finish()?);
+        self.completed += 1;
+        if self.completed < self.groups.len() {
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(self.bytes);
+        for group in &mut self.groups {
+            if let Group::Complete(payload) = std::mem::take(group) {
+                bytes.extend(payload);
+            }
+        }
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(DatagramError::FrameTooLarge);
+        }
+        Ok(Some(bytes))
+    }
+}
+
+struct PendingGroup {
     shards: Vec<Option<Vec<u8>>>,
     data: usize,
     size: usize,
     received: usize,
-    keyframe: bool,
 }
 
-impl PendingFrame {
-    fn new(arrival: Instant, header: &Header, size: usize) -> Self {
+impl PendingGroup {
+    fn new(header: &Header, size: usize) -> Self {
         Self {
-            arrival,
             shards: vec![None; header.data_shards + header.parity_shards],
             data: header.data_shards,
             size,
             received: 0,
-            keyframe: header.flags & KEYFRAME != 0,
         }
     }
 
@@ -351,7 +335,7 @@ impl PendingFrame {
             .count()
     }
 
-    fn finish(mut self, frame_id: u64) -> Result<VideoFrame, DatagramError> {
+    fn finish(mut self) -> Result<Vec<u8>, DatagramError> {
         ReedSolomon::new(self.data, self.shards.len() - self.data)?.recover(&mut self.shards)?;
         let mut bytes = Vec::with_capacity(self.data * self.size);
         for shard in self.shards.into_iter().take(self.data).flatten() {
@@ -367,11 +351,7 @@ impl PendingFrame {
         }
         bytes.drain(..FRAME_LEN_SIZE);
         bytes.truncate(length);
-        Ok(VideoFrame {
-            frame_id,
-            keyframe: self.keyframe,
-            payload: bytes,
-        })
+        Ok(bytes)
     }
 }
 
@@ -383,6 +363,8 @@ fn parse_header(packet: &[u8]) -> Result<(Header, &[u8]), DatagramError> {
     );
     let header = Header {
         frame_id,
+        group_index: packet[35].into(),
+        group_count: packet[36].into(),
         shard_idx: packet[29].into(),
         data_shards: packet[30].into(),
         parity_shards: packet[31].into(),
@@ -392,10 +374,11 @@ fn parse_header(packet: &[u8]) -> Result<(Header, &[u8]), DatagramError> {
     let count = header.data_shards + header.parity_shards;
     ReedSolomon::new(header.data_shards, header.parity_shards)?;
     if header.shard_idx >= count
+        || header.group_index >= header.group_count
         || size == 0
         || packet.len() != HEADER_LEN + size
-        || header.flags & !(KEYFRAME | END_OF_FRAME) != 0
-        || (header.flags & END_OF_FRAME != 0) != (header.shard_idx + 1 == count)
+        || header.flags & !(KEYFRAME | END_OF_GROUP) != 0
+        || (header.flags & END_OF_GROUP != 0) != (header.shard_idx + 1 == count)
     {
         return Err(DatagramError::InvalidDatagram);
     }
@@ -405,51 +388,6 @@ fn parse_header(packet: &[u8]) -> Result<(Header, &[u8]), DatagramError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn connected_datagram_transport_sends_unpaced_frames() {
-        let first = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let second = UdpSocket::bind("127.0.0.1:0").unwrap();
-        first.connect(second.local_addr().unwrap()).unwrap();
-        second.connect(first.local_addr().unwrap()).unwrap();
-        let token = [3; SESSION_TOKEN_LEN];
-        let expiry = Duration::from_millis(50);
-        let mut sender =
-            VideoDatagrams::new(first, token, TransportTier::UsbWired, 1_200, expiry).unwrap();
-        let mut receiver =
-            VideoDatagrams::new(second, token, TransportTier::UsbWired, 1_200, expiry).unwrap();
-        let frame = VideoFrame {
-            frame_id: 1,
-            keyframe: false,
-            payload: vec![42; 2_000],
-        };
-        let now = Instant::now();
-        sender
-            .queue_frame(now, &frame, 1, 500_000_000, Duration::from_millis(16))
-            .unwrap();
-        assert_eq!(sender.send_due(now).unwrap(), 3);
-        assert!(sender.poll_timeout().is_none());
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let received = loop {
-            if let Some(frame) = receiver.receive(Instant::now()).unwrap() {
-                break frame;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "loopback datagrams did not arrive"
-            );
-            std::thread::yield_now();
-        };
-        assert_eq!(received, frame);
-        assert!(receiver.receive(now).unwrap().is_none());
-        assert_eq!(
-            receiver.stats(),
-            FecStats {
-                frames_completed: 1,
-                ..Default::default()
-            }
-        );
-    }
 
     #[test]
     fn loopback_recovers_out_of_order_frame_before_an_incomplete_frame() {
@@ -512,11 +450,20 @@ mod tests {
         assert_eq!(reassembler.push(now, &packets[1]).unwrap(), None);
         assert_eq!(
             reassembler.push(now, &packets[4]).unwrap(),
-            Some(VideoFrame { frame_id: 1, keyframe: false, payload }),
+            Some(VideoFrame {
+                frame_id: 1,
+                keyframe: false,
+                payload
+            }),
         );
         assert_eq!(
             reassembler.stats(),
-            FecStats { fec_recovery_rate: 1.0, frames_completed: 1, frames_recovered: 1, frames_dropped: 0 },
+            FecStats {
+                fec_recovery_rate: 1.0,
+                frames_completed: 1,
+                frames_recovered: 1,
+                frames_dropped: 0
+            },
         );
     }
 

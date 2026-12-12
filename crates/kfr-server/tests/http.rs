@@ -206,6 +206,10 @@ async fn api_permissions_devices_and_signed_tickets() {
     let login_user = &login["user"];
     assert_eq!(login_user["role"], "member");
     assert!(login_user.get("password_hash").is_none());
+    assert_eq!(
+        json_request(&router, "GET", "/api/v1/auth/me", token, Value::Null, S::OK).await,
+        *login_user
+    );
     let overview_path = format!("{ADMIN}/overview");
     json_request(
         &router,
@@ -275,6 +279,56 @@ async fn api_permissions_devices_and_signed_tickets() {
         payload.replace("device-a", "device-b").as_bytes(),
         &key
     ));
+
+    // 旧设备先写入账号设备表，之后才登记自己的 rendezvous 公钥。
+    sqlx::query("INSERT INTO rendezvous_keys (peer_id, uuid, pk) VALUES (?, ?, ?)")
+        .bind("device-a")
+        .bind(b"TEST_DEVICE_UUID".as_slice())
+        .bind([42; 32].as_slice())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let bound_ticket = json_request(
+        &router,
+        "POST",
+        ticket_path,
+        token,
+        json!({"target_peer_id":"device-a", "bind_target_key":true}),
+        S::OK,
+    )
+    .await;
+    assert_eq!(bound_ticket["target_public_key"], STANDARD.encode([42; 32]));
+    let signed = format!(
+        "{{\"nonce\":{},\"caller_user_id\":{},\"target_peer_id\":{},\"exp\":{},\"target_public_key\":{}}}",
+        bound_ticket["nonce"],
+        bound_ticket["caller_user_id"],
+        bound_ticket["target_peer_id"],
+        bound_ticket["exp"],
+        bound_ticket["target_public_key"]
+    );
+    let signature =
+        sign::Signature::from_bytes(&STANDARD.decode(text(&bound_ticket["signature"])).unwrap())
+            .unwrap();
+    assert!(sign::verify_detached(&signature, signed.as_bytes(), &key));
+
+    let (status, _) = request(
+        &router,
+        "POST",
+        "/api/sysinfo",
+        token,
+        json!({"id":"device-a","uuid":STANDARD.encode("TEST_DEVICE_UUID")}),
+    )
+    .await;
+    assert_eq!(status, S::OK);
+    let ticket = json_request(&router, "POST", ticket_path, token, id.clone(), S::OK).await;
+    assert!(ticket.get("target_public_key").is_none());
+    sqlx::query("UPDATE rendezvous_keys SET uuid = ? WHERE peer_id = ?")
+        .bind(b"TEST_CONFLICTING_UUID".as_slice())
+        .bind("device-a")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    json_request(&router, "POST", ticket_path, token, id.clone(), S::CONFLICT).await;
 
     let settings = format!("{ADMIN}/settings");
     assert_eq!(

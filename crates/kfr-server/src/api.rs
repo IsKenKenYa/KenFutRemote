@@ -105,6 +105,7 @@ pub(crate) fn router(state: Arc<State>, path: Option<&Path>) -> Router {
         .route("/api/v1/bootstrap", get(bootstrap))
         .route(signal_ws::PATH, get(signal_ws::upgrade))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/me", get(me))
         .route("/api/v1/auth/register", post(register))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/devices", get(devices))
@@ -207,6 +208,10 @@ async fn login(
     Json(credentials): Json<Credentials>,
 ) -> ApiResult<Json<Login>> {
     authenticate(&state, credentials).await.map(Json)
+}
+
+async fn me(auth: Authenticated) -> Json<User> {
+    Json(auth.user)
 }
 
 pub(crate) async fn authenticate(state: &State, credentials: Credentials) -> ApiResult<Login> {
@@ -349,7 +354,7 @@ pub(crate) fn validate_credentials(username: &str, password: &str) -> ApiResult<
     Ok(())
 }
 
-async fn logout(
+pub(crate) async fn logout(
     axum::extract::State(state): axum::extract::State<Arc<State>>,
     auth: Authenticated,
 ) -> ApiResult<StatusCode> {
@@ -482,6 +487,8 @@ async fn devices(
 #[derive(Deserialize)]
 struct TicketRequest {
     target_peer_id: String,
+    #[serde(default)]
+    bind_target_key: bool,
 }
 
 #[derive(Serialize)]
@@ -490,6 +497,8 @@ struct Ticket<'a> {
     caller_user_id: &'a str,
     target_peer_id: String,
     exp: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_public_key: Option<String>,
 }
 
 async fn trust_ticket(
@@ -498,19 +507,26 @@ async fn trust_ticket(
     Json(req): Json<TicketRequest>,
 ) -> ApiResult<Json<Value>> {
     let _write = state.peers.writes.lock().await;
-    let belongs: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM devices d WHERE d.peer_id = ? AND d.user_id = ?
-          AND EXISTS(SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = d.user_id AND expires_at > ?)
-          AND NOT EXISTS(SELECT 1 FROM rendezvous_keys k WHERE k.peer_id = d.peer_id
-              AND (d.rendezvous_uuid IS NULL OR k.uuid != d.rendezvous_uuid)))",
+    // 旧设备缺少 UUID 时，将票据绑定到当前登记的设备公钥。
+    let device: Option<(Option<Vec<u8>>, bool)> = sqlx::query_as(
+        "SELECT CASE WHEN d.rendezvous_uuid IS NULL THEN k.pk END,
+                coalesce(k.uuid != d.rendezvous_uuid, 0)
+         FROM devices d LEFT JOIN rendezvous_keys k ON k.peer_id = d.peer_id
+         WHERE d.peer_id = ? AND d.user_id = ?
+          AND EXISTS(SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = d.user_id AND expires_at > ?)",
     )
     .bind(&req.target_peer_id)
     .bind(&auth.user.id)
     .bind(&auth.hash)
     .bind(now())
-    .fetch_one(&state.db)
+    .fetch_optional(&state.db)
     .await?;
-    if !belongs {
+    let (target_public_key, uuid_conflict) =
+        device.ok_or_else(|| ApiError::missing("Device not found"))?;
+    if uuid_conflict {
+        return Err(ApiError::conflict("Device UUID conflicts with rendezvous"));
+    }
+    if target_public_key.is_some() && !req.bind_target_key {
         return Err(ApiError::missing("Device not found"));
     }
     let ticket = Ticket {
@@ -518,6 +534,7 @@ async fn trust_ticket(
         caller_user_id: &auth.user.id,
         target_peer_id: req.target_peer_id,
         exp: now() + TICKET_TTL,
+        target_public_key: target_public_key.map(|key| STANDARD.encode(key)),
     };
     let canonical = serde_json::to_vec(&ticket).map_err(anyhow::Error::from)?;
     let mut result = serde_json::to_value(ticket).map_err(anyhow::Error::from)?;

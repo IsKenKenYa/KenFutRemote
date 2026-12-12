@@ -7,7 +7,7 @@ use std::{
 
 use hbb_common::{
     config::{Config, reload_runtime_config, store_path},
-    password_security,
+    password_security, tokio,
 };
 use librustdesk::RendezvousMediator;
 use serde::{Deserialize, Serialize};
@@ -154,9 +154,13 @@ pub fn initialize_host() -> Result<(), String> {
     temporary_password(false)?;
     api::sync_same_account_secret()?;
     probe_hwcodec()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(1)
+        .thread_name("kfr-host-signal").build().map_err(|error| error.to_string())?;
+    crate::multiproto::ws_signal_client::start_process(runtime.handle(), true);
     std::thread::Builder::new()
         .name("kfr-config-reload".into())
         .spawn(move || {
+            let _runtime = runtime;
             loop {
                 std::thread::sleep(RELOAD_INTERVAL);
                 if let Err(error) = watcher.poll(reload_host) {
@@ -202,6 +206,7 @@ fn reload_host() -> Result<(), String> {
         audio_service::restart();
     }
     api::sync_same_account_secret()?;
+    crate::multiproto::ws_signal_client::refresh();
     if previous != ServerConfig::get() {
         Config::reset_online();
         RendezvousMediator::restart();
