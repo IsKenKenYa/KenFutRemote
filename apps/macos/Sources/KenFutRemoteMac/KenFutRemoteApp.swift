@@ -60,8 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         store.onSleepPreventionChanged = nil
         serviceHost.endPreventSleep()
-        store.shutdownForExit()
         Task {
+            await store.shutdownForExit()
             await serviceHost.waitForPowerUpdates()
             await store.privacyScreen.waitForAudioRestore()
             sender.reply(toApplicationShouldTerminate: true)

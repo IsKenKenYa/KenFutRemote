@@ -114,6 +114,7 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
 
     override var acceptsFirstResponder: Bool { input?.acceptsInput == true }
     override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         input?.acceptsInput == true ? super.hitTest(point) : nil
@@ -425,10 +426,12 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
 @MainActor
 func monitorStreamKeyboard(windowRef: StreamWindowRef, input: StreamInputRouter,
                            target: DevicePlatform, settings: @escaping () -> StreamKeyboardSettings,
+                           isQualityPanelOpen: @escaping () -> Bool,
                            onQuit: @escaping () -> Void) -> Any? {
     NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { event in
         guard let window = windowRef.window, event.window === window,
-              window.isKeyWindow, window.attachedSheet == nil, input.acceptsInput else { return event }
+              window.isKeyWindow, window.attachedSheet == nil, !isQualityPanelOpen(),
+              input.acceptsInput else { return event }
 
         let settings = settings()
         let flags = event.modifierFlags

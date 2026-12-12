@@ -31,6 +31,7 @@ struct StreamFloatingCapsuleBar: View {
     @Binding var activeStreamPreset: StreamPreset
     @Binding var filterMode: CaptureFilterMode
     @Binding var showQualityPanel: Bool
+    let qualityPanel: StreamConnectionQualityPanel
     @Binding var remotePrivacyEnabled: Bool
     @Binding var remoteAudioEnabled: Bool
     @Binding var localAudioMuted: Bool
@@ -90,7 +91,8 @@ struct StreamFloatingCapsuleBar: View {
         if isFullScreen {
             floatingBar
         } else {
-            StreamSessionTopBar(deviceName: deviceName, routeLabel: routeLabel, healthColor: healthColor) {
+            StreamSessionTopBar(deviceName: deviceName, healthColor: healthColor,
+                                qualityBadge: qualityBadge) {
                 if isLocalMacLoopback {
                     localLoopbackControls
                 } else {
@@ -126,6 +128,13 @@ struct StreamFloatingCapsuleBar: View {
                 }
             }
             .onAppear(perform: scheduleAutoCollapse)
+            .onChange(of: showQualityPanel) { _, isOpen in
+                if isOpen {
+                    collapseTask?.cancel()
+                } else if !isHovering {
+                    scheduleAutoCollapse()
+                }
+            }
             .onDisappear {
                 hoverTask?.cancel()
                 hoverTask = nil
@@ -209,7 +218,7 @@ struct StreamFloatingCapsuleBar: View {
         collapseTask?.cancel()
         collapseTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(2200))
-            guard !Task.isCancelled, !isHovering else { return }
+            guard !Task.isCancelled, !isHovering, !showQualityPanel else { return }
             withAnimation(reduceMotion ? nil : CcMotion.easeBase) {
                 isExpanded = false
                 isDimmed = true
@@ -263,7 +272,7 @@ struct StreamFloatingCapsuleBar: View {
                         .foregroundStyle(CcPalette.overlayText)
                         .lineLimit(1)
                         .frame(maxWidth: 140)
-                    Text("\(collapsedSummaryText) · \(routeLabel)")
+                    Text(collapsedSummaryText)
                         .font(CcType.footnote.monospacedDigit())
                         .foregroundStyle(CcPalette.overlayMuted)
                         .lineLimit(1)
@@ -274,6 +283,7 @@ struct StreamFloatingCapsuleBar: View {
             .buttonStyle(.plain)
             .help("点击收起控制栏")
 
+            qualityBadge
             capsuleDivider
 
             if isLocalMacLoopback {
@@ -324,6 +334,10 @@ struct StreamFloatingCapsuleBar: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("断开远控连接")
+    }
+
+    private var qualityBadge: StreamQualityBadge {
+        StreamQualityBadge(label: routeLabel, showQualityPanel: $showQualityPanel, qualityPanel: qualityPanel)
     }
 
     @ViewBuilder
@@ -476,14 +490,6 @@ struct StreamFloatingCapsuleBar: View {
 
         // 更多
         Menu {
-            Button {
-                showQualityPanel.toggle()
-            } label: {
-                Label(showQualityPanel ? "隐藏连接质量面板" : "显示连接质量面板", systemImage: KfrIcon.activity.rawValue)
-            }
-
-            Divider()
-
             Button(action: onTogglePrivacy) {
                 Label(remotePrivacyEnabled ? "关闭远端隐私屏" : "开启远端隐私屏", systemImage: KfrIcon.viewHidden.rawValue)
             }
@@ -520,7 +526,7 @@ struct StreamFloatingCapsuleBar: View {
                 Label("同步远端光标形态", systemImage: syncRemoteCursorShape ? KfrIcon.check.rawValue : KfrIcon.cursor.rawValue)
             }
         } label: {
-            capsuleIconMenuLabel(icon: .more, active: showQualityPanel || remotePrivacyEnabled)
+            capsuleIconMenuLabel(icon: .more, active: remotePrivacyEnabled)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -530,14 +536,6 @@ struct StreamFloatingCapsuleBar: View {
 
     @ViewBuilder
     private var localLoopbackControls: some View {
-        capsuleButton(
-            title: "连接质量",
-            icon: .activity,
-            active: showQualityPanel
-        ) {
-            showQualityPanel.toggle()
-        }
-
         capsuleButton(
             title: filterMode.shortLabel,
             icon: .monitor,
@@ -666,8 +664,8 @@ struct StreamFloatingCapsuleBar: View {
 
 struct StreamSessionTopBar<Controls: View>: View {
     let deviceName: String
-    let routeLabel: String
     let healthColor: Color
+    let qualityBadge: StreamQualityBadge
     @ViewBuilder let controls: Controls
 
     var body: some View {
@@ -679,10 +677,7 @@ struct StreamSessionTopBar<Controls: View>: View {
                 .foregroundStyle(CcPalette.overlayText)
                 .lineLimit(1)
                 .help(deviceName)
-            Text(routeLabel)
-                .font(CcType.footnote)
-                .foregroundStyle(CcPalette.overlayMuted)
-                .lineLimit(1)
+            qualityBadge
             if #available(macOS 15.0, *) {
                 Rectangle()
                     .fill(.clear)

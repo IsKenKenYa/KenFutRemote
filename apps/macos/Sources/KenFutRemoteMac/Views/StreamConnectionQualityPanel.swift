@@ -1,187 +1,200 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// 串流窗口右侧边缘连接质量面板（收起时仅留 22×72pt 把手），遵循 kfr-design-system.html .perf 规范。
 
 import SwiftUI
 
 struct StreamConnectionQualityPanel: View {
-    @Binding var isExpanded: Bool
-
     let isLocalMacLoopback: Bool
     let routeLabel: String
     let rdStats: KfrRdSessionStats?
     let measuredRenderFps: Double
     let measuredCaptureFps: Double
     let displayRefreshHz: Double
-    let activeTargetFps: Int
     let measuredGpuMs: Double
-    let measuredEncodeMs: Double
     let coalescedDrops: Int
     let captureWidth: Int
     let captureHeight: Int
     let pixelFormatLabel: String
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let service: KfrRdService
+    let peerId: String?
+    let sessionHandle: UInt64?
 
-    private var effectiveFps: Int {
-        if measuredRenderFps > 0 { return Int(measuredRenderFps.rounded()) }
-        return activeTargetFps
-    }
-
-    private var healthStatus: (label: String, color: Color) {
-        if measuredRenderFps <= 0 { return ("等待中", CcPalette.warning) }
-        if measuredRenderFps >= 55 && coalescedDrops == 0 { return ("流畅", CcPalette.overlayLiveDot) }
-        if measuredRenderFps >= 25 { return ("良好", CcPalette.overlayLiveDot) }
-        return ("波动", CcPalette.warning)
-    }
-
-    private var codecLabel: String {
-        if let stats = rdStats, !stats.codec.isEmpty {
-            let upper = stats.codec.uppercased()
-            if upper.contains("H264") || upper.contains("H265") || upper.contains("HEVC") {
-                return "\(stats.codec) · VideoToolbox"
-            }
-            return "\(stats.codec) · 软解"
-        }
-        return isLocalMacLoopback ? "NV12 · ScreenCaptureKit" : "\(pixelFormatLabel) · VideoToolbox"
-    }
+    @State private var transport: StreamTransportMode?
+    @State private var bitrate: KfrRdStreamBitrateSetting?
+    @State private var isSaving = false
+    @State private var transportError: String?
+    @State private var bitrateError: String?
 
     private var resolutionLabel: String {
-        let w = (rdStats?.width ?? 0) > 0 ? Int(rdStats!.width) : captureWidth
-        let h = (rdStats?.height ?? 0) > 0 ? Int(rdStats!.height) : captureHeight
-        guard w > 0, h > 0 else { return "—" }
-        return "\(w)×\(h) · \(effectiveFps) Hz"
+        let width = rdStats.flatMap { $0.width > 0 ? Int($0.width) : nil } ?? captureWidth
+        let height = rdStats.flatMap { $0.height > 0 ? Int($0.height) : nil } ?? captureHeight
+        return width > 0 && height > 0 ? "\(width) × \(height)" : "—"
     }
 
-    private var rttLabel: String {
-        if let rtt = rdStats?.rttMs, rtt > 0 {
-            return String(format: "%.0f ms", rtt)
-        }
-        return isLocalMacLoopback ? "0 ms" : "—"
-    }
-
-    private var bitrateLabel: String {
-        if let kbps = rdStats?.bitrateKbps, kbps > 0 {
-            return String(format: "%.1f Mbps", kbps / 1000.0)
-        }
-        return "—"
-    }
-
-    private var dropsLabel: String {
-        "\(coalescedDrops)"
-    }
-
-    private var renderLabel: String {
-        return measuredGpuMs > 0 ? String(format: "%.2f ms", measuredGpuMs) : "—"
+    private var legacyBitrate: Double? {
+        guard let kbps = rdStats?.bitrateKbps, kbps > 0 else { return nil }
+        return kbps / 1000.0
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            edgeHandle
-            if isExpanded {
-                qualityCard
-                    .padding(.trailing, CcSpace.s3)
-                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("连接质量").font(.headline)
+                Spacer()
+                Text(routeLabel)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.quaternary, in: Capsule())
+            }
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 5) {
+                metric("RTT", format(rdStats?.rttMs ?? (isLocalMacLoopback ? 0 : nil), "%.0f ms"))
+                metric("帧率", format(positive(rdStats?.fps ?? measuredCaptureFps) ?? positive(measuredRenderFps), "%.0f FPS"))
+                metric("分辨率", resolutionLabel)
+                metric("编码", rdStats.flatMap { $0.codec.isEmpty ? nil : $0.codec }
+                       ?? (isLocalMacLoopback ? "\(pixelFormatLabel) · ScreenCaptureKit" : pixelFormatLabel))
+                metric("FEC 恢复率", format(rdStats?.fecRecoveryRate.map { $0 * 100 }, "%.1f%%"))
+                metric("目标码率", format(rdStats?.targetBitrateMbps ?? legacyBitrate, "%.1f Mbps"))
+                metric("实际码率", format(rdStats?.actualBitrateMbps ?? legacyBitrate, "%.1f Mbps"))
+                metric("显示刷新率", format(rdStats?.displayRefreshHz.map(Double.init) ?? positive(displayRefreshHz), "%.0f Hz"))
+                metric("GPU 渲染", format(positive(measuredGpuMs), "%.2f ms"))
+                metric("合并丢帧", "\(coalescedDrops)")
+            }
+            if let sessionHandle {
+                Divider()
+                qualityControls(sessionHandle)
             }
         }
-        .animation(reduceMotion ? nil : CcMotion.easeSlow, value: isExpanded)
+        .padding(14)
+        .frame(width: 292)
+        .task(id: sessionHandle) { await loadSettings() }
     }
 
-    private var edgeHandle: some View {
+    private func metric(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            Text(value).monospacedDigit()
+        }
+        .font(.caption)
+    }
+
+    private func positive(_ value: Double) -> Double? { value > 0 ? value : nil }
+
+    private func format(_ value: Double?, _ pattern: String) -> String {
+        guard let value else { return "—" }
+        return String(format: pattern, value)
+    }
+
+    private func qualityControls(_ handle: UInt64) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("传输协议", selection: Binding(get: { transport }, set: { mode in
+                if let mode { changeTransport(mode, handle: handle) }
+            })) {
+                if transport == nil { Text("—").tag(nil as StreamTransportMode?) }
+                ForEach(StreamTransportMode.allCases, id: \.self) { mode in
+                    Text(mode.displayName).tag(Optional(mode))
+                }
+            }
+            .disabled(transport == nil || isSaving)
+            if let transportError { Text(transportError).font(.caption).foregroundStyle(.secondary) }
+
+            Picker("Sunshine 码率", selection: Binding(get: { bitrate?.bitrateMbps }, set: { value in
+                if let value { changeBitrate(value, handle: handle) }
+            })) {
+                if let current = bitrate?.bitrateMbps {
+                    if StreamBitratePreset(rawValue: current) == nil {
+                        Text(StreamBitratePreset.label(for: current)).tag(Optional(current))
+                    }
+                } else {
+                    Text("—").tag(nil as UInt32?)
+                }
+                ForEach(StreamBitratePreset.allCases, id: \.self) { preset in
+                    Text(preset.displayName).tag(Optional(preset.rawValue))
+                }
+            }
+            .disabled(bitrate == nil || isSaving)
+            if let bitrateError { Text(bitrateError).font(.caption).foregroundStyle(.secondary) }
+        }
+        .pickerStyle(.menu)
+    }
+
+    private func loadSettings() async {
+        guard sessionHandle != nil else { return }
+        transport = nil
+        bitrate = nil
+        transportError = nil
+        bitrateError = nil
+        do {
+            let setting = try await service.getTransportMode()
+            guard !Task.isCancelled else { return }
+            transport = setting.mode
+        } catch {
+            guard !Task.isCancelled else { return }
+            transportError = "无法读取传输协议，请检查连接组件版本。"
+        }
+        do {
+            let setting = try await service.getStreamBitrate()
+            guard !Task.isCancelled else { return }
+            bitrate = setting
+        } catch {
+            guard !Task.isCancelled else { return }
+            bitrateError = "无法读取码率，请检查连接组件版本。"
+        }
+    }
+
+    private func changeTransport(_ mode: StreamTransportMode, handle: UInt64) {
+        guard mode != transport, !isSaving else { return }
+        isSaving = true
+        transportError = nil
+        Task {
+            defer { isSaving = false }
+            do {
+                transport = try await service.setTransportMode(mode, peerId: peerId, sessionHandle: handle).mode
+            } catch {
+                transportError = "无法切换传输协议，请检查连接后重试。"
+            }
+        }
+    }
+
+    private func changeBitrate(_ value: UInt32, handle: UInt64) {
+        guard let bitrate, value != bitrate.bitrateMbps, !isSaving else { return }
+        isSaving = true
+        bitrateError = nil
+        Task {
+            defer { isSaving = false }
+            do {
+                self.bitrate = try await service.setStreamBitrate(
+                    value, chroma444: bitrate.chroma444, peerId: peerId, sessionHandle: handle
+                )
+            } catch {
+                bitrateError = "无法调整码率，请检查连接后重试。"
+            }
+        }
+    }
+}
+
+struct StreamQualityBadge: View {
+    let label: String
+    @Binding var showQualityPanel: Bool
+    let qualityPanel: StreamConnectionQualityPanel
+
+    var body: some View {
         Button {
-            isExpanded.toggle()
+            showQualityPanel.toggle()
         } label: {
-            VStack(spacing: 6) {
-                Image(systemName: KfrIcon.activity.rawValue)
-                    .font(.system(size: 13, weight: .medium))
-                Image(systemName: isExpanded ? KfrIcon.chevronRight.rawValue : KfrIcon.chevronLeft.rawValue)
-                    .font(.system(size: 10, weight: .semibold))
+            HStack(spacing: 4) {
+                Text(label).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
             }
+            .font(CcType.footnote)
             .foregroundStyle(CcPalette.overlayText)
-            .frame(width: 22, height: 72)
-            .background(
-                CcPalette.overlayBg,
-                in: UnevenRoundedRectangle(
-                    topLeadingRadius: 10,
-                    bottomLeadingRadius: 10,
-                    bottomTrailingRadius: 0,
-                    topTrailingRadius: 0
-                )
-            )
-            .overlay {
-                UnevenRoundedRectangle(
-                    topLeadingRadius: 10,
-                    bottomLeadingRadius: 10,
-                    bottomTrailingRadius: 0,
-                    topTrailingRadius: 0
-                )
-                .strokeBorder(CcPalette.overlayBorder, lineWidth: 1)
-                .allowsHitTesting(false)
-            }
+            .padding(.horizontal, 7)
+            .frame(height: 22)
+            .background(CcPalette.overlayBtn, in: Capsule())
         }
         .buttonStyle(.plain)
-        .help(isExpanded ? "收起连接质量面板" : "展开连接质量面板")
-        .accessibilityLabel(isExpanded ? "收起连接质量面板" : "展开连接质量面板")
-    }
-
-    private var qualityCard: some View {
-        VStack(alignment: .leading, spacing: CcSpace.s2) {
-            HStack(spacing: 6) {
-                Image(systemName: KfrIcon.activity.rawValue)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(CcPalette.overlayText)
-                Text("连接质量")
-                    .font(CcType.footnoteMedium)
-                    .foregroundStyle(CcPalette.overlayText)
-                Spacer()
-                Text(healthStatus.label)
-                    .font(CcType.caption)
-                    .foregroundStyle(healthStatus.color)
-                    .padding(.horizontal, 8)
-                    .frame(height: 20)
-                    .background(healthStatus.color.opacity(0.16), in: Capsule())
-            }
-
-            metricRow("路径", routeLabel)
-            metricRow("编码", codecLabel)
-            metricRow("分辨率", resolutionLabel)
-
-            overlayDivider
-
-            metricRow("RTT", rttLabel)
-            metricRow("码率", bitrateLabel)
-            metricRow("丢帧", dropsLabel)
-
-            overlayDivider
-
-            metricRow("呈现", renderLabel)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(width: 240)
-        .modifier(CcGlassSurface(
-            shape: RoundedRectangle(cornerRadius: CcRadius.card),
-            tint: CcPalette.overlayBg,
-            dark: true
-        ))
-    }
-
-    private func metricRow(_ label: String, _ value: String) -> some View {
-        HStack(spacing: CcSpace.s3) {
-            Text(label)
-                .font(CcType.caption)
-                .foregroundStyle(CcPalette.overlayMuted)
-            Spacer()
-            Text(value)
-                .font(CcType.captionMono.monospacedDigit())
-                .foregroundStyle(CcPalette.overlayText)
-                .lineLimit(1)
-        }
-    }
-
-    private var overlayDivider: some View {
-        Rectangle()
-            .fill(CcPalette.overlayBorder)
-            .frame(height: 1)
-            .padding(.vertical, 2)
+        .help("连接质量")
+        .accessibilityLabel("连接质量，\(label)")
+        .popover(isPresented: $showQualityPanel, arrowEdge: .bottom) { qualityPanel }
     }
 }

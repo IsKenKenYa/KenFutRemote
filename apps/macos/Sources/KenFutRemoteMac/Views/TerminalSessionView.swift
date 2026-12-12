@@ -1,4 +1,30 @@
+import AppKit
+import SwiftTerm
 import SwiftUI
+
+struct TerminalSize: Encodable, Equatable, Sendable {
+    static let terminalID: Int32 = 0
+    let terminal_id = TerminalSize.terminalID
+    let rows: UInt16
+    let cols: UInt16
+
+    init?(columns: Int, rows: Int) {
+        guard columns > 0, rows > 0, let cols = UInt16(exactly: columns),
+              let rows = UInt16(exactly: rows) else { return nil }
+        self.cols = cols
+        self.rows = rows
+    }
+}
+
+struct TerminalInput: Encodable, Sendable {
+    let terminal_id = TerminalSize.terminalID
+    let data: String
+
+    init?(_ bytes: ArraySlice<UInt8>) {
+        guard !bytes.isEmpty, let data = String(bytes: bytes, encoding: .utf8) else { return nil }
+        self.data = data
+    }
+}
 
 struct TerminalSessionView: View {
     let service: KfrRdService
@@ -11,27 +37,20 @@ struct TerminalSessionView: View {
     @State private var attempt = UUID()
     @State private var nextPassword: String?
     @State private var challenge: KfrRdAuthenticationChallenge?
-    @State private var size = TerminalSize(terminal_id: 0, rows: 24, cols: 80)
+    @State private var surface = TerminalSurface()
+    @State private var size: TerminalSize?
     @State private var opened = false
-    @State private var transcript = AttributedString()
-    @State private var command = ""
     @State private var status = "正在连接远端终端…"
     @State private var errorMessage: String?
-    @State private var sending = false
+    @State private var commands: AsyncStream<Command>.Continuation?
 
-    private struct TerminalSize: Encodable, Equatable, Sendable {
-        let terminal_id: Int32
-        let rows: UInt16
-        let cols: UInt16
-    }
-
-    private struct TerminalInput: Encodable, Sendable {
-        let terminal_id: Int32
-        let data: String
+    private enum Command: Sendable {
+        case input(TerminalInput)
+        case resize(TerminalSize)
     }
 
     private struct TerminalID: Encodable, Sendable {
-        let terminal_id: Int32
+        let terminal_id = TerminalSize.terminalID
     }
 
     var body: some View {
@@ -43,42 +62,10 @@ struct TerminalSessionView: View {
                 Text(status).foregroundStyle(.secondary)
                 Button("关闭") { dismiss() }
             }
-            GeometryReader { geometry in
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        Text(transcript)
-                            .font(.system(size: 12, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Color.clear.frame(height: 1).id("终端末尾")
-                    }
-                    .padding(8)
-                    .background(.black.opacity(0.08), in: .rect(cornerRadius: 8))
-                    .onChange(of: transcript) { _, _ in proxy.scrollTo("终端末尾", anchor: .bottom) }
-                }
-                .onChange(of: geometry.size, initial: true) { _, size in resize(size) }
-            }
-            HStack {
-                TextField("输入命令", text: $command)
-                    .font(.system(.body, design: .monospaced))
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(sendCommand)
-                    .onKeyPress(.tab) {
-                        send("\t")
-                        return .handled
-                    }
-                    .onKeyPress("c", phases: .down) { press in
-                        guard press.modifiers == .control else { return .ignored }
-                        send("\u{03}")
-                        return .handled
-                    }
-                Button("发送", action: sendCommand)
-                Button("Tab") { send("\t") }
-                    .keyboardShortcut(.tab, modifiers: [])
-                Button("中断命令") { send("\u{03}") }
-                    .keyboardShortcut("c", modifiers: .control)
-            }
-            .disabled(!opened || sending)
+            RemoteTerminalView(surface: surface, input: send, resize: resize)
+                .id(attempt)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityLabel("远程终端")
             if let errorMessage {
                 Text(errorMessage).font(.footnote).foregroundStyle(CcPalette.danger)
             }
@@ -99,9 +86,10 @@ struct TerminalSessionView: View {
         status = "正在连接远端终端…"
         let password = nextPassword ?? cachedPassword ?? ""
         nextPassword = nil
-        var parser = TerminalAnsiParser()
+        let (events, outgoing) = AsyncStream<Command>.makeStream()
         var link: KfrRdSessionLink?
-        var requestedTerminal = false
+        var openingSize: TerminalSize?
+        var commandTask: Task<Void, Never>?
         do {
             let openedLink = try await service.openSession(peerId: peerId, password: password, mode: .terminal)
             link = openedLink
@@ -115,36 +103,39 @@ struct TerminalSessionView: View {
                         opened = false
                         status = "等待身份验证"
                         challenge = required
-                    case .terminal(let output) where output.terminalId == size.terminal_id:
+                    case .terminal(let output) where output.terminalId == TerminalSize.terminalID:
                         if output.closed {
                             status = opened ? "终端已关闭" : "远端未能打开终端"
                             opened = false
-                            requestedTerminal = false
+                            openingSize = nil
                             break terminalEvents
                         } else if let error = output.error, !error.isEmpty {
                             errorMessage = "远端终端报错，请检查对方设备的终端权限。"
                         } else {
-                            opened = true
-                            status = "已连接"
-                            if !output.data.isEmpty {
-                                let (nextParser, nextTranscript) = await TerminalAnsiParser.render(
-                                    output.data, parser: parser, transcript: transcript
-                                )
-                                guard current == attempt, !Task.isCancelled else { break terminalEvents }
-                                parser = nextParser
-                                transcript = nextTranscript
+                            if !opened {
+                                opened = true
+                                status = "已连接"
+                                if let size, size != openingSize { outgoing.yield(.resize(size)) }
                             }
+                            if !output.data.isEmpty { await surface.feed(output.data) }
                         }
                     default:
                         break
                     }
                     if event.type == .sessionState {
-                        if event.state == "connected", !requestedTerminal {
+                        if event.state == "connected", openingSize == nil {
                             challenge = nil
                             onAuthenticated(password)
                             status = "正在打开远端终端…"
-                            try await call(openedLink.handle, .open, size)
-                            requestedTerminal = true
+                            guard let terminalSize = surface.gridSize ?? size ?? TerminalSize(columns: 80, rows: 24) else {
+                                throw KfrRdBridgeError.invalidResponse("读取终端尺寸")
+                            }
+                            size = terminalSize
+                            try await call(openedLink.handle, .open, terminalSize)
+                            openingSize = terminalSize
+                            guard current == attempt, !Task.isCancelled else { break }
+                            commands = outgoing
+                            commandTask = Task { await forward(events, handle: openedLink.handle, attempt: current) }
                         } else if event.state == "error", challenge != nil {
                             continue
                         } else if ["closed", "disconnected", "failed", "error"].contains(event.state ?? "") {
@@ -157,23 +148,27 @@ struct TerminalSessionView: View {
                 }
             }
         } catch {
-            if current == attempt {
+            if current == attempt && !Task.isCancelled {
                 errorMessage = error.localizedDescription
                 status = "连接已停止"
             }
         }
+        if current == attempt {
+            commands = nil
+            handle = nil
+            opened = false
+        }
+        outgoing.finish()
+        commandTask?.cancel()
+        await commandTask?.value
         if let link {
-            if requestedTerminal {
-                do { try await call(link.handle, .close, TerminalID(terminal_id: size.terminal_id)) }
+            if openingSize != nil {
+                do { try await call(link.handle, .close, TerminalID()) }
                 catch {
                     if current == attempt && !Task.isCancelled { errorMessage = error.localizedDescription }
                 }
             }
             await service.closeSession(link.handle)
-        }
-        if current == attempt {
-            handle = nil
-            opened = false
         }
     }
 
@@ -193,150 +188,130 @@ struct TerminalSessionView: View {
         try await service.perform { try $0.terminalCall(handle, operation: operation, parameters: parameters) }
     }
 
-    private func resize(_ viewport: CGSize) {
-        let newSize = TerminalSize(terminal_id: size.terminal_id,
-            rows: UInt16(clamping: max(1, Int((viewport.height - 16) / 16))),
-            cols: UInt16(clamping: max(1, Int((viewport.width - 16) / 8))))
-        guard newSize != size else { return }
-        size = newSize
-        guard opened, let handle else { return }
-        Task {
-            do { try await call(handle, .resize, newSize) }
-            catch { errorMessage = error.localizedDescription }
+    private func forward(_ events: AsyncStream<Command>, handle: UInt64, attempt current: UUID) async {
+        for await event in events {
+            guard current == attempt, !Task.isCancelled else { return }
+            do {
+                switch event {
+                case .input(let input): try await call(handle, .input, input)
+                case .resize(let size): try await call(handle, .resize, size)
+                }
+            } catch {
+                if current == attempt && !Task.isCancelled { errorMessage = error.localizedDescription }
+            }
         }
     }
 
-    private func sendCommand() {
-        send(command.isEmpty ? "\n" : command + "\r", clearCommand: true)
+    private func resize(_ newSize: TerminalSize) {
+        guard newSize != size else { return }
+        size = newSize
+        if opened { commands?.yield(.resize(newSize)) }
     }
 
-    private func send(_ text: String, clearCommand: Bool = false) {
-        guard opened, let handle, !sending else { return }
-        sending = true
-        let submittedCommand = command
-        let input = TerminalInput(terminal_id: size.terminal_id, data: text)
-        Task {
-            defer { sending = false }
-            do {
-                try await call(handle, .input, input)
-                if clearCommand, command == submittedCommand { command = "" }
-            } catch {
-                errorMessage = error.localizedDescription
-            }
+    private func send(_ bytes: ArraySlice<UInt8>) {
+        guard opened, !bytes.isEmpty else { return }
+        guard let input = TerminalInput(bytes) else {
+            errorMessage = "终端输入需要使用 UTF-8 编码。"
+            return
+        }
+        commands?.yield(.input(input))
+    }
+}
+
+@MainActor
+private final class TerminalSurface {
+    weak var view: SwiftTerm.TerminalView?
+
+    var gridSize: TerminalSize? {
+        guard let terminal = view?.getTerminal() else { return nil }
+        return TerminalSize(columns: terminal.cols, rows: terminal.rows)
+    }
+
+    func feed(_ data: Data) async {
+        guard let view else { return }
+        // 大段终端输出分段处理，留出时间处理窗口事件。
+        let chunkBytes = 8_192
+        var offset = data.startIndex
+        while offset < data.endIndex, !Task.isCancelled {
+            let end = min(offset + chunkBytes, data.endIndex)
+            view.feed(byteArray: ArraySlice(data[offset..<end]))
+            offset = end
+            if offset < data.endIndex { await Task.yield() }
         }
     }
 }
 
-struct TerminalAnsiParser: Sendable {
-    private enum State: Sendable {
-        case text, escape, escapeIntermediate, csi, controlString, controlStringEscape
+private struct RemoteTerminalView: NSViewRepresentable {
+    let surface: TerminalSurface
+    let input: (ArraySlice<UInt8>) -> Void
+    let resize: (TerminalSize) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(input: input, resize: resize) }
+
+    func makeNSView(context: Context) -> FocusedTerminalView {
+        let view = FocusedTerminalView(frame: .zero)
+        view.terminalDelegate = context.coordinator
+        surface.view = view
+        return view
     }
 
-    private static let colors: [Color] = [
-        .black, .red, .green, .yellow, .blue, .purple, .cyan, .white,
-        .gray, .pink, .mint, .orange, .indigo, .purple, .teal, .white,
-    ]
-    private var state = State.text
-    private var foreground: Int?
-    private var parameters: [UInt8] = []
-    private var text: [UInt8] = []
+    func updateNSView(_ view: FocusedTerminalView, context: Context) {
+        context.coordinator.input = input
+        context.coordinator.resize = resize
+    }
 
-    static func render(_ data: Data, parser: Self, transcript: AttributedString) async -> (Self, AttributedString) {
-        var parser = parser
-        var transcript = transcript
-        transcript.append(parser.parse(data))
-        if transcript.characters.count > 65_536 {
-            let end = transcript.endIndex
-            let start = transcript.characters.index(end, offsetBy: -16_384)
-            transcript = AttributedString(transcript[start..<end])
+    final class FocusedTerminalView: SwiftTerm.TerminalView {
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if window?.firstResponder === self,
+               event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+               event.charactersIgnoringModifiers == "c" {
+                if let text = getSelection(), !text.isEmpty {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.setString(text, forType: .string)
+                }
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
         }
-        return (parser, transcript)
-    }
 
-    mutating func parse(_ data: Data) -> AttributedString {
-        var output = AttributedString()
-        for byte in data {
-            switch state {
-            case .text:
-                if byte == 0x1B {
-                    flush(into: &output)
-                    state = .escape
-                } else if byte >= 0x20 && byte != 0x7F || byte == 0x09 || byte == 0x0A || byte == 0x0D {
-                    text.append(byte)
-                }
-            case .escape:
-                switch byte {
-                case 0x5B:
-                    parameters.removeAll(keepingCapacity: true)
-                    state = .csi
-                case 0x5D, 0x50, 0x58, 0x5E, 0x5F: state = .controlString
-                case 0x20...0x2F: state = .escapeIntermediate
-                case 0x1B: break
-                default: state = .text
-                }
-            case .escapeIntermediate:
-                if byte == 0x1B { state = .escape }
-                else if !(0x20...0x2F).contains(byte) { state = .text }
-            case .csi:
-                switch byte {
-                case 0x40...0x7E:
-                    if byte == 0x6D, parameters.count < 64 { applySGR() }
-                    state = .text
-                case 0x1B: state = .escape
-                case 0x18, 0x1A: state = .text
-                default:
-                    if parameters.count < 64 { parameters.append(byte) }
-                }
-            case .controlString:
-                if byte == 0x07 { state = .text }
-                else if byte == 0x1B { state = .controlStringEscape }
-            case .controlStringEscape:
-                if byte == 0x5C || byte == 0x07 { state = .text }
-                else if byte != 0x1B { state = .controlString }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                window.makeFirstResponder(self)
             }
         }
-        flush(into: &output, preservePartialUTF8: true)
-        return output
     }
 
-    private mutating func flush(into output: inout AttributedString, preservePartialUTF8: Bool = false) {
-        guard !text.isEmpty else { return }
-        var end = text.count
-        if preservePartialUTF8, let lead = text.indices.reversed().prefix(4).first(where: { text[$0] & 0xC0 != 0x80 }) {
-            let expected = switch text[lead] {
-            case 0xC2...0xDF: 2
-            case 0xE0...0xEF: 3
-            case 0xF0...0xF4: 4
-            default: 1
-            }
-            if end - lead < expected { end = lead }
+    @MainActor
+    final class Coordinator: @preconcurrency TerminalViewDelegate {
+        var input: (ArraySlice<UInt8>) -> Void
+        var resize: (TerminalSize) -> Void
+
+        init(input: @escaping (ArraySlice<UInt8>) -> Void, resize: @escaping (TerminalSize) -> Void) {
+            self.input = input
+            self.resize = resize
         }
-        guard end > 0 else { return }
-        var run = AttributedString(String(decoding: text[..<end], as: UTF8.self))
-        if let foreground { run.foregroundColor = Self.colors[foreground] }
-        output.append(run)
-        text.removeFirst(end)
-    }
 
-    private mutating func applySGR() {
-        let fields = String(decoding: parameters, as: UTF8.self).split(separator: ";", omittingEmptySubsequences: false)
-        if fields.isEmpty { foreground = nil }
-        var remainingColorFields = 0
-        for (index, field) in fields.enumerated() {
-            if remainingColorFields > 0 {
-                remainingColorFields -= 1
-                continue
-            }
-            switch field.isEmpty ? 0 : Int(field) {
-            case 0, 39: foreground = nil
-            case let color? where (30...37).contains(color): foreground = color - 30
-            case let color? where (90...97).contains(color): foreground = color - 82
-            case 38, 48, 58:
-                if index + 1 < fields.count {
-                    remainingColorFields = fields[index + 1] == "2" ? 4 : 2
-                }
-            default: break
-            }
+        func send(source: SwiftTerm.TerminalView, data: ArraySlice<UInt8>) { input(data) }
+
+        func sizeChanged(source: SwiftTerm.TerminalView, newCols: Int, newRows: Int) {
+            guard let size = TerminalSize(columns: newCols, rows: newRows) else { return }
+            resize(size)
+        }
+
+        func setTerminalTitle(source: SwiftTerm.TerminalView, title: String) {}
+        func hostCurrentDirectoryUpdate(source: SwiftTerm.TerminalView, directory: String?) {}
+        func scrolled(source: SwiftTerm.TerminalView, position: Double) {}
+        func rangeChanged(source: SwiftTerm.TerminalView, startY: Int, endY: Int) {}
+
+        func clipboardCopy(source: SwiftTerm.TerminalView, content: Data) {
+            guard let text = String(data: content, encoding: .utf8), !text.isEmpty else { return }
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
         }
     }
 }

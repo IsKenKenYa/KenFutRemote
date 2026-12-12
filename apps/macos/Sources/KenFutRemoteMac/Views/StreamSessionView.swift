@@ -38,13 +38,12 @@ struct StreamSessionView: View {
     @State private var activeStreamPreset: StreamPreset
     @State private var dismissedLoadWarning: String?
     @State private var filterMode: CaptureFilterMode = .sckWindowFilter
-    @State private var showTelemetryOsd: Bool = false
+    @State private var showQualityPanel = false
 
     @State private var measuredRenderFps: Double = 0
     @State private var measuredCaptureFps: Double = 0
     @State private var displayRefreshHz: Double = 0
     @State private var measuredGpuMs: Double = 0
-    @State private var measuredEncodeMs: Double = 0
     @State private var coalescedDrops: Int = 0
     @State private var pixelFormatLabel: String = "NV12"
     @State private var captureWidth: Int = 0
@@ -67,7 +66,6 @@ struct StreamSessionView: View {
     @State private var isConfirmingQuit = false
     @State private var didNotifyDisconnect = false
     @State private var liveRouteTag: String?
-    @State private var inputEvents: AsyncStream<StreamInputEvent>.Continuation?
     @State private var clipboardSync = MacClipboardSyncController()
     @State private var clipboardSyncEnabled: Bool = true
     @State private var remoteAudioEnabled: Bool = true
@@ -145,10 +143,22 @@ struct StreamSessionView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { notification in
-            if notification.object as? NSWindow === streamWindowRef.window { isFullScreen = true }
+            if notification.object as? NSWindow === streamWindowRef.window {
+                showQualityPanel = false
+                isFullScreen = true
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { notification in
-            if notification.object as? NSWindow === streamWindowRef.window { isFullScreen = false }
+            if notification.object as? NSWindow === streamWindowRef.window {
+                showQualityPanel = false
+                isFullScreen = false
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
+            if notification.object as? NSWindow === streamWindowRef.window { triggerDisconnect() }
+        }
+        .onChange(of: showQualityPanel) { _, isOpen in
+            if isOpen { input.releaseHeldInput() }
         }
         .alert("结束远控会话？", isPresented: $isConfirmingQuit) {
             Button("仅断开当前会话", action: triggerDisconnect)
@@ -208,7 +218,6 @@ struct StreamSessionView: View {
                 onStatsUpdate: { stats in
                     Task { @MainActor in
                         measuredRenderFps = stats.fps
-                        measuredEncodeMs = stats.encodeMs
                         measuredGpuMs = stats.gpuMs
                         coalescedDrops = stats.coalescedDrops
                         pixelFormatLabel = stats.pixelFormatLabel
@@ -299,26 +308,6 @@ struct StreamSessionView: View {
                 )
             }
 
-            if isFullScreen || showTelemetryOsd {
-                StreamConnectionQualityPanel(
-                isExpanded: $showTelemetryOsd,
-                isLocalMacLoopback: isLocalMacLoopback,
-                routeLabel: qualityRouteLabel,
-                rdStats: rdStats,
-                measuredRenderFps: measuredRenderFps,
-                measuredCaptureFps: measuredCaptureFps,
-                displayRefreshHz: displayRefreshHz,
-                activeTargetFps: activeTargetFps,
-                measuredGpuMs: measuredGpuMs,
-                measuredEncodeMs: measuredEncodeMs,
-                coalescedDrops: coalescedDrops,
-                captureWidth: captureWidth,
-                captureHeight: captureHeight,
-                pixelFormatLabel: pixelFormatLabel
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-            }
-
             if isFullScreen { streamControls }
 
             if let warning = activeHighLoadWarning, warning != dismissedLoadWarning {
@@ -370,7 +359,8 @@ struct StreamSessionView: View {
                 activeTargetFps: $activeTargetFps,
                 activeStreamPreset: $activeStreamPreset,
                 filterMode: $filterMode,
-                showQualityPanel: $showTelemetryOsd,
+                showQualityPanel: $showQualityPanel,
+                qualityPanel: qualityPanel,
                 remotePrivacyEnabled: $remotePrivacyEnabled,
                 remoteAudioEnabled: $remoteAudioEnabled,
                 localAudioMuted: $localAudioMuted,
@@ -412,10 +402,34 @@ struct StreamSessionView: View {
         )
     }
 
+    private var qualityPanel: StreamConnectionQualityPanel {
+        StreamConnectionQualityPanel(
+            isLocalMacLoopback: isLocalMacLoopback,
+            routeLabel: qualityRouteLabel,
+            rdStats: rdStats,
+            measuredRenderFps: measuredRenderFps,
+            measuredCaptureFps: measuredCaptureFps,
+            displayRefreshHz: displayRefreshHz,
+            measuredGpuMs: measuredGpuMs,
+            coalescedDrops: coalescedDrops,
+            captureWidth: captureWidth,
+            captureHeight: captureHeight,
+            pixelFormatLabel: pixelFormatLabel,
+            service: rdService,
+            peerId: session.device.id.contains(":") ? nil : session.device.id,
+            sessionHandle: rdReady ? rdLink?.handle : nil
+        )
+    }
+
     private func triggerDisconnect() {
         guard !didNotifyDisconnect else { return }
         didNotifyDisconnect = true
+        let handle = rdLink?.handle
         pauseRemoteSession()
+        if let handle {
+            let service = rdService
+            service.sessionTeardownQueue.async { service.closeSessionSync(handle) }
+        }
         if let source = captureSource {
             captureSource = nil
             Task { await source.stop() }
@@ -535,13 +549,12 @@ struct StreamSessionView: View {
         }
         var link: KfrRdSessionLink?
         var statsTask: Task<Void, Never>?
-        var remoteInputTask: Task<Void, Never>?
         do {
             let connected = try await rdService.openSession(peerId: session.device.id, password: password, mode: mode, video: video)
             link = connected
             if current == attempt, !Task.isCancelled, !didNotifyDisconnect {
                 rdLink = connected
-                remoteInputTask = setupInput(handle: connected.handle, attempt: current)
+                setupInput(connected, attempt: current)
                 statsTask = pollStats(handle: connected.handle, attempt: current)
                 for await event in connected.events where event.sessionHandle == connected.handle {
                     guard attempt == current, !didNotifyDisconnect, !Task.isCancelled else { break }
@@ -561,37 +574,56 @@ struct StreamSessionView: View {
         }
         statsTask?.cancel()
         if current == attempt { pauseRemoteSession() }
-        await remoteInputTask?.value
-        if let link { await rdService.closeSession(link.handle, video: video) }
+        if let link { await rdService.closeSession(link.handle) }
     }
 
-    private func setupInput(handle: UInt64, attempt current: UUID) -> Task<Void, Never> {
-        let (events, continuation) = AsyncStream<StreamInputEvent>.makeStream()
-        inputEvents = continuation
-        input.attach { event in continuation.yield(event) }
-        localKeyMonitor = monitorStreamKeyboard(
-            windowRef: streamWindowRef, input: input, target: session.device.platform,
-            settings: { keyboardSettings },
-            onQuit: { isConfirmingQuit = true }
-        )
-        return Task {
-            for await event in events {
-                do {
-                    try await rdService.perform { bridge in
-                        if event == .sas { try bridge.sendSas(handle) }
-                        else { try bridge.sendInput(handle, event.rustDeskJSON()) }
-                    }
-                } catch {
-                    let now = ContinuousClock.now
-                    if current == attempt, rdReady,
-                       lastInputErrorAt.map({ $0.duration(to: now) >= .seconds(3) }) ?? true {
-                        lastInputErrorAt = now
-                        diagnostics.log(level: "WARN", category: "input", error.localizedDescription)
-                        showCommandToast("远端未收到此输入，请重试。")
+    private func setupInput(_ link: KfrRdSessionLink, attempt current: UUID) {
+        let reportError: @MainActor @Sendable (String) -> Void = { message in
+            let now = ContinuousClock.now
+            if current == attempt, rdReady,
+               lastInputErrorAt.map({ $0.duration(to: now) >= .seconds(3) }) ?? true {
+                lastInputErrorAt = now
+                diagnostics.log(level: "WARN", category: "input", message)
+                showCommandToast("远端未收到此输入，请重试。")
+            }
+        }
+        func dispatch(_ transmissions: [StreamInputBatchCoalescer.Transmission]) {
+            guard !transmissions.isEmpty else { return }
+            link.inputQueue.async {
+                for transmission in transmissions {
+                    do {
+                        try transmission.send(on: link.bridge, handle: link.handle)
+                    } catch {
+                        let message = error.localizedDescription
+                        Task { await reportError(message) }
                     }
                 }
             }
         }
+
+        var batch = StreamInputBatchCoalescer()
+        var flushTask: Task<Void, Never>?
+        input.attach(supportsReleaseAll: link.bridge.supportsBinaryInput) { event in
+            dispatch(batch.append(event))
+            if batch.hasPendingMove {
+                guard flushTask == nil else { return }
+                flushTask = Task { @MainActor in
+                    try? await Task.sleep(for: StreamInputBatchCoalescer.motionInterval)
+                    guard !Task.isCancelled else { return }
+                    flushTask = nil
+                    dispatch(batch.flush())
+                }
+            } else {
+                flushTask?.cancel()
+                flushTask = nil
+            }
+        }
+        localKeyMonitor = monitorStreamKeyboard(
+            windowRef: streamWindowRef, input: input, target: session.device.platform,
+            settings: { keyboardSettings },
+            isQualityPanelOpen: { showQualityPanel },
+            onQuit: { isConfirmingQuit = true }
+        )
     }
 
     private func pollStats(handle: UInt64, attempt current: UUID) -> Task<Void, Never> {
@@ -691,6 +723,11 @@ struct StreamSessionView: View {
             }
         case .routeChanged:
             liveRouteTag = event.routeTag
+        case .quality:
+            if case .quality(let stats) = event.payload {
+                rdStats = stats
+                if stats.fps > 0 { measuredCaptureFps = stats.fps }
+            }
         case .displays:
             if let displays = event.displays, let index = event.activeIndex {
                 remoteDisplays = displays
@@ -750,20 +787,8 @@ struct StreamSessionView: View {
 
     private var qualityRouteLabel: String {
         if isLocalMacLoopback { return "本机预览" }
-        switch liveRouteTag {
-        case "DERP-Relay-PQ", "DERP-Relay", "QUIC-Relay-PQ", "QUIC-Relay", "Relay", "relay":
-            return "中转 · 加密"
-        case "WG-P2P-IPv6-PQ", "WG-P2P-IPv6", "IPv6":
-            return "P2P 直连 (IPv6)"
-        case "WG-P2P-Cone-PQ", "WG-P2P-Cone", "WG-P2P-NAT4-PQ", "WG-P2P-NAT4", "WG":
-            return "P2P 直连"
-        case "P2P", "Direct", "LAN", "direct":
-            return "直连 · 加密"
-        case let tag?:
-            return tag
-        case nil:
-            return "等待连接"
-        }
+        return StreamTransportMode.routeLabel(transportTier: rdStats?.transportTier,
+                                              routeTag: liveRouteTag ?? rdStats?.routeTag)
     }
 
     private var fileTransferHandle: UInt64? {
@@ -904,9 +929,8 @@ struct StreamSessionView: View {
         terminalPassword = nil
         authentication = nil
         activeSheet = nil
+        showQualityPanel = false
         input.detach()
-        inputEvents?.finish()
-        inputEvents = nil
         removeRemoteKeyboardMonitor()
         rdStats = nil
         liveRouteTag = nil

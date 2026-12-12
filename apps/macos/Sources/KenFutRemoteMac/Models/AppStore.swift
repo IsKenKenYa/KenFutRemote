@@ -308,10 +308,18 @@ final class AppStore {
         if activeSession?.id == sessionId { activeSession = activeSessionsById.values.first }
     }
 
-    func shutdownForExit() {
+    func shutdownForExit() async {
         eventTask?.cancel()
         eventTask = nil
         privacyScreen.deactivate()
+        for input in streamInputs.values { input.detach() }
+        let service = rdService
+        await withCheckedContinuation { continuation in
+            service.sessionTeardownQueue.async {
+                service.closeAllSessionsSync()
+                continuation.resume()
+            }
+        }
     }
 
     private static func loadPreference<Value: Decodable>(
@@ -342,6 +350,7 @@ enum StreamInputEvent: Equatable, Sendable {
     case button(Int32, Bool)
     case wheel(Int32, Int32)
     case key(UInt16, Bool, UInt8)
+    case releaseAll
     case text(String)
     case sas
 }
@@ -353,6 +362,7 @@ final class StreamInputRouter {
     private let mayControl: Bool
     private var hostAllowsInput = false
     private var deliver: ((StreamInputEvent) -> Void)?
+    @ObservationIgnored private var supportsReleaseAll = false
     @ObservationIgnored private var heldButtons: Set<Int32> = []
     @ObservationIgnored private var heldKeys: Set<UInt16> = []
     @ObservationIgnored private var physicalKeys: [UInt16: UInt16] = [:]
@@ -367,7 +377,8 @@ final class StreamInputRouter {
     var canControl: Bool { mayControl && hostAllowsInput && deliver != nil }
     var acceptsInput: Bool { canControl && !isViewOnly }
 
-    func attach(_ deliver: @escaping (StreamInputEvent) -> Void) {
+    func attach(supportsReleaseAll: Bool = false, _ deliver: @escaping (StreamInputEvent) -> Void) {
+        self.supportsReleaseAll = supportsReleaseAll
         self.deliver = deliver
     }
 
@@ -405,6 +416,9 @@ final class StreamInputRouter {
             }
         case .text(let text):
             guard !text.isEmpty, text.utf8.count <= StreamInputEvent.maxTextBytes else { return }
+        case .releaseAll:
+            releaseHeldInput()
+            return
         default:
             break
         }
@@ -457,12 +471,16 @@ final class StreamInputRouter {
     }
 
     func releaseHeldInput() {
-        for button in heldButtons { deliver?(.button(button, false)) }
-        for code in heldKeys { deliver?(.key(code, false, 0)) }
+        let shouldReleaseAll = acceptsInput
+        if !supportsReleaseAll {
+            for button in heldButtons { deliver?(.button(button, false)) }
+            for code in heldKeys { deliver?(.key(code, false, 0)) }
+        }
         heldButtons.removeAll()
         heldKeys.removeAll()
         physicalKeys.removeAll()
         deferredCommands.removeAll()
         suppressedCommandTaps.removeAll()
+        if shouldReleaseAll { deliver?(.releaseAll) }
     }
 }
