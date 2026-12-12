@@ -504,6 +504,14 @@ impl Client {
         }
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
+            #[cfg(feature = "kfr-embedded")]
+            let stream_type = if peer.parse::<std::net::IpAddr>().is_ok_and(kfr_lan_ip) {
+                "LAN"
+            } else {
+                "TCP"
+            };
+            #[cfg(not(feature = "kfr-embedded"))]
+            let stream_type = "TCP";
             return Ok((
                 (
                     connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
@@ -511,7 +519,7 @@ impl Client {
                     true,
                     None,
                     None,
-                    "TCP",
+                    stream_type,
                 ),
                 (0, "".to_owned()),
                 false,
@@ -519,6 +527,14 @@ impl Client {
         }
         // Allow connect to {domain}:{port}
         if hbb_common::is_domain_port_str(peer) {
+            #[cfg(feature = "kfr-embedded")]
+            let stream_type = if peer.parse::<SocketAddr>().is_ok_and(|addr| kfr_lan_ip(addr.ip())) {
+                "LAN"
+            } else {
+                "TCP"
+            };
+            #[cfg(not(feature = "kfr-embedded"))]
+            let stream_type = "TCP";
             let standard = connect_tcp_local(peer, None, CONNECT_TIMEOUT);
             #[cfg(feature = "kfr-tailscale-ipv6")]
             let standard = async {
@@ -541,7 +557,7 @@ impl Client {
                     .map(|(stream, _)| stream)
             };
             return Ok((
-                (standard.await?, true, None, None, "TCP"),
+                (standard.await?, true, None, None, stream_type),
                 (0, "".to_owned()),
                 false,
             ));
@@ -1558,7 +1574,11 @@ impl Client {
                 .as_ref()
                 .and_then(|socket| socket.peer_addr().ok());
             direct_futures.push(
-                Self::connect_overlay_tcp(peer, peer_v6, peer_id, &signed_id_pk, key).boxed(),
+                Self::connect_overlay_tcp(
+                    peer, peer_v6, peer_id, &signed_id_pk, key,
+                    #[cfg(feature = "kfr-embedded")]
+                    interface.clone(),
+                ).boxed(),
             );
         }
         if allow_tcp_punch {
@@ -1569,6 +1589,7 @@ impl Client {
                 async move {
                     #[allow(unused_mut)]
                     let mut conn = fut.await?;
+                    let stream_type = if cfg!(feature = "kfr-embedded") && is_local { "LAN" } else { "TCP" };
                     // 同一个 TCP 监听组只接收一个连接，SYN 成功并不代表对端接受了连接。
                     #[cfg(feature = "kfr-tailscale-ipv6")]
                     if race_overlay_tcp {
@@ -1576,9 +1597,9 @@ impl Client {
                             peer_id, signed_identity, key, &mut conn, false,
                         )
                         .await?;
-                        return Ok((conn, None, "TCP", true, Some(pk)));
+                        return Ok((conn, None, stream_type, true, Some(pk)));
                     }
-                    Ok((conn, None, "TCP", true, None))
+                    Ok((conn, None, stream_type, true, None))
                 }
                 .boxed(),
             );
@@ -1776,6 +1797,7 @@ impl Client {
         peer_id: &str,
         signed_id_pk: &[u8],
         key: &str,
+        #[cfg(feature = "kfr-embedded")] interface: impl Interface,
     ) -> ResultType<(
         Stream,
         Option<KcpStream>,
@@ -1783,7 +1805,7 @@ impl Client {
         bool,
         Option<Option<Vec<u8>>>,
     )> {
-        use crate::kfr_direct_race::{ordered_candidates, race, PROBE_TIMEOUT_MS};
+        use crate::kfr_direct_race::{ordered_candidates, PROBE_TIMEOUT_MS};
 
         let cache = tokio::task::spawn_blocking(config::LanPeers::load).await?;
         let discovered = cache
@@ -1795,21 +1817,38 @@ impl Client {
             .map(|ip| SocketAddr::new(ip, peer.port()));
         let addresses =
             discovered.chain(peer_v6.map(|addr| SocketAddr::new(addr.ip(), peer.port())));
-        let mut candidates = ordered_candidates(addresses.filter(|addr| *addr != peer));
-        let last = candidates
-            .pop()
-            .ok_or_else(|| anyhow!("No overlay TCP candidate"))?;
-        let connect = |addr| async move {
+        let addresses = addresses.filter(|addr| *addr != peer);
+        #[cfg(feature = "kfr-embedded")]
+        let (addresses, preferred) = {
+            let addresses: Vec<_> = addresses.collect();
+            tokio::task::spawn_blocking(move || {
+                let preferred = interface.kfr_direct_candidates(&addresses);
+                (addresses, preferred)
+            }).await?
+        };
+        #[cfg(not(feature = "kfr-embedded"))]
+        let preferred: Vec<(SocketAddr, &'static str)> = Vec::new();
+        let candidates: Vec<_> = if preferred.is_empty() {
+            ordered_candidates(addresses).into_iter().map(|addr| (addr, "Direct TCP")).collect()
+        } else {
+            preferred
+        };
+        if candidates.is_empty() {
+            bail!("No overlay TCP candidate");
+        }
+        let connect = |(addr, stream_type)| async move {
             timeout(PROBE_TIMEOUT_MS, async {
                 let mut conn = connect_tcp_local(addr, None, PROBE_TIMEOUT_MS).await?;
                 let pk = Self::secure_connection_inner(peer_id, signed_id_pk, key, &mut conn, true)
                     .await?
                     .ok_or_else(|| anyhow!("Missing direct peer identity"))?;
-                Ok((conn, None, "Direct TCP", true, Some(Some(pk))))
+                Ok((conn, None, stream_type, true, Some(Some(pk))))
             })
             .await?
         };
-        race(candidates, connect, connect(last)).await
+        select_ok(candidates.into_iter().map(|candidate| connect(candidate).boxed()))
+            .await
+            .map(|(winner, _)| winner)
     }
 
     /// Establish secure connection with the server.
@@ -2209,6 +2248,14 @@ impl Client {
         });
 
         None
+    }
+}
+
+#[cfg(feature = "kfr-embedded")]
+fn kfr_lan_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
     }
 }
 
@@ -3193,6 +3240,8 @@ struct ConnToken {
 pub struct LoginConfigHandler {
     id: String,
     pub conn_type: ConnType,
+    #[cfg(feature = "kfr-embedded")]
+    pub kfr_stream_bitrate: Option<KfrStreamBitrate>,
     pub is_terminal_admin: bool,
     hash: Hash,
     password: Vec<u8>, // remember password for reconnect
@@ -3864,10 +3913,24 @@ impl LoginConfigHandler {
             msg.disable_clipboard = BoolOption::Yes.into();
         }
         msg.supported_decoding = MessageField::some(self.get_supported_decoding());
+        #[cfg(feature = "kfr-embedded")]
+        if let Some(profile) = &self.kfr_stream_bitrate {
+            msg.kfr_stream_bitrate = MessageField::some(profile.clone());
+        }
         Some(msg)
     }
 
     pub fn get_supported_decoding(&self) -> SupportedDecoding {
+        #[allow(unused_mut)]
+        let mut decoding = self.decoder_capabilities();
+        #[cfg(feature = "kfr-embedded")]
+        if let Some(profile) = &self.kfr_stream_bitrate {
+            decoding.prefer_chroma = if profile.chroma_444 { Chroma::I444 } else { Chroma::I420 }.into();
+        }
+        decoding
+    }
+
+    fn decoder_capabilities(&self) -> SupportedDecoding {
         #[cfg(all(target_os = "macos", feature = "kfr-zero-copy"))]
         {
             let annex_b_egress = scrap::codec::egress::hook_for(self.session_id)
@@ -4362,6 +4425,14 @@ impl LoginConfigHandler {
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
         msg_out
+    }
+
+    #[cfg(feature = "kfr-embedded")]
+    pub fn update_kfr_stream_bitrate(&mut self, profile: KfrStreamBitrate) -> Message {
+        self.kfr_stream_bitrate = Some(profile.clone());
+        let mut message = self.update_supported_decodings();
+        message.mut_misc().mut_option().kfr_stream_bitrate = MessageField::some(profile);
+        message
     }
 
     pub fn restart_remote_device(&self) -> Message {
@@ -5439,6 +5510,10 @@ async fn send_switch_login_request(
 pub trait Interface: Send + Clone + 'static + Sized {
     /// Send message data to remote peer.
     fn send(&self, data: Data);
+    #[cfg(feature = "kfr-embedded")]
+    fn kfr_direct_candidates(&self, _: &[SocketAddr]) -> Vec<(SocketAddr, &'static str)> {
+        Vec::new()
+    }
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str);
     fn handle_login_error(&self, err: &str) -> bool;
     fn handle_peer_info(&self, pi: PeerInfo);

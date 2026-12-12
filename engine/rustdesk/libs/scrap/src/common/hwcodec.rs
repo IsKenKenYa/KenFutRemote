@@ -63,7 +63,7 @@ pub struct HwRamEncoder {
 }
 
 impl EncoderApi for HwRamEncoder {
-    fn new(cfg: EncoderCfg, _i444: bool) -> ResultType<Self>
+    fn new_with_bitrate(cfg: EncoderCfg, _i444: bool, kbps: Option<u32>) -> ResultType<Self>
     where
         Self: Sized,
     {
@@ -74,7 +74,7 @@ impl EncoderApi for HwRamEncoder {
                     Self::bitrate(&config.name, config.width, config.height, config.quality);
                 #[cfg(feature = "kfr-high-fps")]
                 let bitrate = bitrate_at_fps(bitrate, config.fps);
-                let bitrate = Self::check_bitrate_range(&config, bitrate);
+                let bitrate = Self::check_bitrate_range(&config, kbps.unwrap_or(bitrate));
                 let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
                 let ctx = EncodeContext {
                     name: config.name.clone(),
@@ -180,7 +180,7 @@ impl EncoderApi for HwRamEncoder {
         false
     }
 
-    fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
+    fn set_quality_with_bitrate(&mut self, ratio: f32, kbps: Option<u32>) -> ResultType<()> {
         let bitrate = Self::bitrate(
             &self.config.name,
             self.config.width,
@@ -189,6 +189,7 @@ impl EncoderApi for HwRamEncoder {
         );
         #[cfg(feature = "kfr-high-fps")]
         let bitrate = bitrate_at_fps(bitrate, self.config.fps);
+        let bitrate = kbps.unwrap_or(bitrate);
         if bitrate > 0 {
             let bitrate = Self::check_bitrate_range(&self.config, bitrate);
             self.encoder

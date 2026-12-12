@@ -202,14 +202,17 @@ mod webrtc {
 }
 
 impl EncoderApi for AomEncoder {
-    fn new(cfg: crate::codec::EncoderCfg, i444: bool) -> ResultType<Self>
+    fn new_with_bitrate(cfg: crate::codec::EncoderCfg, i444: bool, kbps: Option<u32>) -> ResultType<Self>
     where
         Self: Sized,
     {
         match cfg {
             crate::codec::EncoderCfg::AOM(config) => {
                 let i = call_aom_ptr!(aom_codec_av1_cx());
-                let c = webrtc::enc_cfg(i, config, i444)?;
+                let mut c = webrtc::enc_cfg(i, config, i444)?;
+                if let Some(kbps) = kbps {
+                    c.rc_target_bitrate = kbps;
+                }
 
                 let mut ctx = Default::default();
                 // Flag options: AOM_CODEC_USE_PSNR and AOM_CODEC_USE_HIGHBITDEPTH
@@ -258,12 +261,12 @@ impl EncoderApi for AomEncoder {
         false
     }
 
-    fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
+    fn set_quality_with_bitrate(&mut self, ratio: f32, kbps: Option<u32>) -> ResultType<()> {
         let mut c = unsafe { *self.ctx.config.enc.to_owned() };
         let (q_min, q_max) = Self::calc_q_values(ratio);
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
-        c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
+        c.rc_target_bitrate = kbps.unwrap_or_else(|| Self::bitrate(self.width as _, self.height as _, ratio));
         call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
         Ok(())
     }

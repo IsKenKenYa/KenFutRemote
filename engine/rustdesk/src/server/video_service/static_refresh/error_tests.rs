@@ -26,7 +26,7 @@ struct State {
 struct ScriptedEncoder(Rc<RefCell<State>>);
 
 impl EncoderApi for ScriptedEncoder {
-    fn new(_: EncoderCfg, _: bool) -> ResultType<Self> {
+    fn new_with_bitrate(_: EncoderCfg, _: bool, _: Option<u32>) -> ResultType<Self> {
         unreachable!()
     }
     fn encode_to_message(&mut self, input: EncodeInput, _: i64) -> ResultType<VideoFrame> {
@@ -53,7 +53,7 @@ impl EncoderApi for ScriptedEncoder {
     fn input_texture(&self) -> bool {
         false
     }
-    fn set_quality(&mut self, _: f32) -> ResultType<()> {
+    fn set_quality_with_bitrate(&mut self, _: f32, _: Option<u32>) -> ResultType<()> {
         unreachable!()
     }
     fn bitrate(&self) -> u32 {

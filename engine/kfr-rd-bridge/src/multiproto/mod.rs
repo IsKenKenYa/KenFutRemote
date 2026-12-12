@@ -1,0 +1,284 @@
+pub mod pacer;
+pub mod rs_fec;
+pub mod udp_fec;
+pub mod usb_wired;
+
+use std::{
+    collections::HashSet,
+    net::{IpAddr, SocketAddr, UdpSocket},
+};
+
+use serde::{Deserialize, Serialize};
+
+pub(crate) mod settings;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    #[default]
+    Auto,
+    UsbWired,
+    LanDirect,
+    Ipv6Direct,
+    KfrUdpFec,
+    RustdeskCompat,
+}
+
+impl TransportMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::UsbWired => "usb_wired",
+            Self::LanDirect => "lan_direct",
+            Self::Ipv6Direct => "ipv6_direct",
+            Self::KfrUdpFec => "kfr_udp_fec",
+            Self::RustdeskCompat => "rustdesk_compat",
+        }
+    }
+
+    pub fn from_option(value: &str) -> Result<Self, &'static str> {
+        use serde::de::value::{Error, StrDeserializer};
+        if value.is_empty() {
+            return Ok(Self::Auto);
+        }
+        Self::deserialize(StrDeserializer::<Error>::new(value))
+            .map_err(|_| "Invalid transport mode")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportTier {
+    UsbWired,
+    LanDirect,
+    TailscaleVip,
+    Ipv6Direct,
+    KfrUdpFec,
+    #[default]
+    RustdeskCompat,
+    Relay,
+}
+
+impl TransportTier {
+    pub fn unpaced(self) -> bool {
+        matches!(self, Self::UsbWired | Self::LanDirect)
+    }
+
+    pub fn bypass_abr(self) -> bool {
+        self == Self::UsbWired
+    }
+
+    pub fn bitrate_ceiling_mbps(self) -> u32 {
+        if self.unpaced() {
+            librustdesk::MAX_STREAM_BITRATE_MBPS
+        } else {
+            librustdesk::DEFAULT_ROUTE_LIMIT_MBPS
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AvailableRoutes {
+    pub usb_wired: bool,
+    pub lan_direct: bool,
+    pub tailscale_vip: bool,
+    pub ipv6_direct: bool,
+    pub kfr_udp_fec: bool,
+    pub rustdesk_compat: bool,
+    pub relay: bool,
+}
+
+pub(crate) fn preferred_direct_candidates(
+    mode: TransportMode,
+    addresses: &[SocketAddr],
+    interfaces: &[usb_wired::UsbInterfaceInfo],
+) -> Vec<(SocketAddr, &'static str)> {
+    use TransportTier::*;
+    if matches!(
+        mode,
+        TransportMode::RustdeskCompat | TransportMode::KfrUdpFec
+    ) {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<_> = addresses
+        .iter()
+        .copied()
+        .filter(|addr| addr.port() != 0 && seen.insert(*addr))
+        .filter_map(|addr| {
+            let ip = addr.ip().to_canonical();
+            let label = if is_tailscale(ip) {
+                "Tailscale"
+            } else {
+                match ip {
+                    IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() => "LAN",
+                    IpAddr::V6(ip) if ip.is_unique_local() || ip.is_unicast_link_local() => "LAN",
+                    IpAddr::V6(ip) if ip.segments()[0] & 0xe000 == 0x2000 => "IPv6",
+                    _ => return None,
+                }
+            };
+            let usb_wired = !interfaces.is_empty()
+                && route_source(addr)
+                    .is_some_and(|local| interfaces.iter().any(|interface| interface.ip == local));
+            let routes = AvailableRoutes {
+                usb_wired,
+                lan_direct: label == "LAN",
+                tailscale_vip: label == "Tailscale",
+                ipv6_direct: label == "IPv6",
+                ..AvailableRoutes::default()
+            };
+            let rank = match routes.select(mode)? {
+                UsbWired => 0,
+                LanDirect => 1,
+                TailscaleVip => 2,
+                Ipv6Direct => 3,
+                _ => return None,
+            };
+            Some((rank, addr, label))
+        })
+        .collect();
+    candidates.sort_unstable();
+    let Some(&(best, _, _)) = candidates.first() else {
+        return Vec::new();
+    };
+    candidates
+        .into_iter()
+        .take_while(|(rank, _, _)| *rank == best)
+        .take(8)
+        .map(|(_, addr, label)| (addr, label))
+        .collect()
+}
+
+fn route_source(address: SocketAddr) -> Option<IpAddr> {
+    let socket = UdpSocket::bind(if address.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })
+    .ok()?;
+    socket.connect(address).ok()?;
+    Some(socket.local_addr().ok()?.ip().to_canonical())
+}
+
+fn is_tailscale(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => matches!(ip.octets(), [100, 64..=127, ..]),
+        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+impl AvailableRoutes {
+    pub fn select(self, mode: TransportMode) -> Option<TransportTier> {
+        use TransportTier::*;
+
+        let preferred = match mode {
+            TransportMode::Auto => [
+                (self.usb_wired, UsbWired),
+                (self.lan_direct, LanDirect),
+                (self.tailscale_vip, TailscaleVip),
+                (self.ipv6_direct, Ipv6Direct),
+                (self.kfr_udp_fec, KfrUdpFec),
+            ]
+            .into_iter()
+            .find_map(|(available, tier)| available.then_some(tier)),
+            TransportMode::UsbWired => self.usb_wired.then_some(UsbWired),
+            TransportMode::LanDirect => self.lan_direct.then_some(LanDirect),
+            TransportMode::Ipv6Direct => self.ipv6_direct.then_some(Ipv6Direct),
+            TransportMode::KfrUdpFec => self.kfr_udp_fec.then_some(KfrUdpFec),
+            TransportMode::RustdeskCompat => self.rustdesk_compat.then_some(RustdeskCompat),
+        };
+        preferred
+            .or(self.rustdesk_compat.then_some(RustdeskCompat))
+            .or(self.relay.then_some(Relay))
+    }
+
+    /// 物理接口存在时仍需确认连接使用该接口的地址。
+    pub fn from_rustdesk(
+        direct: bool,
+        local_ip: IpAddr,
+        direct_type: &str,
+        interfaces: &[usb_wired::UsbInterfaceInfo],
+    ) -> Self {
+        if !direct {
+            return Self {
+                relay: true,
+                ..Self::default()
+            };
+        }
+        let local_ip = local_ip.to_canonical();
+        let usb_wired = interfaces.iter().any(|interface| interface.ip == local_ip);
+        let tailscale_vip = direct_type == "Tailscale" || is_tailscale(local_ip);
+        Self {
+            usb_wired,
+            lan_direct: direct_type == "LAN" && !tailscale_vip,
+            tailscale_vip,
+            ipv6_direct: !tailscale_vip && (local_ip.is_ipv6() || direct_type == "IPv6"),
+            rustdesk_compat: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TransportMode as Mode, TransportTier as Tier, *};
+
+    #[test]
+    fn respects_overrides_and_reports_only_available_routes() {
+        let routes = AvailableRoutes {
+            usb_wired: true,
+            lan_direct: true,
+            tailscale_vip: true,
+            ipv6_direct: true,
+            kfr_udp_fec: true,
+            rustdesk_compat: true,
+            relay: true,
+        };
+        assert_eq!(routes.select(Mode::Auto), Some(Tier::UsbWired));
+        assert_eq!(routes.select(Mode::LanDirect), Some(Tier::LanDirect));
+        assert_eq!(routes.select(Mode::Ipv6Direct), Some(Tier::Ipv6Direct));
+        assert_eq!(routes.select(Mode::KfrUdpFec), Some(Tier::KfrUdpFec));
+        assert_eq!(
+            routes.select(Mode::RustdeskCompat),
+            Some(Tier::RustdeskCompat)
+        );
+        let v6 = AvailableRoutes {
+            ipv6_direct: true,
+            relay: true,
+            ..AvailableRoutes::default()
+        };
+        assert_eq!(v6.select(Mode::Auto), Some(Tier::Ipv6Direct));
+        assert_eq!(v6.select(Mode::UsbWired), Some(Tier::Relay));
+        assert!(Tier::UsbWired.bypass_abr());
+        assert!(Tier::LanDirect.unpaced());
+        assert_eq!(Tier::UsbWired.bitrate_ceiling_mbps(), 500);
+    }
+
+    #[test]
+    fn a_connected_usb_adapter_does_not_turn_a_relay_or_wifi_into_usb() {
+        let interfaces = [usb_wired::UsbInterfaceInfo {
+            name: "en5".into(),
+            ip: "169.254.0.2".parse().unwrap(),
+            kind: usb_wired::UsbInterfaceKind::ThunderboltBridge,
+        }];
+        let usb_ip = interfaces[0].ip;
+        assert_eq!(
+            AvailableRoutes::from_rustdesk(true, usb_ip, "LAN", &interfaces).select(Mode::Auto),
+            Some(Tier::UsbWired)
+        );
+        assert_eq!(
+            AvailableRoutes::from_rustdesk(false, usb_ip, "LAN", &interfaces).select(Mode::Auto),
+            Some(Tier::Relay)
+        );
+        assert_eq!(
+            AvailableRoutes::from_rustdesk(
+                true,
+                "192.168.0.2".parse().unwrap(),
+                "LAN",
+                &interfaces
+            )
+            .select(Mode::Auto),
+            Some(Tier::LanDirect)
+        );
+    }
+}

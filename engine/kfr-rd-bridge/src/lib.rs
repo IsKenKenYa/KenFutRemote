@@ -5,6 +5,7 @@ mod ffi;
 mod input;
 #[cfg(target_os = "macos")]
 mod mac_video;
+pub mod multiproto;
 mod rpc;
 mod service;
 mod session;

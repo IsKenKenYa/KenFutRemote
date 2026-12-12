@@ -1,4 +1,5 @@
 use super::{GenericService, VideoFrameController, VideoSource};
+use super::super::sunshine_bitrate::SharpeningRefresh;
 use base::message_proto::Message;
 use hbb_common::{bail, ResultType};
 use scrap::{
@@ -86,6 +87,7 @@ pub(super) struct StaticRefresh<'a> {
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
+    sharpening: SharpeningRefresh,
     #[cfg(all(windows, feature = "vram"))]
     has_texture: bool,
 }
@@ -140,12 +142,14 @@ impl<'a> StaticRefresh<'a> {
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
+            sharpening: SharpeningRefresh::default(),
             #[cfg(all(windows, feature = "vram"))]
             has_texture: false,
         }
     }
 
     pub(super) fn on_frame(&mut self, _frame: &EncodeInput) {
+        self.sharpening.content_changed(Instant::now());
         self.repeat_output_counter = 0;
         self.repeat_output_limit = 0;
         self.repeat_no_outputs = 0;
@@ -180,6 +184,7 @@ impl<'a> StaticRefresh<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn try_encode(
         &mut self,
         yuv: &[u8],
@@ -189,6 +194,20 @@ impl<'a> StaticRefresh<'a> {
         ms: i64,
         encoder: &mut Encoder,
         frame_controller: &mut VideoFrameController,
+    ) -> ResultType<()> {
+        self.try_encode_with_sharpening(yuv, spf, quality, now, ms, encoder, frame_controller, None)
+    }
+
+    pub(super) fn try_encode_with_sharpening(
+        &mut self,
+        yuv: &[u8],
+        spf: Duration,
+        quality: f32,
+        now: Instant,
+        ms: i64,
+        encoder: &mut Encoder,
+        frame_controller: &mut VideoFrameController,
+        bitrate_target: Option<u32>,
     ) -> ResultType<()> {
         let spf = spf.max(Duration::from_secs(1) / MAX_REPEAT_FPS);
         if self
@@ -211,7 +230,6 @@ impl<'a> StaticRefresh<'a> {
                     CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1
                 ))
             || self.repeat_no_outputs >= MAX_REPEAT_NO_OUTPUTS
-            || self.repeat_output_counter >= self.repeat_output_limit
             || {
                 #[cfg(not(test))]
                 let elapsed = self.last_encode.elapsed();
@@ -229,6 +247,10 @@ impl<'a> StaticRefresh<'a> {
         {
             return Ok(());
         }
+        let sharpening = bitrate_target.is_some() && self.sharpening.should_refresh(now);
+        if self.repeat_output_counter >= self.repeat_output_limit && !sharpening {
+            return Ok(());
+        }
         let frame = if yuv.is_empty() {
             None
         } else {
@@ -244,7 +266,14 @@ impl<'a> StaticRefresh<'a> {
                 Ok(())
             })?;
 
+            let sharper = sharpening && !encoder.is_hardware() && quality < BR_BEST;
+            if sharper {
+                encoder.set_quality_with_bitrate(BR_BEST, bitrate_target)?;
+            }
             let result = encoder.encode_to_message(frame, ms);
+            if sharper {
+                encoder.set_quality_with_bitrate(quality, bitrate_target)?;
+            }
             self.last_encode = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9) {
                 Instant::now()
             } else {
@@ -344,7 +373,7 @@ mod tests {
     struct CountingEncoder(Rc<Cell<usize>>);
 
     impl EncoderApi for CountingEncoder {
-        fn new(_: EncoderCfg, _: bool) -> ResultType<Self> {
+        fn new_with_bitrate(_: EncoderCfg, _: bool, _: Option<u32>) -> ResultType<Self> {
             unreachable!()
         }
 
@@ -370,7 +399,7 @@ mod tests {
             false
         }
 
-        fn set_quality(&mut self, _: f32) -> ResultType<()> {
+        fn set_quality_with_bitrate(&mut self, _: f32, _: Option<u32>) -> ResultType<()> {
             unreachable!()
         }
 

@@ -9,6 +9,7 @@ pub struct QualityStatus {
     pub fps: HashMap<usize, i32>,
     pub delay: Option<i32>,
     pub target_bitrate: Option<i32>,
+    pub kfr_target_bitrate_kbps: Option<u32>,
     pub codec_format: Option<CodecFormat>,
     pub chroma: Option<String>,
 }

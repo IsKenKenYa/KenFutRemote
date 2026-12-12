@@ -192,6 +192,13 @@ pub enum EncoderCfg {
 pub trait EncoderApi {
     fn new(cfg: EncoderCfg, i444: bool) -> ResultType<Self>
     where
+        Self: Sized,
+    {
+        Self::new_with_bitrate(cfg, i444, None)
+    }
+
+    fn new_with_bitrate(cfg: EncoderCfg, i444: bool, kbps: Option<u32>) -> ResultType<Self>
+    where
         Self: Sized;
 
     fn encode_to_message(&mut self, frame: EncodeInput, ms: i64) -> ResultType<VideoFrame>;
@@ -201,7 +208,11 @@ pub trait EncoderApi {
     #[cfg(feature = "vram")]
     fn input_texture(&self) -> bool;
 
-    fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
+    fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
+        self.set_quality_with_bitrate(ratio, None)
+    }
+
+    fn set_quality_with_bitrate(&mut self, ratio: f32, kbps: Option<u32>) -> ResultType<()>;
 
     fn bitrate(&self) -> u32;
 
@@ -264,17 +275,21 @@ pub enum EncodingUpdate {
 
 impl Encoder {
     pub fn new(config: EncoderCfg, i444: bool) -> ResultType<Encoder> {
+        Self::new_with_bitrate(config, i444, None)
+    }
+
+    pub fn new_with_bitrate(config: EncoderCfg, i444: bool, kbps: Option<u32>) -> ResultType<Encoder> {
         log::info!("new encoder: {config:?}, i444: {i444}");
         match config {
             EncoderCfg::VPX(_) => Ok(Encoder {
-                codec: Box::new(VpxEncoder::new(config, i444)?),
+                codec: Box::new(VpxEncoder::new_with_bitrate(config, i444, kbps)?),
             }),
             EncoderCfg::AOM(_) => Ok(Encoder {
-                codec: Box::new(AomEncoder::new(config, i444)?),
+                codec: Box::new(AomEncoder::new_with_bitrate(config, i444, kbps)?),
             }),
 
             #[cfg(feature = "hwcodec")]
-            EncoderCfg::HWRAM(_) => match HwRamEncoder::new(config, i444) {
+            EncoderCfg::HWRAM(_) => match HwRamEncoder::new_with_bitrate(config, i444, kbps) {
                 Ok(hw) => Ok(Encoder {
                     codec: Box::new(hw),
                 }),
@@ -286,7 +301,7 @@ impl Encoder {
                 }
             },
             #[cfg(feature = "vram")]
-            EncoderCfg::VRAM(_) => match VRamEncoder::new(config, i444) {
+            EncoderCfg::VRAM(_) => match VRamEncoder::new_with_bitrate(config, i444, kbps) {
                 Ok(tex) => Ok(Encoder {
                     codec: Box::new(tex),
                 }),

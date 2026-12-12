@@ -35,7 +35,8 @@ use crate::{
     api::{self, SessionCredentialError},
     config::{LIFECYCLE, STATE},
     ffi::{INVALID, UNAVAILABLE, VideoCallback, boundary},
-    input::Input,
+    input::{BinaryInput, Input, KfrRdInputEvent},
+    multiproto::settings::StreamSettings,
     rpc::validate_peer,
     session_ui::{MAX_RECONNECT_ATTEMPTS, SessionUi},
 };
@@ -54,6 +55,7 @@ pub(crate) struct Connection {
     task: Mutex<Option<JoinHandle<()>>>,
     video: Mutex<Option<VideoEgressRegistration>>,
     commands: Mutex<()>,
+    binary_input: Mutex<BinaryInput>,
     pending_connect: CancellationToken,
 }
 
@@ -115,6 +117,10 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
             None,
             "",
         );
+        if video_target.is_some() {
+            let settings = StreamSettings::read(|key| login.get_option(key)).map_err(|_| INVALID)?;
+            ui.configure_stream(|current| *current = settings);
+        }
         if mode == Mode::ViewOnly {
             login.set_session_view_only();
         }
@@ -165,6 +171,7 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
             task: Mutex::new(Some(task)),
             video: Mutex::new(video),
             commands: Mutex::new(()),
+            binary_input: Mutex::new(BinaryInput::default()),
             pending_connect,
         }),
     );
@@ -328,6 +335,36 @@ pub(crate) fn set_preferred_codec(
     Ok(())
 }
 
+pub(crate) fn update_stream_settings(
+    peer_id: Option<&str>,
+    session_handle: Option<u64>,
+    options: &[(&str, &str)],
+    apply: impl FnOnce(&mut StreamSettings),
+) -> Result<(), &'static str> {
+    let session = video_session(peer_id, session_handle)?;
+    let session_peer = session.as_ref().map(|session| session.peer_id()).transpose()?;
+    if let Some(peer) = peer_id.or(session_peer.as_deref()) {
+        PeerConfig::update_stream_options(peer, options, None)
+            .map_err(|_| "Could not save peer stream settings")?;
+    } else {
+        let locked = hbb_common::config::OVERWRITE_SETTINGS.read().unwrap();
+        if options.iter().any(|(key, value)| locked.get(*key).is_some_and(|v| v != value)) {
+            return Err("Stream settings are locked");
+        }
+        drop(locked);
+        Config::update_options(options).map_err(|_| "Could not save stream settings")?;
+    }
+    if let Some(session) = session {
+        session.command(|| {
+            let profile = session.session.ui_handler.configure_stream(apply);
+            let mut login = session.session.lc.write().map_err(|_| UNAVAILABLE)?;
+            let message = login.update_kfr_stream_bitrate(profile);
+            session.send_command(Data::Message(message))
+        }).map_err(|_| STREAM_UNAVAILABLE)?;
+    }
+    Ok(())
+}
+
 fn video_session(
     peer_id: Option<&str>,
     handle: Option<u64>,
@@ -362,6 +399,13 @@ impl Connection {
     pub(crate) fn stop(&self) {
         {
             let _commands = self.commands.lock().unwrap();
+            let mut input = self.binary_input.lock().unwrap();
+            if self.session.ui_handler.connected() && let Ok(sender) = self.sender() {
+                // 通道关闭时，远端会按会话释放输入。
+                if input.release(&sender).is_err() {
+                    hbb_common::log::trace!("Input channel closed during disconnect");
+                }
+            }
             if self.session.ui_handler.begin_stop() {
                 self.pending_connect.cancel();
             }
@@ -453,6 +497,16 @@ impl Connection {
 
     pub(crate) fn send_input(&self, input: &str) -> Command {
         self.apply_input(Input::parse(input)?)
+    }
+
+    pub(crate) fn send_input_events(&self, events: &[KfrRdInputEvent]) -> Command {
+        let mut input = self.binary_input.lock().unwrap();
+        let keyboard = self.session.server_keyboard_enabled.read().unwrap();
+        if self.mode != Mode::Control || !self.session.ui_handler.connected() || !*keyboard {
+            return Err(UNAVAILABLE);
+        }
+        let sender = self.session.sender.read().unwrap();
+        input.send(events, &self.session, sender.as_ref().ok_or(UNAVAILABLE)?)
     }
 
     pub(crate) fn set_clipboard(&self, text: String) -> Command {

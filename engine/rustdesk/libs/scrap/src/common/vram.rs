@@ -56,7 +56,7 @@ pub struct VRamEncoder {
 }
 
 impl EncoderApi for VRamEncoder {
-    fn new(cfg: EncoderCfg, _i444: bool) -> ResultType<Self>
+    fn new_with_bitrate(cfg: EncoderCfg, _i444: bool, kbps: Option<u32>) -> ResultType<Self>
     where
         Self: Sized,
     {
@@ -70,6 +70,7 @@ impl EncoderApi for VRamEncoder {
                 );
                 #[cfg(feature = "kfr-high-fps")]
                 let bitrate = crate::hwcodec::bitrate_at_fps(bitrate, config.fps);
+                let bitrate = kbps.unwrap_or(bitrate);
                 let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
                 let ctx = EncodeContext {
                     f: config.feature.clone(),
@@ -169,7 +170,7 @@ impl EncoderApi for VRamEncoder {
         true
     }
 
-    fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
+    fn set_quality_with_bitrate(&mut self, ratio: f32, kbps: Option<u32>) -> ResultType<()> {
         let bitrate = Self::bitrate(
             self.ctx.f.data_format,
             self.ctx.d.width as _,
@@ -178,6 +179,7 @@ impl EncoderApi for VRamEncoder {
         );
         #[cfg(feature = "kfr-high-fps")]
         let bitrate = crate::hwcodec::bitrate_at_fps(bitrate, self.ctx.d.framerate as u32);
+        let bitrate = kbps.unwrap_or(bitrate);
         if bitrate > 0 {
             self.encoder.set_bitrate(bitrate as _).map_err(|code| {
                 anyhow!("failed to set VRAM encoder bitrate to {bitrate} kbps: {code}")

@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering},
@@ -7,7 +8,7 @@ use std::{
 };
 
 use base::message_proto::{
-    CursorData, CursorPosition, DisplayInfo, FileEntry, FileType, PeerInfo, SwitchDisplay,
+    CursorData, CursorPosition, DisplayInfo, FileEntry, FileType, KfrStreamBitrate, PeerInfo, SwitchDisplay,
     TerminalResponse, WindowsSession, terminal_response,
 };
 use hbb_common::{
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 use crate::{
     config::{Callback, Events},
     ffi::{INVALID, UNAVAILABLE, VideoCallback},
+    multiproto::{AvailableRoutes, TransportTier, preferred_direct_candidates, settings::StreamSettings, usb_wired},
 };
 
 const CONNECTING: u8 = 0;
@@ -56,7 +58,32 @@ struct Telemetry {
     rtt_ms: i32,
     fps: i32,
     bitrate_kbps: f64,
-    windows_peer: bool,
+    target_bitrate_mbps: f64,
+    stream_settings: StreamSettings,
+    routes: AvailableRoutes,
+    transport_tier: TransportTier,
+    peer_platform: String,
+}
+
+impl Telemetry {
+    fn profile(&mut self) -> KfrStreamBitrate {
+        self.transport_tier = self.routes.select(self.stream_settings.mode).unwrap_or_default();
+        self.stream_settings.profile(self.transport_tier)
+    }
+
+    fn json(&self) -> Value {
+        let display = self.displays.get(self.active);
+        let (width, height) = display.map(dimensions).unwrap_or_default();
+        json!({
+            "fps": self.fps, "rtt_ms": self.rtt_ms, "route_tag": self.route, "codec": self.codec,
+            "width": width, "height": height, "bitrate_kbps": self.bitrate_kbps,
+            "transport_tier": self.transport_tier,
+            "fec_recovery_rate": 0.0,
+            "target_bitrate_mbps": self.target_bitrate_mbps,
+            "actual_bitrate_mbps": self.bitrate_kbps / 1_000.0,
+            "display_refresh_hz": display.map_or(0, |display| display.refresh_rate_hz),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -161,16 +188,17 @@ impl SessionUi {
     }
 
     pub(crate) fn stats(&self) -> Value {
-        let data = self.telemetry.read().unwrap();
-        let (width, height) = data
-            .displays
-            .get(data.active)
-            .map(dimensions)
-            .unwrap_or_default();
-        json!({
-            "fps": data.fps, "rtt_ms": data.rtt_ms, "route_tag": data.route, "codec": data.codec,
-            "width": width, "height": height, "bitrate_kbps": data.bitrate_kbps,
-        })
+        self.telemetry.read().unwrap().json()
+    }
+
+    pub(crate) fn configure_stream(&self, apply: impl FnOnce(&mut StreamSettings)) -> KfrStreamBitrate {
+        let mut data = self.telemetry.write().unwrap();
+        apply(&mut data.stream_settings);
+        data.profile()
+    }
+
+    pub(crate) fn peer_platform(&self) -> String {
+        self.telemetry.read().unwrap().peer_platform.clone()
     }
 
     pub(crate) fn mouse_position(&self, x: f64, y: f64) -> Result<(i32, i32), i32> {
@@ -337,7 +365,7 @@ impl InvokeUiSession for SessionUi {
                 &mut data,
                 usize::try_from(peer_info.current_display).unwrap_or_default(),
             );
-            data.windows_peer = peer_info.platform == "Windows";
+            data.peer_platform.clone_from(&peer_info.platform);
         }
         self.emit_displays();
         self.events.emit(json!({"type": "peers_changed"}));
@@ -427,6 +455,20 @@ impl InvokeUiSession for SessionUi {
         );
     }
 
+    fn kfr_direct_candidates(&self, addresses: &[SocketAddr]) -> Vec<(SocketAddr, &'static str)> {
+        let mode = self.telemetry.read().unwrap().stream_settings.mode;
+        preferred_direct_candidates(mode, addresses, &usb_interfaces())
+    }
+
+    fn kfr_stream_profile(&self, local_ip: IpAddr, direct: bool, stream_type: &str) -> Option<KfrStreamBitrate> {
+        let usb_interfaces = if direct { usb_interfaces() } else { Vec::new() };
+        let mut data = self.telemetry.write().unwrap();
+        data.routes = AvailableRoutes::from_rustdesk(direct, local_ip, stream_type, &usb_interfaces);
+        data.target_bitrate_mbps = 0.0;
+        data.bitrate_kbps = 0.0;
+        Some(data.profile())
+    }
+
     fn update_quality_status(&self, quality: QualityStatus) {
         let mut data = self.telemetry.write().unwrap();
         if let Some(fps) = quality.fps.get(&data.active) {
@@ -434,6 +476,11 @@ impl InvokeUiSession for SessionUi {
         }
         if let Some(delay) = quality.delay {
             data.rtt_ms = delay.max(0);
+        }
+        if let Some(target) = quality.kfr_target_bitrate_kbps
+            .or_else(|| quality.target_bitrate.map(|target| target.max(0) as u32))
+        {
+            data.target_bitrate_mbps = f64::from(target) / 1_000.0;
         }
         if let Some(codec) = quality.codec_format {
             data.codec = format!("{codec:?}");
@@ -446,6 +493,11 @@ impl InvokeUiSession for SessionUi {
         {
             data.bitrate_kbps = speed * 8.192;
         }
+        let mut quality = data.json();
+        drop(data);
+        quality["type"] = json!("quality");
+        quality["session_handle"] = json!(self.handle);
+        self.events.emit(quality);
     }
 
     fn set_cursor_data(&self, data: CursorData) {
@@ -616,7 +668,7 @@ impl InvokeUiSession for SessionUi {
         let windows = if is_local {
             cfg!(windows)
         } else {
-            self.telemetry.read().unwrap().windows_peer
+            self.telemetry.read().unwrap().peer_platform == "Windows"
         };
         let separator = if windows { '\\' } else { '/' };
         let entries: Vec<_> = files
@@ -790,6 +842,16 @@ fn dimensions(display: &DisplayInfo) -> (u32, u32) {
     (display.width.max(0) as u32, display.height.max(0) as u32)
 }
 
+fn usb_interfaces() -> Vec<usb_wired::UsbInterfaceInfo> {
+    match usb_wired::enumerate() {
+        Ok(interfaces) => interfaces,
+        Err(error) => {
+            hbb_common::log::warn!("Could not enumerate USB network interfaces: {error}");
+            Vec::new()
+        }
+    }
+}
+
 fn is_transient_dial_error(text: &str) -> bool {
     text == "Remote desktop is offline"
         || text.starts_with("Failed to connect via rendezvous server")
@@ -801,6 +863,42 @@ fn is_transient_dial_error(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_events_and_stats_use_the_active_displays_refresh_and_measured_bitrate() {
+        let (events, mut receiver) = Events::channel();
+        let ui = SessionUi::new(17, "example.test".into(), events);
+        ui.set_peer_info(&PeerInfo {
+            displays: vec![
+                DisplayInfo { width: 1920, height: 1080, refresh_rate_hz: 60, ..Default::default() },
+                DisplayInfo { width: 2560, height: 1440, refresh_rate_hz: 144, ..Default::default() },
+            ],
+            ..Default::default()
+        });
+        ui.set_current_display(1);
+        ui.kfr_stream_profile("192.168.1.2".parse().unwrap(), false, "Relay");
+        ui.set_connection_type(true, false, "Relay");
+        ui.update_quality_status(QualityStatus {
+            speed: Some("5000kB/s".into()),
+            fps: [(1, 120)].into(),
+            delay: Some(11),
+            target_bitrate: Some(20_000),
+            kfr_target_bitrate_kbps: Some(50_000),
+            ..Default::default()
+        });
+        let stats = ui.stats();
+        assert_eq!(stats, json!({
+            "fps":120, "rtt_ms":11, "route_tag":"relay", "codec":"",
+            "width":2560, "height":1440, "bitrate_kbps":40_960.0,
+            "transport_tier":"relay", "fec_recovery_rate":0.0, "target_bitrate_mbps":50.0,
+            "actual_bitrate_mbps":40.96, "display_refresh_hz":144,
+        }));
+        let mut event = std::iter::from_fn(|| receiver.try_recv().ok())
+            .find(|event| event["type"] == "quality").unwrap();
+        assert_eq!(event.as_object_mut().unwrap().remove("session_handle"), Some(json!(17)));
+        event.as_object_mut().unwrap().remove("type");
+        assert_eq!(event, stats);
+    }
 
     #[test]
     fn display_hotplug_clamps_capture_and_input_to_a_live_display() {

@@ -1,4 +1,5 @@
 use super::*;
+use super::sunshine_bitrate::{DEFAULT_ROUTE_LIMIT_MBPS, MAX_STREAM_BITRATE_MBPS, MIN_STREAM_BITRATE_MBPS, StreamBitrate};
 use scrap::codec::{Quality, BR_BALANCED, BR_BEST};
 use std::{
     collections::VecDeque,
@@ -273,6 +274,7 @@ impl UserDelay {
 // User session data structure
 #[derive(Default, Debug, Clone)]
 struct UserData {
+    stream_bitrate: Option<(StreamBitrate, u32, bool)>,
     auto_adjust_fps: Option<u32>, // reserve for compatibility
     custom_fps: Option<u32>,
     quality: Option<(i64, Quality)>, // (time, quality)
@@ -421,7 +423,42 @@ impl VideoQoS {
 
     // Check if variable bitrate encoding is supported and enabled
     pub fn in_vbr_state(&self) -> bool {
-        self.abr_config && self.displays.iter().all(|e| e.1.support_changing_quality)
+        self.abr_config && !self.bypass_abr() && self.displays.iter().all(|e| e.1.support_changing_quality)
+    }
+
+    pub fn set_stream_bitrate(&mut self, id: i32, bitrate: StreamBitrate, lan: bool, usb: bool) {
+        if let Some(user) = self.users.get_mut(&id) {
+            let ceiling = if lan || usb { MAX_STREAM_BITRATE_MBPS } else { DEFAULT_ROUTE_LIMIT_MBPS };
+            user.stream_bitrate = Some((bitrate, ceiling, usb));
+            self.adjust_fps();
+        }
+    }
+
+    pub fn sunshine_target_kbps(&self, width: u32, height: u32) -> Option<u32> {
+        let fps = self.highest_fps();
+        self.users.values()
+            .filter_map(|user| user.stream_bitrate)
+            .map(|(bitrate, ceiling, _)| (bitrate.target_mbps(width, height, fps, ceiling) * 1_000.0).round() as u32)
+            .min()
+    }
+
+    pub fn encoder_target_kbps(&self, width: u32, height: u32) -> Option<u32> {
+        self.sunshine_target_kbps(width, height).map(|target| {
+            if !self.in_vbr_state() {
+                return target;
+            }
+            let scale = (self.ratio / self.latest_quality().ratio()).clamp(0.0, 1.0);
+            ((target as f32 * scale).round() as u32).max(MIN_STREAM_BITRATE_MBPS * 1_000)
+        })
+    }
+
+    pub fn sharpening_refresh_enabled(&self) -> bool {
+        self.users.values().any(|user| user.stream_bitrate.is_some())
+    }
+
+    fn bypass_abr(&self) -> bool {
+        !self.users.is_empty()
+            && self.users.values().all(|user| user.stream_bitrate.is_some_and(|(_, _, usb)| usb))
     }
 }
 
@@ -813,7 +850,7 @@ impl VideoQoS {
             }
             return;
         }
-        let cautious = dynamic && self.cautious_ratio_recovery;
+        let cautious = dynamic && self.cautious_ratio_recovery && !self.sharpening_refresh_enabled();
         let interval = if cautious {
             RATIO_CAUTION_INTERVAL
         } else {
@@ -829,7 +866,13 @@ impl VideoQoS {
             let step = self.ratio * (RATIO_CAUTION_STEP_KBPS as f32 / self.bitrate().max(1) as f32);
             self.ratio + step.min(self.ratio * 0.15)
         } else {
-            let fraction = if dynamic { 0.55 } else { 0.65 };
+            let fraction = if self.sharpening_refresh_enabled() {
+                0.80
+            } else if dynamic {
+                0.55
+            } else {
+                0.65
+            };
             let recovered = self.ratio + (target - self.ratio) * fraction;
             if recovered >= target * 0.98 {
                 target
@@ -886,6 +929,10 @@ impl VideoQoS {
     // Adjust fps based on network delay and user response time
     fn adjust_fps(&mut self) {
         let highest_fps = self.highest_fps();
+        if self.bypass_abr() {
+            self.fps = highest_fps;
+            return;
+        }
         // Get minimum fps from all users
         let mut fps = self
             .users
@@ -963,6 +1010,66 @@ impl RttCalculator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::sunshine_bitrate::SharpeningRefresh;
+
+    #[test]
+    fn sunshine_targets_follow_calibrated_curve_and_route_caps() {
+        let auto = StreamBitrate::default();
+        let chroma = StreamBitrate::new(0, true).unwrap();
+        for (w, h, fps, mbps) in [(1920, 1080, 60, 20.0), (2560, 1440, 144, 50.0), (3840, 2160, 165, 120.0)] {
+            assert!((auto.target_mbps(w, h, fps, 500) - mbps).abs() < 0.001);
+            assert!((chroma.target_mbps(w, h, fps, 500) - 2.0 * mbps).abs() < 0.001);
+        }
+        assert_eq!(auto.target_mbps(640, 360, 15, 500), 5.0);
+        assert_eq!(chroma.target_mbps(6_000, 4_000, 1_000, 500), 500.0);
+        assert_eq!(StreamBitrate::new(500, true).unwrap().target_mbps(1920, 1080, 60, 120), 120.0);
+        assert_eq!(StreamBitrate::new(500, true).unwrap().target_mbps(1920, 1080, 60, 500), 500.0);
+        assert!(StreamBitrate::new(4, false).is_none());
+        assert!(StreamBitrate::new(501, false).is_none());
+    }
+
+    #[test]
+    fn sunshine_recovers_proportionally_and_bypasses_congestion_on_usb() {
+        let mut qos = bitrate_qos();
+        let bitrate = StreamBitrate::new(120, false).unwrap();
+        qos.set_stream_bitrate(1, bitrate, false, false);
+        for _ in 0..6 {
+            qos.advance_ms(1_000);
+            qos.user_network_delay(1, 800);
+            qos.update_display_data("screen", 30);
+        }
+        let reduced = qos.encoder_target_kbps(3840, 2160).unwrap();
+        assert!(reduced < 90_000);
+        for _ in 0..4 {
+            qos.advance_ms(1_000);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("screen", 30);
+        }
+        assert!(qos.encoder_target_kbps(3840, 2160).unwrap() >= 114_000);
+        qos.set_stream_bitrate(1, StreamBitrate::new(500, false).unwrap(), true, true);
+        qos.user_custom_fps(1, 60);
+        for _ in 0..6 {
+            qos.advance_ms(1_000);
+            qos.user_network_delay(1, 800);
+            qos.user_delay_response_elapsed(1, 3_000);
+        }
+        assert_eq!(qos.fps(), 60);
+        assert_eq!(qos.encoder_target_kbps(3840, 2160), Some(500_000));
+    }
+
+    #[test]
+    fn sunshine_refreshes_idle_content_periodically_and_resets_on_motion() {
+        let mut refresh = SharpeningRefresh::default();
+        let start = Instant::now();
+        assert!(!refresh.should_refresh(start));
+        refresh.content_changed(start);
+        assert!(!refresh.should_refresh(start + Duration::from_millis(249)));
+        assert!(refresh.should_refresh(start + Duration::from_millis(250)));
+        assert!(!refresh.should_refresh(start + Duration::from_secs(1)));
+        assert!(refresh.should_refresh(start + Duration::from_millis(2250)));
+        refresh.content_changed(start + Duration::from_millis(4250));
+        assert!(!refresh.should_refresh(start + Duration::from_millis(4250)));
+    }
 
     #[cfg(feature = "kfr-high-fps")]
     #[test]

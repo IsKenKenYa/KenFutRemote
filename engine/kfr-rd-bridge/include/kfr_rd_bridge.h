@@ -30,6 +30,24 @@ enum KfrRdVideoFrameKind {
     KFR_RD_D3D11_SHARED_HANDLE = 3
 };
 
+enum KfrRdInputEventKind {
+    KFR_RD_INPUT_MOUSE_MOVE_ABS = 0,
+    KFR_RD_INPUT_MOUSE_MOVE_REL = 1,
+    KFR_RD_INPUT_MOUSE_BUTTON   = 2,
+    KFR_RD_INPUT_MOUSE_WHEEL    = 3,
+    KFR_RD_INPUT_KEY            = 4,
+    KFR_RD_INPUT_RELEASE_ALL    = 5
+};
+
+typedef struct KfrRdInputEvent {
+    uint32_t kind;   /* KfrRdInputEventKind */
+    uint32_t code;   /* 鼠标按键 0..4 或 PC/AT Set 1 scancode。 */
+    uint32_t flags;  /* 第 0 位表示按下，第 8..11 位依次为 Shift、Ctrl、Alt、Meta。 */
+    uint32_t reserved;
+    double a;        /* x 或 dx */
+    double b;        /* y 或 dy */
+} KfrRdInputEvent;   /* 32 字节，按 8 字节对齐。 */
+
 /* 回调在后台线程执行，数据只在回调期间有效。D3D11 data 为借用的共享句柄。
  * 清除回调会等待正在执行的回调结束。回调应安排异步工作，避免在回调内调用本接口。 */
 uint32_t kfr_rd_abi_version(void);
@@ -55,6 +73,10 @@ int32_t kfr_rd_session_set_privacy_mode(uint64_t handle, int32_t enabled);
 int32_t kfr_rd_session_set_audio_mute(uint64_t handle, int32_t muted);
 int32_t kfr_rd_session_send_sas(uint64_t handle);
 int32_t kfr_rd_session_send_input_json(uint64_t handle, const char *input_json);
+/* 返回 0 表示已接收整批输入，负数表示错误。count 为 0 时 events 可以为 NULL。 */
+int32_t kfr_rd_session_send_input_events(uint64_t handle,
+                                         const KfrRdInputEvent *events,
+                                         size_t count);
 int32_t kfr_rd_session_send_files_json(uint64_t handle, const char *paths_json);
 
 /* accept/reject 用于等待确认的请求。disconnect 用于已连接的会话。 */

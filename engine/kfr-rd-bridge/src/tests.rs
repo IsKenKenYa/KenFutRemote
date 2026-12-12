@@ -212,6 +212,7 @@ fn bridge_lifecycle_through_public_abi() {
     local_peer.info.platform = "Linux".into();
     local_peer.store("123456789");
     verify_stream_preferences();
+    crate::rpc::verify_multi_protocol_rpcs();
     let config_dir = Config::file().parent().unwrap().canonicalize().unwrap();
     assert!(config_dir.starts_with(temporary.path().canonicalize().unwrap()));
     let peer_id = json!({"id":"123456789"});
@@ -460,6 +461,7 @@ fn verify_live_stream_preferences(observed: &Mutex<Vec<Value>>) {
             client.send(&message).await.unwrap();
             let login = Message::parse_from_bytes(&client.next().await.unwrap().unwrap()).unwrap();
             assert_eq!(login.login_request().option.custom_fps, 144);
+            assert_eq!(login.login_request().option.kfr_stream_bitrate.bitrate_mbps, 0);
             let mut response = LoginResponse::new();
             response.set_peer_info(PeerInfo {
                 username: "test-user".into(),
@@ -474,8 +476,8 @@ fn verify_live_stream_preferences(observed: &Mutex<Vec<Value>>) {
             });
             message.set_login_response(response);
             client.send(&message).await.unwrap();
-            let (mut got_preset, mut got_codec) = (false, false);
-            while !got_preset || !got_codec {
+            let (mut got_preset, mut got_codec, mut got_bitrate) = (false, false, false);
+            while !got_preset || !got_codec || !got_bitrate {
                 let frame = client.next().await.unwrap().unwrap();
                 let message = Message::parse_from_bytes(&frame).unwrap();
                 let Some(message::Union::Misc(misc)) = message.union else {
@@ -487,12 +489,19 @@ fn verify_live_stream_preferences(observed: &Mutex<Vec<Value>>) {
                 got_preset |= option.custom_fps == 240
                     && option.image_quality.enum_value() == Ok(ImageQuality::Best);
                 got_codec |= option.supported_decoding.prefer.enum_value() == Ok(PreferCodec::H265);
+                got_bitrate |= option.kfr_stream_bitrate.bitrate_mbps == 50 && option.kfr_stream_bitrate.chroma_444;
             }
         }).await.unwrap();
     });
     let handle = unsafe { kfr_rd_session_connect(target.as_ptr(), c"TEST_PASSWORD".as_ptr(), 1) };
     assert_ne!(handle, 0);
     wait_connected(observed, handle);
+    assert_eq!(
+        rpc("set_stream_bitrate", json!({"bitrate_mbps":50, "chroma_444":true, "session_handle":handle})),
+        json!({"ok":true, "bitrate_mbps":50, "chroma_444":true}),
+    );
+    let event = KfrRdInputEvent { kind: 5, code: 0, flags: 0, reserved: 0, a: 0.0, b: 0.0 };
+    assert_eq!(unsafe { kfr_rd_session_send_input_events(handle, &event, 1) }, crate::ffi::UNAVAILABLE);
     assert_eq!(
         rpc("set_stream_preset", json!({"preset":"ultra_240", "session_handle":handle})),
         json!({"ok":true, "preset":"ultra_240", "target_fps":240}),

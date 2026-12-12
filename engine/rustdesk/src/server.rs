@@ -78,6 +78,10 @@ pub mod display_service;
 pub mod portable_service;
 mod service;
 pub(crate) mod video_qos;
+mod sunshine_bitrate;
+pub use sunshine_bitrate::{
+    DEFAULT_ROUTE_LIMIT_MBPS, MAX_STREAM_BITRATE_MBPS, MIN_STREAM_BITRATE_MBPS, StreamBitrate,
+};
 pub mod video_service;
 
 #[cfg(all(target_os = "windows", feature = "flutter"))]

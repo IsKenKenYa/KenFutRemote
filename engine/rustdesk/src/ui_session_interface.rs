@@ -795,11 +795,20 @@ impl<T: InvokeUiSession> Session<T> {
     pub fn send_key_event(&self, evt: &KeyEvent) {
         // mode: legacy(0), map(1), translate(2), auto(3)
 
+        self.send(Data::Message(self.key_message(evt)));
+    }
+
+    #[cfg(feature = "kfr-embedded")]
+    pub fn embedded_key_message(&self, evt: &KeyEvent) -> Message {
+        self.key_message(evt)
+    }
+
+    fn key_message(&self, evt: &KeyEvent) -> Message {
         let mut msg = evt.clone();
         self.swap_modifier_key(&mut msg);
         let mut msg_out = Message::new();
         msg_out.set_key_event(msg);
-        self.send(Data::Message(msg_out));
+        msg_out
     }
 
     pub fn send_chat(&self, text: String) {
@@ -1749,6 +1758,19 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn close_success(&self);
     fn update_quality_status(&self, qs: QualityStatus);
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str);
+    #[cfg(feature = "kfr-embedded")]
+    fn kfr_direct_candidates(&self, _: &[std::net::SocketAddr]) -> Vec<(std::net::SocketAddr, &'static str)> {
+        Vec::new()
+    }
+    #[cfg(feature = "kfr-embedded")]
+    fn kfr_stream_profile(
+        &self,
+        _local_ip: std::net::IpAddr,
+        _direct: bool,
+        _stream_type: &str,
+    ) -> Option<KfrStreamBitrate> {
+        None
+    }
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);
     fn job_done(&self, id: i32, file_num: i32);
@@ -1825,6 +1847,10 @@ impl<T: InvokeUiSession> FileManager for Session<T> {}
 
 #[async_trait]
 impl<T: InvokeUiSession> Interface for Session<T> {
+    #[cfg(feature = "kfr-embedded")]
+    fn kfr_direct_candidates(&self, addresses: &[std::net::SocketAddr]) -> Vec<(std::net::SocketAddr, &'static str)> {
+        self.ui_handler.kfr_direct_candidates(addresses)
+    }
     fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
         return self.lc.clone();
     }
@@ -1969,6 +1995,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             self.update_quality_status(QualityStatus {
                 delay: Some(t.last_delay as _),
                 target_bitrate: Some(t.target_bitrate as _),
+                kfr_target_bitrate_kbps: (t.kfr_target_bitrate_kbps > 0).then_some(t.kfr_target_bitrate_kbps),
                 ..Default::default()
             });
             handle_test_delay(t, peer).await;

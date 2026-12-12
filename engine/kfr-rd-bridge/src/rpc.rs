@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
-use base::config::keys::OPTION_KFR_REMOTE_ASSIST;
+use base::config::keys::{
+    OPTION_KFR_CHROMA_444, OPTION_KFR_REMOTE_ASSIST, OPTION_KFR_STREAM_BITRATE_MBPS,
+    OPTION_KFR_TRANSPORT_MODE,
+};
 use hbb_common::config::{
     Config, LanPeers, LocalConfig, OVERWRITE_SETTINGS, PeerConfig,
     preset_permanent_password_storage_is_usable_for_auth,
@@ -12,6 +15,9 @@ use serde_json::{Value, json};
 use crate::{
     api,
     config::{self, RPC, STATE, ServerConfig},
+    multiproto::{
+        TransportMode, settings::parse_bitrate, usb_wired,
+    },
     service::{self, Action},
     session,
 };
@@ -118,6 +124,22 @@ struct StreamTarget {
 }
 
 #[derive(Deserialize)]
+struct TransportPreference {
+    mode: TransportMode,
+    #[serde(flatten)]
+    target: StreamTarget,
+}
+
+#[derive(Deserialize)]
+struct BitratePreference {
+    bitrate_mbps: i64,
+    #[serde(default)]
+    chroma_444: bool,
+    #[serde(flatten)]
+    target: StreamTarget,
+}
+
+#[derive(Deserialize)]
 struct PeerAlias {
     id: String,
     alias: String,
@@ -194,6 +216,42 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
             let PreferredCodec { codec, target } = parse(parameters)?;
             session::set_preferred_codec(&codec, target.peer_id.as_deref(), target.session_handle)?;
             Ok(json!({"ok": true, "codec": codec}))
+        }
+        "set_transport_mode" => {
+            let TransportPreference { mode, target } = parse(parameters)?;
+            session::update_stream_settings(
+                target.peer_id.as_deref(), target.session_handle,
+                &[(OPTION_KFR_TRANSPORT_MODE, mode.as_str())],
+                |settings| settings.mode = mode,
+            )?;
+            Ok(json!({"ok": true, "mode": mode}))
+        }
+        "get_transport_mode" => {
+            let _: EmptyRequest = parse(parameters)?;
+            let mode = TransportMode::from_option(&Config::get_option(OPTION_KFR_TRANSPORT_MODE))?;
+            let interfaces = usb_wired::enumerate()
+                .map_err(|error| format!("Could not enumerate USB network interfaces ({error})"))?;
+            Ok(json!({"mode": mode, "usb_interfaces": interfaces}))
+        }
+        "set_stream_bitrate" => {
+            let BitratePreference { bitrate_mbps, chroma_444, target } = parse(parameters)?;
+            let value = bitrate_mbps.to_string();
+            let chroma = if chroma_444 { "Y" } else { "N" };
+            let bitrate = parse_bitrate(&value, chroma)?;
+            session::update_stream_settings(
+                target.peer_id.as_deref(), target.session_handle,
+                &[(OPTION_KFR_STREAM_BITRATE_MBPS, &value), (OPTION_KFR_CHROMA_444, chroma)],
+                |settings| settings.bitrate = bitrate,
+            )?;
+            Ok(json!({"ok": true, "bitrate_mbps": bitrate.bitrate_mbps, "chroma_444": bitrate.chroma_444}))
+        }
+        "get_stream_bitrate" => {
+            let _: EmptyRequest = parse(parameters)?;
+            let bitrate = parse_bitrate(
+                &Config::get_option(OPTION_KFR_STREAM_BITRATE_MBPS),
+                &Config::get_option(OPTION_KFR_CHROMA_444),
+            )?;
+            Ok(json!({"bitrate_mbps": bitrate.bitrate_mbps, "chroma_444": bitrate.chroma_444}))
         }
         "get_local_identity" => Ok(json!({
             "device_id": Config::get_id(),
@@ -552,4 +610,25 @@ fn parse<T: DeserializeOwned>(parameters: Value) -> Result<T, &'static str> {
 
 fn encode(value: impl Serialize) -> Response {
     serde_json::to_value(value).map_err(|_| "Could not encode RPC result".into())
+}
+
+#[cfg(test)]
+pub(crate) fn verify_multi_protocol_rpcs() {
+    assert_eq!(call("get_transport_mode", "{}").unwrap()["mode"], "auto");
+    assert_eq!(call("set_transport_mode", r#"{"mode":"usb_wired"}"#).unwrap(),
+        json!({"ok":true, "mode":"usb_wired"}));
+    assert_eq!(call("get_transport_mode", "{}").unwrap()["mode"], "usb_wired");
+    assert!(call("get_transport_mode", "{}").unwrap()["usb_interfaces"].is_array());
+    assert!(call("set_transport_mode", r#"{"mode":"unsupported"}"#).is_err());
+    call("set_transport_mode", r#"{"mode":"auto"}"#).unwrap();
+    assert_eq!(call("get_stream_bitrate", "{}").unwrap(), json!({"bitrate_mbps":0, "chroma_444":false}));
+    for bitrate in [-1, 1, 4, 501] {
+        let error = call("set_stream_bitrate", &json!({"bitrate_mbps":bitrate}).to_string()).unwrap_err();
+        assert!(error.contains("5 through 500"));
+    }
+    assert_eq!(call("set_stream_bitrate", r#"{"bitrate_mbps":500,"chroma_444":true}"#).unwrap(),
+        json!({"ok":true, "bitrate_mbps":500, "chroma_444":true}));
+    assert_eq!(call("get_stream_bitrate", "{}").unwrap(), json!({"bitrate_mbps":500, "chroma_444":true}));
+    assert_eq!(call("set_stream_bitrate", r#"{"bitrate_mbps":0}"#).unwrap(),
+        json!({"ok":true, "bitrate_mbps":0, "chroma_444":false}));
 }

@@ -359,6 +359,7 @@ impl TerminalUserToken {
 }
 pub struct Connection {
     inner: ConnInner,
+    relayed: bool,
     #[cfg(feature = "kfr-high-fps")]
     fast_video_start: bool,
     display_idx: usize,
@@ -582,6 +583,7 @@ impl Connection {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
         let mut conn = Self {
+            relayed,
             #[cfg(all(feature = "kfr-embedded", not(target_os = "android")))]
             embedded_cm: crate::embedded_cm::Route::new(
                 id,
@@ -1254,9 +1256,11 @@ impl Connection {
                     if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
                         conn.last_test_delay = Some(Instant::now());
                         let mut msg_out = Message::new();
+                        let (target_bitrate, kfr_target_bitrate_kbps) = conn.video_bitrate_targets();
                         msg_out.set_test_delay(TestDelay{
                             last_delay: conn.network_delay,
-                            target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
+                            target_bitrate,
+                            kfr_target_bitrate_kbps,
                             ..Default::default()
                         });
                         conn.send(msg_out.into()).await;
@@ -5146,6 +5150,16 @@ impl Connection {
 
     async fn update_options(&mut self, o: &OptionMessage) {
         log::info!("Option update: {:?}", o);
+        if let Some(profile) = o.kfr_stream_bitrate.as_ref().filter(|_| self.is_authed_remote_conn()) {
+            if let Some(bitrate) = super::sunshine_bitrate::StreamBitrate::new(profile.bitrate_mbps, profile.chroma_444) {
+                video_service::VIDEO_QOS.lock().unwrap().set_stream_bitrate(
+                    self.inner.id(), bitrate, !self.relayed && profile.lan_direct,
+                    !self.relayed && profile.usb_wired,
+                );
+            } else {
+                log::trace!("Invalid stream bitrate option");
+            }
+        }
         if let Ok(q) = o.image_quality.enum_value() {
             let image_quality;
             if let ImageQuality::NotSet = q {
@@ -5385,6 +5399,15 @@ impl Connection {
                 }
             }
         }
+    }
+
+    fn video_bitrate_targets(&self) -> (u32, u32) {
+        let display = self.is_authed_remote_conn()
+            .then(|| super::display_service::get_display_info(self.display_idx))
+            .flatten();
+        let qos = video_service::VIDEO_QOS.lock().unwrap();
+        let target = display.and_then(|display| qos.sunshine_target_kbps(display.width as _, display.height as _));
+        (qos.bitrate(), target.unwrap_or_default())
     }
 
     // Return while pending instead of awaiting here: the connection must keep
@@ -6446,7 +6469,8 @@ impl Connection {
             && Self::is_bool_option_not_set(option.follow_remote_window)
             && Self::is_bool_option_not_set(option.disable_camera)
             && Self::is_bool_option_not_set(option.terminal_persistent)
-            && Self::is_bool_option_not_set(option.show_my_cursor))
+            && Self::is_bool_option_not_set(option.show_my_cursor)
+            && option.kfr_stream_bitrate.is_none())
     }
 
     fn option_has_non_terminal_login_field(option: &OptionMessage) -> bool {
@@ -6454,6 +6478,7 @@ impl Connection {
             || option.custom_image_quality != 0
             || option.custom_fps != 0
             || option.supported_decoding.is_some()
+            || option.kfr_stream_bitrate.is_some()
             || !Self::is_bool_option_not_set(option.lock_after_session_end)
             || !Self::is_bool_option_not_set(option.show_remote_cursor)
             || !Self::is_bool_option_not_set(option.privacy_mode)

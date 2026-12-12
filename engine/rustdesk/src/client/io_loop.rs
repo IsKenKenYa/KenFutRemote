@@ -256,6 +256,13 @@ impl<T: InvokeUiSession> Remote<T> {
                 } else {
                     stream_type
                 };
+                #[cfg(feature = "kfr-embedded")]
+                if conn_type == ConnType::DEFAULT_CONN {
+                    let profile = self.handler.ui_handler.kfr_stream_profile(
+                        peer.local_addr().ip(), direct, stream_type,
+                    );
+                    self.handler.lc.write().unwrap().kfr_stream_bitrate = profile;
+                }
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
                 if !is_secured

@@ -691,6 +691,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
+    let mut bitrate_target = video_qos.encoder_target_kbps(c.width as u32, c.height as u32);
     let record_incoming = config::option2bool(
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
@@ -701,6 +702,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         &c,
         sp.name(),
         quality,
+        bitrate_target,
         client_record,
         record_incoming,
         last_portable_service_running,
@@ -721,6 +723,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 &c,
                 sp.name(),
                 quality,
+                bitrate_target,
                 client_record,
                 record_incoming,
                 last_portable_service_running,
@@ -792,6 +795,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             #[cfg(all(feature = "kfr-high-fps", any(feature = "hwcodec", feature = "vram")))]
             &encoder_cfg,
             &mut quality,
+            (c.width as u32, c.height as u32),
+            &mut bitrate_target,
             &mut spf,
             client_record,
             &mut send_counter,
@@ -1010,7 +1015,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         send_counter += 1;
                     }
                 }
-                static_refresh.try_encode(
+                static_refresh.try_encode_with_sharpening(
                     &yuv,
                     spf,
                     quality,
@@ -1018,6 +1023,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     ms,
                     &mut encoder,
                     &mut frame_controller,
+                    bitrate_target,
                 )?;
             }
             Err(err) => {
@@ -1130,6 +1136,7 @@ fn setup_encoder(
     c: &CapturerInfo,
     name: String,
     quality: f32,
+    bitrate_target: Option<u32>,
     client_record: bool,
     record_incoming: bool,
     last_portable_service_running: bool,
@@ -1154,7 +1161,7 @@ fn setup_encoder(
     let codec_format = Encoder::negotiated_codec();
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
     let use_i444 = Encoder::use_i444(&encoder_cfg);
-    let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
+    let encoder = Encoder::new_with_bitrate(encoder_cfg.clone(), use_i444, bitrate_target)?;
     Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
 }
 
@@ -1541,6 +1548,8 @@ fn check_qos(
     #[cfg(all(feature = "kfr-high-fps", any(feature = "hwcodec", feature = "vram")))]
     config: &EncoderCfg,
     ratio: &mut f32,
+    (width, height): (u32, u32),
+    bitrate_target: &mut Option<u32>,
     spf: &mut Duration,
     client_record: bool,
     send_counter: &mut usize,
@@ -1549,18 +1558,27 @@ fn check_qos(
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
-    if *ratio != video_qos.ratio() {
-        *ratio = video_qos.ratio();
+    let next_ratio = video_qos.ratio();
+    let next_bitrate = video_qos.encoder_target_kbps(width, height);
+    if *ratio != next_ratio || *bitrate_target != next_bitrate {
         if encoder.support_changing_quality() {
-            allow_err!(encoder.set_quality(*ratio));
+            if bitrate_target.is_none() && next_bitrate.is_none() {
+                allow_err!(encoder.set_quality(next_ratio));
+            } else {
+                encoder.set_quality_with_bitrate(next_ratio, next_bitrate)?;
+            }
             video_qos.store_bitrate(encoder.bitrate());
         } else {
             // Now only vaapi doesn't support changing quality
-            if !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom() {
+            if *bitrate_target != next_bitrate
+                || (!video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom())
+            {
                 log::info!("switch to change quality");
                 bail!("SWITCH");
             }
         }
+        *ratio = next_ratio;
+        *bitrate_target = next_bitrate;
     }
     if client_record != video_qos.record() {
         log::info!("switch due to record changed");

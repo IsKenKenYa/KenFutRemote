@@ -23,16 +23,21 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rdev = { git = "https://github.com/rustdesk-org/rdev" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 rustdesk = { path = "../rustdesk", features = ["screencapturekit", "hwcodec"] }
 core-foundation-sys = "0.7"
 core-video-sys = "0.1"
 plist = "1.6"
+system-configuration = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 rustdesk = { path = "../rustdesk", features = ["vram"] }
 windows = { version = "0.61", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 windows-service = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 tempfile = "3"

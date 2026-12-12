@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 use crate::{config, rpc, session};
 
+pub use crate::input::{KfrRdInputEvent, KfrRdInputEventKind};
+
 pub type EventCallback = unsafe extern "C" fn(*const c_char, *mut c_void);
 pub type VideoCallback =
     unsafe extern "C" fn(u64, i32, *const u8, usize, u32, u32, u64, u64, *mut c_void);
@@ -135,6 +137,31 @@ pub extern "C" fn kfr_rd_session_send_sas(handle: u64) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kfr_rd_session_send_input_json(handle: u64, input: *const c_char) -> i32 {
     status(|| session::get(handle)?.send_input(text(input)?))
+}
+
+/// # Safety
+/// When count is nonzero, events must point to count initialized, readable events
+/// that remain valid until this function returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kfr_rd_session_send_input_events(
+    handle: u64,
+    events: *const KfrRdInputEvent,
+    count: usize,
+) -> i32 {
+    status(|| {
+        if count == 0 {
+            return Ok(());
+        }
+        if events.is_null()
+            || !events.is_aligned()
+            || count > isize::MAX as usize / size_of::<KfrRdInputEvent>()
+        {
+            return Err(INVALID);
+        }
+        let events = unsafe { std::slice::from_raw_parts(events, count) };
+        crate::input::validate_batch(events)?;
+        session::get(handle)?.send_input_events(events)
+    })
 }
 
 /// # Safety
