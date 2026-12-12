@@ -12,6 +12,7 @@ public sealed class DeviceItem
     public bool IsOnline { get; init; }
     public bool IsFavorite { get; init; }
     public string? Alias { get; init; }
+    public string? FormattedId { get; init; }
     public string? ResolutionHint { get; init; }
 
     public string PlatformDisplayName => Platform.DisplayName();

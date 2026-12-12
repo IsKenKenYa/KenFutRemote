@@ -93,45 +93,7 @@
                         <StackPanel x:Name="OwnedDevicesPanel" Spacing="2" />
                     </StackPanel>
 
-                    <!-- RustDesk 设备（已合并至「我的设备」，保留隐藏容器兼容） -->
-                    <StackPanel Spacing="4" Visibility="Collapsed">
-                        <Button
-                            Click="OnToggleSharedSection"
-                            HorizontalAlignment="Stretch"
-                            HorizontalContentAlignment="Stretch"
-                            Background="Transparent"
-                            BorderThickness="0"
-                            Padding="8,5">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <FontIcon
-                                    Grid.Column="0"
-                                    Glyph="&#xE716;"
-                                    FontSize="13"
-                                    Foreground="{ThemeResource KfrMutedBrush}"
-                                    Margin="0,0,8,0" />
-                                <TextBlock
-                                    Grid.Column="1"
-                                    Text="RustDesk 设备"
-                                    FontSize="13"
-                                    FontWeight="SemiBold"
-                                    Foreground="{ThemeResource KfrTextBrush}" />
-                                <FontIcon
-                                    x:Name="SharedChevron"
-                                    Grid.Column="2"
-                                    Glyph="&#xE70E;"
-                                    FontSize="10"
-                                    Foreground="{ThemeResource KfrMutedBrush}" />
-                            </Grid>
-                        </Button>
-                        <StackPanel x:Name="SharedDevicesPanel" Spacing="2" />
-                    </StackPanel>
-
-                    <!-- Section 3: 远程协助 -->
+                    <!-- Section 2: 远程协助 -->
                     <StackPanel Spacing="4">
                         <Button
                             Click="OnToggleAssistSection"
@@ -190,8 +152,9 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
-            <!-- Top Header Bar (Device Status + Floating Pill Utility Group) -->
+            <!-- 标题栏与快捷操作 -->
             <Grid
+                x:Name="HeaderBar"
                 Grid.Row="0"
                 Padding="24,12,148,12"
                 BorderBrush="{ThemeResource KfrBorderBrush}"
@@ -203,7 +166,7 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <!-- 设备状态与标题 -->
+                <!-- 页面标题 -->
                 <StackPanel
                     x:Name="HeaderLeftHost"
                     Grid.Column="0"

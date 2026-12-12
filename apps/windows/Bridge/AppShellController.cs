@@ -11,12 +11,12 @@ internal sealed class AppShellController : IDisposable
     private WinUiPreferences _preferences;
     private Task _pendingSave = Task.CompletedTask;
     private readonly SemaphoreSlim _startupChange = new(1);
+    private string? _localDeviceDisplayId;
 
     public KfrRdBridgeClient RustDesk { get; } = new();
     public GpuDiagnosticReport GpuReport { get; } = IntelGpuDiagnostics.Run();
     public WindowsDiagnosticsManager Diagnostics { get; } = new();
     public IReadOnlyList<DeviceItem> RustDeskPeers { get; private set; } = [];
-    public string? LocalDeviceDisplayId { get; private set; }
     public KeyboardMapping KeyboardMapping => _preferences.KeyboardMapping;
     public ElementTheme AppTheme => _preferences.AppTheme;
     public bool AutoStartEnabled { get; private set; }
@@ -140,6 +140,7 @@ internal sealed class AppShellController : IDisposable
         DisplayName = Environment.MachineName,
         Platform = DevicePlatform.Windows,
         IsOnline = true,
+        FormattedId = _localDeviceDisplayId,
         ResolutionHint = GpuReport.PrimaryDisplay.DisplayLabel,
     };
 
@@ -152,6 +153,7 @@ internal sealed class AppShellController : IDisposable
             {
                 Id = peer.Id, DisplayName = peer.Label, Platform = ParsePlatform(peer.Platform),
                 IsOnline = peer.Online, IsFavorite = peer.Favorite, Alias = peer.Alias,
+                FormattedId = peer.FormattedId,
             };
         }).ToArray());
     }
@@ -159,7 +161,7 @@ internal sealed class AppShellController : IDisposable
     public async Task<KfrRdLocalIdentity> RefreshLocalIdentityAsync()
     {
         var identity = await Task.Run(RustDesk.GetLocalIdentity);
-        LocalDeviceDisplayId = identity.DisplayDeviceId;
+        _localDeviceDisplayId = identity.DisplayDeviceId;
         return identity;
     }
 

@@ -43,6 +43,7 @@ internal static class UiFactory
     public static SolidColorBrush SuccessText => ThemeBrush("KfrSuccessTextBrush");
     public static SolidColorBrush SuccessBg => ThemeBrush("KfrSuccessBgBrush");
     public static SolidColorBrush DangerRed => ThemeBrush("KfrDangerBrush");
+    public static SolidColorBrush Warning => ThemeBrush("KfrWarningBrush");
     public static SolidColorBrush MutedText => ThemeBrush("KfrMutedBrush");
     public static SolidColorBrush SubtleText => ThemeBrush("KfrTextBrush");
     public static SolidColorBrush TertiaryText => ThemeBrush("KfrTertiaryBrush");

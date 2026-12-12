@@ -34,7 +34,7 @@ public sealed partial class MainWindow : Window
     private Action<IEnumerable<DeviceItem>>? _updateAllDevices;
     private Action<KfrRdLocalIdentity>? _updateAssistIdentity;
     private bool _incomingPrivacyRequested;
-    private bool _ownedExpanded = true, _sharedExpanded = true, _assistExpanded = true;
+    private bool _ownedExpanded = true, _assistExpanded = true;
     private ActiveStreamSession? _activeSession;
     private StreamSessionWindow? _streamWindow;
 
@@ -98,16 +98,29 @@ public sealed partial class MainWindow : Window
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"));
         BrandLogoImage.Source = new SvgImageSource(new Uri("ms-appx:///Assets/logo.svg"));
         var nonClient = InputNonClientPointerSource.GetForWindowId(AppWindow.Id);
+        var headerPadding = HeaderBar.Padding;
         void UpdateDragRegions()
         {
             if (ShellRoot.XamlRoot is not { } root) return;
             double scale = root.RasterizationScale;
+            var client = AppWindow.ClientSize;
+            var titleBar = AppWindow.TitleBar;
+            int leftInset = Math.Min(titleBar.LeftInset, client.Width);
+            int rightEdge = Math.Max(leftInset, client.Width - titleBar.RightInset);
+            double rightPadding = Math.Max(headerPadding.Right, titleBar.RightInset / scale);
+            if (HeaderBar.Padding.Right != rightPadding)
+                HeaderBar.Padding = new Thickness(headerPadding.Left, headerPadding.Top, rightPadding, headerPadding.Bottom);
+
             RectInt32 Bounds(FrameworkElement element)
             {
                 var rect = element.TransformToVisual(ShellRoot).TransformBounds(
                     new Windows.Foundation.Rect(0, 0, element.ActualWidth, element.ActualHeight));
-                return new RectInt32((int)Math.Round(rect.X * scale), (int)Math.Round(rect.Y * scale),
-                    (int)Math.Round(rect.Width * scale), (int)Math.Round(rect.Height * scale));
+                // 向内取整，避免在非整数 DPI 下覆盖相邻控件。
+                int left = Math.Clamp((int)Math.Ceiling(rect.Left * scale), leftInset, rightEdge);
+                int top = Math.Clamp((int)Math.Ceiling(rect.Top * scale), 0, client.Height);
+                int right = Math.Clamp((int)Math.Floor(rect.Right * scale), left, rightEdge);
+                int bottom = Math.Clamp((int)Math.Floor(rect.Bottom * scale), top, client.Height);
+                return new RectInt32(left, top, right - left, bottom - top);
             }
             nonClient.SetRegionRects(NonClientRegionKind.Caption,
                 new[] { Bounds(BrandTitleBar), Bounds(HeaderDragSpacer) }.Where(rect => rect.Width > 0 && rect.Height > 0).ToArray());
@@ -181,8 +194,6 @@ public sealed partial class MainWindow : Window
                 () => Navigate(RouteKind.AllDevices)));
         }
 
-        SharedDevicesPanel.Children.Clear();
-
         AssistPanel.Children.Clear();
         if (_assistExpanded)
         {
@@ -207,8 +218,7 @@ public sealed partial class MainWindow : Window
                 var device = _ctrl.RustDeskPeers.FirstOrDefault(item => item.Id == _selectedDeviceId) ?? _ctrl.LocalDeviceItem;
                 bool local = device.Id == AppShellController.LocalSelfId;
                 HeaderLeftHost.Children.Add(KfrIcons.PlatformBadge(device.Platform, 28));
-                HeaderLeftHost.Children.Add(UiFactory.Title(device.DisplayName, 16));
-                if (!local) HeaderLeftHost.Children.Add(UiFactory.Status(device.IsOnline));
+                HeaderLeftHost.Children.Add(DeviceStageView.BuildTitle(device, 16));
                 MainStageHost.Children.Add(DeviceStageView.BuildDetail(
                     device, _activeSession?.Device.Id == device.Id ? _activeSession : null, local,
                     (item, mode) => _ = ConnectDeviceAsync(item, mode),
@@ -216,7 +226,7 @@ public sealed partial class MainWindow : Window
                     item => _ = ChangeRustDeskPeerAsync("remove_peer", new { id = item.Id }),
                     item => _ = ChangeRustDeskPeerAsync("set_peer_favorite",
                         new { id = item.Id, favorite = !item.IsFavorite }),
-                    item => _ = EditRustDeskAliasAsync(item), _ctrl.LocalDeviceDisplayId));
+                    item => _ = EditRustDeskAliasAsync(item)));
                 break;
             case RouteKind.AllDevices:
                 HeaderLeftHost.Children.Add(UiFactory.Title("全部设备", 16));
@@ -316,7 +326,6 @@ public sealed partial class MainWindow : Window
     private void SelectDevice(string id) { _route = RouteKind.DeviceDetail; _selectedDeviceId = id; RefreshAll(); }
     private void Navigate(RouteKind route) { _route = route; RefreshAll(); }
     private void OnToggleOwnedSection(object sender, RoutedEventArgs e) { _ownedExpanded = !_ownedExpanded; OwnedChevron.Glyph = _ownedExpanded ? "\uE70E" : "\uE70D"; RebuildSidebar(); }
-    private void OnToggleSharedSection(object sender, RoutedEventArgs e) { _sharedExpanded = !_sharedExpanded; SharedChevron.Glyph = _sharedExpanded ? "\uE70E" : "\uE70D"; RebuildSidebar(); }
     private void OnToggleAssistSection(object sender, RoutedEventArgs e) { _assistExpanded = !_assistExpanded; AssistChevron.Glyph = _assistExpanded ? "\uE70E" : "\uE70D"; RebuildSidebar(); }
     private void OnAllDevicesClick(object sender, RoutedEventArgs e) => Navigate(RouteKind.AllDevices);
     private async void OnSyncClick(object sender, RoutedEventArgs e) => await RefreshRustDeskPeersAsync(showError: true);
@@ -559,9 +568,14 @@ public sealed partial class MainWindow : Window
         try
         {
             var identity = await _ctrl.RefreshLocalIdentityAsync();
-            if (!_closed && _route == RouteKind.DeviceDetail && _selectedDeviceId == AppShellController.LocalSelfId)
-                RenderStage();
-            if (!_closed) _updateAssistIdentity?.Invoke(identity);
+            if (!_closed)
+            {
+                if (_updateAllDevices is { } update)
+                    update(_ctrl.RustDeskPeers.Prepend(_ctrl.LocalDeviceItem));
+                else if (_route == RouteKind.DeviceDetail && _selectedDeviceId == AppShellController.LocalSelfId)
+                    RenderStage();
+                _updateAssistIdentity?.Invoke(identity);
+            }
         }
         catch (KfrRdBridgeException error)
         {

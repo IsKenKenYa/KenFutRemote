@@ -2,17 +2,23 @@
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 
 namespace KenFutRemote.WinUI.Views;
 
 internal static class DeviceStageView
 {
+    public static UIElement BuildTitle(DeviceItem device, double size)
+    {
+        var (title, id) = DeviceLabels(device);
+        return BuildTitle(title, id, device.IsFavorite, size);
+    }
+
     public static UIElement BuildDetail(
         DeviceItem device, ActiveStreamSession? activeSession, bool isSelfHost,
         Action<DeviceItem, KfrRdSessionMode> onConnect, Action onFocusWindow, Action onDisconnect,
-        Action<DeviceItem> onRemoveHost, Action<DeviceItem> onToggleFavorite, Action<DeviceItem> onEditAddressBook,
-        string? localDeviceId = null)
+        Action<DeviceItem> onRemoveHost, Action<DeviceItem> onToggleFavorite, Action<DeviceItem> onEditAddressBook)
     {
         var heroGrid = new Grid { Height = 240 };
         heroGrid.Children.Add(new Border
@@ -83,24 +89,22 @@ internal static class DeviceStageView
             AddDeviceAction(menu, "移除设备", () => onRemoveHost(device));
             var more = Tool("\uF0E2", "");
             more.Flyout = menu;
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, "设备操作");
+            AutomationProperties.SetName(more, "设备操作");
         }
 
-
-        string detail = isSelfHost
-            ? string.Join(" · ", new[] { device.ResolutionHint, localDeviceId }.Where(value => !string.IsNullOrWhiteSpace(value)))
-            : device.Id;
+        var (title, id) = DeviceLabels(device);
+        var metadata = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 12, Margin = new Thickness(16, 12, 16, 12),
+            Children = { UiFactory.Status(device.IsOnline), UiFactory.Caption(device.PlatformDisplayName) },
+        };
+        if (!string.IsNullOrWhiteSpace(device.ResolutionHint))
+            metadata.Children.Add(UiFactory.Caption(device.ResolutionHint, wrap: false));
+        if (id is not null && id != title)
+            metadata.Children.Add(IdCaption(id));
         var heroCard = new StackPanel
         {
-            Children =
-            {
-                heroGrid,
-                new StackPanel
-                {
-                    Orientation = Orientation.Horizontal, Spacing = 12, Margin = new Thickness(16, 12, 16, 12),
-                    Children = { UiFactory.Caption(device.PlatformDisplayName), UiFactory.Caption(detail) },
-                },
-            },
+            Children = { heroGrid, metadata },
         };
         if (!isSelfHost)
         {
@@ -124,7 +128,7 @@ internal static class DeviceStageView
             PlaceholderText = "搜索设备名称或 ID", MaxWidth = 280,
             HorizontalAlignment = HorizontalAlignment.Left, Text = query,
         };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(search, search.PlaceholderText);
+        AutomationProperties.SetName(search, search.PlaceholderText);
         var empty = UiFactory.Caption("没有符合条件的设备");
         var grid = new Grid { ColumnSpacing = gap, RowSpacing = gap };
         var root = new StackPanel { Spacing = gap, MaxWidth = 1120, Children = { search, grid, empty } };
@@ -132,22 +136,34 @@ internal static class DeviceStageView
         Border BuildCard(DeviceItem device)
         {
             bool local = device.Id == AppShellController.LocalSelfId;
+            var (title, id) = DeviceLabels(device);
+            var statusBadge = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(8), Padding = new Thickness(8, 3, 8, 3),
+                CornerRadius = UiFactory.RowRadius, Background = UiFactory.CardBg,
+                Child = UiFactory.Status(device.IsOnline),
+            };
+            var platform = KfrIcons.PlatformBadge(device.Platform, 44);
+            platform.HorizontalAlignment = HorizontalAlignment.Center;
+            platform.VerticalAlignment = VerticalAlignment.Center;
             var hero = new Border
             {
                 Height = 92, Background = UiFactory.DeviceHero(device.IsOnline),
                 CornerRadius = new CornerRadius(12, 12, 0, 0),
-                Child = KfrIcons.PlatformBadge(device.Platform, 44),
+                Child = new Grid { Children = { platform, statusBadge } },
             };
             var metadata = new StackPanel
             {
                 Spacing = 8, Padding = new Thickness(12),
                 Children =
                 {
-                    UiFactory.Title(device.DisplayName, 13),
-                    UiFactory.Caption(local ? device.ResolutionHint ?? "" : $"{device.PlatformDisplayName} · {device.Id}"),
+                    BuildTitle(title, id, device.IsFavorite, 13),
+                    id is not null && id != title ? IdCaption(id) : UiFactory.Caption(device.PlatformDisplayName),
                 },
             };
-            metadata.Children.Add(UiFactory.Status(device.IsOnline));
+            if (local && !string.IsNullOrWhiteSpace(device.ResolutionHint))
+                metadata.Children.Add(UiFactory.Caption(device.ResolutionHint));
 
             var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             buttons.Children.Add(UiFactory.PrimaryButton(local ? "本机画面自测" : "进入桌面",
@@ -179,12 +195,15 @@ internal static class DeviceStageView
                 grid.ColumnDefinitions.Add(new ColumnDefinition { MaxWidth = 280 });
 
             string filter = search.Text.Trim();
+            string idFilter = filter.Replace(" ", "");
             var visible = new HashSet<Border>();
             int index = 0;
             foreach (var (device, card) in cards)
             {
+                string? rawId = device.Id == AppShellController.LocalSelfId ? null : device.Id;
                 if (!device.DisplayName.Contains(filter, StringComparison.CurrentCultureIgnoreCase) &&
-                    !device.Id.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
+                    !MatchesId(rawId, idFilter) && !MatchesId(device.FormattedId, idFilter))
+                    continue;
                 int column = index % columns;
                 if (index / columns >= grid.RowDefinitions.Count)
                     grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -218,6 +237,7 @@ internal static class DeviceStageView
             {
                 if (previous.TryGetValue(device.Id, out var entry) &&
                     entry.Device.DisplayName == device.DisplayName && entry.Device.Platform == device.Platform &&
+                    entry.Device.FormattedId == device.FormattedId && entry.Device.IsFavorite == device.IsFavorite &&
                     entry.Device.IsOnline == device.IsOnline && entry.Device.ResolutionHint == device.ResolutionHint)
                     return entry;
                 return (Device: device, Card: BuildCard(device));
@@ -229,6 +249,52 @@ internal static class DeviceStageView
         update = UpdateDevices;
         UpdateDevices(devices);
         return root;
+    }
+
+    private static (string Title, string? Id) DeviceLabels(DeviceItem device)
+    {
+        string? id = device.FormattedId ?? (device.Id == AppShellController.LocalSelfId
+            ? null : KfrRdBridgeClient.FormatDeviceId(device.Id));
+        id = id?.Trim();
+        if (id is "" or "0" or "—") id = null;
+
+        string name = device.DisplayName;
+        if (device.IsFavorite && name.StartsWith("★ ", StringComparison.Ordinal))
+            name = name[2..];
+        string trimmed = name.Trim();
+        if (trimmed.Length == 0 || trimmed == device.Id || trimmed == id ||
+            (id is null && trimmed is "0" or "—"))
+            name = id ?? "未命名设备";
+        return (name, id);
+    }
+
+    private static bool MatchesId(string? id, string filter) =>
+        id?.Replace(" ", "") is { Length: > 0 } compact && compact is not ("0" or "—") &&
+        compact.Contains(filter, StringComparison.OrdinalIgnoreCase);
+
+    private static UIElement BuildTitle(string title, string? id, bool favorite, double size)
+    {
+        var label = UiFactory.Title(title, size);
+        if (title == id) label.FontFamily = UiFactory.MonoFont;
+        if (!favorite) return label;
+
+        var star = UiFactory.Title("★", size);
+        star.Foreground = UiFactory.Warning;
+        AutomationProperties.SetName(star, "已收藏");
+        var row = new Grid { ColumnSpacing = 4 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition());
+        Grid.SetColumn(label, 1);
+        row.Children.Add(star);
+        row.Children.Add(label);
+        return row;
+    }
+
+    private static TextBlock IdCaption(string id)
+    {
+        var caption = UiFactory.Caption(id);
+        caption.FontFamily = UiFactory.MonoFont;
+        return caption;
     }
 
     private static void AddDeviceAction(MenuFlyout menu, string label, Action action)
