@@ -127,6 +127,7 @@ pub struct FrameReassembler {
     token: SessionToken,
     stale_after: Duration,
     highest_id: u64,
+    first_acceptable_id: u64,
     pending: BTreeMap<u64, PendingFrame>,
     retired: BTreeSet<u64>,
     stats: FecStats,
@@ -139,6 +140,7 @@ impl FrameReassembler {
             token,
             stale_after,
             highest_id: 0,
+            first_acceptable_id: 0,
             pending: BTreeMap::new(),
             retired: BTreeSet::new(),
             stats: FecStats::default(),
@@ -151,6 +153,23 @@ impl FrameReassembler {
             fec_recovery_rate: self.recovery.rate(),
             ..self.stats
         }
+    }
+
+    pub(crate) fn next_expiry(&self) -> Option<Instant> {
+        self.pending.values().map(|frame| frame.arrival + self.stale_after).min()
+    }
+
+    pub(crate) fn discard_before(&mut self, frame_id: u64) {
+        self.first_acceptable_id = frame_id;
+        self.pending.retain(|&id, pending| {
+            if id >= frame_id {
+                return true;
+            }
+            self.retired.insert(id);
+            self.stats.frames_dropped += 1;
+            self.recovery.record(pending.missing_data(), 0);
+            false
+        });
     }
 
     pub fn expire(&mut self, now: Instant) {
@@ -178,7 +197,8 @@ impl FrameReassembler {
         let (header, payload) = parse_header(packet)?;
         self.highest_id = self.highest_id.max(header.frame_id);
         self.expire(now);
-        if self.highest_id - header.frame_id >= FRAME_WINDOW
+        if header.frame_id < self.first_acceptable_id
+            || self.highest_id - header.frame_id >= FRAME_WINDOW
             || self.retired.contains(&header.frame_id)
         {
             return Ok(None);

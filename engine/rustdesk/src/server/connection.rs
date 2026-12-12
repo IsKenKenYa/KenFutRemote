@@ -358,6 +358,9 @@ impl TerminalUserToken {
         }
     }
 }
+#[path = "connection_kfr_video.rs"]
+mod kfr_video;
+
 pub struct Connection {
     inner: ConnInner,
     relayed: bool,
@@ -385,6 +388,7 @@ pub struct Connection {
     require_2fa: Option<totp_rs::TOTP>,
     awaiting_2fa: bool,
     trusted_device: Option<crate::trusted_devices::host::Attempt>,
+    kfr_video: crate::kfr_video::HostVideo,
     keyboard: bool,
     clipboard: bool,
     audio: bool,
@@ -601,6 +605,7 @@ impl Connection {
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
             trusted_device: None,
+            kfr_video: Default::default(),
             // Defer display enumeration until login succeeds. Monitor login replaces this
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
@@ -1132,7 +1137,13 @@ impl Connection {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                    if let Err(err) = conn.send_video_service_message(&value).await {
+                        conn.on_close(&err.to_string(), false).await;
+                        break;
+                    }
+                },
+                event = crate::kfr_video::next(&mut conn.kfr_video.media) => {
+                    if let Err(err) = conn.handle_kfr_video_event(event).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
@@ -2037,6 +2048,9 @@ impl Connection {
             version: VERSION.to_owned(),
             ..Default::default()
         };
+        if self.is_authed_remote_conn() && self.stream.is_secured() && crate::kfr_video::available() {
+            pi.kfr_video_peer_id = Config::get_id();
+        }
 
         #[cfg(not(target_os = "android"))]
         {
@@ -4132,6 +4146,12 @@ impl Connection {
                     _ => {}
                 },
                 Some(message::Union::Misc(misc)) => match misc.union {
+                    Some(misc::Union::KfrVideoTransport(control)) => {
+                        if let Err(error) = self.handle_kfr_video_control(control).await {
+                            self.on_close(&error.to_string(), false).await;
+                            return false;
+                        }
+                    }
                     Some(misc::Union::SwitchDisplay(s)) => {
                         self.handle_switch_display(s).await;
                     }
@@ -5159,14 +5179,8 @@ impl Connection {
     async fn update_options(&mut self, o: &OptionMessage) {
         log::info!("Option update: {:?}", o);
         if let Some(profile) = o.kfr_stream_bitrate.as_ref().filter(|_| self.is_authed_remote_conn()) {
-            if let Some(bitrate) = super::sunshine_bitrate::StreamBitrate::new(profile.bitrate_mbps, profile.chroma_444) {
-                video_service::VIDEO_QOS.lock().unwrap().set_stream_bitrate(
-                    self.inner.id(), bitrate, !self.relayed && profile.lan_direct,
-                    !self.relayed && profile.usb_wired,
-                );
-            } else {
-                log::trace!("Invalid stream bitrate option");
-            }
+            self.kfr_video.profile = Some(profile.clone());
+            self.apply_kfr_video_profile();
         }
         if let Ok(q) = o.image_quality.enum_value() {
             let image_quality;

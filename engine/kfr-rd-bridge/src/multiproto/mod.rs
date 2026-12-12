@@ -4,6 +4,7 @@ pub mod udp_fec;
 pub mod usb_wired;
 pub mod ws_signal_client;
 mod udp_channel;
+mod video_session;
 
 use std::{
     collections::HashSet,
@@ -63,6 +64,19 @@ pub enum TransportTier {
 }
 
 impl TransportTier {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::UsbWired => "usb_wired",
+            Self::LanDirect => "lan_direct",
+            Self::TailscaleVip => "tailscale_vip",
+            Self::Ipv6Direct => "ipv6_direct",
+            Self::Ipv4Punched => "ipv4_punched",
+            Self::KfrUdpFec => "kfr_udp_fec",
+            Self::RustdeskCompat => "rustdesk_compat",
+            Self::Relay => "relay",
+        }
+    }
+
     pub fn unpaced(self) -> bool {
         matches!(self, Self::UsbWired | Self::LanDirect)
     }
@@ -170,7 +184,62 @@ fn is_tailscale(ip: IpAddr) -> bool {
     }
 }
 
+fn is_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    }
+}
+
+fn media_tier(peer: SocketAddr, nominated: TransportTier) -> TransportTier {
+    if nominated == TransportTier::Relay {
+        return nominated;
+    }
+    let ip = peer.ip().to_canonical();
+    if is_link_local(ip)
+        || route_source(peer).is_some_and(|local| {
+            usb_wired::enumerate()
+                .is_ok_and(|interfaces| interfaces.iter().any(|interface| interface.ip == local))
+        })
+    {
+        return TransportTier::UsbWired;
+    }
+    if nominated == TransportTier::UsbWired {
+        return if is_tailscale(ip) {
+            TransportTier::TailscaleVip
+        } else if ip.is_ipv6() {
+            TransportTier::Ipv6Direct
+        } else {
+            TransportTier::LanDirect
+        };
+    }
+    nominated
+}
+
+pub(crate) fn active_media_tier(route: librustdesk::kfr_video::MediaRoute) -> TransportTier {
+    use TransportTier::*;
+    match route.tier {
+        "relay" => Relay,
+        "usb_wired" => UsbWired,
+        _ if is_link_local(route.peer.ip().to_canonical()) => UsbWired,
+        "lan_direct" => LanDirect,
+        "tailscale_vip" => TailscaleVip,
+        "ipv6_direct" => Ipv6Direct,
+        "ipv4_punched" => Ipv4Punched,
+        _ => KfrUdpFec,
+    }
+}
+
 impl AvailableRoutes {
+    pub(crate) fn with_media(mut self, tier: TransportTier) -> Self {
+        self.usb_wired |= tier == TransportTier::UsbWired;
+        self.lan_direct |= tier == TransportTier::LanDirect;
+        self.tailscale_vip |= tier == TransportTier::TailscaleVip;
+        self.ipv6_direct |= tier == TransportTier::Ipv6Direct;
+        self.kfr_udp_fec = true;
+        self
+    }
+
     pub fn select(self, mode: TransportMode) -> Option<TransportTier> {
         use TransportTier::*;
 
@@ -209,7 +278,8 @@ impl AvailableRoutes {
             };
         }
         let local_ip = local_ip.to_canonical();
-        let usb_wired = interfaces.iter().any(|interface| interface.ip == local_ip);
+        let usb_wired = is_link_local(local_ip)
+            || interfaces.iter().any(|interface| interface.ip == local_ip);
         let tailscale_vip = direct_type == "Tailscale" || is_tailscale(local_ip);
         Self {
             usb_wired,
@@ -314,5 +384,15 @@ mod tests {
             .select(Mode::Auto),
             Some(Tier::LanDirect)
         );
+    }
+
+    #[test]
+    fn udp_link_local_winner_activates_usb_even_with_relayed_control() {
+        let peer = "169.254.0.2:21118".parse().unwrap();
+        let tier = media_tier(peer, Tier::LanDirect);
+        let routes = AvailableRoutes { relay: true, ..Default::default() }.with_media(tier);
+        assert_eq!(tier, Tier::UsbWired);
+        assert!(routes.usb_wired);
+        assert!(routes.select(Mode::Auto).unwrap().bypass_abr());
     }
 }

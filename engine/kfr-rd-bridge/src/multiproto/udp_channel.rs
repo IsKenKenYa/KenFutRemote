@@ -58,6 +58,7 @@ const SELECT: u8 = 3;
 const SELECT_ACK: u8 = 4;
 const VIDEO: u8 = 5;
 const CONFIRM: u8 = 6;
+const MEDIA_HEARTBEAT: u8 = 7;
 
 type Packets = HashMap<SessionToken, mpsc::Sender<Packet>>;
 
@@ -189,6 +190,7 @@ impl MediaEndpoint {
                 (relay, TransportTier::Relay)
             }
         };
+        let tier = super::media_tier(destination, tier);
         Ok(UdpMediaChannel::new(punch, destination, tier))
     }
 }
@@ -206,7 +208,16 @@ pub struct UdpMediaChannel {
     tier: TransportTier,
     pacer: Pacer,
     reassembler: FrameReassembler,
+    last_completed: u64,
+    skipped_frames: u64,
+    packets_received: u64,
     _keepalive: Option<RelayKeepalive>,
+}
+
+pub(crate) enum ReceiveEvent {
+    Frame(VideoFrame, bool),
+    Loss,
+    Heartbeat,
 }
 
 impl UdpMediaChannel {
@@ -233,6 +244,9 @@ impl UdpMediaChannel {
             tier,
             pacer,
             reassembler: FrameReassembler::new(token, Duration::from_millis(100)),
+            last_completed: 0,
+            skipped_frames: 0,
+            packets_received: 0,
             _keepalive: keepalive,
         }
     }
@@ -247,6 +261,29 @@ impl UdpMediaChannel {
 
     pub fn stats(&self) -> FecStats {
         self.reassembler.stats()
+    }
+
+    pub(crate) fn frame_sequence_gaps(&self) -> u64 {
+        self.skipped_frames
+    }
+
+    pub(crate) fn packets_received(&self) -> u64 {
+        self.packets_received
+    }
+
+    pub(crate) async fn heartbeat(&self) -> io::Result<()> {
+        let packet = self.cipher.seal(MEDIA_HEARTBEAT, &[]);
+        self.route.send(&self.wrap(packet), self.destination).await
+    }
+
+    fn wrap(&self, packet: Vec<u8>) -> Vec<u8> {
+        if self.tier != TransportTier::Relay {
+            return packet;
+        }
+        let mut wrapped = Vec::with_capacity(RELAY_HEADER + packet.len());
+        wrapped.extend_from_slice(&relay_header(DATA, &self.cipher.token));
+        wrapped.extend(packet);
+        wrapped
     }
 
     pub async fn send_frame(
@@ -280,19 +317,16 @@ impl UdpMediaChannel {
         .map_err(fec_error)?;
         let packets = packets
             .into_iter()
-            .map(|packet| {
-                let sealed = self.cipher.seal(VIDEO, &packet);
-                if self.tier == TransportTier::Relay {
-                    let mut wrapped = Vec::with_capacity(RELAY_HEADER + sealed.len());
-                    wrapped.extend_from_slice(&relay_header(DATA, &self.cipher.token));
-                    wrapped.extend(sealed);
-                    return wrapped;
-                }
-                sealed
-            })
+            .map(|packet| self.wrap(self.cipher.seal(VIDEO, &packet)))
             .collect();
         self.pacer
             .push_frame(FrameTime::now(), packets, target_bps, frame_interval);
+        if self.tier.unpaced() {
+            while let Some(packet) = self.pacer.poll(FrameTime::now()) {
+                self.route.send(&packet, self.destination).await?;
+            }
+            return Ok(());
+        }
         while let Some(deadline) = self.pacer.poll_timeout() {
             tokio::time::sleep_until(deadline.into()).await;
             while let Some(packet) = self.pacer.poll(FrameTime::now()) {
@@ -304,7 +338,25 @@ impl UdpMediaChannel {
 
     pub async fn receive_frame(&mut self) -> io::Result<VideoFrame> {
         loop {
-            let packet = self.route.recv().await?;
+            if let ReceiveEvent::Frame(frame, _) = self.receive_event().await? {
+                return Ok(frame);
+            }
+        }
+    }
+
+    pub(crate) async fn receive_event(&mut self) -> io::Result<ReceiveEvent> {
+        loop {
+            let packet = if let Some(deadline) = self.reassembler.next_expiry() {
+                match timeout_at(deadline.into(), self.route.recv()).await {
+                    Ok(packet) => packet?,
+                    Err(_) => {
+                        self.reassembler.expire(FrameTime::now());
+                        return Ok(ReceiveEvent::Loss);
+                    }
+                }
+            } else {
+                self.route.recv().await?
+            };
             if packet.from != self.destination {
                 continue;
             }
@@ -324,14 +376,24 @@ impl UdpMediaChannel {
             };
             match plaintext.split_first() {
                 Some((&VIDEO, shard)) if shard.len() >= HEADER_LEN => {
+                    self.packets_received += 1;
+                    let dropped = self.reassembler.stats().frames_dropped;
                     if let Some(frame) = self
                         .reassembler
                         .push(FrameTime::now(), shard)
                         .map_err(fec_error)?
                     {
-                        return Ok(frame);
+                        let skipped = frame.frame_id.saturating_sub(self.last_completed).saturating_sub(1);
+                        self.last_completed = frame.frame_id;
+                        self.skipped_frames += skipped;
+                        self.reassembler.discard_before(frame.frame_id.saturating_add(1));
+                        return Ok(ReceiveEvent::Frame(frame, skipped != 0));
+                    }
+                    if self.reassembler.stats().frames_dropped != dropped {
+                        return Ok(ReceiveEvent::Loss);
                     }
                 }
+                Some((&MEDIA_HEARTBEAT, [])) => return Ok(ReceiveEvent::Heartbeat),
                 _ => {}
             }
         }

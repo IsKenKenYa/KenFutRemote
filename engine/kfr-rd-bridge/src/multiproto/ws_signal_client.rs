@@ -204,6 +204,23 @@ pub struct SignalClient {
 }
 
 impl SignalClient {
+    pub(crate) async fn matching_punch(
+        incoming: &mut broadcast::Receiver<NegotiatedPunch>,
+        peer_id: &str,
+        session_id: &str,
+    ) -> Result<NegotiatedPunch, &'static str> {
+        timeout(REQUEST_TIMEOUT, async {
+            loop {
+                match incoming.recv().await {
+                    Ok(punch) if punch.start.from_peer_id == peer_id
+                        && punch.start.session_id == session_id => return Ok(punch),
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Err("signal_stopped"),
+                }
+            }
+        }).await.map_err(|_| "signal_punch_timeout")?
+    }
+
     pub fn start(runtime: &Handle) -> (Self, JoinHandle<()>) {
         let (settings, changed) = watch::channel(None);
         let (published, ready) = watch::channel(None);
@@ -689,6 +706,7 @@ struct Process {
 }
 
 pub(crate) fn start_process(runtime: &Handle, host: bool) {
+    librustdesk::kfr_video::register(super::video_session::open);
     let (client, worker) = SignalClient::start(runtime);
     if let Ok(mut process) = PROCESS.lock() {
         if let Some(previous) = process.replace(Process {

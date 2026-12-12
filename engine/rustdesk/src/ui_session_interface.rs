@@ -1758,6 +1758,18 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn close_success(&self);
     fn update_quality_status(&self, qs: QualityStatus);
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str);
+
+    fn kfr_video_mode(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn kfr_video_route(&self, _: Option<crate::kfr_video::MediaRoute>) -> Option<KfrStreamBitrate> {
+        None
+    }
+
+    fn kfr_video_stats(&self, _: crate::kfr_video::MediaStats, _: bool) {}
+
+    fn kfr_tcp_video_frame(&self) {}
     #[cfg(feature = "kfr-embedded")]
     fn kfr_direct_candidates(&self, _: &[std::net::SocketAddr]) -> Vec<(std::net::SocketAddr, &'static str)> {
         Vec::new()

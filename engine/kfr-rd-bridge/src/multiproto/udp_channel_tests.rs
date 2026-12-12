@@ -1,16 +1,27 @@
 use std::path::Path;
 
-use hbb_common::tokio::{
-    net::{TcpListener, TcpStream},
-    runtime::Handle,
+use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, Message as ControlMessage, VideoFrame as EncodedFrame};
+use hbb_common::{
+    protobuf::Message as _,
+    tokio::{net::{TcpListener, TcpStream}, runtime::Handle},
+    Stream,
 };
+use librustdesk::{InvokeUiSession, kfr_video::{HostVideo, MediaEvent, MediaRequest, MediaRoute, VideoMedia, video_frames_sent}};
 use reqwest::Url;
 use rustls::{ServerConfig, crypto::ring::default_provider, pki_types::PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use super::*;
-use crate::multiproto::ws_signal_client::{CandidateKind, SignalClient, SignalConfig};
+use crate::{
+    config::Events,
+    multiproto::{
+        TransportMode,
+        video_session::{VideoSession, receive_video},
+        ws_signal_client::{CandidateKind, SignalClient, SignalConfig},
+    },
+    session_ui::SessionUi,
+};
 
 const ADMIN_TOKEN: &str = "TEST_ADMIN_TOKEN_FOR_KFRS";
 
@@ -228,6 +239,62 @@ async fn authenticated_signaling_opens_direct_and_relay_media() {
         assert_eq!(rx.stats().frames_completed, 1);
     }
 
+    let session_id = "production-video-test";
+    let request = |controller, peer_id: &str| MediaRequest {
+        peer_id: peer_id.into(),
+        session_id: session_id.into(),
+        mode: "auto".into(),
+        key: [0x55; 32],
+        controller,
+    };
+    let mut host_media = VideoSession::open(host.clone(), request(false, "controller"));
+    assert!(matches!(host_media.next().await, MediaEvent::Listening));
+    let mut controller = VideoSession::open(sender.clone(), request(true, "host"));
+    let MediaEvent::Ready(_) = timeout(Duration::from_secs(4), controller.next()).await.unwrap() else {
+        panic!("controller did not open UDP video");
+    };
+    let MediaEvent::Ready(route) = timeout(Duration::from_secs(4), host_media.next()).await.unwrap() else {
+        panic!("host did not open UDP video");
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+    let (accepted, client_address) = accepted.unwrap();
+    let mut host_stream = Stream::from(accepted, client_address);
+    let mut client_stream = Stream::from(client.unwrap(), address);
+    let mut host_video = HostVideo::default();
+    host_video.install(session_id.into(), Box::new(host_media));
+    host_video.ready(route);
+    host_video.start();
+    let frame = encoded_frame();
+    let mut message = ControlMessage::new();
+    message.set_video_frame(frame.clone());
+    let before = video_frames_sent();
+
+    host_video.send_service_message(&message, &mut host_stream).await.unwrap();
+    let MediaEvent::Frame(received, stats, _) = timeout(Duration::from_secs(2), controller.next()).await.unwrap() else {
+        panic!("video did not arrive over UDP");
+    };
+    assert_eq!(received, frame);
+    assert_eq!(stats.frames_received, 1);
+    assert!(timeout(Duration::from_millis(30), client_stream.next()).await.is_err());
+    let after = video_frames_sent();
+    assert_eq!(after.tcp_video_frames_sent - before.tcp_video_frames_sent, 0);
+    assert_eq!(after.udp_video_frames_sent - before.udp_video_frames_sent, 1);
+
+    let (events, _) = Events::channel();
+    let ui = SessionUi::new(1, "host".into(), events);
+    ui.configure_stream(|settings| settings.mode = TransportMode::RustdeskCompat);
+    assert_eq!(ui.kfr_video_mode(), Some("rustdesk_compat"));
+    host_video.stop();
+    drop(controller);
+    host_video.send_service_message(&message, &mut host_stream).await.unwrap();
+    let bytes = timeout(Duration::from_secs(1), client_stream.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(ControlMessage::parse_from_bytes(&bytes).unwrap(), message);
+    let compat = video_frames_sent();
+    assert_eq!(compat.tcp_video_frames_sent, before.tcp_video_frames_sent + 1);
+    assert_eq!(compat.udp_video_frames_sent, after.udp_video_frames_sent);
+
     http.post(format!("{}/api/logout", info.api_url))
         .bearer_auth(token)
         .send()
@@ -241,4 +308,76 @@ async fn authenticated_signaling_opens_direct_and_relay_media() {
     for task in tasks {
         assert!(task.await.unwrap_err().is_cancelled());
     }
+}
+
+#[tokio::test]
+async fn udp_loss_requests_refresh_without_waiting_for_the_missing_frame_and_reports_fec() {
+    let tx = MediaEndpoint::open().unwrap();
+    let rx = MediaEndpoint::open().unwrap();
+    let candidate = |endpoint: &MediaEndpoint| Candidate {
+        kind: CandidateKind::Lan,
+        addr: SocketAddr::from(([127, 0, 0, 1], endpoint.local_port().unwrap())),
+    };
+    let start = |other| PunchStart {
+        from_peer_id: "example.test".into(),
+        session_id: "loss-test".into(),
+        candidates: vec![other],
+        start_at_unix_ms: unix_ms(),
+    };
+    let host_start = start(candidate(&rx));
+    let controller_start = start(candidate(&tx));
+    let key = [0x55; 32];
+    let (tx, mut rx) = tokio::try_join!(
+        tx.punch(&host_start, unix_ms(), &key, false, None),
+        rx.punch(&controller_start, unix_ms(), &key, true, None),
+    ).unwrap();
+    let payload = encoded_frame().write_to_bytes().unwrap();
+    let (events, mut received) = mpsc::channel(3);
+    let reader = tokio::spawn(async move { receive_video(&mut rx, &events).await });
+
+    for (id, take, skip) in [(1, 1, 0), (2, usize::MAX, 2)] {
+        let shards = packetize(&tx.cipher.token, id, true, &payload, 2, 1_000).unwrap();
+        for packet in shards.into_iter().skip(skip).take(take) {
+            tx.route.send(&tx.cipher.seal(VIDEO, &packet), tx.destination()).await.unwrap();
+        }
+    }
+
+    let MediaEvent::Refresh(stats) = timeout(Duration::from_secs(1), received.recv()).await.unwrap().unwrap() else {
+        panic!("an incomplete frame must request a keyframe");
+    };
+    assert_eq!(stats.frames_dropped, 1);
+    let MediaEvent::Frame(frame, stats, _) = timeout(Duration::from_secs(1), received.recv()).await.unwrap().unwrap() else {
+        panic!("the newer frame must be delivered after the refresh request");
+    };
+    assert_eq!(frame, encoded_frame());
+    assert_eq!(stats.frames_recovered, 1);
+    let (events, _) = Events::channel();
+    let ui = SessionUi::new(2, "example.test".into(), events);
+    let profile = ui.kfr_video_route(Some(MediaRoute {
+        peer: "169.254.0.2:21118".parse().unwrap(),
+        tier: "lan_direct",
+    })).unwrap();
+    assert!(profile.usb_wired);
+    ui.kfr_video_stats(stats, true);
+    let json = ui.stats();
+    assert_eq!(json["transport_tier"], "usb_wired");
+    assert!(json["fec_recovery_rate"].as_f64().unwrap() > 0.0);
+    assert!(json["udp_video_packets_received"].as_u64().unwrap() > 0);
+    assert_eq!(json["udp_video_frames_dropped"], 1);
+    assert_eq!(json["udp_video_frame_sequence_gaps"], 1);
+    reader.abort();
+    assert!(reader.await.unwrap_err().is_cancelled());
+}
+
+fn encoded_frame() -> EncodedFrame {
+    let mut frame = EncodedFrame::new();
+    frame.set_h264s(EncodedVideoFrames {
+        frames: vec![EncodedVideoFrame {
+            data: vec![0x55; 3_000].into(),
+            key: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    frame
 }

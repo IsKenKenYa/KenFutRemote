@@ -14,6 +14,7 @@ use base::{
         keys::{
             OPTION_CODEC_PREFERENCE, OPTION_CUSTOM_FPS, OPTION_KFR_CODEC_OVERRIDE,
             OPTION_KFR_STREAM_PRESET,
+            OPTION_KFR_TRANSPORT_MODE,
         },
         stream_preset,
     },
@@ -357,9 +358,13 @@ pub(crate) fn update_stream_settings(
     if let Some(session) = session {
         session.command(|| {
             let profile = session.session.ui_handler.configure_stream(apply);
-            let mut login = session.session.lc.write().map_err(|_| UNAVAILABLE)?;
-            let message = login.update_kfr_stream_bitrate(profile);
-            session.send_command(Data::Message(message))
+            if options.iter().any(|(key, _)| *key == OPTION_KFR_TRANSPORT_MODE) {
+                session.send_command(Data::KfrVideoModeChanged)
+            } else {
+                let message = session.session.lc.write().map_err(|_| UNAVAILABLE)?
+                    .update_kfr_stream_bitrate(profile);
+                session.send_command(Data::Message(message))
+            }
         }).map_err(|_| STREAM_UNAVAILABLE)?;
     }
     Ok(())

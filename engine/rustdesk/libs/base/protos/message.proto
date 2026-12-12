@@ -140,6 +140,7 @@ message PeerInfo {
   // NOTE: Only support one-level dictionaries (for peer to update), and the key is of type string.
   string platform_additions = 12;
   WindowsSessions windows_sessions = 13;
+  string kfr_video_peer_id = 14;
 }
 
 message WindowsSession {  
@@ -842,6 +843,19 @@ message MessageQuery {
   int32 switch_display = 1;
 }
 
+message KfrVideoTransport {
+  enum Phase {
+    STOP = 0;
+    OFFER = 1;
+    ACCEPT = 2;
+    START = 3;
+  }
+  Phase phase = 1;
+  string session_id = 2;
+  bytes seed = 3;
+  string mode = 4;
+}
+
 message Misc {
   oneof union {
     ChatMessage chat_message = 4;
@@ -885,6 +899,7 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    KfrVideoTransport kfr_video_transport = 40;
   }
 }
 

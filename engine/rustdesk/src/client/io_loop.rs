@@ -71,6 +71,9 @@ use std::{
     },
 };
 
+#[path = "io_kfr_video.rs"]
+mod kfr_video;
+
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
     audio_sender: MediaSender,
@@ -106,6 +109,7 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    kfr_video: kfr_video::ControllerVideo,
 }
 
 #[derive(Default)]
@@ -178,6 +182,7 @@ impl<T: InvokeUiSession> Remote<T> {
             last_record_state: false,
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
+            kfr_video: Default::default(),
             trusted_device: Default::default(),
         }
     }
@@ -361,6 +366,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                             }
                         }
+                        event = crate::kfr_video::next(&mut self.kfr_video.media), if self.kfr_video.can_poll_media() => {
+                            if let Err(error) = self.handle_kfr_video_event(event, &mut peer).await {
+                                self.handler.on_establish_connection_error(error.to_string());
+                                break;
+                            }
+                        }
                         _msg = rx_clip_client.recv() => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
@@ -501,6 +512,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn handle_disconnected(&mut self, round: u32) {
+        self.kfr_video = Default::default();
         // set_disconnected_ok is used to check if new connection round is started.
         let _set_disconnected_ok = self
             .handler
@@ -508,6 +520,9 @@ impl<T: InvokeUiSession> Remote<T> {
             .lock()
             .unwrap()
             .set_disconnected(round);
+        if _set_disconnected_ok {
+            self.handler.ui_handler.kfr_video_route(None);
+        }
 
         #[cfg(not(target_os = "ios"))]
         if self.handler.is_default() && _set_disconnected_ok {
@@ -840,6 +855,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     allow_err!(peer.send(&msg).await);
                 }
             }
+            Data::KfrVideoModeChanged => {
+                if let Err(error) = self.reconfigure_kfr_video(peer).await {
+                    self.handler.on_establish_connection_error(error.to_string());
+                    return false;
+                }
+            }
             Data::Message(msg) => {
                 let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
@@ -890,7 +911,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     },
                     _ => {}
                 }
-                allow_err!(peer.send(&msg).await);
+                if self.kfr_video.has_route() && kfr_video::is_display_change(&msg) {
+                    if let Err(error) = self.switch_kfr_video_display(peer, &msg).await {
+                        self.handler.on_establish_connection_error(error.to_string());
+                        return false;
+                    }
+                } else {
+                    allow_err!(peer.send(&msg).await);
+                }
             }
             Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
                 log::info!("send files, is remote {}", is_remote);
@@ -1746,53 +1774,8 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
-                    if !self.first_frame {
-                        self.first_frame = true;
-                        self.handler.close_success();
-                        self.handler.adapt_size();
-                        self.send_toggle_virtual_display_msg(peer).await;
-                        self.send_toggle_privacy_mode_msg(peer).await;
-                    }
-                    self.video_format = CodecFormat::from(&vf);
-
-                    let display = vf.display as usize;
-                    if !self.video_threads.contains_key(&display) {
-                        self.new_video_thread(display);
-                    }
-                    let Some(thread) = self.video_threads.get_mut(&display) else {
-                        return true;
-                    };
-                    #[cfg(feature = "kfr-high-fps")]
-                    {
-                        let keyframe = Self::contains_key_frame(&vf);
-                        let (wake, refresh) = super::queue_video_frame(
-                            &thread.video_queue,
-                            &thread.discard_queue,
-                            vf,
-                            keyframe,
-                        );
-                        if wake {
-                            thread.video_sender.send(MediaData::VideoQueue).ok();
-                        }
-                        if refresh {
-                            self.handler.refresh_video(display as _);
-                        }
-                    }
-                    #[cfg(not(feature = "kfr-high-fps"))]
-                    if Self::contains_key_frame(&vf) {
-                        thread
-                            .video_sender
-                            .send(MediaData::VideoFrame(Box::new(vf)))
-                            .ok();
-                    } else {
-                        let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
-                            drop(video_queue);
-                            self.handler.refresh_video(display as _);
-                        } else {
-                            thread.video_sender.send(MediaData::VideoQueue).ok();
-                        }
-                    }
+                    self.handler.ui_handler.kfr_tcp_video_frame();
+                    self.handle_video_frame(vf, peer).await;
                 }
                 Some(message::Union::Hash(hash)) => {
                     if !self
@@ -1820,6 +1803,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(login_response::Union::PeerInfo(pi)) => {
+                        self.kfr_video.peer_id.clone_from(&pi.kfr_video_peer_id);
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         self.set_peer_info(&pi);
@@ -1886,6 +1870,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
 
                         self.is_connected = true;
+                        if let Err(error) = self.offer_kfr_video(peer).await {
+                            self.handler.on_establish_connection_error(error.to_string());
+                            return false;
+                        }
                     }
                     _ => {}
                 },
@@ -2398,6 +2386,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.set_permission("privacy_mode", p.enabled);
                             }
                             _ => {}
+                        }
+                    }
+                    Some(misc::Union::KfrVideoTransport(control)) => {
+                        if let Err(error) = self.handle_kfr_video_control(control, peer).await {
+                            self.handler.on_establish_connection_error(error.to_string());
+                            return false;
                         }
                     }
                     Some(misc::Union::SwitchDisplay(s)) => {

@@ -1439,6 +1439,31 @@ pub fn refresh() {
     Display::refresh_size();
 }
 
+impl crate::kfr_video::HostVideo {
+    pub async fn send_service_message(&mut self, message: &Message, stream: &mut Stream) -> ResultType<bool> {
+        use crate::kfr_video;
+        let Some(message::Union::VideoFrame(frame)) = message.union.as_ref() else {
+            stream.send(message).await?;
+            return Ok(false);
+        };
+        let using_udp = self.active_route().is_some()
+            && matches!(frame.union, Some(video_frame::Union::H264s(_) | video_frame::Union::H265s(_)));
+        if using_udp {
+            let target_kbps = self.profile.as_ref().map_or(0, |profile| {
+                profile.bitrate_mbps.min(MAX_STREAM_BITRATE_MBPS) * 1_000
+            });
+            if self.divert(frame, target_kbps) {
+                return Ok(false);
+            }
+            let stop = kfr_video::response(kfr_video_transport::Phase::STOP, &self.stop());
+            stream.send(&kfr_video::control(stop)).await?;
+        }
+        stream.send(message).await?;
+        kfr_video::record_tcp_frame_sent();
+        Ok(using_udp)
+    }
+}
+
 #[cfg(windows)]
 fn start_uac_elevation_check() {
     static START: Once = Once::new();
