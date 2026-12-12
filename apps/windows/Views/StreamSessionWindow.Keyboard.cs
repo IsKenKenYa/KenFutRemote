@@ -24,6 +24,7 @@ public sealed partial class StreamSessionWindow
 
     private void OnVideoKey(KeyRoutedEventArgs e, bool pressed)
     {
+        if (HandleRelativeMouseShortcut(e, pressed)) return;
         if (!CanRouteVideoKeys || InputSink is not { } client || HookActive) return;
         if ((int)e.Key == Win32KeyboardHook.VkProcessKey)
         {
@@ -108,6 +109,7 @@ public sealed partial class StreamSessionWindow
 
     private void ReleaseMainWindowInput()
     {
+        UnlockRelativeMouse();
         if (_keyboardHook is { } hook) hook.InputActive = false;
         if (_directFlipWindow is null && InputSink is { } client) _inputRouter.ReleaseAllInputs(client);
         _imeProcessKey = false;
@@ -126,6 +128,8 @@ public sealed partial class StreamSessionWindow
     {
         bool allowed = AllowRemoteInput;
         _directFlipWindow?.SetRemoteInputEnabled(allowed);
+        if (!AllowMainRemoteInput) UnlockRelativeMouse();
+        else UpdateRelativeMouseControl();
         UpdateClipboardSync();
     }
 }

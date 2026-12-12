@@ -278,6 +278,7 @@ internal static class SettingsView
         sameAccountToggle.IsEnabled = false;
         panel.Children.Add(UiFactory.SettingsCard(
             "\uE716", "允许同账号设备控制本机", "已登录同一账号的设备可以直接连接", sameAccountToggle));
+        AddAutoLockSetting(panel, bridge);
 
         panel.Children.Add(UiFactory.SettingsGroupTitle("密码"));
         var methodCombo = new ComboBox
@@ -654,6 +655,69 @@ internal static class SettingsView
         return panel;
     }
 
+    private static void AddAutoLockSetting(StackPanel panel, KfrRdBridgeClient bridge)
+    {
+        var toggle = UiFactory.SettingsToggle(false);
+        toggle.IsEnabled = false;
+        var feedback = UiFactory.Caption("");
+        var card = UiFactory.SettingsCard("\uE72E", "断开后自动锁定远端屏幕", null, toggle);
+        panel.Children.Add(card);
+        panel.Children.Add(feedback);
+        bool? saved = null;
+        bool busy = false;
+        bool syncing = false;
+
+        void Sync(bool enabled)
+        {
+            syncing = true;
+            toggle.IsOn = enabled;
+            syncing = false;
+        }
+
+        card.Loaded += async (_, _) =>
+        {
+            if (busy) return;
+            busy = true;
+            toggle.IsEnabled = false;
+            feedback.Text = "";
+            try
+            {
+                saved = (await bridge.GetAutoLockOnDisconnectAsync()).Enabled;
+                Sync(saved.Value);
+            }
+            catch (KfrRdBridgeException error) { feedback.Text = error.Message; }
+            finally
+            {
+                busy = false;
+                toggle.IsEnabled = saved.HasValue;
+            }
+        };
+        toggle.Toggled += async (_, _) =>
+        {
+            if (syncing || busy || saved is not bool previous || toggle.IsOn == previous) return;
+            busy = true;
+            toggle.IsEnabled = false;
+            feedback.Text = "";
+            try
+            {
+                var result = await bridge.SetAutoLockOnDisconnectAsync(toggle.IsOn);
+                if (!result.Ok) throw new KfrRdBridgeException("自动锁屏设置保存失败，请重试。");
+                saved = result.Enabled;
+                Sync(result.Enabled);
+            }
+            catch (KfrRdBridgeException error)
+            {
+                Sync(previous);
+                feedback.Text = error.Message;
+            }
+            finally
+            {
+                busy = false;
+                toggle.IsEnabled = true;
+            }
+        };
+    }
+
     private static FrameworkElement BuildNetworkTab(KfrRdBridgeClient bridge, Action? onServerConfigSaved)
     {
         var panel = new StackPanel { Spacing = 4 };
@@ -670,6 +734,7 @@ internal static class SettingsView
         Button syncButton = null!;
         Button pasteButton = null!;
         Button saveButton = null!;
+        Button probeButton = null!;
 
         void ShowStatus(string message, bool success = false, bool isError = false)
         {
@@ -691,6 +756,7 @@ internal static class SettingsView
             syncButton.IsEnabled = enabled;
             pasteButton.IsEnabled = enabled;
             saveButton.IsEnabled = enabled;
+            probeButton.IsEnabled = enabled;
         }
 
         void Apply(RustDeskServerConfig config)
@@ -699,8 +765,6 @@ internal static class SettingsView
             relayServer.Text = config.RelayServer;
             apiServer.Text = config.ApiServer;
             key.Text = config.Key;
-            if (string.IsNullOrWhiteSpace(serverUrl.Text) && !string.IsNullOrWhiteSpace(config.ApiServer))
-                serverUrl.Text = config.ApiServer;
         }
 
         async Task SyncBootstrapAsync()
@@ -770,6 +834,22 @@ internal static class SettingsView
             catch (Exception error) { ShowStatus(error.Message, isError: true); }
         });
         saveButton = UiFactory.PrimaryButton("保存", async (_, _) => await UpdateManualAsync(true));
+        probeButton = UiFactory.SecondaryButton("连通性自检", async (_, _) =>
+        {
+            if (busy) return;
+            var endpoints = (Server: serverUrl.Text.Trim(), Api: apiServer.Text.Trim(),
+                Id: idServer.Text.Trim(), Relay: relayServer.Text.Trim());
+            SetBusy(true);
+            ShowStatus("正在检查服务器连通性…");
+            try
+            {
+                var result = await Task.Run(() =>
+                    NetworkConnectivityProbe.CheckAsync(endpoints.Server, endpoints.Api, endpoints.Id, endpoints.Relay));
+                bool reachable = result.All(check => check.Reachable);
+                ShowStatus(string.Join("\n", result.Select(check => check.Message)), success: reachable, isError: !reachable);
+            }
+            finally { SetBusy(false); }
+        });
         UiFactory.SubmitOnEnter(serverUrl, SyncBootstrapAsync);
         foreach (var field in new[] { idServer, relayServer, apiServer, key })
             UiFactory.SubmitOnEnter(field, () => UpdateManualAsync(true));
@@ -795,6 +875,7 @@ internal static class SettingsView
             Content = manualFields,
         };
         panel.Children.Add(manualExpander);
+        panel.Children.Add(probeButton);
         panel.Children.Add(status);
 
         panel.Loaded += async (_, _) => await UpdateManualAsync(false);

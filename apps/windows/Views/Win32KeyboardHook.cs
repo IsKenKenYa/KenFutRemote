@@ -85,6 +85,7 @@ internal sealed class Win32KeyboardHook : IDisposable
     private readonly IntPtr _targetHwnd;
     private readonly Action<ushort, bool> _onKeyEvent;
     private readonly Action _onReleaseKeys;
+    private readonly Action? _onToggleRelativeMouse;
     private readonly Action<bool>? _onSyncCapsLock;
     private readonly LowLevelKeyboardProc _proc;
     private readonly HashSet<uint> _physicalKeys = [];
@@ -140,12 +141,14 @@ internal sealed class Win32KeyboardHook : IDisposable
         IntPtr targetHwnd,
         Action<ushort, bool> onKeyEvent,
         Action onReleaseKeys,
-        Action<bool>? onSyncCapsLock = null)
+        Action<bool>? onSyncCapsLock = null,
+        Action? onToggleRelativeMouse = null)
     {
         _targetHwnd = targetHwnd;
         _onKeyEvent = onKeyEvent;
         _onReleaseKeys = onReleaseKeys;
         _onSyncCapsLock = onSyncCapsLock;
+        _onToggleRelativeMouse = onToggleRelativeMouse;
         _proc = HookCallback;
     }
 
@@ -234,9 +237,16 @@ internal sealed class Win32KeyboardHook : IDisposable
             unchecked(info.time - tap) <= DoubleTapMilliseconds;
         if (key != VkRControl) _rightCtrlTap = null;
         else if (firstDown) _rightCtrlTap = info.time;
-        bool ctrlAltPause = firstDown && pauseKey &&
+        bool ctrlAlt =
             (_physicalKeys.Contains(VkLControl) || _physicalKeys.Contains(VkRControl)) &&
             (_physicalKeys.Contains(VkLMenu) || _physicalKeys.Contains(VkRMenu));
+        if (firstDown && key == 'M' && ctrlAlt && _onToggleRelativeMouse is { } toggle)
+        {
+            _toggleKey = key;
+            toggle();
+            return true;
+        }
+        bool ctrlAltPause = firstDown && pauseKey && ctrlAlt;
         if (ctrlAltPause && key == VkPause && _hotKeyRegistered && !IsCapturing &&
             (_localKeys.Contains(VkLControl) || _localKeys.Contains(VkRControl)) &&
             (_localKeys.Contains(VkLMenu) || _localKeys.Contains(VkRMenu)))

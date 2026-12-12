@@ -176,7 +176,8 @@ public sealed partial class StreamSessionWindow : Window
                         _inputRouter.OnKey(client, sc, down);
                 },
                 () => { if (InputSink is { } client) _inputRouter.ReleaseKeys(client); },
-                onSyncCapsLock: active => LocalCapsLockOn = active)
+                onSyncCapsLock: active => LocalCapsLockOn = active,
+                onToggleRelativeMouse: () => DispatcherQueue.TryEnqueue(ToggleRelativeMouse))
             {
                 IsViewOnly = IsViewOnly,
                 CaptureSystemShortcuts = shell.KeyboardMapping.PassSystemShortcuts,
@@ -219,7 +220,8 @@ public sealed partial class StreamSessionWindow : Window
             onMenuOpenChanged: SetHudMenuOpen,
             onSelectTransport: SetTransportMode,
             onSelectBitrate: SetStreamBitrate,
-            onToggleClipboard: ToggleClipboardSync);
+            onToggleClipboard: ToggleClipboardSync,
+            onToggleRelativeMouse: ToggleRelativeMouse);
         _capsuleBar.SetClipboardSync(_clipboardSyncEnabled, available: false);
         AppWindow.Changed += OnAppWindowChanged;
         SyncFullscreen();
@@ -233,6 +235,8 @@ public sealed partial class StreamSessionWindow : Window
             {
                 if (_disconnectNotified) return;
                 _capsuleBar.SetKeyboardCapturePaused(paused);
+                if (paused) UnlockRelativeMouse();
+                else UpdateRelativeMouseControl();
                 RestoreVideoFocus();
             });
 
@@ -257,6 +261,7 @@ public sealed partial class StreamSessionWindow : Window
         {
             if (args.WindowActivationState == WindowActivationState.Deactivated)
             {
+                _relativeShortcutDown = false;
                 ReleaseMainWindowInput();
             }
             else RestoreVideoFocus();
@@ -809,6 +814,7 @@ public sealed partial class StreamSessionWindow : Window
             {
                 _inputRouter.RemoteVideoWidth = (int)stats.Width;
                 _inputRouter.RemoteVideoHeight = (int)stats.Height;
+                UpdateRelativeMouseClip();
             }
             if (_showTelemetryOsd)
             {
@@ -963,6 +969,7 @@ public sealed partial class StreamSessionWindow : Window
         uint h = (uint)Math.Max(64, Math.Round(e.NewSize.Height * StreamSwapChainPanel.CompositionScaleY));
         _preview?.RequestResize(w, h, StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY);
         _rdFrames?.Resize(w, h, StreamSwapChainPanel.CompositionScaleX, StreamSwapChainPanel.CompositionScaleY);
+        UpdateRelativeMouseClip();
     }
 
     private void OnSwapChainPanelScaleChanged(SwapChainPanel sender, object args)
@@ -971,6 +978,7 @@ public sealed partial class StreamSessionWindow : Window
         uint h = (uint)Math.Max(64, Math.Round(sender.ActualHeight * sender.CompositionScaleY));
         _preview?.RequestResize(w, h, sender.CompositionScaleX, sender.CompositionScaleY);
         _rdFrames?.Resize(w, h, sender.CompositionScaleX, sender.CompositionScaleY);
+        UpdateRelativeMouseClip();
         if (_remoteCursor.Bitmap is not null) RefreshHardwareCursor();
     }
 
@@ -997,10 +1005,9 @@ public sealed partial class StreamSessionWindow : Window
         _hudMenuOpen = open;
         if (open)
         {
-            if (_keyboardHook is { } hook) hook.InputActive = false;
-            if (_directFlipWindow is null && InputSink is { } client) _inputRouter.ReleaseAllInputs(client);
+            ReleaseMainWindowInput();
         }
-        else RestoreVideoFocus();
+        else { RestoreVideoFocus(); UpdateRelativeMouseControl(); }
     }
 
     private void ToggleViewOnly() => SetViewOnly(!IsViewOnly);
@@ -1121,7 +1128,8 @@ public sealed partial class StreamSessionWindow : Window
         if (!SetWindowSubclass(target, _cursorSubclassProc, CursorSubclassId, 0))
             System.Diagnostics.Trace.TraceWarning("无法安装串流光标消息处理。");
         else _cursorSubclassHwnd = target;
-        if (_keyboardHook is not null && hwnd != target)
+        if (hwnd == _cursorSubclassHwnd) _hotKeySubclassHwnd = hwnd;
+        else if (hwnd != target)
         {
             if (!SetWindowSubclass(hwnd, _cursorSubclassProc, CursorSubclassId, 0))
                 System.Diagnostics.Trace.TraceWarning("无法安装串流快捷键消息处理。");
@@ -1132,7 +1140,7 @@ public sealed partial class StreamSessionWindow : Window
     private void RemoveCursorSubclass()
     {
         RemoveSubclass(_cursorSubclassHwnd);
-        RemoveSubclass(_hotKeySubclassHwnd);
+        if (_hotKeySubclassHwnd != _cursorSubclassHwnd) RemoveSubclass(_hotKeySubclassHwnd);
         _cursorSubclassHwnd = _hotKeySubclassHwnd = IntPtr.Zero;
 
         void RemoveSubclass(IntPtr hwnd)
@@ -1147,6 +1155,7 @@ public sealed partial class StreamSessionWindow : Window
     {
         if (uMsg == Win32KeyboardHook.WmHotKey && _keyboardHook?.HandleHotKeyMessage(wParam) == true)
             return IntPtr.Zero;
+        if (uMsg == Win32RelativeMouseLock.WmInput && hWnd == _hotKeySubclassHwnd) ForwardRelativeMouse(lParam);
         if (uMsg == WM_SETCURSOR && ((int)(lParam.ToInt64() & 0xFFFF)) == HTCLIENT)
         {
             if (_pointerOverVideo && (!_remoteCursor.Visible || _activeHardwareCursor != IntPtr.Zero))
@@ -1243,6 +1252,7 @@ public sealed partial class StreamSessionWindow : Window
 
     private void ToggleFullScreen()
     {
+        if (AppWindow.Presenter.Kind == AppWindowPresenterKind.Overlapped) SaveWindowedBounds();
         AppWindow.SetPresenter(_isFullScreen ? AppWindowPresenterKind.Overlapped : AppWindowPresenterKind.FullScreen);
         SyncFullscreen();
     }
@@ -1250,11 +1260,13 @@ public sealed partial class StreamSessionWindow : Window
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
     {
         if (args.DidPresenterChange) SyncFullscreen();
+        if (args.DidPositionChange || args.DidSizeChange) UpdateRelativeMouseClip();
     }
 
     private void SyncFullscreen()
     {
         _isFullScreen = AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
+        RestoreWindowedBounds();
         _capsuleBar.SetFullscreen(_isFullScreen);
         if (IsTool) return;
         var host = _isFullScreen ? FloatingCapsuleHost : WindowedTopBarHost;
@@ -1330,6 +1342,7 @@ public sealed partial class StreamSessionWindow : Window
         var window = new DirectFlipStreamWindow();
         ReleaseMainWindowInput();
         _directFlipWindow = window;
+        UpdateRelativeMouseControl();
         _capsuleBar.SetDirectFlipActive(true);
         if (IsLocalPreview) DirectFlipActiveOverlay.Visibility = Visibility.Visible;
         Volatile.Write(ref _directFlipMapping, _shell.KeyboardMapping);
@@ -1340,6 +1353,7 @@ public sealed partial class StreamSessionWindow : Window
                 if (!ReferenceEquals(_directFlipWindow, window)) return;
                 _directFlipWindow = null;
                 _capsuleBar.SetDirectFlipActive(false);
+                UpdateRelativeMouseControl();
                 DirectFlipActiveOverlay.Visibility = Visibility.Collapsed;
                 if (_disconnectNotified) return;
                 Activate();
@@ -1376,6 +1390,7 @@ public sealed partial class StreamSessionWindow : Window
     {
         if (_disconnectNotified) return;
         _disconnectNotified = true;
+        UnlockRelativeMouse();
         await Task.Yield();
         _shell.KeyboardMappingChanged -= ApplyKeyboardMapping;
         _shell.RustDesk.EventReceived -= OnRustDeskEvent;
@@ -1384,10 +1399,10 @@ public sealed partial class StreamSessionWindow : Window
         _capsuleBar.Stop();
         _keyboardHook?.Dispose(); _keyboardHook = null;
         _authDialog?.Hide();
-        RemoveCursorSubclass();
         var directFlip = _directFlipWindow;
         directFlip?.Close();
         StopPreview(); StopRemoteClient();
+        RemoveCursorSubclass();
         try { await Task.WhenAll(_streamStart, _streamCleanup, directFlip?.Completion ?? Task.CompletedTask); }
         catch (Exception ex) { System.Diagnostics.Trace.TraceError(ex.Message); }
         _cursorCache.Dispose();

@@ -210,7 +210,8 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("max_attempts")] int? MaxAttempts = null,
     [property: JsonPropertyName("reason")] string? Reason = null,
     [property: JsonPropertyName("visible")] bool? Visible = null,
-    [property: JsonPropertyName("transport_tier")] string? TransportTier = null)
+    [property: JsonPropertyName("transport_tier")] string? TransportTier = null,
+    [property: JsonPropertyName("is_local")] bool? IsLocal = null)
 {
     internal ulong? Handle => FeatureHandle ?? SessionHandle;
     [JsonIgnore] internal byte[]? TerminalBytes { get; init; }

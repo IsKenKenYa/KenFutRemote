@@ -40,6 +40,8 @@ internal sealed class StreamFloatingCapsuleBar
     private readonly Button? _routeButton;
     private readonly Button? _bitrateButton;
     private readonly Button? _clipboardButton;
+    private readonly Button? _relativeMouseButton;
+    private readonly TextBlock _relativeMouseNotice;
     private readonly Button _directFlipButton;
     private readonly Border _expandedDragHandle;
     private readonly Button _collapseButton;
@@ -107,7 +109,8 @@ internal sealed class StreamFloatingCapsuleBar
         Action<bool> onMenuOpenChanged,
         Action<string> onSelectTransport,
         Action<int> onSelectBitrate,
-        Action onToggleClipboard)
+        Action onToggleClipboard,
+        Action onToggleRelativeMouse)
     {
         _onReturnFocus = onReturnFocus;
         _onMenuOpenChanged = onMenuOpenChanged;
@@ -239,6 +242,14 @@ internal sealed class StreamFloatingCapsuleBar
             _clipboardButton = MakePillButton("剪贴板：开", onToggleClipboard);
             _clipboardButton.IsTabStop = true;
             dockStack.Children.Add(_clipboardButton);
+            if (mayControl)
+            {
+                _relativeMouseButton = MakePillButton("相对鼠标", onToggleRelativeMouse);
+                _relativeMouseButton.IsEnabled = false;
+                _relativeMouseButton.IsTabStop = true;
+                ToolTipService.SetToolTip(_relativeMouseButton, "Ctrl+Alt+M 切换相对鼠标");
+                dockStack.Children.Add(_relativeMouseButton);
+            }
 
             _displayMenu = new MenuFlyout();
             _displayButton = MakeFlyoutButton("显示器", _displayMenu);
@@ -328,6 +339,12 @@ internal sealed class StreamFloatingCapsuleBar
         });
         Grid.SetColumn(disconnect, 1);
         controls.Children.Add(disconnect);
+        _relativeMouseNotice = new TextBlock
+        {
+            Text = "相对鼠标已锁定（双击右 Ctrl / Ctrl+Alt+Pause / Ctrl+Alt+M 释放）",
+            Foreground = OrangeDot, FontSize = 12, TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(6, 2, 6, 1), Visibility = Visibility.Collapsed,
+        };
         _expandedDock = new Border
         {
             Background = UiFactory.OverlayBg,
@@ -337,7 +354,7 @@ internal sealed class StreamFloatingCapsuleBar
             Padding = new Thickness(5),
             HorizontalAlignment = HorizontalAlignment.Center,
             Visibility = Visibility.Collapsed,
-            Child = new StackPanel { Spacing = 4, Children = { controls, _notice, _keyboardCaptureNotice } },
+            Child = new StackPanel { Spacing = 4, Children = { controls, _notice, _keyboardCaptureNotice, _relativeMouseNotice } },
         };
 
         _hiddenHandle = MakePillButton("⌄", () =>
@@ -419,6 +436,19 @@ internal sealed class StreamFloatingCapsuleBar
     public void SetStreamBitrate(int mbps)
     {
         if (_bitrateButton is not null) _bitrateButton.Content = mbps == 0 ? "码率：Auto" : $"{mbps} Mbps";
+    }
+
+    public void SetRelativeMouseLock(bool locked, bool available)
+    {
+        if (_relativeMouseButton is null) return;
+        _relativeMouseButton.IsEnabled = available || locked;
+        _relativeMouseButton.Background = locked ? ActiveBlueBg : BtnBg;
+        _relativeMouseButton.Content = locked ? "释放相对鼠标" : "相对鼠标";
+        var visibility = locked ? Visibility.Visible : Visibility.Collapsed;
+        if (_relativeMouseNotice.Visibility == visibility) return;
+        _relativeMouseNotice.Visibility = visibility;
+        if (locked) { _isHidden = false; SetExpanded(true); }
+        else if (!_docked && !_isPointerInside && !_menuOpen) _autoCollapseTimer.Start();
     }
 
     public void SetTransportChanging(bool changing)
@@ -571,12 +601,13 @@ internal sealed class StreamFloatingCapsuleBar
     private void SetExpanded(bool expanded)
     {
         _autoCollapseTimer.Stop();
-        expanded |= _docked;
+        expanded |= _docked || _relativeMouseNotice.Visibility == Visibility.Visible;
         _isExpanded = expanded;
         _hiddenHandle.Visibility = _isHidden ? Visibility.Visible : Visibility.Collapsed;
         _collapsedPill.Visibility = expanded || _isHidden ? Visibility.Collapsed : Visibility.Visible;
         _expandedDock.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
-        if (!_docked && expanded && !_isPointerInside && !_menuOpen) _autoCollapseTimer.Start();
+        if (!_docked && expanded && !_isPointerInside && !_menuOpen &&
+            _relativeMouseNotice.Visibility != Visibility.Visible) _autoCollapseTimer.Start();
     }
 
     private Border MakeDragHandle(Action onClick)

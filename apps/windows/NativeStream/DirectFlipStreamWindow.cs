@@ -532,7 +532,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
         if (!_closeRequested && _remoteInputEnabled && _remoteSurface is not null &&
             _remoteInput?.HandleMouse(hWnd, msg, wParam, lParam) == true)
-            return IntPtr.Zero;
+            return DirectFlipStreamInput.IsXButtonMessage(msg) ? (IntPtr)1 : IntPtr.Zero;
         return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 

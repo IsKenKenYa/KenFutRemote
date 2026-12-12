@@ -1,4 +1,11 @@
+using System.ComponentModel;
 using KenFutRemote.WinUI.Bridge;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml.Input;
+using Windows.Foundation;
+using Windows.Graphics;
+using Windows.System;
+using WinRT.Interop;
 
 namespace KenFutRemote.WinUI.Views;
 
@@ -7,6 +14,122 @@ public sealed partial class StreamSessionWindow
     private readonly SemaphoreSlim _presetChange = new(1);
     private bool _transportChanging;
     private bool _bitrateChanging;
+    private readonly Win32RelativeMouseLock _relativeMouseLock = new();
+    private bool _relativeShortcutDown;
+    private RectInt32? _windowedBounds;
+
+    private bool CanLockRelativeMouse =>
+        AllowMainRemoteInput && !_hudMenuOpen && _keyboardHook?.CapturePaused != true && _hotKeySubclassHwnd != IntPtr.Zero;
+
+    private bool HandleRelativeMouseShortcut(KeyRoutedEventArgs e, bool pressed)
+    {
+        if (e.Key != VirtualKey.M) return false;
+        if (pressed && !_relativeShortcutDown)
+        {
+            if (!CanLockRelativeMouse || !Win32KeyboardHook.IsCtrlAltDown()) return false;
+            _relativeShortcutDown = true;
+            if (!e.KeyStatus.WasKeyDown) ToggleRelativeMouse();
+        }
+        if (!_relativeShortcutDown) return false;
+        if (!pressed) _relativeShortcutDown = false;
+        e.Handled = true;
+        return true;
+    }
+
+    private void ToggleRelativeMouse()
+    {
+        if (_relativeMouseLock.NeedsRelease)
+        {
+            UnlockRelativeMouse();
+            return;
+        }
+        if (!CanLockRelativeMouse || !Win32RelativeMouseLock.IsForegroundWindow(_hotKeySubclassHwnd)) return;
+        RestoreVideoFocus();
+        if (!VideoHasFocus || !TryGetVideoClientRect(out var rect)) return;
+        try { _relativeMouseLock.Lock(_hotKeySubclassHwnd, rect); }
+        catch (Win32Exception error) { ReportRelativeMouseError(error); }
+        UpdateRelativeMouseControl();
+    }
+
+    private void UnlockRelativeMouse()
+    {
+        try { _relativeMouseLock.Unlock(); }
+        catch (Win32Exception error) { ReportRelativeMouseError(error); }
+        UpdateRelativeMouseControl();
+    }
+
+    private void UpdateRelativeMouseControl()
+    {
+        _inputRouter.RelativeMouseLocked = _relativeMouseLock.IsLocked;
+        _capsuleBar.SetRelativeMouseLock(_relativeMouseLock.NeedsRelease, CanLockRelativeMouse);
+    }
+
+    private void UpdateRelativeMouseClip()
+    {
+        if (!_relativeMouseLock.IsLocked) return;
+        try
+        {
+            if (TryGetVideoClientRect(out var rect)) _relativeMouseLock.UpdateClip(_hotKeySubclassHwnd, rect);
+            else UnlockRelativeMouse();
+        }
+        catch (Win32Exception error)
+        {
+            UnlockRelativeMouse();
+            ReportRelativeMouseError(error);
+        }
+    }
+
+    private bool TryGetVideoClientRect(out RectInt32 rect)
+    {
+        rect = default;
+        if (VideoInputSurface.XamlRoot is not { } root || Content is null ||
+            _inputRouter.RemoteVideoWidth <= 0 || _inputRouter.RemoteVideoHeight <= 0) return false;
+        double width = VideoInputSurface.ActualWidth;
+        double height = VideoInputSurface.ActualHeight;
+        double fit = Math.Min(width / _inputRouter.RemoteVideoWidth, height / _inputRouter.RemoteVideoHeight);
+        double videoWidth = _inputRouter.RemoteVideoWidth * fit;
+        double videoHeight = _inputRouter.RemoteVideoHeight * fit;
+        var origin = VideoInputSurface.TransformToVisual(Content).TransformPoint(
+            new Point((width - videoWidth) / 2, (height - videoHeight) / 2));
+        double scale = root.RasterizationScale;
+        int x = (int)Math.Ceiling(origin.X * scale);
+        int y = (int)Math.Ceiling(origin.Y * scale);
+        rect = new RectInt32(x, y, (int)Math.Floor((origin.X + videoWidth) * scale) - x,
+            (int)Math.Floor((origin.Y + videoHeight) * scale) - y);
+        return rect.Width > 0 && rect.Height > 0;
+    }
+
+    private void ForwardRelativeMouse(IntPtr rawInput)
+    {
+        if (!_relativeMouseLock.IsLocked || !CanLockRelativeMouse || InputSink is not { } sink) return;
+        try { _relativeMouseLock.Forward(rawInput, sink); }
+        catch (Win32Exception error)
+        {
+            UnlockRelativeMouse();
+            ReportRelativeMouseError(error);
+        }
+    }
+
+    private void ReportRelativeMouseError(Win32Exception error)
+    {
+        System.Diagnostics.Trace.TraceWarning(error.Message);
+        _capsuleBar.SetNotice($"无法更新相对鼠标锁定（{error.NativeErrorCode}），请重试。");
+    }
+
+    private void SaveWindowedBounds()
+    {
+        var position = AppWindow.Position;
+        var size = AppWindow.Size;
+        _windowedBounds = new RectInt32(position.X, position.Y, size.Width, size.Height);
+    }
+
+    private void RestoreWindowedBounds()
+    {
+        if (AppWindow.Presenter.Kind != AppWindowPresenterKind.Overlapped || _windowedBounds is not { } bounds)
+            return;
+        _windowedBounds = null;
+        AppWindow.MoveAndResize(bounds);
+    }
 
     private string? RpcPeerId =>
         _target?.PeerId is { Length: > 0 } peerId && !peerId.Contains(':') ? peerId : null;

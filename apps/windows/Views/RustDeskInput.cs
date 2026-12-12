@@ -19,7 +19,8 @@ internal sealed class RustDeskInput : IStreamInputSink
 
     private readonly record struct QueuedInput(KfrRdInputEvent Event, string? Text = null)
     {
-        public bool IsMove => Text is null && Event.Kind == (uint)KfrRdInputEventKind.MouseMoveAbs;
+        public bool IsMove => Text is null &&
+            Event.Kind is (uint)KfrRdInputEventKind.MouseMoveAbs or (uint)KfrRdInputEventKind.MouseMoveRel;
         public bool IsRelease => Text is null &&
             (Event.Kind == (uint)KfrRdInputEventKind.ReleaseAll ||
                 (Event.Kind is (uint)KfrRdInputEventKind.Key or (uint)KfrRdInputEventKind.MouseButton &&
@@ -116,6 +117,7 @@ internal sealed class RustDeskInput : IStreamInputSink
     internal void DiscardPendingActions() => _discardActions = true;
 
     public void SendMouseAbs(double x, double y) => Queue(KfrRdInputEventKind.MouseMoveAbs, a: x, b: y);
+    public void SendMouseRel(double dx, double dy) => Queue(KfrRdInputEventKind.MouseMoveRel, a: dx, b: dy);
     public void SendMouseButton(int button, bool pressed) =>
         Queue(KfrRdInputEventKind.MouseButton, (uint)button, pressed ? 1u : 0u);
     public void SendMouseWheel(int x, int y) => Queue(KfrRdInputEventKind.MouseWheel,
@@ -160,9 +162,16 @@ internal sealed class RustDeskInput : IStreamInputSink
         lock (_queueLock)
         {
             if (_stopping || _overflowed || (_discardActions && !input.IsRelease)) return;
-            if (input.IsMove && _pending.Count > 0 && _pending[^1].IsMove)
+            if (input.IsMove && _pending.Count > 0 && _pending[^1].IsMove &&
+                _pending[^1].Event.Kind == input.Event.Kind)
             {
-                _pending[^1] = input;
+                var movement = input.Event;
+                if (movement.Kind == (uint)KfrRdInputEventKind.MouseMoveRel)
+                {
+                    movement.A += _pending[^1].Event.A;
+                    movement.B += _pending[^1].Event.B;
+                }
+                _pending[^1] = new QueuedInput(movement);
                 return;
             }
             if (_pending.Count == Capacity)
@@ -186,9 +195,10 @@ internal sealed class RustDeskInput : IStreamInputSink
                 batch[count - 1] = input;
                 return;
             }
-            if (input.Kind == (uint)KfrRdInputEventKind.MouseWheel &&
+            if (input.Kind == (uint)KfrRdInputEventKind.MouseMoveRel ||
+                (input.Kind == (uint)KfrRdInputEventKind.MouseWheel &&
                 Math.Abs(batch[count - 1].A + input.A) < KfrRdBridgeNative.WindowsWheelDeltaPerStep &&
-                Math.Abs(batch[count - 1].B + input.B) < KfrRdBridgeNative.WindowsWheelDeltaPerStep)
+                Math.Abs(batch[count - 1].B + input.B) < KfrRdBridgeNative.WindowsWheelDeltaPerStep))
             {
                 batch[count - 1].A += input.A;
                 batch[count - 1].B += input.B;
