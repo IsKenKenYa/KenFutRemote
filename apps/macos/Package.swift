@@ -31,7 +31,7 @@ let package = Package(
         ),
         .testTarget(
             name: "KenFutRemoteMacTests",
-            dependencies: ["KenFutRemoteMac"],
+            dependencies: ["KenFutRemoteMac", .product(name: "SwiftTerm", package: "SwiftTerm")],
             path: "Tests/KenFutRemoteMacTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6)

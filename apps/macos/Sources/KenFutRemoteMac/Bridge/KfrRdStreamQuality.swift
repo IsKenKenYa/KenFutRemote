@@ -103,6 +103,23 @@ extension KfrRdBridge {
     func getStreamBitrate() throws -> KfrRdStreamBitrateSetting {
         try call("get_stream_bitrate")
     }
+
+    func getAutoLockOnDisconnect() throws -> Bool {
+        struct Reply: Decodable { let enabled: Bool }
+        let result: Reply = try call("get_auto_lock_on_disconnect")
+        return result.enabled
+    }
+
+    func setAutoLockOnDisconnect(_ enabled: Bool) throws -> Bool {
+        struct Parameters: Encodable { let enabled: Bool }
+        struct Reply: Decodable {
+            let ok: Bool
+            let enabled: Bool
+        }
+        let result: Reply = try call("set_auto_lock_on_disconnect", json: Self.json(Parameters(enabled: enabled)))
+        guard result.ok else { throw KfrRdBridgeError.rejected("更新断开连接时自动锁屏设置") }
+        return result.enabled
+    }
 }
 
 extension KfrRdService {
@@ -123,5 +140,13 @@ extension KfrRdService {
 
     func getStreamBitrate() throws -> KfrRdStreamBitrateSetting {
         try connection().getStreamBitrate()
+    }
+
+    func getAutoLockOnDisconnect() throws -> Bool {
+        try connection().getAutoLockOnDisconnect()
+    }
+
+    func setAutoLockOnDisconnect(_ enabled: Bool) throws -> Bool {
+        try connection().setAutoLockOnDisconnect(enabled)
     }
 }

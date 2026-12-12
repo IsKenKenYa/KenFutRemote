@@ -4,11 +4,15 @@
 
 import AppKit
 import Carbon.HIToolbox
+import os
 import SwiftUI
 
 @MainActor
+@Observable
 final class StreamWindowRef {
-    weak var window: NSWindow?
+    @ObservationIgnored weak var window: NSWindow?
+    @ObservationIgnored weak var pointerView: PointerCaptureNSView?
+    fileprivate(set) var relativeMouseLocked = false
 }
 
 struct RemotePointerInputCaptureView: NSViewRepresentable {
@@ -20,9 +24,12 @@ struct RemotePointerInputCaptureView: NSViewRepresentable {
     let naturalScroll: Bool
     let acceptsInput: Bool
     let input: StreamInputRouter
+    let windowRef: StreamWindowRef
 
     func makeNSView(context: Context) -> PointerCaptureNSView {
         let v = PointerCaptureNSView()
+        v.windowRef = windowRef
+        windowRef.pointerView = v
         updateNSView(v, context: context)
         return v
     }
@@ -91,18 +98,20 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
     var videoWidth: Int = 0
     var videoHeight: Int = 0
     weak var input: StreamInputRouter?
+    var windowRef: StreamWindowRef?
     var naturalScroll = false
 
     private var activeCursorShape: String = "arrow"
     private var activeHardwareCursor: NSCursor?
     private var scaledHardwareCursor: NSCursor?
     private var activeCursorScale: CGFloat = 1
+    private var activeBackingScale: CGFloat = 1
     private var remoteCursorVisible = true
     private var activeCursorRect = CGRect.zero
     private var inputEnabled = false
     private var leftHeld = false
     private var rightHeld = false
-    private var middleHeld = false
+    private var heldOtherButtons: Set<Int32> = []
     private var focusObservers: [NSObjectProtocol] = []
     private var scroll = ScrollDeltaAccumulator()
     private var markedText = NSAttributedString(string: "")
@@ -111,6 +120,7 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
     private var usesInputMethod = false
 
     private var videoSize: CGSize { CGSize(width: videoWidth, height: videoHeight) }
+    private var relativeMouseLocked: Bool { windowRef?.relativeMouseLocked == true }
 
     override var acceptsFirstResponder: Bool { input?.acceptsInput == true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -129,17 +139,22 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
 
     func updateCursor(shape: String, hardwareCursor: NSCursor?, visible: Bool) {
         let rect = StreamPointerGeometry.videoRect(in: bounds, video: videoSize)
-        let scale = MacCursorShapeHelper.clampedScale(StreamPointerGeometry.scale(in: bounds, video: videoSize))
-        let hardwareChanged = hardwareCursor !== activeHardwareCursor || scale != activeCursorScale
+        let backingScale = window?.backingScaleFactor ?? 1
+        let scale = StreamPointerGeometry.scale(in: convertToBacking(bounds), video: videoSize)
+        let hardwareChanged = hardwareCursor !== activeHardwareCursor || scale != activeCursorScale ||
+            backingScale != activeBackingScale
         guard hardwareChanged || shape != activeCursorShape || visible != remoteCursorVisible ||
               rect != activeCursorRect else { return }
         activeCursorShape = shape
         remoteCursorVisible = visible
         activeCursorRect = rect
         activeCursorScale = scale
+        activeBackingScale = backingScale
         activeHardwareCursor = hardwareCursor
         if hardwareChanged {
-            scaledHardwareCursor = hardwareCursor.map { MacCursorShapeHelper.scaled($0, by: scale) }
+            scaledHardwareCursor = scale > 0 ? hardwareCursor.map {
+                MacCursorShapeHelper.scaled($0, by: scale, backingScaleFactor: backingScale)
+            } : nil
         }
         window?.invalidateCursorRects(for: self)
         if let win = window, win.isKeyWindow, input?.acceptsInput == true {
@@ -153,6 +168,37 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
     override func layout() {
         super.layout()
         updateCursor(shape: activeCursorShape, hardwareCursor: activeHardwareCursor, visible: remoteCursorVisible)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateCursor(shape: activeCursorShape, hardwareCursor: activeHardwareCursor, visible: remoteCursorVisible)
+    }
+
+    func lockRelativeMouse() -> Bool {
+        guard !relativeMouseLocked, let windowRef, let window, window.isKeyWindow,
+              NSApp.isActive, input?.acceptsInput == true, !bounds.isEmpty,
+              window.makeFirstResponder(self) else { return false }
+        let rect = StreamPointerGeometry.videoRect(in: bounds, video: videoSize)
+        let center = window.convertPoint(toScreen: convert(CGPoint(x: rect.midX, y: rect.midY), to: nil))
+        // 固定在画面内，AppKit 才会把后续鼠标事件交给当前视图。
+        let anchor = CGPoint(x: center.x, y: CGDisplayBounds(CGMainDisplayID()).height - center.y)
+        guard CGWarpMouseCursorPosition(anchor) == .success,
+              CGAssociateMouseAndMouseCursorPosition(boolean_t(0)) == .success else { return false }
+        NSCursor.hide()
+        windowRef.relativeMouseLocked = true
+        return true
+    }
+
+    func releaseRelativeMouseLock() {
+        guard let windowRef, relativeMouseLocked else { return }
+        let result = CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        NSCursor.unhide()
+        windowRef.relativeMouseLocked = false
+        if result != .success {
+            Logger(subsystem: "KenFutRemote", category: "input")
+                .error("恢复鼠标移动失败（\(result.rawValue, privacy: .public)）。")
+        }
     }
 
     private func resolvedCursor() -> NSCursor? {
@@ -169,7 +215,7 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil {
+        if newWindow !== window {
             releaseHeldInput()
             removeFocusObservers()
         }
@@ -181,6 +227,7 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
         removeFocusObservers()
         guard let win = window else { return }
         win.isMovableByWindowBackground = false
+        updateCursor(shape: activeCursorShape, hardwareCursor: activeHardwareCursor, visible: remoteCursorVisible)
         let nc = NotificationCenter.default
         focusObservers.append(
             nc.addObserver(forName: NSWindow.didResignKeyNotification, object: win, queue: .main) { [weak self] _ in
@@ -219,10 +266,11 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
         return true
     }
 
-    private func releaseHeldInput() {
+    func releaseHeldInput() {
+        releaseRelativeMouseLock()
         leftHeld = false
         rightHeld = false
-        middleHeld = false
+        heldOtherButtons.removeAll()
         scroll = ScrollDeltaAccumulator()
         if hasMarkedText() { inputContext?.discardMarkedText() }
         unmarkText()
@@ -248,38 +296,46 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func sendNormalizedPos(_ event: NSEvent, isDragging: Bool) {
-        if input?.acceptsInput == true, let point = mapNormalizedPos(event, isDragging: isDragging) {
+        if !relativeMouseLocked, let point = mapNormalizedPos(event, isDragging: isDragging) {
             input?.send(.move(point.x, point.y))
+        }
+    }
+
+    private func sendMotion(_ event: NSEvent, isDragging: Bool) {
+        if relativeMouseLocked {
+            if event.deltaX != 0 || event.deltaY != 0 {
+                input?.send(.moveRelative(Double(event.deltaX), Double(event.deltaY)))
+            }
+        } else {
+            sendNormalizedPos(event, isDragging: isDragging)
         }
     }
 
     override func mouseMoved(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
-        sendNormalizedPos(event, isDragging: leftHeld || rightHeld || middleHeld)
+        sendMotion(event, isDragging: leftHeld || rightHeld || !heldOtherButtons.isEmpty)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard window?.isKeyWindow == true, leftHeld else { return }
-        sendNormalizedPos(event, isDragging: true)
+        guard leftHeld else { return }
+        sendMotion(event, isDragging: true)
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        guard window?.isKeyWindow == true, rightHeld else { return }
-        sendNormalizedPos(event, isDragging: true)
+        guard rightHeld else { return }
+        sendMotion(event, isDragging: true)
     }
 
     override func otherMouseDragged(with event: NSEvent) {
-        guard window?.isKeyWindow == true, middleHeld, event.buttonNumber == 2 else { return }
-        sendNormalizedPos(event, isDragging: true)
+        guard let button = Int32(exactly: event.buttonNumber), heldOtherButtons.contains(button) else { return }
+        sendMotion(event, isDragging: true)
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { super.mouseDown(with: event); return }
-        guard input?.acceptsInput == true, let point = mapNormalizedPos(event, isDragging: false) else { return }
+        // AppKit 可在窗口成为 key window 前送出 acceptsFirstMouse 允许的首次点击。
+        guard prepareButtonDown(event) else { return }
         if window?.firstResponder !== self { window?.makeFirstResponder(self) }
         textAnchor = convert(event.locationInWindow, from: nil)
-        input?.suppressDeferredCommandTaps()
-        input?.send(.move(point.x, point.y))
         leftHeld = true
         input?.send(.button(0, true))
     }
@@ -293,10 +349,7 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { super.rightMouseDown(with: event); return }
-        guard input?.acceptsInput == true, let point = mapNormalizedPos(event, isDragging: false) else { return }
-        input?.suppressDeferredCommandTaps()
-        input?.send(.move(point.x, point.y))
+        guard prepareButtonDown(event) else { return }
         rightHeld = true
         input?.send(.button(1, true))
     }
@@ -310,26 +363,31 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func otherMouseDown(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { super.otherMouseDown(with: event); return }
-        guard event.buttonNumber == 2, input?.acceptsInput == true,
-              let point = mapNormalizedPos(event, isDragging: false) else { return }
-        input?.suppressDeferredCommandTaps()
-        input?.send(.move(point.x, point.y))
-        middleHeld = true
-        input?.send(.button(2, true))
+        guard (2...4).contains(event.buttonNumber), prepareButtonDown(event) else { return }
+        let button = Int32(event.buttonNumber)
+        heldOtherButtons.insert(button)
+        input?.send(.button(button, true))
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        if middleHeld, event.buttonNumber == 2 {
-            sendNormalizedPos(event, isDragging: true)
-            middleHeld = false
-            input?.send(.button(2, false))
+        guard let button = Int32(exactly: event.buttonNumber), heldOtherButtons.remove(button) != nil else { return }
+        sendNormalizedPos(event, isDragging: true)
+        input?.send(.button(button, false))
+    }
+
+    private func prepareButtonDown(_ event: NSEvent) -> Bool {
+        guard window != nil, let input, input.acceptsInput else { return false }
+        if !relativeMouseLocked {
+            guard let point = mapNormalizedPos(event, isDragging: false) else { return false }
+            input.send(.move(point.x, point.y))
         }
+        input.suppressDeferredCommandTaps()
+        return true
     }
 
     override func scrollWheel(with event: NSEvent) {
         guard window?.isKeyWindow == true else { super.scrollWheel(with: event); return }
-        guard input?.acceptsInput == true, mapNormalizedPos(event, isDragging: false) != nil,
+        guard input?.acceptsInput == true, relativeMouseLocked || mapNormalizedPos(event, isDragging: false) != nil,
               let (x, y) = scroll.steps(x: event.scrollingDeltaX, y: event.scrollingDeltaY,
                                         precise: event.hasPreciseScrollingDeltas, inverted: naturalScroll) else { return }
         input?.send(.wheel(x, y))
@@ -427,6 +485,8 @@ final class PointerCaptureNSView: NSView, @preconcurrency NSTextInputClient {
 func monitorStreamKeyboard(windowRef: StreamWindowRef, input: StreamInputRouter,
                            target: DevicePlatform, settings: @escaping () -> StreamKeyboardSettings,
                            isQualityPanelOpen: @escaping () -> Bool,
+                           supportsRelativeMouseLock: Bool,
+                           onToggleRelativeMouseLock: @escaping () -> Void,
                            onQuit: @escaping () -> Void) -> Any? {
     NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { event in
         guard let window = windowRef.window, event.window === window,
@@ -437,6 +497,17 @@ func monitorStreamKeyboard(windowRef: StreamWindowRef, input: StreamInputRouter,
         let flags = event.modifierFlags
         let keyCode = event.keyCode
         let isHeld = input.isHoldingPhysicalKey(keyCode)
+        if event.type == .keyDown {
+            let modifiers = flags.intersection([.control, .option, .command, .shift])
+            if keyCode == UInt16(kVK_Escape), modifiers == .option, windowRef.relativeMouseLocked {
+                windowRef.pointerView?.releaseHeldInput()
+                return nil
+            }
+            if supportsRelativeMouseLock, !isHeld, keyCode == UInt16(kVK_ANSI_L), modifiers == [.control, .option] {
+                if !event.isARepeat { onToggleRelativeMouseLock() }
+                return nil
+            }
+        }
         if !isHeld, settings.requiresQuitConfirmation(keyCode: keyCode, flags: flags) {
             input.suppressDeferredCommandTaps()
             if event.type == .keyDown, !event.isARepeat { onQuit() }

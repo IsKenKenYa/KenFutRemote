@@ -347,6 +347,7 @@ enum StreamInputEvent: Equatable, Sendable {
     static let maxTextBytes = 1024
 
     case move(Double, Double)
+    case moveRelative(Double, Double)
     case button(Int32, Bool)
     case wheel(Int32, Int32)
     case key(UInt16, Bool, UInt8)

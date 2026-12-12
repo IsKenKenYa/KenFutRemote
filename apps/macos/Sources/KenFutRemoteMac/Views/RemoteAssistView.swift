@@ -9,7 +9,7 @@ struct RemoteAssistView: View {
     @Environment(\.openWindow) private var openWindow
 
     @State private var showPassword = false
-    @State private var copiedShareToast = false
+    @State private var copiedCredentials = false
     @State private var rustDeskPeer = ""
     @State private var rustDeskPassword = ""
     @State private var rustDeskPlatform: DevicePlatform = .windows
@@ -101,6 +101,7 @@ struct RemoteAssistView: View {
                             ) {
                                 showPassword.toggle()
                             }
+                            .disabled(store.rdIdentity?.oneTimePassword.isEmpty ?? true)
 
                             KfrIconButton(
                                 icon: .refresh,
@@ -118,11 +119,11 @@ struct RemoteAssistView: View {
                     Spacer(minLength: CcSpace.s2)
 
                     Button {
-                        copyAndShareCredentials()
+                        copyCredentials()
                     } label: {
                         Label(
-                            copiedShareToast ? "已复制" : "复制并分享",
-                            systemImage: copiedShareToast ? KfrIcon.check.rawValue : KfrIcon.copy.rawValue
+                            copiedCredentials ? "已复制" : "复制连接信息",
+                            systemImage: copiedCredentials ? KfrIcon.check.rawValue : KfrIcon.copy.rawValue
                         )
                     }
                     .buttonStyle(KfrActionButtonStyle(variant: .secondary))
@@ -291,15 +292,15 @@ struct RemoteAssistView: View {
         openWindow(id: "stream-session", value: session.id)
     }
 
-    private func copyAndShareCredentials() {
+    private func copyCredentials() {
         guard let identity = store.rdIdentity, !identity.deviceId.isEmpty else { return }
         let text = "设备 ID：\(formattedDeviceId)\n一次性密码：\(identity.oneTimePassword)"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        copiedShareToast = true
+        copiedCredentials = true
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.5))
-            copiedShareToast = false
+            copiedCredentials = false
         }
     }
 }

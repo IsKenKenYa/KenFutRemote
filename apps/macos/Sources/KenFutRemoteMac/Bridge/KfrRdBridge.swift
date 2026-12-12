@@ -122,7 +122,7 @@ extension StreamInputEvent {
                 throw KfrRdBridgeError.invalidText
             }
             payload = ["type": "text", "text": text]
-        case .releaseAll, .sas:
+        case .moveRelative, .releaseAll, .sas:
             throw KfrRdBridgeError.invalidText
         }
         guard JSONSerialization.isValidJSONObject(payload) else { throw KfrRdBridgeError.invalidText }
@@ -421,6 +421,8 @@ final class KfrRdBridge: @unchecked Sendable {
         case "set_approve_mode": "更新密码验证方式"
         case "get_remote_assist_enabled": "读取远程协助设置"
         case "set_remote_assist_enabled": "更新远程协助设置"
+        case "get_auto_lock_on_disconnect": "读取断开连接时自动锁屏设置"
+        case "set_auto_lock_on_disconnect": "更新断开连接时自动锁屏设置"
         case "list_audio_devices": "读取音频设备列表"
         case "set_audio_device": "选择音频设备"
         case "list_peers": "读取设备列表"

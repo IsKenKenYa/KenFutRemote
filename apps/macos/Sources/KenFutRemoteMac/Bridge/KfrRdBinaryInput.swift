@@ -30,6 +30,8 @@ extension StreamInputEvent {
         switch self {
         case .move(let x, let y):
             .init(kind: KfrRdInputEventKind.mouseMoveAbs, a: x, b: y)
+        case .moveRelative(let dx, let dy):
+            .init(kind: KfrRdInputEventKind.mouseMoveRel, a: dx, b: dy)
         case .button(let code, let pressed):
             .init(kind: KfrRdInputEventKind.mouseButton, code: UInt32(bitPattern: code), flags: pressed ? 1 : 0)
         case .wheel(let dx, let dy):
@@ -87,16 +89,26 @@ struct StreamInputBatchCoalescer {
     var hasPendingMove: Bool { pendingMove != nil }
 
     mutating func append(_ event: StreamInputEvent) -> [Transmission] {
-        if case .move = event {
-            pendingMove = event.binaryEvent
-            return []
-        }
+        if var binary = event.binaryEvent {
+            let isRelative = binary.kind == KfrRdInputEventKind.mouseMoveRel
+            if isRelative || binary.kind == KfrRdInputEventKind.mouseMoveAbs {
+                if let pendingMove, pendingMove.kind != binary.kind {
+                    self.pendingMove = binary
+                    return [.binary([pendingMove])]
+                }
+                if isRelative, let pendingMove {
+                    binary.a += pendingMove.a
+                    binary.b += pendingMove.b
+                }
+                pendingMove = binary
+                return []
+            }
 
-        var batch = takePendingMove()
-        if let binary = event.binaryEvent {
+            var batch = takePendingMove()
             batch.append(binary)
             return [.binary(batch)]
         }
+        let batch = takePendingMove()
         let fallback: Transmission
         switch event {
         case .text(let text): fallback = .text(text)
