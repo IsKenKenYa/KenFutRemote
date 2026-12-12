@@ -68,6 +68,9 @@ async fn overview(Extract(state): Extract<Arc<State>>, _: Admin) -> ApiResult<Js
         "relay_rx_bps": sessions.iter().map(|s| s.rx_bps).sum::<u64>(), "total_users": total_users,
         "server_version": VERSION, "public_key": state.info.public_key,
         "bootstrap_url": state.info.bootstrap_url, "uptime_secs": state.started.elapsed().as_secs(),
+        "access_code": state.info.access_code, "signal_ws_url": state.info.signal_ws_url,
+        "udp_relay_addr": state.info.udp_relay_addr, "stun_addr": state.info.stun_addr,
+        "active_udp_relay_sessions": state.udp_relay.active_sessions(),
     })))
 }
 
@@ -143,6 +146,7 @@ async fn delete_device(
     storage::audit(&mut tx, &admin.0, "device.delete", &target).await?;
     tx.commit().await?;
     state.peers.remove(&id);
+    state.signal.remove(&id);
     state.relay.disconnect_peer(&id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -296,6 +300,7 @@ async fn apply_user_update(
     } else {
         None
     };
+    let _write = state.peers.writes.lock().await;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let updated: User = sqlx::query_as(&format!(
         "UPDATE users SET role = coalesce(?, role), password_hash = coalesce(?, password_hash),
@@ -320,7 +325,8 @@ async fn apply_user_update(
             ));
         }
     }
-    if hash.is_some() || updated.disabled {
+    let revoke = hash.is_some() || updated.disabled;
+    if revoke {
         sqlx::query("DELETE FROM sessions WHERE user_id = ?")
             .bind(&id)
             .execute(&mut *tx)
@@ -328,6 +334,9 @@ async fn apply_user_update(
     }
     storage::audit(&mut tx, &admin.0, action, &id).await?;
     tx.commit().await?;
+    if revoke {
+        state.signal.revoke_user(&id);
+    }
     Ok(Json(user_json(updated)))
 }
 

@@ -6,8 +6,11 @@ use std::{
 };
 
 use axum::http::StatusCode as S;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use kfr_server::{Ports, State};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use kfr_server::{Ports, State, decode_access_code};
 use serde_json::{Value, json};
 use sodiumoxide::crypto::sign;
 
@@ -28,6 +31,65 @@ fn ports() -> Ports {
         id: 21116,
         nat: 21115,
         relay: 21117,
+        udp_relay: 21118,
+    }
+}
+
+#[test]
+fn rejects_malformed_access_codes() {
+    let url = "https://example.test/api/v1/bootstrap";
+    let fingerprint = "ab".repeat(32);
+    let payload = json!({"u": url, "fp": fingerprint});
+    let encoded = URL_SAFE_NO_PAD.encode(payload.to_string());
+    assert_eq!(
+        decode_access_code(&format!("kfr://{encoded}")).unwrap(),
+        (url.to_owned(), fingerprint.clone())
+    );
+
+    for (case, code) in [
+        ("missing prefix", encoded.clone()),
+        ("wrong scheme", format!("https://{encoded}")),
+        ("invalid base64url", "kfr://+/=invalid".to_owned()),
+        ("empty payload", "kfr://".to_owned()),
+        (
+            "non-JSON payload",
+            format!("kfr://{}", URL_SAFE_NO_PAD.encode("not JSON")),
+        ),
+    ] {
+        assert!(decode_access_code(&code).is_err(), "accepted {case}");
+    }
+
+    for (case, payload) in [
+        ("missing URL", json!({"fp": fingerprint})),
+        ("missing fingerprint", json!({"u": url})),
+        (
+            "FTP URL",
+            json!({"u": "ftp://example.test/bootstrap", "fp": fingerprint}),
+        ),
+        (
+            "JavaScript URL",
+            json!({"u": "javascript:void(0)", "fp": fingerprint}),
+        ),
+        ("missing host", json!({"u": "https://", "fp": fingerprint})),
+        (
+            "short fingerprint",
+            json!({"u": url, "fp": &fingerprint[..62]}),
+        ),
+        (
+            "long fingerprint",
+            json!({"u": url, "fp": format!("{fingerprint}ab")}),
+        ),
+        (
+            "non-hex fingerprint",
+            json!({"u": url, "fp": "gz".repeat(32)}),
+        ),
+        (
+            "uppercase fingerprint",
+            json!({"u": url, "fp": fingerprint.to_uppercase()}),
+        ),
+    ] {
+        let code = format!("kfr://{}", URL_SAFE_NO_PAD.encode(payload.to_string()));
+        assert!(decode_access_code(&code).is_err(), "accepted {case}");
     }
 }
 
@@ -50,6 +112,21 @@ async fn api_permissions_devices_and_signed_tickets() {
     assert_eq!(boot["api_url"], "https://example.test:21114");
     assert_eq!(boot["id_server"], "example.test:21116");
     assert_eq!(boot["relay_server"], "example.test:21117");
+    assert_eq!(
+        boot["signal_ws_url"],
+        "wss://example.test:21114/api/v1/signal/ws"
+    );
+    assert_eq!(boot["udp_relay_addr"], "example.test:21118");
+    assert_eq!(boot["stun_addr"], "example.test:21116");
+    let (url, fingerprint) = decode_access_code(text(&boot["access_code"])).unwrap();
+    assert_eq!(url, "https://example.test:21114/api/v1/bootstrap");
+    assert_eq!(
+        fingerprint,
+        data_encoding::HEXLOWER.encode(
+            ring::digest::digest(&ring::digest::SHA256, text(&boot["public_key"]).as_bytes())
+                .as_ref()
+        )
+    );
     assert_eq!(boot["allow_register"], false);
     assert_eq!(
         STANDARD.decode(text(&boot["public_key"])).unwrap().len(),
@@ -277,6 +354,15 @@ async fn api_permissions_devices_and_signed_tickets() {
     assert_eq!(overview["online_devices"], 1);
     assert_eq!(overview["total_users"], 3);
     assert_eq!(overview["active_relay_sessions"], 0);
+    assert_eq!(overview["active_udp_relay_sessions"], 0);
+    for field in [
+        "access_code",
+        "signal_ws_url",
+        "udp_relay_addr",
+        "stun_addr",
+    ] {
+        assert_eq!(overview[field], boot[field]);
+    }
     assert_eq!(
         json_request(&router, "GET", &users, manager, Value::Null, S::OK)
             .await

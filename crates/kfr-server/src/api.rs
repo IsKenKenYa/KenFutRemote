@@ -18,6 +18,7 @@ use crate::{
     auth::{Totp, hash_password, totp_step, verify_password},
     compat,
     identity::{random_token, token_hash},
+    signal_ws,
     storage::{self, USER_COLUMNS, User, now, valid_password, valid_peer_id, valid_username},
 };
 
@@ -32,6 +33,10 @@ pub(crate) type ApiResult<T> = Result<T, ApiError>;
 pub(crate) struct ApiError(StatusCode, &'static str);
 
 impl ApiError {
+    pub(crate) fn message(&self) -> &'static str {
+        self.1
+    }
+
     pub fn bad(message: &'static str) -> Self {
         Self(StatusCode::BAD_REQUEST, message)
     }
@@ -49,6 +54,9 @@ impl ApiError {
     }
     pub fn conflict(message: &'static str) -> Self {
         Self(StatusCode::CONFLICT, message)
+    }
+    pub fn unavailable(message: &'static str) -> Self {
+        Self(StatusCode::SERVICE_UNAVAILABLE, message)
     }
 }
 
@@ -95,6 +103,7 @@ pub(crate) fn router(state: Arc<State>, path: Option<&Path>) -> Router {
             get(|| async { Json(json!({"status": "ok", "version": VERSION})) }),
         )
         .route("/api/v1/bootstrap", get(bootstrap))
+        .route(signal_ws::PATH, get(signal_ws::upgrade))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/register", post(register))
         .route("/api/v1/auth/logout", post(logout))
@@ -168,7 +177,9 @@ async fn bootstrap(
     let settings = storage::settings(&state.db).await?;
     Ok(Json(json!({
         "api_url": info.api_url, "id_server": info.id_server, "relay_server": info.relay_server,
-        "public_key": info.public_key, "stun_addr": null, "derp_ws_url": null,
+        "public_key": info.public_key, "stun_addr": info.stun_addr, "derp_ws_url": null,
+        "signal_ws_url": info.signal_ws_url, "udp_relay_addr": info.udp_relay_addr,
+        "access_code": info.access_code,
         "allow_register": settings.allow_register, "server_version": VERSION
     })))
 }
@@ -342,13 +353,15 @@ async fn logout(
     axum::extract::State(state): axum::extract::State<Arc<State>>,
     auth: Authenticated,
 ) -> ApiResult<StatusCode> {
+    let _write = state.peers.writes.lock().await;
     let mut tx = state.db.begin().await?;
     sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
-        .bind(auth.hash)
+        .bind(&auth.hash)
         .execute(&mut *tx)
         .await?;
     storage::audit(&mut tx, &auth.user.id, "auth.logout", &auth.user.id).await?;
     tx.commit().await?;
+    state.signal.revoke_token(&auth.hash);
     Ok(StatusCode::NO_CONTENT)
 }
 

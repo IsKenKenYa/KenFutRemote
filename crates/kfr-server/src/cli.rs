@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use axum::serve::ListenerExt;
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UdpSocket};
@@ -12,6 +13,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use crate::{
     Ports, ServerInfo, State,
     auth::hash_password,
+    default_udp_relay_port,
     identity::{publish_once, random_token, replace_private_file},
     storage::{
         self, DEFAULT_INVITE_HOURS, DEFAULT_INVITE_USES, DEFAULT_RELAY_MBPS, MAX_RELAY_MBPS,
@@ -72,6 +74,8 @@ struct Serve {
     nat_port: Option<u16>,
     #[arg(long, default_value_t = 21117)]
     relay_port: u16,
+    #[arg(long, env = "KFR_UDP_RELAY_PORT", default_value_t = default_udp_relay_port())]
+    udp_relay_port: u16,
     #[arg(long, env = "KFR_RELAY_MAX_MBPS_PER_SESSION", default_value_t = DEFAULT_RELAY_MBPS, value_parser = clap::value_parser!(u64).range(1..=MAX_RELAY_MBPS))]
     relay_max_mbps_per_session: u64,
     #[arg(long)]
@@ -231,11 +235,15 @@ async fn serve(options: Serve) -> Result<()> {
     let relay = TcpListener::bind((bind, options.relay_port))
         .await
         .context("binding relay port")?;
+    let udp_relay = UdpSocket::bind((bind, options.udp_relay_port))
+        .await
+        .context("binding UDP relay port")?;
     let ports = Ports {
         http: http.local_addr()?.port(),
         id: id_port,
         nat: nat.local_addr()?.port(),
         relay: relay.local_addr()?.port(),
+        udp_relay: udp_relay.local_addr()?.port(),
     };
     tokio::fs::create_dir_all(&options.data_dir).await?;
     let (tls, token) = startup_files(&options, &host).await?;
@@ -268,7 +276,14 @@ async fn serve(options: Serve) -> Result<()> {
     let web = async {
         match tls {
             Some(tls) => tls::serve(http, tls, router).await,
-            None => axum::serve(http, router).await.map_err(Into::into),
+            None => {
+                let http = http.tap_io(|socket| {
+                    if let Err(error) = socket.set_nodelay(true) {
+                        tracing::trace!(kind = ?error.kind(), "setting TCP_NODELAY failed");
+                    }
+                });
+                axum::serve(http, router).await.map_err(Into::into)
+            }
         }
     };
     tokio::select! {
@@ -277,6 +292,7 @@ async fn serve(options: Serve) -> Result<()> {
         result = rendezvous.clone().serve_tcp(id, false) => result,
         result = rendezvous.clone().serve_tcp(nat, true) => result,
         result = relay_loop.serve(relay) => result,
+        result = state.udp_relay.clone().serve(udp_relay) => result,
         signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
     }
 }
@@ -379,6 +395,7 @@ fn info_box(info: &AdminInfo, password: Option<&str>) -> String {
     let lines = [
         "KenFutRemote server access".into(),
         format!("Bootstrap URL    {}", server.bootstrap_url),
+        format!("Access Code      {}", server.access_code),
         format!("Admin URL        {}", server.admin_url),
         format!("Admin Username   {}", info.username),
         match password {
@@ -397,8 +414,8 @@ fn info_box(info: &AdminInfo, password: Option<&str>) -> String {
         },
         format!("Public Key       {}", server.public_key),
         format!(
-            "Ports            HTTP {} / ID {} TCP+UDP / NAT {} / Relay {}",
-            ports.http, ports.id, ports.nat, ports.relay
+            "Ports            HTTP {} / ID {} TCP+UDP / NAT {} / Relay {} / UDP Relay {}",
+            ports.http, ports.id, ports.nat, ports.relay, ports.udp_relay
         ),
     ];
     let width = lines

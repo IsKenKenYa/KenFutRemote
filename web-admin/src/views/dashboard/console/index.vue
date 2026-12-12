@@ -142,9 +142,25 @@
     <div class="art-card p-6">
       <div class="mb-5">
         <h3 class="text-base font-semibold text-g-900 m-0">客户端一键接入</h3>
-        <p class="text-xs text-g-600 mt-1 mb-0">
-          在 KenFutRemote 客户端填入引导地址即可自动下发中继、信令与公钥配置
-        </p>
+      </div>
+
+      <div v-if="overview?.access_code" class="mb-4 rounded-xl border border-theme/30 bg-theme/5 p-4">
+        <div class="flex items-center justify-between gap-2 mb-3">
+          <label for="kfr-access-code" class="text-sm font-semibold text-g-900">单行接入码</label>
+          <ElButton
+            type="primary"
+            size="small"
+            @click="copyText(overview.access_code, 'access_code', '已复制接入码')"
+          >
+            {{ copiedKey === 'access_code' ? '已复制' : '复制接入码' }}
+          </ElButton>
+        </div>
+        <input
+          id="kfr-access-code"
+          :value="overview.access_code"
+          readonly
+          class="w-full min-w-0 font-mono-kfr text-xs px-3.5 py-2.5 rounded-lg border border-full-d bg-box text-g-900"
+        />
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -198,6 +214,26 @@
           </div>
         </div>
       </div>
+
+      <dl v-if="endpoints.some(({ value }) => value)" class="mt-4 grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <template v-for="{ key, label, value } in endpoints" :key="key">
+          <div v-if="value" class="min-w-0 rounded-xl border border-full-d p-4 bg-g-100/60">
+            <dt class="flex items-center justify-between gap-2 text-sm font-medium text-g-800">
+              {{ label }}
+              <ElButton
+                size="small"
+                :aria-label="`复制${label}`"
+                @click="copyText(value, key, `已复制${label}`)"
+              >
+                {{ copiedKey === key ? '已复制' : '复制' }}
+              </ElButton>
+            </dt>
+            <dd class="m-0 mt-3 font-mono-kfr text-xs text-g-900 break-all select-all">
+              {{ value }}
+            </dd>
+          </div>
+        </template>
+      </dl>
     </div>
   </div>
 </template>
@@ -218,6 +254,12 @@
   const autoRefresh = ref(true)
   const copiedKey = ref<string | null>(null)
   let pollTimer: number | null = null
+
+  const endpoints = computed(() => [
+    { key: 'signal_ws_url', label: 'WebSocket 打洞', value: overview.value?.signal_ws_url },
+    { key: 'udp_relay_addr', label: 'UDP 数据报中继', value: overview.value?.udp_relay_addr },
+    { key: 'stun_addr', label: 'STUN', value: overview.value?.stun_addr }
+  ])
 
   const onlinePercent = computed(() => {
     if (!overview.value || overview.value.total_devices <= 0) return 0

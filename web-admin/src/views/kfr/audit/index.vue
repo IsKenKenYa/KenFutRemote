@@ -69,6 +69,30 @@
     </ElTable>
     <!-- 系统设置表单 -->
     <div v-else class="max-w-[640px] pt-2">
+      <section class="pb-5 mb-5 border-b border-b-d" aria-labelledby="kfr-connection-heading">
+        <h2 id="kfr-connection-heading" class="mb-3 text-sm font-medium text-g-900">连接信息</h2>
+        <div v-for="{ key, label } in connectionFields" :key="key" class="mb-2 last:mb-0">
+          <label :for="`kfr-${key}`" class="mb-1 block text-xs text-g-600">{{ label }}</label>
+          <div class="flex items-center gap-2">
+            <ElInput
+              :id="`kfr-${key}`"
+              :model-value="overview?.[key] ?? ''"
+              class="min-w-0 font-mono-kfr"
+              placeholder="—"
+              size="small"
+              readonly
+            />
+            <ElButton
+              size="small"
+              :disabled="!overview?.[key]"
+              :aria-label="`${copiedKey === key ? '已复制' : '复制'}${label}`"
+              @click="copyConnectionField(key, label)"
+            >
+              {{ copiedKey === key ? '已复制' : '复制' }}
+            </ElButton>
+          </div>
+        </div>
+      </section>
       <ElForm :model="formSettings" label-position="top">
         <div class="flex items-center justify-between gap-4 pb-5 mb-5 border-b border-b-d">
           <div>
@@ -143,8 +167,9 @@
   import { ElMessage } from 'element-plus'
   import { useRoute } from 'vue-router'
   import { ApiError, api as kfrApi } from '@/api/kfr-client'
-  import type { AdminAuditLog, AdminSettings } from '@/api/kfr-types'
+  import type { AdminAuditLog, AdminOverview, AdminSettings } from '@/api/kfr-types'
   import { tablePageSizes, useTablePagination } from '@/hooks/core/useTablePagination'
+  import { copyText } from '@/utils/clipboard'
   import { formatDateTime } from '@/utils/kfr-format'
 
   defineOptions({ name: 'KfrAudit' })
@@ -159,6 +184,15 @@
   const saving = ref(false)
   const searchQuery = ref('')
   const actionFilter = ref('all')
+  const overview = ref<AdminOverview>()
+  const connectionFields = [
+    { key: 'access_code', label: '单行接入码' },
+    { key: 'signal_ws_url', label: 'WebSocket 打洞' },
+    { key: 'udp_relay_addr', label: 'UDP 数据报中继' }
+  ] as const
+  type ConnectionKey = (typeof connectionFields)[number]['key']
+  const copiedKey = ref<ConnectionKey>()
+  let copyTimer: number | undefined
 
   const savedSettings = ref<AdminSettings>({
     allow_register: false,
@@ -219,8 +253,30 @@
     formSettings.value = { ...savedSettings.value }
   }
 
+  async function loadConnectionInfo(): Promise<void> {
+    try {
+      overview.value = await kfrApi.getOverview()
+    } catch (err) {
+      ElMessage.error(err instanceof ApiError ? err.message : '加载连接信息失败')
+    }
+  }
+
+  async function copyConnectionField(key: ConnectionKey, label: string): Promise<void> {
+    const value = overview.value?.[key]
+    if (!value) return
+    if (!(await copyText(value))) {
+      ElMessage.error('复制失败，请手动选中复制')
+      return
+    }
+    copiedKey.value = key
+    ElMessage.success(`已复制${label}`)
+    window.clearTimeout(copyTimer)
+    copyTimer = window.setTimeout(() => { copiedKey.value = undefined }, 1800)
+  }
+
   async function loadData(): Promise<void> {
     loading.value = true
+    void loadConnectionInfo()
     try {
       const [auditList, settings] = await Promise.all([kfrApi.getAuditLogs(), kfrApi.getSettings()])
       logs.value = auditList
@@ -258,4 +314,5 @@
   onMounted(() => {
     loadData()
   })
+  onBeforeUnmount(() => window.clearTimeout(copyTimer))
 </script>

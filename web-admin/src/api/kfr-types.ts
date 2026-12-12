@@ -26,6 +26,11 @@ export interface AdminOverview {
   server_version: string
   public_key: string
   bootstrap_url: string
+  access_code?: string
+  signal_ws_url?: string
+  udp_relay_addr?: string
+  stun_addr?: string
+  active_udp_relay_sessions?: number
   uptime_secs: number
 }
 

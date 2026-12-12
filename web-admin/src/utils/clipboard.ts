@@ -4,7 +4,7 @@ export async function copyText(text: string): Promise<boolean> {
       await navigator.clipboard.writeText(text)
       return true
     } catch {
-      return false
+      // Clipboard API 被拒绝时，继续尝试选中文本并复制。
     }
   }
 

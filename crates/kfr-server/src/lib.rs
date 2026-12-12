@@ -6,8 +6,10 @@ mod compat;
 mod identity;
 pub mod relay;
 pub mod rendezvous;
+mod signal_ws;
 mod storage;
 mod tls;
+pub mod udp_relay;
 pub mod wire;
 
 use std::{
@@ -15,8 +17,10 @@ use std::{
     sync::{Arc, atomic::Ordering::Relaxed},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use axum::Router;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::{sync::Mutex, time::Instant};
@@ -35,6 +39,8 @@ pub struct Ports {
     pub id: u16,
     pub nat: u16,
     pub relay: u16,
+    #[serde(default = "default_udp_relay_port")]
+    pub udp_relay: u16,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -46,12 +52,55 @@ pub struct ServerInfo {
     pub relay_server: String,
     pub public_key: String,
     pub ports: Ports,
+    #[serde(default)]
+    pub signal_ws_url: String,
+    #[serde(default)]
+    pub udp_relay_addr: String,
+    #[serde(default)]
+    pub stun_addr: String,
+    #[serde(default)]
+    pub access_code: String,
+}
+
+pub fn encode_access_code(bootstrap_url: &str, public_key: &str) -> String {
+    let url = serde_json::Value::String(bootstrap_url.into());
+    let fp = HEXLOWER.encode(&token_hash(public_key));
+    let payload = format!(r#"{{"u":{url},"fp":"{fp}"}}"#);
+    format!("kfr://{}", URL_SAFE_NO_PAD.encode(payload))
+}
+
+pub fn decode_access_code(code: &str) -> Result<(String, String)> {
+    #[derive(Deserialize)]
+    struct Payload {
+        u: String,
+        fp: String,
+    }
+
+    let payload = code
+        .strip_prefix("kfr://")
+        .context("invalid access code prefix")?;
+    let payload = URL_SAFE_NO_PAD
+        .decode(payload)
+        .context("invalid access code base64")?;
+    let Payload { u, fp } = serde_json::from_slice(&payload).context("invalid access code JSON")?;
+    let url = url::Url::parse(&u).context("invalid bootstrap URL in access code")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https") && url.host().is_some(),
+        "invalid bootstrap URL in access code"
+    );
+    ensure!(
+        fp.len() == 64 && HEXLOWER.decode(fp.as_bytes()).is_ok(),
+        "invalid access code fingerprint"
+    );
+    Ok((u, fp))
 }
 
 pub struct State {
     pub db: SqlitePool,
     pub relay: Arc<Relay>,
     pub peers: Arc<Peers>,
+    pub signal: Arc<signal_ws::SignalHub>,
+    pub udp_relay: Arc<udp_relay::UdpRelay>,
     identity: Arc<Identity>,
     admin_token_hash: Vec<u8>,
     settings_write: Mutex<()>,
@@ -87,13 +136,19 @@ impl State {
         let host = url
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("missing public host"))?;
+        let bootstrap_url = url.join("api/v1/bootstrap")?.to_string();
+        let ws_scheme = if tls { "wss" } else { "ws" };
         let info = ServerInfo {
             api_url: url.as_str().trim_end_matches('/').into(),
-            bootstrap_url: url.join("api/v1/bootstrap")?.to_string(),
+            access_code: encode_access_code(&bootstrap_url, &identity.public_key),
+            bootstrap_url,
             admin_url: url.join("admin")?.to_string(),
             id_server: format!("{host}:{}", ports.id),
             relay_server: format!("{host}:{}", ports.relay),
             public_key: identity.public_key.clone(),
+            signal_ws_url: format!("{ws_scheme}://{host}:{}{}", ports.http, signal_ws::PATH),
+            udp_relay_addr: format!("{host}:{}", ports.udp_relay),
+            stun_addr: format!("{host}:{}", ports.id),
             ports,
         };
         sqlx::query("INSERT INTO settings(id, relay_max_mbps_per_session) VALUES (1, ?) ON CONFLICT(id) DO NOTHING")
@@ -105,8 +160,10 @@ impl State {
             .store(u64::from(settings.relay_max_mbps_per_session), Relaxed);
         Ok(Arc::new(Self {
             db,
+            udp_relay: Arc::new(udp_relay::UdpRelay::new(relay.max_mbps.clone())),
             relay,
             peers: Arc::new(Peers::default()),
+            signal: Arc::new(signal_ws::SignalHub::default()),
             identity,
             admin_token_hash: token_hash(admin_token),
             settings_write: Mutex::new(()),
@@ -131,5 +188,59 @@ impl State {
 
     pub fn router(self: &Arc<Self>, web_admin_dir: Option<&Path>) -> Router {
         api::router(self.clone(), web_admin_dir)
+    }
+}
+
+const fn default_udp_relay_port() -> u16 {
+    21118
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOOTSTRAP: &str = "https://example.test:21114/api/v1/bootstrap";
+    const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn access_code_is_single_line_and_contains_the_known_fingerprint() {
+        let code = encode_access_code(BOOTSTRAP, "abc");
+        let encoded = code.strip_prefix("kfr://").unwrap();
+        assert!(
+            encoded
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        );
+        let payload = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+        assert_eq!(
+            String::from_utf8(payload).unwrap(),
+            format!(r#"{{"u":"{BOOTSTRAP}","fp":"{SHA256_ABC}"}}"#)
+        );
+        assert_eq!(
+            decode_access_code(&code).unwrap(),
+            (BOOTSTRAP.into(), SHA256_ABC.into())
+        );
+        for malformed in ["", "kfr://!", "kfr://e30", "kfr://e30="] {
+            assert!(decode_access_code(malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_admin_info_defaults_to_the_standard_udp_port() {
+        let legacy = serde_json::json!({
+            "api_url":"https://example.test:21114",
+            "bootstrap_url":BOOTSTRAP,
+            "admin_url":"https://example.test:21114/admin",
+            "id_server":"example.test:21116",
+            "relay_server":"example.test:21117",
+            "public_key":"abc",
+            "ports":{"http":21114,"nat":21115,"id":21116,"relay":21117}
+        });
+        let info: ServerInfo = serde_json::from_value(legacy).unwrap();
+        assert_eq!(info.ports.udp_relay, 21118);
+        assert_eq!(info.access_code, "");
+        assert_eq!(info.signal_ws_url, "");
+        assert_eq!(info.udp_relay_addr, "");
+        assert_eq!(info.stun_addr, "");
     }
 }

@@ -251,7 +251,7 @@ install_server() (
         ! grep -qE '^[[:space:]]*(export[[:space:]]+)?KFR_ADMIN_PASSWORD[[:space:]]*=' "$env_file"; then
         initial_password=$(admin reset-password)
     fi
-    printf '\n%s\n\nMode: %s\nData: %s\nAllow inbound 21114–21117/tcp and 21116/udp in your firewall.\n' \
+    printf '\n%s\n\nMode: %s\nData: %s\nAllow inbound 21114–21117/tcp, 21116/udp and 21118/udp in your firewall.\n' \
         "$summary" "$mode" "$data_dir"
     if [[ -n ${initial_password:-} ]]; then
         printf '\nFirst install: %s\n' "$initial_password"
