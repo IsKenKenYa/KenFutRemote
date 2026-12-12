@@ -9,7 +9,7 @@ use tower::ServiceExt;
 pub const ADMIN_TOKEN: &str = "TEST_TOKEN_admin_0123456789";
 
 pub fn directory() -> tempfile::TempDir {
-    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
     std::fs::create_dir_all(&target).unwrap();
     tempfile::tempdir_in(target).unwrap()
 }

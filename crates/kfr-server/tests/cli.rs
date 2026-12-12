@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::{SinkExt, StreamExt};
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, ServerName, pem::PemObject},
@@ -16,7 +17,8 @@ use tokio::{
     net::TcpStream,
     time::{sleep, timeout},
 };
-use tokio_rustls::TlsConnector;
+use tokio_rustls::{TlsConnector, client::TlsStream};
+use tokio_tungstenite::{client_async, tungstenite::Message};
 
 const PASSWORD: &str = "TEST_PASSWORD_initial";
 
@@ -45,14 +47,7 @@ fn cli(dir: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-async fn https(
-    dir: &Path,
-    port: u16,
-    method: &str,
-    path: &str,
-    token: Option<&str>,
-    json: Value,
-) -> (u16, Value) {
+async fn tls_stream(dir: &Path, port: u16) -> TlsStream<TcpStream> {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_file(dir.join("kfrs-tls.pem")).unwrap())
@@ -63,10 +58,21 @@ async fn https(
             .with_no_client_auth(),
     ));
     let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let mut tls = connector
+    connector
         .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn https(
+    dir: &Path,
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    json: Value,
+) -> (u16, Value) {
+    let mut tls = tls_stream(dir, port).await;
     let bearer = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
     let body = json.to_string();
     let request = format!(
@@ -83,7 +89,7 @@ async fn https(
 
 #[tokio::test]
 async fn first_run_tls_admin_info_reset_and_invite() {
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
     std::fs::create_dir_all(&target).unwrap();
     let dir = tempfile::tempdir_in(target).unwrap();
     let data = dir.path();
@@ -105,6 +111,7 @@ async fn first_run_tls_admin_info_reset_and_invite() {
             .env("PUBLIC_HOST", "127.0.0.1")
             .env("KFR_TLS_AUTO", "true")
             .env("KFR_RELAY_MAX_MBPS_PER_SESSION", "75")
+            .env("KFR_UDP_RELAY_PORT", "0")
             .env("KFR_ADMIN_PASSWORD", PASSWORD)
             .stdout(Stdio::piped())
             .spawn()
@@ -160,6 +167,11 @@ async fn first_run_tls_admin_info_reset_and_invite() {
         );
     }
     let port = info["ports"]["http"].as_u64().unwrap() as u16;
+    let udp_relay = info["ports"]["udp_relay"].as_u64().unwrap() as u16;
+    assert_ne!(udp_relay, 0);
+    assert_eq!(info["udp_relay_addr"], format!("127.0.0.1:{udp_relay}"));
+    let ws_url = format!("wss://127.0.0.1:{port}/api/v1/signal/ws");
+    assert_eq!(info["signal_ws_url"], ws_url);
     let reply = timeout(Duration::from_secs(5), async {
         let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         tcp.write_all(b"GET /admin HTTP/1.1\r\nHost: example.test\r\n\r\n")
@@ -188,6 +200,24 @@ async fn first_run_tls_admin_info_reset_and_invite() {
     .unwrap();
     assert_eq!(status, 200);
     let token = session["token"].as_str().unwrap();
+    timeout(Duration::from_secs(2), async {
+        let (mut ws, response) = client_async(
+            format!("{ws_url}?token={token}"),
+            tls_stream(data, port).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 101);
+        ws.send(Message::Text(r#"{"type":"ping"}"#.into()))
+            .await
+            .unwrap();
+        let reply = ws.next().await.unwrap().unwrap();
+        let pong: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(pong["type"], "pong");
+        ws.close(None).await.unwrap();
+    })
+    .await
+    .unwrap();
     let (status, settings) = https(
         data,
         port,

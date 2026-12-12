@@ -23,7 +23,7 @@ RUN apt-get update && \
 WORKDIR /opt/kfrs
 ENV KFR_HIDE_INITIAL_PASSWORD=true
 USER 10001:10001
-EXPOSE 21114/tcp 21115/tcp 21116/tcp 21116/udp 21117/tcp
+EXPOSE 21114/tcp 21115/tcp 21116/tcp 21116/udp 21117/tcp 21118/udp
 VOLUME ["/var/lib/kfrs"]
 ENTRYPOINT ["kfrs", "serve", "--data-dir", "/var/lib/kfrs"]
 

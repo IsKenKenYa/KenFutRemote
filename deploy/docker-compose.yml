@@ -13,6 +13,7 @@ services:
       - "21116:21116/tcp"
       - "21116:21116/udp"
       - "21117:21117/tcp"
+      - "${KFR_UDP_RELAY_PORT:-21118}:${KFR_UDP_RELAY_PORT:-21118}/udp"
     volumes:
       - ./data:/var/lib/kfrs
     environment:
@@ -20,4 +21,5 @@ services:
       - KFR_HTTP_BIND=${KFR_HTTP_BIND:-0.0.0.0}
       - KFR_TLS_AUTO=${KFR_TLS_AUTO:-true}
       - KFR_RELAY_MAX_MBPS_PER_SESSION=${KFR_RELAY_MAX_MBPS_PER_SESSION:-200}
+      - KFR_UDP_RELAY_PORT=${KFR_UDP_RELAY_PORT:-21118}
       - KFR_ADMIN_PASSWORD

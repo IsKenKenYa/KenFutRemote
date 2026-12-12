@@ -7,7 +7,7 @@ use std::{
 
 use axum::http::StatusCode as S;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use kfr_server::{Ports, State};
+use kfr_server::{Ports, State, decode_access_code};
 use serde_json::{Value, json};
 use sodiumoxide::crypto::sign;
 
@@ -28,6 +28,7 @@ fn ports() -> Ports {
         id: 21116,
         nat: 21115,
         relay: 21117,
+        udp_relay: 21118,
     }
 }
 
@@ -50,6 +51,21 @@ async fn api_permissions_devices_and_signed_tickets() {
     assert_eq!(boot["api_url"], "https://example.test:21114");
     assert_eq!(boot["id_server"], "example.test:21116");
     assert_eq!(boot["relay_server"], "example.test:21117");
+    assert_eq!(
+        boot["signal_ws_url"],
+        "wss://example.test:21114/api/v1/signal/ws"
+    );
+    assert_eq!(boot["udp_relay_addr"], "example.test:21118");
+    assert_eq!(boot["stun_addr"], "example.test:21116");
+    let (url, fingerprint) = decode_access_code(text(&boot["access_code"])).unwrap();
+    assert_eq!(url, "https://example.test:21114/api/v1/bootstrap");
+    assert_eq!(
+        fingerprint,
+        data_encoding::HEXLOWER.encode(
+            ring::digest::digest(&ring::digest::SHA256, text(&boot["public_key"]).as_bytes())
+                .as_ref()
+        )
+    );
     assert_eq!(boot["allow_register"], false);
     assert_eq!(
         STANDARD.decode(text(&boot["public_key"])).unwrap().len(),
@@ -277,6 +293,15 @@ async fn api_permissions_devices_and_signed_tickets() {
     assert_eq!(overview["online_devices"], 1);
     assert_eq!(overview["total_users"], 3);
     assert_eq!(overview["active_relay_sessions"], 0);
+    assert_eq!(overview["active_udp_relay_sessions"], 0);
+    for field in [
+        "access_code",
+        "signal_ws_url",
+        "udp_relay_addr",
+        "stun_addr",
+    ] {
+        assert_eq!(overview[field], boot[field]);
+    }
     assert_eq!(
         json_request(&router, "GET", &users, manager, Value::Null, S::OK)
             .await

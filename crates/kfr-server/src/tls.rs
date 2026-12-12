@@ -133,8 +133,9 @@ pub async fn serve(listener: TcpListener, config: Arc<ServerConfig>, router: Rou
                             http.keep_alive(false).serve_connection(TokioIo::new(socket), guidance).await?;
                             return Ok(());
                         }
+                        socket.set_nodelay(true)?;
                         let stream = timeout(TLS_TIMEOUT, acceptor.accept(socket)).await??;
-                        http.serve_connection(TokioIo::new(stream), service).await?;
+                        http.serve_connection(TokioIo::new(stream), service).with_upgrades().await?;
                         Ok::<_, anyhow::Error>(())
                     }.await;
                     if let Err(error) = result { tracing::trace!(%error, "HTTPS connection ended"); }
@@ -149,7 +150,7 @@ mod tests {
     use super::*;
 
     fn directory() -> tempfile::TempDir {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
         fs::create_dir_all(&target).unwrap();
         tempfile::tempdir_in(target).unwrap()
     }
