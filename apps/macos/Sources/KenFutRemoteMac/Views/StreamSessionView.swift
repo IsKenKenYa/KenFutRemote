@@ -13,6 +13,17 @@ private enum StreamSheetRoute: Identifiable {
     var id: Self { self }
 }
 
+struct StreamAudioMuteState {
+    var remoteAudioEnabled = true
+    var localAudioMuted = false
+
+    private var isMuted: Bool { localAudioMuted || !remoteAudioEnabled }
+
+    func muteChange(from previous: Self) -> Bool? {
+        isMuted == previous.isMuted ? nil : isMuted
+    }
+}
+
 struct StreamSessionView: View {
     let session: ActiveStreamSession
     let input: StreamInputRouter
@@ -38,13 +49,12 @@ struct StreamSessionView: View {
     @State private var activeStreamPreset: StreamPreset
     @State private var dismissedLoadWarning: String?
     @State private var filterMode: CaptureFilterMode = .sckWindowFilter
-    @State private var showTelemetryOsd: Bool = false
+    @State private var showQualityPanel = false
 
     @State private var measuredRenderFps: Double = 0
     @State private var measuredCaptureFps: Double = 0
     @State private var displayRefreshHz: Double = 0
     @State private var measuredGpuMs: Double = 0
-    @State private var measuredEncodeMs: Double = 0
     @State private var coalescedDrops: Int = 0
     @State private var pixelFormatLabel: String = "NV12"
     @State private var captureWidth: Int = 0
@@ -67,11 +77,12 @@ struct StreamSessionView: View {
     @State private var isConfirmingQuit = false
     @State private var didNotifyDisconnect = false
     @State private var liveRouteTag: String?
-    @State private var inputEvents: AsyncStream<StreamInputEvent>.Continuation?
     @State private var clipboardSync = MacClipboardSyncController()
     @State private var clipboardSyncEnabled: Bool = true
-    @State private var remoteAudioEnabled: Bool = true
-    @State private var localAudioMuted: Bool = false
+    @State private var clipboardPollTask: Task<Void, Never>?
+    @State private var clipboardWriteTask: Task<Void, Never>?
+    @State private var audioMute = StreamAudioMuteState()
+    @State private var updatingAudioMute = false
     @State private var syncRemoteCursorShape: Bool = true
     @State private var remoteCursorShape: String = "arrow"
     @State private var remoteCursorVisible = true
@@ -145,10 +156,19 @@ struct StreamSessionView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { notification in
-            if notification.object as? NSWindow === streamWindowRef.window { isFullScreen = true }
+            if notification.object as? NSWindow === streamWindowRef.window {
+                showQualityPanel = false
+                isFullScreen = true
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { notification in
-            if notification.object as? NSWindow === streamWindowRef.window { isFullScreen = false }
+            if notification.object as? NSWindow === streamWindowRef.window {
+                showQualityPanel = false
+                isFullScreen = false
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
+            if notification.object as? NSWindow === streamWindowRef.window { triggerDisconnect() }
         }
         .alert("结束远控会话？", isPresented: $isConfirmingQuit) {
             Button("仅断开当前会话", action: triggerDisconnect)
@@ -182,9 +202,6 @@ struct StreamSessionView: View {
                 await startRustDesk(mode: target.mode, password: password, attempt: attempt)
             }
         }
-        .task(id: clipboardPollingHandle) {
-            if let handle = clipboardPollingHandle { await pollClipboard(handle: handle) }
-        }
         .onChange(of: activeResolution) { _, newPreset in
             Task { await captureSource?.update(targetFps: activeTargetFps, resolutionPreset: newPreset) }
         }
@@ -208,7 +225,6 @@ struct StreamSessionView: View {
                 onStatsUpdate: { stats in
                     Task { @MainActor in
                         measuredRenderFps = stats.fps
-                        measuredEncodeMs = stats.encodeMs
                         measuredGpuMs = stats.gpuMs
                         coalescedDrops = stats.coalescedDrops
                         pixelFormatLabel = stats.pixelFormatLabel
@@ -251,7 +267,8 @@ struct StreamSessionView: View {
                     remoteCursorVisible: remoteCursorVisible,
                     naturalScroll: keyboardSettings.naturalScroll,
                     acceptsInput: input.acceptsInput,
-                    input: input
+                    input: input,
+                    windowRef: streamWindowRef
                 )
             }
 
@@ -299,29 +316,18 @@ struct StreamSessionView: View {
                 )
             }
 
-            if isFullScreen || showTelemetryOsd {
-                StreamConnectionQualityPanel(
-                isExpanded: $showTelemetryOsd,
-                isLocalMacLoopback: isLocalMacLoopback,
-                routeLabel: qualityRouteLabel,
-                rdStats: rdStats,
-                measuredRenderFps: measuredRenderFps,
-                measuredCaptureFps: measuredCaptureFps,
-                displayRefreshHz: displayRefreshHz,
-                activeTargetFps: activeTargetFps,
-                measuredGpuMs: measuredGpuMs,
-                measuredEncodeMs: measuredEncodeMs,
-                coalescedDrops: coalescedDrops,
-                captureWidth: captureWidth,
-                captureHeight: captureHeight,
-                pixelFormatLabel: pixelFormatLabel
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-            }
-
             if isFullScreen { streamControls }
 
-            if let warning = activeHighLoadWarning, warning != dismissedLoadWarning {
+            if streamWindowRef.relativeMouseLocked {
+                Text("相对鼠标已锁定 · 按 Option+Esc 释放")
+                    .font(CcType.footnoteMedium)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(.black.opacity(0.72), in: Capsule())
+                    .padding(.top, isFullScreen ? 56 : 8)
+                    .allowsHitTesting(false)
+            } else if let warning = activeHighLoadWarning, warning != dismissedLoadWarning {
                 highLoadWarningBanner(warning)
                     .padding(.top, isFullScreen ? 56 : 8)
                     .padding(.horizontal, CcSpace.s4)
@@ -355,6 +361,7 @@ struct StreamSessionView: View {
         StreamFloatingCapsuleBar(
                 isFullScreen: isFullScreen,
                 deviceName: session.device.displayName,
+                devicePlatform: session.device.platform,
                 isLocalMacLoopback: isLocalMacLoopback,
                 routeLabel: qualityRouteLabel,
                 measuredRenderFps: measuredRenderFps,
@@ -370,11 +377,17 @@ struct StreamSessionView: View {
                 activeTargetFps: $activeTargetFps,
                 activeStreamPreset: $activeStreamPreset,
                 filterMode: $filterMode,
-                showQualityPanel: $showTelemetryOsd,
+                showQualityPanel: Binding(get: { showQualityPanel }, set: { isOpen in
+                    if isOpen { streamWindowRef.pointerView?.releaseHeldInput() }
+                    showQualityPanel = isOpen
+                }),
+                qualityPanel: qualityPanel,
                 remotePrivacyEnabled: $remotePrivacyEnabled,
-                remoteAudioEnabled: $remoteAudioEnabled,
-                localAudioMuted: $localAudioMuted,
-                clipboardSyncEnabled: $clipboardSyncEnabled,
+                audioMute: audioMute,
+                canUpdateAudioMute: rdReady && !updatingAudioMute,
+                clipboardSyncEnabled: clipboardSyncEnabled,
+                relativeMouseLocked: streamWindowRef.relativeMouseLocked,
+                canLockRelativeMouse: canLockRelativeMouse,
                 input: input,
                 keyboardSettings: $keyboardSettings,
                 syncRemoteCursorShape: $syncRemoteCursorShape,
@@ -387,22 +400,17 @@ struct StreamSessionView: View {
                         remotePrivacyEnabled = enabled
                     }
                 },
-                onToggleRemoteAudio: {
-                    let enabled = !remoteAudioEnabled
-                    let muted = !enabled || localAudioMuted
-                    runRustDeskCommand({ try $0.setAudioMute($1, muted) }) {
-                        remoteAudioEnabled = enabled
-                    }
-                },
-                onToggleLocalMute: {
-                    let muted = !localAudioMuted
-                    let effectiveMute = muted || !remoteAudioEnabled
-                    runRustDeskCommand({ try $0.setAudioMute($1, effectiveMute) }) {
-                        localAudioMuted = muted
-                    }
-                },
+                onToggleRemoteAudio: { toggleAudioMute(\.remoteAudioEnabled) },
+                onToggleLocalMute: { toggleAudioMute(\.localAudioMuted) },
                 onToggleClipboardSync: {
                     clipboardSyncEnabled.toggle()
+                    updateClipboardSync()
+                },
+                onToggleRelativeMouseLock: toggleRelativeMouseLock,
+                onToggleViewOnly: {
+                    streamWindowRef.pointerView?.releaseRelativeMouseLock()
+                    input.setViewOnly(!input.isViewOnly)
+                    updateClipboardSync()
                 },
                 onSendKeyChord: { chord in sendSystemKeyChord(chord) },
                 onOpenFileTransfer: { activeSheet = .fileTransfer },
@@ -412,10 +420,72 @@ struct StreamSessionView: View {
         )
     }
 
+    private var canLockRelativeMouse: Bool {
+        rdReady && input.acceptsInput && captureWidth > 0 && captureHeight > 0 &&
+            !showQualityPanel && rdLink?.bridge.supportsBinaryInput == true
+    }
+
+    private func toggleRelativeMouseLock() {
+        guard let pointer = streamWindowRef.pointerView else { return }
+        if streamWindowRef.relativeMouseLocked {
+            pointer.releaseHeldInput()
+        } else if canLockRelativeMouse, !pointer.lockRelativeMouse() {
+            showCommandToast("无法锁定鼠标，请激活远控窗口后重试。")
+        }
+    }
+
+    private func toggleAudioMute(_ toggle: WritableKeyPath<StreamAudioMuteState, Bool>) {
+        guard rdReady, let handle = rdLink?.handle, !updatingAudioMute else { return }
+        var next = audioMute
+        next[keyPath: toggle].toggle()
+        guard let muted = next.muteChange(from: audioMute) else {
+            audioMute = next
+            return
+        }
+        updatingAudioMute = true
+        Task {
+            defer {
+                if rdLink?.handle == handle { updatingAudioMute = false }
+            }
+            do {
+                try await rdService.perform { try $0.setAudioMute(handle, muted) }
+                if rdLink?.handle == handle { audioMute = next }
+            } catch {
+                guard rdLink?.handle == handle else { return }
+                diagnostics.log(level: "WARN", category: "session-command", error.localizedDescription)
+                showCommandToast("无法调整声音，请重试。")
+            }
+        }
+    }
+
+    private var qualityPanel: StreamConnectionQualityPanel {
+        StreamConnectionQualityPanel(
+            isLocalMacLoopback: isLocalMacLoopback,
+            routeLabel: qualityRouteLabel,
+            rdStats: rdStats,
+            measuredRenderFps: measuredRenderFps,
+            measuredCaptureFps: measuredCaptureFps,
+            displayRefreshHz: displayRefreshHz,
+            measuredGpuMs: measuredGpuMs,
+            coalescedDrops: coalescedDrops,
+            captureWidth: captureWidth,
+            captureHeight: captureHeight,
+            pixelFormatLabel: pixelFormatLabel,
+            service: rdService,
+            peerId: session.device.id.contains(":") ? nil : session.device.id,
+            sessionHandle: rdReady ? rdLink?.handle : nil
+        )
+    }
+
     private func triggerDisconnect() {
         guard !didNotifyDisconnect else { return }
         didNotifyDisconnect = true
+        let handle = rdLink?.handle
         pauseRemoteSession()
+        if let handle {
+            let service = rdService
+            service.sessionTeardownQueue.async { service.closeSessionSync(handle) }
+        }
         if let source = captureSource {
             captureSource = nil
             Task { await source.stop() }
@@ -535,13 +605,12 @@ struct StreamSessionView: View {
         }
         var link: KfrRdSessionLink?
         var statsTask: Task<Void, Never>?
-        var remoteInputTask: Task<Void, Never>?
         do {
             let connected = try await rdService.openSession(peerId: session.device.id, password: password, mode: mode, video: video)
             link = connected
             if current == attempt, !Task.isCancelled, !didNotifyDisconnect {
                 rdLink = connected
-                remoteInputTask = setupInput(handle: connected.handle, attempt: current)
+                setupInput(connected, attempt: current)
                 statsTask = pollStats(handle: connected.handle, attempt: current)
                 for await event in connected.events where event.sessionHandle == connected.handle {
                     guard attempt == current, !didNotifyDisconnect, !Task.isCancelled else { break }
@@ -561,37 +630,58 @@ struct StreamSessionView: View {
         }
         statsTask?.cancel()
         if current == attempt { pauseRemoteSession() }
-        await remoteInputTask?.value
-        if let link { await rdService.closeSession(link.handle, video: video) }
+        if let link { await rdService.closeSession(link.handle) }
     }
 
-    private func setupInput(handle: UInt64, attempt current: UUID) -> Task<Void, Never> {
-        let (events, continuation) = AsyncStream<StreamInputEvent>.makeStream()
-        inputEvents = continuation
-        input.attach { event in continuation.yield(event) }
-        localKeyMonitor = monitorStreamKeyboard(
-            windowRef: streamWindowRef, input: input, target: session.device.platform,
-            settings: { keyboardSettings },
-            onQuit: { isConfirmingQuit = true }
-        )
-        return Task {
-            for await event in events {
-                do {
-                    try await rdService.perform { bridge in
-                        if event == .sas { try bridge.sendSas(handle) }
-                        else { try bridge.sendInput(handle, event.rustDeskJSON()) }
-                    }
-                } catch {
-                    let now = ContinuousClock.now
-                    if current == attempt, rdReady,
-                       lastInputErrorAt.map({ $0.duration(to: now) >= .seconds(3) }) ?? true {
-                        lastInputErrorAt = now
-                        diagnostics.log(level: "WARN", category: "input", error.localizedDescription)
-                        showCommandToast("远端未收到此输入，请重试。")
+    private func setupInput(_ link: KfrRdSessionLink, attempt current: UUID) {
+        let reportError: @MainActor @Sendable (String) -> Void = { message in
+            let now = ContinuousClock.now
+            if current == attempt, rdReady,
+               lastInputErrorAt.map({ $0.duration(to: now) >= .seconds(3) }) ?? true {
+                lastInputErrorAt = now
+                diagnostics.log(level: "WARN", category: "input", message)
+                showCommandToast("远端未收到此输入，请重试。")
+            }
+        }
+        func dispatch(_ transmissions: [StreamInputBatchCoalescer.Transmission]) {
+            guard !transmissions.isEmpty else { return }
+            link.inputQueue.async {
+                for transmission in transmissions {
+                    do {
+                        try transmission.send(on: link.bridge, handle: link.handle)
+                    } catch {
+                        let message = error.localizedDescription
+                        Task { await reportError(message) }
                     }
                 }
             }
         }
+
+        var batch = StreamInputBatchCoalescer()
+        var flushTask: Task<Void, Never>?
+        input.attach(supportsReleaseAll: link.bridge.supportsBinaryInput) { event in
+            dispatch(batch.append(event))
+            if batch.hasPendingMove {
+                guard flushTask == nil else { return }
+                flushTask = Task { @MainActor in
+                    try? await Task.sleep(for: StreamInputBatchCoalescer.motionInterval)
+                    guard !Task.isCancelled else { return }
+                    flushTask = nil
+                    dispatch(batch.flush())
+                }
+            } else {
+                flushTask?.cancel()
+                flushTask = nil
+            }
+        }
+        localKeyMonitor = monitorStreamKeyboard(
+            windowRef: streamWindowRef, input: input, target: session.device.platform,
+            settings: { keyboardSettings },
+            isQualityPanelOpen: { showQualityPanel },
+            supportsRelativeMouseLock: link.bridge.supportsBinaryInput,
+            onToggleRelativeMouseLock: toggleRelativeMouseLock,
+            onQuit: { isConfirmingQuit = true }
+        )
     }
 
     private func pollStats(handle: UInt64, attempt current: UUID) -> Task<Void, Never> {
@@ -618,9 +708,11 @@ struct StreamSessionView: View {
     private func applyRustDeskEvent(_ event: KfrRdEvent) async -> Bool {
         if case .authentication(let challenge) = event.payload {
             clearCaptureError()
+            streamWindowRef.pointerView?.releaseRelativeMouseLock()
             rdReady = false
             isReconnecting = false
             input.grantInput(false)
+            updateClipboardSync()
             activeSheet = nil
             statusText = challenge.isTwoFactor ? "等待两步验证…" : "等待设备密码…"
             if authentication?.isTwoFactor != challenge.isTwoFactor || authentication?.isRetry != challenge.isRetry {
@@ -634,10 +726,12 @@ struct StreamSessionView: View {
             case "connecting" where !isReconnecting: statusText = "正在连接远端设备…"
             case "reconnecting":
                 clearCaptureError()
+                streamWindowRef.pointerView?.releaseRelativeMouseLock()
                 rdReady = false
                 isReconnecting = true
                 authentication = nil
                 input.grantInput(false)
+                updateClipboardSync()
                 activeSheet = nil
                 if let attempt = event.reconnectAttempt, let maxAttempts = event.reconnectMaxAttempts {
                     statusText = "正在重新连接远端设备…（\(attempt)/\(maxAttempts)）"
@@ -650,6 +744,7 @@ struct StreamSessionView: View {
                 rdReady = true
                 statusText = "已连接，正在等待远端画面…"
                 input.grantInput(session.effectivePermission != .viewOnly)
+                updateClipboardSync()
                 if let handle = rdLink?.handle {
                     let preset = activeStreamPreset
                     let codec = session.settings.preferredCodec
@@ -691,6 +786,11 @@ struct StreamSessionView: View {
             }
         case .routeChanged:
             liveRouteTag = event.routeTag
+        case .quality:
+            if case .quality(let stats) = event.payload {
+                rdStats = stats
+                if stats.fps > 0 { measuredCaptureFps = stats.fps }
+            }
         case .displays:
             if let displays = event.displays, let index = event.activeIndex {
                 remoteDisplays = displays
@@ -719,8 +819,10 @@ struct StreamSessionView: View {
                 remoteHardwareCursor = cursor
             }
         case .clipboard:
-            if clipboardPollingHandle != nil, let text = event.text {
-                await clipboardSync.applyRemoteText(text)
+            if !Task.isCancelled, clipboardPollingHandle != nil, let text = event.text {
+                let task = Task { await clipboardSync.applyRemoteText(text) }
+                clipboardWriteTask = task
+                await task.value
             }
         default:
             break
@@ -750,20 +852,8 @@ struct StreamSessionView: View {
 
     private var qualityRouteLabel: String {
         if isLocalMacLoopback { return "本机预览" }
-        switch liveRouteTag {
-        case "DERP-Relay-PQ", "DERP-Relay", "QUIC-Relay-PQ", "QUIC-Relay", "Relay", "relay":
-            return "中转 · 加密"
-        case "WG-P2P-IPv6-PQ", "WG-P2P-IPv6", "IPv6":
-            return "P2P 直连 (IPv6)"
-        case "WG-P2P-Cone-PQ", "WG-P2P-Cone", "WG-P2P-NAT4-PQ", "WG-P2P-NAT4", "WG":
-            return "P2P 直连"
-        case "P2P", "Direct", "LAN", "direct":
-            return "直连 · 加密"
-        case let tag?:
-            return tag
-        case nil:
-            return "等待连接"
-        }
+        return StreamTransportMode.routeLabel(transportTier: rdStats?.transportTier,
+                                              routeTag: liveRouteTag ?? rdStats?.routeTag)
     }
 
     private var fileTransferHandle: UInt64? {
@@ -772,8 +862,17 @@ struct StreamSessionView: View {
     }
 
     private var clipboardPollingHandle: UInt64? {
-        guard rdReady, clipboardSyncEnabled, !isLocalMacLoopback else { return nil }
+        guard rdReady, clipboardSyncEnabled, input.acceptsInput else { return nil }
         return rdLink?.handle
+    }
+
+    private func updateClipboardSync() {
+        clipboardPollTask?.cancel()
+        clipboardWriteTask?.cancel()
+        clipboardWriteTask = nil
+        clipboardPollTask = clipboardPollingHandle.map { handle in
+            Task { await pollClipboard(handle: handle) }
+        }
     }
 
     private func pollClipboard(handle: UInt64) async {
@@ -896,17 +995,19 @@ struct StreamSessionView: View {
     }
 
     private func pauseRemoteSession() {
+        streamWindowRef.pointerView?.releaseRelativeMouseLock()
         dismissCommandToast()
         lastInputErrorAt = nil
         rdReady = false
+        updateClipboardSync()
         isReconnecting = false
         rdLink = nil
+        updatingAudioMute = false
         terminalPassword = nil
         authentication = nil
         activeSheet = nil
+        showQualityPanel = false
         input.detach()
-        inputEvents?.finish()
-        inputEvents = nil
         removeRemoteKeyboardMonitor()
         rdStats = nil
         liveRouteTag = nil

@@ -6,7 +6,9 @@ import Testing
 struct BatchB1Tests {
     @Test @MainActor
     func streamCanvasDoesNotMoveWindow() {
-        #expect(!PointerCaptureNSView().mouseDownCanMoveWindow)
+        let canvas = PointerCaptureNSView()
+        #expect(!canvas.mouseDownCanMoveWindow)
+        #expect(canvas.acceptsFirstMouse(for: nil))
     }
 
     @Test
@@ -48,14 +50,20 @@ struct BatchB1Tests {
     }
 
     @Test
-    func ansiParsesColorAndStripsControlsAcrossEvents() {
-        var parser = TerminalAnsiParser()
-        var output = parser.parse(Data("plain\u{1b}[3".utf8))
-        output.append(parser.parse(Data("1m红\u{1b}[0m\u{1b}[2J\u{1b}]0;标题".utf8)))
-        output.append(parser.parse(Data("\u{1b}\\end\u{1b}]0;another title\u{7}!".utf8)))
-        #expect(String(output.characters) == "plain红end!")
-        #expect(output.runs.contains { $0.foregroundColor == .red })
-        #expect(output.runs.last?.foregroundColor == nil)
+    func terminalRequestPreservesGridAndControlBytes() throws {
+        #expect(TerminalSize(columns: 0, rows: 24) == nil)
+        #expect(TerminalSize(columns: 80, rows: Int(UInt16.max) + 1) == nil)
+        let size = try #require(TerminalSize(columns: 132, rows: 43))
+        #expect(size == TerminalSize(columns: 132, rows: 43))
+        #expect(size != TerminalSize(columns: 132, rows: 44))
+        let wire = try JSONEncoder().encode(size)
+        #expect(try JSONDecoder().decode([String: Int].self, from: wire) == ["terminal_id": 0, "cols": 132, "rows": 43])
+
+        let input = "\u{03}\t\r\u{1b}[A中文"
+        let bytes = Array(("x" + input).utf8).dropFirst()
+        #expect(TerminalInput(bytes)?.data == input)
+        #expect(TerminalInput([]) == nil)
+        #expect(TerminalInput([0xFF]) == nil)
     }
 
     @Test @MainActor
@@ -72,7 +80,8 @@ struct BatchB1Tests {
         router.deferCommandKey(55, mapped: command)
         router.releaseHeldInput()
         router.releaseCommandKey(55, mapped: command)
-        #expect(events.isEmpty)
+        #expect(events == [.releaseAll])
+        events.removeAll()
         router.deferCommandKey(55, mapped: command)
         router.releaseCommandKey(55, mapped: .init(scanCode: command.scanCode, modifiers: 0))
         #expect(events == [.key(command.scanCode, true, 8), .key(command.scanCode, false, 0)])

@@ -34,6 +34,7 @@ The unified `kfrs` server implements the rendezvous protobuf subset, TCP frame f
 | **MiniRTC** | `https://github.com/kunkundi/minirtc` | `eb20825` | LGPL-3.0 | Reference for transport metrics and cross-platform media pipeline modularity |
 | **EasyTier** | `https://github.com/EasyTier/EasyTier` | `dbd665d247bfdb50a5a31e9897c72dc0a3e44154` | LGPL-3.0 | Reference for STUN, NAT traversal and gateway discovery |
 | **Osmium** | `https://github.com/OsmiumRemote/Osmium` | `9a80da0` | MIT | Reference for lean client ergonomics and foreground keyboard focus/hook handling |
+| **SwiftTerm** | `https://github.com/migueldeicaza/SwiftTerm` | `v1.11.2` (`b1262db5b6bea699a8260a8c66999436c508ca56`) | [MIT](https://github.com/migueldeicaza/SwiftTerm/blob/v1.11.2/LICENSE) | Native macOS VT100/xterm remote terminal emulation (`apps/macos/Sources/KenFutRemoteMac/Views/TerminalSessionView.swift`) |
 | **libopus** | `https://gitlab.xiph.org/xiph/opus` | vcpkg manifest or Homebrew bottle | BSD-3-Clause | RustDesk audio codec |
 | **SDL3** | `https://github.com/libsdl-org/SDL` | crate `sdl3` | Zlib | Cross-platform windowing, raw relative mouse and gamepad input in native prototypes |
 | **Font Awesome Free 6 (Brands)** | `https://github.com/FortAwesome/Font-Awesome` | v6 (`fa6-brands` via Iconify) | CC BY 4.0 | Brand logos (`assets/icons/brands/{apple,windows,linux,android}.svg`) |

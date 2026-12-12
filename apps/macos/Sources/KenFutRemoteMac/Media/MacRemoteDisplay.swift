@@ -73,7 +73,8 @@ actor MacClipboardSyncController {
     }
 
     func beginPolling() async {
-        lastChangeCount = await pasteboard.changeCount()
+        let count = await pasteboard.changeCount()
+        if !Task.isCancelled { lastChangeCount = count }
     }
 
     func applyRemoteText(_ text: String) async {
@@ -82,6 +83,7 @@ actor MacClipboardSyncController {
 
     func pollLocalText() async -> String? {
         let change = await pasteboard.localChange(since: lastChangeCount)
+        guard !Task.isCancelled else { return nil }
         lastChangeCount = change.count
         return change.text
     }
@@ -144,7 +146,8 @@ public enum MacCursorShapeHelper {
         height: Int,
         hotX: Int,
         hotY: Int,
-        scale: CGFloat = 1
+        scale: CGFloat = 1,
+        backingScaleFactor: CGFloat = 1
     ) -> NSCursor? {
         guard width > 0, height > 0, width <= 512, height <= 512 else { return nil }
         let bytesPerRow = width * 4
@@ -167,22 +170,21 @@ public enum MacCursorShapeHelper {
                   shouldInterpolate: false,
                   intent: .defaultIntent
               ) else { return nil }
-        let scale = clampedScale(scale)
-        let image = NSImage(cgImage: cgImage, size: NSSize(width: CGFloat(width) * scale, height: CGFloat(height) * scale))
+        let pointScale = scale / backingScaleFactor
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: CGFloat(width) * pointScale,
+                                                          height: CGFloat(height) * pointScale))
         let clampedX = max(0, min(width - 1, hotX))
         let clampedY = max(0, min(height - 1, hotY))
-        return NSCursor(image: image, hotSpot: NSPoint(x: CGFloat(clampedX) * scale, y: CGFloat(clampedY) * scale))
+        return NSCursor(image: image, hotSpot: NSPoint(x: CGFloat(clampedX) * pointScale,
+                                                       y: CGFloat(clampedY) * pointScale))
     }
 
-    static func clampedScale(_ scale: CGFloat) -> CGFloat {
-        min(2.5, max(0.5, scale))
-    }
-
-    static func scaled(_ cursor: NSCursor, by requestedScale: CGFloat) -> NSCursor {
-        let scale = clampedScale(requestedScale)
-        guard scale != 1, let image = cursor.image.copy() as? NSImage else { return cursor }
-        image.size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
-        let hotSpot = NSPoint(x: cursor.hotSpot.x * scale, y: cursor.hotSpot.y * scale)
+    // scale 表示一个远端像素在画面中占用的 backing 像素数。
+    static func scaled(_ cursor: NSCursor, by scale: CGFloat, backingScaleFactor: CGFloat = 1) -> NSCursor {
+        let pointScale = scale / backingScaleFactor
+        guard pointScale != 1, let image = cursor.image.copy() as? NSImage else { return cursor }
+        image.size = NSSize(width: image.size.width * pointScale, height: image.size.height * pointScale)
+        let hotSpot = NSPoint(x: cursor.hotSpot.x * pointScale, y: cursor.hotSpot.y * pointScale)
         return NSCursor(image: image, hotSpot: hotSpot)
     }
 }

@@ -36,6 +36,9 @@ struct SettingsSheetView: View {
     @State private var launchStatus: String?
     @State private var launchAtLogin = false
     @State private var changingLaunchAtLogin = false
+    @State private var autoLockOnDisconnect: Bool?
+    @State private var changingAutoLock = false
+    @State private var autoLockError: String?
     @State private var serverConfig = RustDeskServerConfig()
     @State private var serverUrl = ""
     @State private var showManualServerConfig = false
@@ -218,6 +221,23 @@ struct SettingsSheetView: View {
         VStack(alignment: .leading, spacing: CcSpace.s4) {
             PermanentPasswordSettingsView(service: store.rdService)
 
+            MacSettingsGroup(title: "连接") {
+                MacSettingsRow(title: "断开连接时自动锁屏", subtitle: autoLockError) {
+                    if autoLockOnDisconnect != nil {
+                        Toggle("断开连接时自动锁屏", isOn: Binding(
+                            get: { autoLockOnDisconnect == true },
+                            set: { enabled in Task { await updateAutoLock(enabled) } }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .disabled(changingAutoLock)
+                    } else if autoLockError == nil {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+            }
+            .task { await updateAutoLock() }
+
             MacSettingsGroup(title: "系统权限") {
                 ForEach(Array(MacPermissionKind.allCases.enumerated()), id: \.element.id) { index, kind in
                     if index > 0 { MacFormDivider() }
@@ -246,6 +266,23 @@ struct SettingsSheetView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func updateAutoLock(_ enabled: Bool? = nil) async {
+        guard !changingAutoLock else { return }
+        changingAutoLock = true
+        autoLockError = nil
+        defer { changingAutoLock = false }
+        do {
+            if let enabled {
+                autoLockOnDisconnect = try await store.rdService.setAutoLockOnDisconnect(enabled)
+            } else {
+                autoLockOnDisconnect = try await store.rdService.getAutoLockOnDisconnect()
+            }
+        } catch {
+            autoLockError = "无法使用自动锁屏，请检查连接组件是否支持此设置后重试。"
+            store.diagnostics.log(level: "WARN", category: "settings", error.localizedDescription)
         }
     }
 

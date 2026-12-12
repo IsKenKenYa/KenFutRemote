@@ -25,8 +25,7 @@ struct DeviceDetailView: View {
             VStack(spacing: 0) {
                 heroShot
                 heroInfoRow
-                dividerLine
-                heroToolStrip
+                if !isLocalSelf { heroToolStrip }
             }
             .frame(maxWidth: 600)
             .clipShape(.rect(cornerRadius: CcRadius.panel))

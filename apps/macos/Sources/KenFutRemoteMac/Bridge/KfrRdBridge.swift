@@ -60,6 +60,19 @@ struct KfrRdSessionStats: Decodable, Sendable {
     let width: UInt32
     let height: UInt32
     let bitrateKbps: Double
+    let transportTier: String?
+    let fecRecoveryRate: Double?
+    let targetBitrateMbps: Double?
+    let actualBitrateMbps: Double?
+    let displayRefreshHz: UInt32?
+
+    private enum CodingKeys: String, CodingKey {
+        case fps, codec, width, height
+        case rttMs = "rtt_ms", routeTag = "route_tag", bitrateKbps = "bitrate_kbps"
+        case transportTier = "transport_tier", fecRecoveryRate = "fec_recovery_rate"
+        case targetBitrateMbps = "target_bitrate_mbps", actualBitrateMbps = "actual_bitrate_mbps"
+        case displayRefreshHz = "display_refresh_hz"
+    }
 }
 
 enum KfrRdSessionMode: Int32, CaseIterable, Sendable {
@@ -109,7 +122,7 @@ extension StreamInputEvent {
                 throw KfrRdBridgeError.invalidText
             }
             payload = ["type": "text", "text": text]
-        case .sas:
+        case .moveRelative, .releaseAll, .sas:
             throw KfrRdBridgeError.invalidText
         }
         guard JSONSerialization.isValidJSONObject(payload) else { throw KfrRdBridgeError.invalidText }
@@ -136,6 +149,8 @@ final class KfrRdBridge: @unchecked Sendable {
     private typealias SignedControl = @convention(c) (UInt64, Int32) -> Int32
     private typealias SessionCommand = @convention(c) (UInt64) -> Int32
     private typealias SendJSON = @convention(c) (UInt64, UnsafePointer<CChar>) -> Int32
+    // Swift 的 C 函数类型无法直接引用 Swift 声明的结构体指针。
+    private typealias SendInputEvents = @convention(c) (UInt64, UnsafeRawPointer?, Int) -> Int32
     private typealias Incoming = @convention(c) (UInt32) -> Int32
     private typealias SubmitTwoFactor = @convention(c) (UInt64, UnsafePointer<CChar>, Int32) -> Int32
     private typealias FileCall = @convention(c) (
@@ -158,6 +173,7 @@ final class KfrRdBridge: @unchecked Sendable {
     private let setSessionMute: SignedControl
     private let sendSessionSas: SessionCommand
     private let sendSessionInput: SendJSON
+    private let sendSessionInputEvents: SendInputEvents?
     private let acceptIncoming: Incoming?
     private let rejectIncoming: Incoming?
     private let disconnectIncoming: Incoming?
@@ -219,6 +235,7 @@ final class KfrRdBridge: @unchecked Sendable {
             submitSessionTwoFactor = optionalSymbol("session_submit_2fa", SubmitTwoFactor.self)
             callSessionFile = optionalSymbol("session_fs_call", FileCall.self)
             callSessionTerminal = optionalSymbol("session_terminal_call", TerminalCall.self)
+            sendSessionInputEvents = optionalSymbol("session_send_input_events", SendInputEvents.self)
             guard !configDirectory.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
             try Self.check(initialize(configDirectory), "初始化 RustDesk")
             library = handle
@@ -404,6 +421,8 @@ final class KfrRdBridge: @unchecked Sendable {
         case "set_approve_mode": "更新密码验证方式"
         case "get_remote_assist_enabled": "读取远程协助设置"
         case "set_remote_assist_enabled": "更新远程协助设置"
+        case "get_auto_lock_on_disconnect": "读取断开连接时自动锁屏设置"
+        case "set_auto_lock_on_disconnect": "更新断开连接时自动锁屏设置"
         case "list_audio_devices": "读取音频设备列表"
         case "set_audio_device": "选择音频设备"
         case "list_peers": "读取设备列表"
@@ -453,6 +472,25 @@ final class KfrRdBridge: @unchecked Sendable {
         guard !json.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
         try Self.check(sendSessionInput(session, json), "发送输入")
     }
+
+    func sendInputEvents(_ session: UInt64, _ events: [KfrRdInputEvent]) throws {
+        guard !events.isEmpty else { return }
+        if let sendSessionInputEvents {
+            let status = events.withUnsafeBufferPointer {
+                sendSessionInputEvents(session, $0.baseAddress.map(UnsafeRawPointer.init), $0.count)
+            }
+            try Self.check(status, "发送输入")
+            return
+        }
+        for event in events {
+            if let legacy = try event.legacyEvent() {
+                try sendInput(session, legacy.rustDeskJSON())
+            }
+        }
+    }
+
+    var supportsBinaryInput: Bool { sendSessionInputEvents != nil }
+
     func incoming(_ action: KfrRdIncomingAction, connectionId: UInt32) throws {
         let function = switch action {
         case .accept: acceptIncoming
@@ -508,7 +546,9 @@ final class KfrRdBridge: @unchecked Sendable {
         do {
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
-            if T.self == RustDeskServerConfig.self { decoder.keyDecodingStrategy = .useDefaultKeys }
+            if T.self == RustDeskServerConfig.self || T.self == KfrRdSessionStats.self {
+                decoder.keyDecodingStrategy = .useDefaultKeys
+            }
             return try decoder.decode(T.self, from: data)
         } catch {
             throw KfrRdBridgeError.invalidResponse(operation)
@@ -542,7 +582,30 @@ final class KfrRdBridge: @unchecked Sendable {
 }
 
 actor KfrRdService {
+    private struct ActiveSession: Sendable {
+        let bridge: KfrRdBridge
+        let video: KfrRdMacVideo?
+        let inputQueue = DispatchQueue(label: "com.iskenkenya.kfremote.stream-input", qos: .userInteractive)
+
+        func close(_ handle: UInt64) {
+            inputQueue.sync {
+                if video != nil { bridge.setVideoCallback(handle, nil, context: nil) }
+                bridge.disconnect(handle)
+            }
+            video?.invalidate()
+        }
+    }
+
+    private struct SessionRegistry {
+        var sessions: [UInt64: ActiveSession] = [:]
+        var isExiting = false
+    }
+
     private var bridge: KfrRdBridge?
+    private nonisolated let activeSessions = OSAllocatedUnfairLock(initialState: SessionRegistry())
+    private nonisolated let openingSessions = DispatchGroup()
+    nonisolated let sessionTeardownQueue = DispatchQueue(label: "com.iskenkenya.kfremote.session-teardown",
+                                                         qos: .userInitiated)
     nonisolated let hostEvents: AsyncStream<KfrRdEvent>
     private let hostEventsContinuation: AsyncStream<KfrRdEvent>.Continuation
 
@@ -608,19 +671,46 @@ actor KfrRdService {
     }
 
     func openSession(peerId: String, password: String, mode: KfrRdSessionMode, video: KfrRdMacVideo? = nil) throws -> KfrRdSessionLink {
+        try Task.checkCancellation()
+        try activeSessions.withLock { registry in
+            guard !registry.isExiting else { throw CancellationError() }
+            openingSessions.enter()
+        }
+        defer { openingSessions.leave() }
         let bridge = try connection()
         let events = bridge.eventStream { $0.sessionHandle != nil }
         let handle = try bridge.connect(peerId: peerId, password: password, mode: mode)
         video?.attach(bridge: bridge, session: handle)
-        return KfrRdSessionLink(handle: handle, events: events,
+        let active = ActiveSession(bridge: bridge, video: video)
+        activeSessions.withLock { $0.sessions[handle] = active }
+        return KfrRdSessionLink(handle: handle, bridge: bridge, inputQueue: active.inputQueue, events: events,
             supportsFileTransfer: bridge.supportsFileTransfer, supportsTerminal: bridge.supportsTerminal)
     }
 
-    func closeSession(_ handle: UInt64, video: KfrRdMacVideo? = nil) {
-        guard let bridge else { return }
-        if video != nil { bridge.setVideoCallback(handle, nil, context: nil) }
-        bridge.disconnect(handle)
-        video?.invalidate()
+    nonisolated func closeSession(_ handle: UInt64) async {
+        await withCheckedContinuation { continuation in
+            sessionTeardownQueue.async {
+                self.closeSessionSync(handle)
+                continuation.resume()
+            }
+        }
+    }
+
+    nonisolated func closeSessionSync(_ handle: UInt64) {
+        dispatchPrecondition(condition: .onQueue(sessionTeardownQueue))
+        activeSessions.withLock { $0.sessions.removeValue(forKey: handle) }?.close(handle)
+    }
+
+    nonisolated func closeAllSessionsSync() {
+        dispatchPrecondition(condition: .onQueue(sessionTeardownQueue))
+        activeSessions.withLock { $0.isExiting = true }
+        openingSessions.wait()
+        let sessions = activeSessions.withLock { registry in
+            let sessions = registry.sessions
+            registry.sessions.removeAll()
+            return sessions
+        }
+        for (handle, session) in sessions { session.close(handle) }
     }
 
     func localIdentity(rotatePassword: Bool) throws -> KfrRdLocalIdentity {
@@ -674,6 +764,8 @@ private struct KfrRdEmptyResponse: Decodable {}
 
 struct KfrRdSessionLink: Sendable {
     let handle: UInt64
+    let bridge: KfrRdBridge
+    let inputQueue: DispatchQueue
     let events: AsyncStream<KfrRdEvent>
     let supportsFileTransfer: Bool
     let supportsTerminal: Bool

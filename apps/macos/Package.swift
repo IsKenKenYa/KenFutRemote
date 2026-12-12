@@ -14,9 +14,13 @@ let package = Package(
             targets: ["KenFutRemoteMac"]
         )
     ],
+    dependencies: [
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.11.2")
+    ],
     targets: [
         .executableTarget(
             name: "KenFutRemoteMac",
+            dependencies: [.product(name: "SwiftTerm", package: "SwiftTerm")],
             path: "Sources/KenFutRemoteMac",
             resources: [
                 .copy("Resources/Brands")
@@ -27,7 +31,7 @@ let package = Package(
         ),
         .testTarget(
             name: "KenFutRemoteMacTests",
-            dependencies: ["KenFutRemoteMac"],
+            dependencies: ["KenFutRemoteMac", .product(name: "SwiftTerm", package: "SwiftTerm")],
             path: "Tests/KenFutRemoteMacTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6)

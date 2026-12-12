@@ -20,27 +20,25 @@ struct IncomingPrivacyTests {
     }
 
     @Test
-    func privacyStartsOnConnectAndEndsWhenTheLastControllerCloses() throws {
+    func privacyStartsOnConnectAndEndsWhenTheLastControllerCloses() async throws {
         _ = NSApplication.shared
         let suite = "kfr.tests.incoming-privacy.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
-        let store = AppStore(defaults: defaults)
-        defer {
-            store.shutdownForExit()
-            defaults.removePersistentDomain(forName: suite)
-        }
+        defer { defaults.removePersistentDomain(forName: suite) }
 
+        let request = try peerEvent("incoming_request", id: 1, authorized: false)
         let first = try peerEvent("incoming_connected", id: 1, authorized: true)
         let second = try peerEvent("incoming_connected", id: 2, authorized: true)
         let firstClosed = try peerEvent("incoming_closed", id: 1, authorized: true)
         let secondClosed = try peerEvent("incoming_closed", id: 2, authorized: true)
+        let store = AppStore(defaults: defaults)
 
         store.applyRustDeskEvent(first)
         #expect(!store.privacyScreen.isActive)
         store.applyRustDeskEvent(firstClosed)
 
         store.autoPrivacyScreenOnIncoming = true
-        store.applyRustDeskEvent(try peerEvent("incoming_request", id: 1, authorized: false))
+        store.applyRustDeskEvent(request)
         #expect(store.incomingRequests.count == 1)
         #expect(!store.privacyScreen.isActive)
 
@@ -52,6 +50,7 @@ struct IncomingPrivacyTests {
         #expect(store.privacyScreen.isActive)
         store.applyRustDeskEvent(secondClosed)
         #expect(!store.privacyScreen.isActive)
+        await store.shutdownForExit()
     }
 
     private func peerEvent(_ type: String, id: UInt32, authorized: Bool) throws -> KfrRdEvent {

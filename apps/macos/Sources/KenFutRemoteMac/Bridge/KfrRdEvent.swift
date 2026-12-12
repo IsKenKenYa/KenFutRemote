@@ -6,7 +6,7 @@ struct KfrRdEvent: Decodable, Sendable {
         case peersChanged = "peers_changed"
         case sessionState = "session_state"
         case routeChanged = "route_changed"
-        case displays, cursor, clipboard
+        case displays, cursor, clipboard, quality
         case cursorShape = "cursor_shape"
         case cursorVisibility = "cursor_visibility"
         case fileProgress = "file_progress"
@@ -31,6 +31,7 @@ struct KfrRdEvent: Decodable, Sendable {
         case fileOverride(KfrRdFileOverride)
         case terminal(KfrRdTerminalOutput)
         case cursorShape(KfrRdCursorShape)
+        case quality(KfrRdSessionStats)
     }
 
     let type: Kind
@@ -124,6 +125,7 @@ struct KfrRdEvent: Decodable, Sendable {
         case .fsOverrideConfirm: .fileOverride(try KfrRdFileOverride(from: decoder))
         case .terminalOutput: .terminal(try KfrRdTerminalOutput(from: decoder))
         case .cursorShape: .cursorShape(try KfrRdCursorShape(from: decoder))
+        case .quality: .quality(try KfrRdSessionStats(from: decoder))
         default: nil
         }
     }

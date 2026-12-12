@@ -14,6 +14,7 @@ enum StreamKeyChord: String, CaseIterable {
 struct StreamFloatingCapsuleBar: View {
     let isFullScreen: Bool
     let deviceName: String
+    let devicePlatform: DevicePlatform
     let isLocalMacLoopback: Bool
     let routeLabel: String
     let measuredRenderFps: Double
@@ -31,10 +32,13 @@ struct StreamFloatingCapsuleBar: View {
     @Binding var activeStreamPreset: StreamPreset
     @Binding var filterMode: CaptureFilterMode
     @Binding var showQualityPanel: Bool
+    let qualityPanel: StreamConnectionQualityPanel
     @Binding var remotePrivacyEnabled: Bool
-    @Binding var remoteAudioEnabled: Bool
-    @Binding var localAudioMuted: Bool
-    @Binding var clipboardSyncEnabled: Bool
+    let audioMute: StreamAudioMuteState
+    let canUpdateAudioMute: Bool
+    let clipboardSyncEnabled: Bool
+    let relativeMouseLocked: Bool
+    let canLockRelativeMouse: Bool
     let input: StreamInputRouter
     @Binding var keyboardSettings: StreamKeyboardSettings
     @Binding var syncRemoteCursorShape: Bool
@@ -46,6 +50,8 @@ struct StreamFloatingCapsuleBar: View {
     let onToggleRemoteAudio: () -> Void
     let onToggleLocalMute: () -> Void
     let onToggleClipboardSync: () -> Void
+    let onToggleRelativeMouseLock: () -> Void
+    let onToggleViewOnly: () -> Void
     let onSendKeyChord: (StreamKeyChord) -> Void
     let onOpenFileTransfer: () -> Void
     let onOpenTerminal: () -> Void
@@ -90,7 +96,8 @@ struct StreamFloatingCapsuleBar: View {
         if isFullScreen {
             floatingBar
         } else {
-            StreamSessionTopBar(deviceName: deviceName, routeLabel: routeLabel, healthColor: healthColor) {
+            StreamSessionTopBar(deviceName: deviceName, healthColor: healthColor,
+                                qualityBadge: qualityBadge) {
                 if isLocalMacLoopback {
                     localLoopbackControls
                 } else {
@@ -126,6 +133,13 @@ struct StreamFloatingCapsuleBar: View {
                 }
             }
             .onAppear(perform: scheduleAutoCollapse)
+            .onChange(of: showQualityPanel) { _, isOpen in
+                if isOpen {
+                    collapseTask?.cancel()
+                } else if !isHovering {
+                    scheduleAutoCollapse()
+                }
+            }
             .onDisappear {
                 hoverTask?.cancel()
                 hoverTask = nil
@@ -209,7 +223,7 @@ struct StreamFloatingCapsuleBar: View {
         collapseTask?.cancel()
         collapseTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(2200))
-            guard !Task.isCancelled, !isHovering else { return }
+            guard !Task.isCancelled, !isHovering, !showQualityPanel else { return }
             withAnimation(reduceMotion ? nil : CcMotion.easeBase) {
                 isExpanded = false
                 isDimmed = true
@@ -263,7 +277,7 @@ struct StreamFloatingCapsuleBar: View {
                         .foregroundStyle(CcPalette.overlayText)
                         .lineLimit(1)
                         .frame(maxWidth: 140)
-                    Text("\(collapsedSummaryText) · \(routeLabel)")
+                    Text(collapsedSummaryText)
                         .font(CcType.footnote.monospacedDigit())
                         .foregroundStyle(CcPalette.overlayMuted)
                         .lineLimit(1)
@@ -274,6 +288,7 @@ struct StreamFloatingCapsuleBar: View {
             .buttonStyle(.plain)
             .help("点击收起控制栏")
 
+            qualityBadge
             capsuleDivider
 
             if isLocalMacLoopback {
@@ -326,6 +341,10 @@ struct StreamFloatingCapsuleBar: View {
         .accessibilityLabel("断开远控连接")
     }
 
+    private var qualityBadge: StreamQualityBadge {
+        StreamQualityBadge(label: routeLabel, showQualityPanel: $showQualityPanel, qualityPanel: qualityPanel)
+    }
+
     @ViewBuilder
     private var remoteControls: some View {
         if isFullScreen {
@@ -340,17 +359,7 @@ struct StreamFloatingCapsuleBar: View {
 
     @ViewBuilder
     private var floatingDisplaySelector: some View {
-        if remoteDisplays.count <= 1 {
-            capsuleButton(
-                title: "屏 1",
-                icon: .monitor,
-                active: false,
-                help: "当前显示器"
-            ) {
-                onSelectDisplay(remoteDisplays.first?.index ?? 0)
-            }
-            .disabled(remoteDisplays.isEmpty)
-        } else {
+        if remoteDisplays.count > 1 {
             Menu {
                 ForEach(Array(remoteDisplays.enumerated()), id: \.element.id) { idx, disp in
                     let hz = disp.refreshRateHz > 0 ? disp.refreshRateHz : Int(disp.refresh_hz)
@@ -365,12 +374,14 @@ struct StreamFloatingCapsuleBar: View {
                             Text(title)
                         }
                     }
+                    .disabled(disp.index == activeDisplayIndex)
                 }
             } label: {
                 capsuleMenuLabel(title: "屏 \(activeDisplayIndex + 1)", icon: .monitor)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .disabled(!rustDeskReady)
             .help("切换远端显示器")
         }
 
@@ -391,12 +402,14 @@ struct StreamFloatingCapsuleBar: View {
                             .background(selected ? CcPalette.accent : CcPalette.overlayBtn, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .disabled(selected)
                     .help(display.label)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
         }
         .scrollIndicators(.hidden)
+        .disabled(!rustDeskReady)
         .frame(width: min(174, CGFloat(remoteDisplays.count) * 44 - 2), height: 24)
         .accessibilityLabel("切换远端显示器")
     }
@@ -430,10 +443,9 @@ struct StreamFloatingCapsuleBar: View {
         capsuleIconButton(
             icon: viewing ? .viewOnly : .cursor,
             label: viewing ? "仅观看模式（点击切换控制）" : "控制模式（点击切换仅观看）",
-            active: viewing
-        ) {
-            input.setViewOnly(!input.isViewOnly)
-        }
+            active: viewing,
+            action: onToggleViewOnly
+        )
         .disabled(!input.canControl)
 
         // 键盘映射
@@ -455,6 +467,7 @@ struct StreamFloatingCapsuleBar: View {
             active: clipboardSyncEnabled,
             action: onToggleClipboardSync
         )
+        .disabled(!rustDeskReady || !input.acceptsInput)
 
         // 文件传输
         capsuleIconButton(
@@ -476,36 +489,36 @@ struct StreamFloatingCapsuleBar: View {
 
         // 更多
         Menu {
-            Button {
-                showQualityPanel.toggle()
-            } label: {
-                Label(showQualityPanel ? "隐藏连接质量面板" : "显示连接质量面板", systemImage: KfrIcon.activity.rawValue)
+            if devicePlatform == .windows || devicePlatform == .macos {
+                Button(action: onTogglePrivacy) {
+                    Label(remotePrivacyEnabled ? "关闭远端隐私屏" : "开启远端隐私屏", systemImage: KfrIcon.viewHidden.rawValue)
+                }
+                .disabled(!(rustDeskReady && input.acceptsInput))
             }
-
-            Divider()
-
-            Button(action: onTogglePrivacy) {
-                Label(remotePrivacyEnabled ? "关闭远端隐私屏" : "开启远端隐私屏", systemImage: KfrIcon.viewHidden.rawValue)
-            }
-            .disabled(!(rustDeskReady && input.acceptsInput))
 
             Button(action: onToggleRemoteAudio) {
-                Label(remoteAudioEnabled ? "静音远端声音" : "开启远端声音", systemImage: remoteAudioEnabled ? KfrIcon.speaker.rawValue : KfrIcon.speakerSlash.rawValue)
+                Label(audioMute.remoteAudioEnabled ? "关闭远端音频" : "开启远端音频",
+                      systemImage: audioMute.remoteAudioEnabled ? KfrIcon.speaker.rawValue : KfrIcon.speakerSlash.rawValue)
             }
-            .disabled(!rustDeskReady)
+            .disabled(!canUpdateAudioMute)
 
             Button(action: onToggleLocalMute) {
-                Label("本机播放静音", systemImage: localAudioMuted ? KfrIcon.check.rawValue : KfrIcon.speakerSlash.rawValue)
+                Label(audioMute.localAudioMuted ? "取消本机播放静音" : "静音本机播放",
+                      systemImage: audioMute.localAudioMuted ? KfrIcon.check.rawValue : KfrIcon.speakerSlash.rawValue)
             }
-            .disabled(!rustDeskReady)
+            .disabled(!canUpdateAudioMute)
 
             Divider()
 
             Menu("系统快捷键") {
-                Button("发送 Ctrl+Alt+Del (SAS)") { onSendKeyChord(.sas) }
+                if devicePlatform == .windows {
+                    Button("发送 Ctrl+Alt+Del (SAS)") { onSendKeyChord(.sas) }
+                }
                 Button("发送 Win / Command") { onSendKeyChord(.winOrCmd) }
                 Button("发送 Alt+Tab") { onSendKeyChord(.altTab) }
-                Button("远端锁屏") { onSendKeyChord(.lockScreen) }
+                if devicePlatform == .windows || devicePlatform == .macos {
+                    Button("远端锁屏") { onSendKeyChord(.lockScreen) }
+                }
             }
             .disabled(!input.acceptsInput)
 
@@ -514,13 +527,19 @@ struct StreamFloatingCapsuleBar: View {
 
             Divider()
 
+            Button(action: onToggleRelativeMouseLock) {
+                Label(relativeMouseLocked ? "释放相对鼠标" : "锁定相对鼠标", systemImage: KfrIcon.cursor.rawValue)
+            }
+            .keyboardShortcut("l", modifiers: [.control, .option])
+            .disabled(!relativeMouseLocked && !canLockRelativeMouse)
+
             Button {
                 syncRemoteCursorShape.toggle()
             } label: {
                 Label("同步远端光标形态", systemImage: syncRemoteCursorShape ? KfrIcon.check.rawValue : KfrIcon.cursor.rawValue)
             }
         } label: {
-            capsuleIconMenuLabel(icon: .more, active: showQualityPanel || remotePrivacyEnabled)
+            capsuleIconMenuLabel(icon: .more, active: remotePrivacyEnabled || relativeMouseLocked)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -530,14 +549,6 @@ struct StreamFloatingCapsuleBar: View {
 
     @ViewBuilder
     private var localLoopbackControls: some View {
-        capsuleButton(
-            title: "连接质量",
-            icon: .activity,
-            active: showQualityPanel
-        ) {
-            showQualityPanel.toggle()
-        }
-
         capsuleButton(
             title: filterMode.shortLabel,
             icon: .monitor,
@@ -666,8 +677,8 @@ struct StreamFloatingCapsuleBar: View {
 
 struct StreamSessionTopBar<Controls: View>: View {
     let deviceName: String
-    let routeLabel: String
     let healthColor: Color
+    let qualityBadge: StreamQualityBadge
     @ViewBuilder let controls: Controls
 
     var body: some View {
@@ -679,10 +690,7 @@ struct StreamSessionTopBar<Controls: View>: View {
                 .foregroundStyle(CcPalette.overlayText)
                 .lineLimit(1)
                 .help(deviceName)
-            Text(routeLabel)
-                .font(CcType.footnote)
-                .foregroundStyle(CcPalette.overlayMuted)
-                .lineLimit(1)
+            qualityBadge
             if #available(macOS 15.0, *) {
                 Rectangle()
                     .fill(.clear)

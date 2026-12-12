@@ -4,6 +4,23 @@ import Testing
 
 struct MacClipboardSyncTests {
     @Test
+    func restartingPollingUsesTheCurrentClipboardAsBaseline() async {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let sync = MacClipboardSyncController(pasteboardName: pasteboard.name)
+        await sync.beginPolling()
+
+        pasteboard.clearContents()
+        #expect(pasteboard.setString("copied while disabled", forType: .string))
+        await sync.beginPolling()
+        #expect(await sync.pollLocalText() == nil)
+
+        pasteboard.clearContents()
+        #expect(pasteboard.setString("copied after enabling", forType: .string))
+        #expect(await sync.pollLocalText() == "copied after enabling")
+    }
+
+    @Test
     func remoteWritesAreNotEchoedAndLocalCopiesAreSentOnce() async {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
