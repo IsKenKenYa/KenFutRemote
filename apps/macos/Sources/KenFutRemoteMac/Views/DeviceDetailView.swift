@@ -16,7 +16,6 @@ struct DeviceDetailView: View {
         store.activeSession?.device.id == device.id ? store.activeSession : nil
     }
 
-    private var isLocalSelf: Bool { device.id == "local-this-mac" }
     private var isRustDesk: Bool { store.rustDeskPeers.contains { $0.id == device.id } }
     private var canLaunch: Bool { (device.isOnline || isRustDesk) && activeForThisDevice == nil }
 
@@ -25,7 +24,7 @@ struct DeviceDetailView: View {
             VStack(spacing: 0) {
                 heroShot
                 heroInfoRow
-                if !isLocalSelf { heroToolStrip }
+                if !device.isLocalPreview { heroToolStrip }
             }
             .frame(maxWidth: 600)
             .clipShape(.rect(cornerRadius: CcRadius.panel))
@@ -78,50 +77,44 @@ struct DeviceDetailView: View {
                 onLaunchSession(device, false)
             } label: {
                 HStack(spacing: CcSpace.s2) {
-                    Text(isLocalSelf ? "本机画面自测" : "进入桌面")
+                    Text(device.isLocalPreview ? "本机画面自测" : "进入桌面")
                     Image(systemName: KfrIcon.enter.rawValue)
                         .font(.system(size: 13, weight: .semibold))
                         .offset(x: (heroHovering && !reduceMotion) ? 2 : 0)
                 }
             }
             .buttonStyle(KfrActionButtonStyle(variant: .primary, large: true))
-        } else {
-            Label("设备离线", systemImage: KfrIcon.power.rawValue)
         }
     }
 
     private var heroInfoRow: some View {
-        HStack(spacing: CcSpace.s4) {
-            HStack(spacing: 5) {
-                Image(systemName: KfrIcon.secure.rawValue)
-                    .foregroundStyle(device.isOnline ? CcPalette.success : CcPalette.textTertiary)
-                    .accessibilityHidden(true)
-                Text(securityLabel)
+        let labels = DeviceDetailLabels(device, isRegistered: isRustDesk, hasActiveSession: activeForThisDevice != nil)
+        return HStack(spacing: CcSpace.s4) {
+            HStack(spacing: CcSpace.s1) {
+                CcStatusDot(color: device.isOnline ? CcPalette.success : CcPalette.textTertiary)
+                Text(labels.status)
             }
 
             if !device.resolutionHint.isEmpty {
-                HStack(spacing: 5) {
+                HStack(spacing: CcSpace.s1) {
                     Image(systemName: KfrIcon.monitor.rawValue)
                         .accessibilityHidden(true)
                     Text(device.resolutionHint)
+                        .monospacedDigit()
                 }
-            }
-
-            HStack(spacing: 5) {
-                Image(systemName: KfrIcon.key.rawValue)
-                    .accessibilityHidden(true)
-                Text(pairingLabel)
             }
 
             Spacer(minLength: CcSpace.s2)
 
-            if let endpointLabel {
+            if let endpointLabel = labels.endpoint {
                 Text(endpointLabel)
+                    .font(CcType.footnote.monospaced())
                     .lineLimit(1)
                     .foregroundStyle(CcPalette.textTertiary)
+                    .layoutPriority(1)
             }
         }
-        .font(CcType.footnote.monospacedDigit())
+        .font(CcType.footnote)
         .foregroundStyle(CcPalette.textSecondary)
         .padding(.horizontal, CcSpace.s4)
         .padding(.vertical, CcSpace.s3)
@@ -131,11 +124,8 @@ struct DeviceDetailView: View {
     }
 
     private var heroToolStrip: some View {
-        HStack(spacing: 0) {
-            toolStripButton(icon: .viewOnly, label: "仅观看", enabled: canLaunch) {
-                onLaunchSession(device, true)
-            }
-
+        toolStripButton(icon: .viewOnly, label: "仅观看", enabled: canLaunch) {
+            onLaunchSession(device, true)
         }
         .frame(height: 44)
     }
@@ -170,27 +160,28 @@ struct DeviceDetailView: View {
             .fill(CcPalette.borderHairline)
             .frame(height: 1)
     }
+}
 
+struct DeviceDetailLabels {
+    let status: String
+    let endpoint: String?
 
-    private var securityLabel: String {
-        if isLocalSelf { return "本机预览" }
-        if isRustDesk {
-            if activeForThisDevice != nil { return "RustDesk · 已连接" }
-            return device.isOnline ? "RustDesk · 在线" : "RustDesk 节点"
+    init(_ device: DeviceItem, isRegistered: Bool, hasActiveSession: Bool) {
+        if device.isLocalPreview {
+            status = "本机预览"
+        } else if hasActiveSession {
+            status = "会话已打开"
+        } else if device.isOnline {
+            status = isRegistered ? "在线" : "在线 · 加密"
+        } else {
+            status = isRegistered ? "离线 · 已登记" : "离线"
         }
-        return device.isOnline ? "直连 · 加密" : "未连接"
-    }
 
-    private var pairingLabel: String {
-        if isLocalSelf { return "本机环境" }
-        if isRustDesk { return "ID 已登记" }
-        return "远端设备"
-    }
-
-    private var endpointLabel: String? {
-        if let addr = device.observedAddress, !addr.isEmpty { return addr }
-        if isRustDesk { return device.id }
-        return nil
+        if let address = device.observedAddress.map(kfrTrimDeviceLabel), !address.isEmpty, address != "0" {
+            endpoint = address
+        } else {
+            endpoint = isRegistered ? device.displayDeviceID : nil
+        }
     }
 }
 

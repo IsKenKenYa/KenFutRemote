@@ -157,6 +157,14 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
         ownerUsername != nil
     }
 
+    var isLocalPreview: Bool { id == "local-this-mac" }
+
+    var displayDeviceID: String? {
+        guard !isLocalPreview else { return nil }
+        let formatted = kfrFormatDeviceId(id)
+        return formatted == "0" || formatted == "—" ? nil : formatted
+    }
+
     public var relayQuotaLabel: String? {
         guard let kbps = maxRelayBitrateKbps else { return nil }
         if kbps >= 1000 {

@@ -131,9 +131,9 @@ private struct DeviceGridCard: View {
     @State private var hovering = false
 
     private var isFavorite: Bool { device.favorite == true }
-    private var cleanName: String { isFavorite ? String(device.displayName.dropFirst(2)) : device.displayName }
 
     var body: some View {
+        let labels = DeviceGridLabels(device)
         VStack(spacing: 0) {
             ZStack {
                 KfrDeviceThumbnailBackdrop(
@@ -143,17 +143,15 @@ private struct DeviceGridCard: View {
 
                 VStack {
                     HStack {
-                        if device.isOnline {
-                            HStack(spacing: 5) {
-                                CcStatusDot(color: CcPalette.overlayLiveDot)
-                                Text("在线")
-                                    .font(CcType.caption.monospacedDigit())
-                                    .foregroundStyle(.white)
-                            }
-                            .padding(.horizontal, 8)
-                            .frame(height: 20)
-                            .background(Color.black.opacity(0.55), in: Capsule())
+                        HStack(spacing: 5) {
+                            CcStatusDot(color: device.isOnline ? CcPalette.overlayLiveDot : CcPalette.textTertiary)
+                            Text(labels.status)
+                                .font(CcType.caption)
+                                .foregroundStyle(.white)
                         }
+                        .padding(.horizontal, CcSpace.s2)
+                        .frame(height: 20)
+                        .background(Color.black.opacity(0.55), in: Capsule())
                         Spacer()
                         if isFavorite {
                             Image(systemName: KfrIcon.favoriteFilled.rawValue)
@@ -172,17 +170,16 @@ private struct DeviceGridCard: View {
                 KfrBrandLogo(platform: device.platform, size: 15)
                     .foregroundStyle(CcPalette.textSecondary)
 
-                Text(cleanName)
-                    .font(CcType.bodySemibold)
-                    .foregroundStyle(device.isOnline ? CcPalette.textPrimary : CcPalette.textSecondary)
-                    .lineLimit(1)
-
-                Spacer(minLength: CcSpace.s1)
-
-                Text(statusText)
-                    .font(CcType.caption.monospacedDigit())
-                    .foregroundStyle(CcPalette.textTertiary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(labels.title)
+                        .font(CcType.bodySemibold)
+                        .foregroundStyle(device.isOnline ? CcPalette.textPrimary : CcPalette.textSecondary)
+                    Text(labels.subtitle)
+                        .font(CcType.captionMono)
+                        .foregroundStyle(CcPalette.textTertiary)
+                }
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, CcSpace.s3)
             .padding(.vertical, 10)
@@ -198,7 +195,7 @@ private struct DeviceGridCard: View {
                 .exclusively(before: TapGesture().onEnded { onSelect() })
         )
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(cleanName)，\(statusText)")
+        .accessibilityLabel(labels.accessibilityLabel)
         .accessibilityAction(named: "查看详情", onSelect)
         .accessibilityAction(named: "进入桌面", onConnect)
         .contextMenu {
@@ -213,8 +210,33 @@ private struct DeviceGridCard: View {
             Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive, action: onRevokeOrRemove)
         }
     }
+}
 
-    private var statusText: String {
-        device.isOnline ? "在线" : "离线"
+struct DeviceGridLabels {
+    let title: String
+    let subtitle: String
+    let status: String
+    let accessibilityLabel: String
+
+    init(_ device: DeviceItem) {
+        let displayID = device.displayDeviceID
+        let name = device.displayName
+        let cleanName = device.favorite == true && name.hasPrefix("★ ") ? String(name.dropFirst(2)) : name
+        let trimmedName = kfrTrimDeviceLabel(cleanName)
+        if trimmedName.isEmpty || trimmedName == device.id || trimmedName == displayID {
+            title = displayID ?? "未命名设备"
+        } else if displayID == nil && (trimmedName == "0" || trimmedName == "—") {
+            title = "未命名设备"
+        } else {
+            title = cleanName
+        }
+        if let displayID, title != displayID {
+            subtitle = displayID
+        } else {
+            subtitle = device.platform.displayName
+        }
+        status = device.isOnline ? "在线" : "离线"
+        let nameAndStatus = "\(title)，\(status)"
+        accessibilityLabel = displayID.map { "\(nameAndStatus)，ID \($0)" } ?? nameAndStatus
     }
 }
