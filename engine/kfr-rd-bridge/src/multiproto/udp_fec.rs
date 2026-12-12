@@ -500,6 +500,27 @@ mod tests {
     }
 
     #[test]
+    fn recovers_two_missing_data_packets_on_parity_arrival() {
+        let token = [7; SESSION_TOKEN_LEN];
+        let now = Instant::now();
+        let payload = (0..3_001).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let packets = packetize(&token, 1, false, &payload, 2, 1_200).unwrap();
+        let mut reassembler = FrameReassembler::new(token, Duration::from_millis(50));
+
+        // 三个数据包中的两个丢失，收到第二个校验包时立即恢复。
+        assert_eq!(reassembler.push(now, &packets[3]).unwrap(), None);
+        assert_eq!(reassembler.push(now, &packets[1]).unwrap(), None);
+        assert_eq!(
+            reassembler.push(now, &packets[4]).unwrap(),
+            Some(VideoFrame { frame_id: 1, keyframe: false, payload }),
+        );
+        assert_eq!(
+            reassembler.stats(),
+            FecStats { fec_recovery_rate: 1.0, frames_completed: 1, frames_recovered: 1, frames_dropped: 0 },
+        );
+    }
+
+    #[test]
     fn validates_wire_length_version_and_token() {
         let token = [9; SESSION_TOKEN_LEN];
         let mut packets = packetize(&token, 0x102, false, b"frame", 0, 1_200).unwrap();

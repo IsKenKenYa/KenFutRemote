@@ -213,6 +213,7 @@ fn bridge_lifecycle_through_public_abi() {
     local_peer.store("123456789");
     verify_stream_preferences();
     crate::rpc::verify_multi_protocol_rpcs();
+    crate::rpc::verify_auto_lock_rpcs();
     let config_dir = Config::file().parent().unwrap().canonicalize().unwrap();
     assert!(config_dir.starts_with(temporary.path().canonicalize().unwrap()));
     let peer_id = json!({"id":"123456789"});

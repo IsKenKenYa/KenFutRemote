@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use base::config::keys::{
-    OPTION_KFR_CHROMA_444, OPTION_KFR_REMOTE_ASSIST, OPTION_KFR_STREAM_BITRATE_MBPS,
-    OPTION_KFR_TRANSPORT_MODE,
+    OPTION_KFR_AUTO_LOCK_ON_DISCONNECT, OPTION_KFR_CHROMA_444, OPTION_KFR_REMOTE_ASSIST,
+    OPTION_KFR_STREAM_BITRATE_MBPS, OPTION_KFR_TRANSPORT_MODE,
 };
 use hbb_common::config::{
     Config, LanPeers, LocalConfig, OVERWRITE_SETTINGS, PeerConfig,
@@ -38,7 +38,7 @@ struct EmptyRequest {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RemoteAssist {
+struct EnabledRequest {
     enabled: bool,
 }
 
@@ -272,8 +272,18 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
             Ok(json!({"enabled": Config::get_option(OPTION_KFR_REMOTE_ASSIST) != "N"}))
         }
         "set_remote_assist_enabled" => {
-            let RemoteAssist { enabled } = parse(parameters)?;
+            let EnabledRequest { enabled } = parse(parameters)?;
             save_option(OPTION_KFR_REMOTE_ASSIST, if enabled { "Y" } else { "N" })?;
+            service::notify_reload()?;
+            Ok(json!({"ok": true, "enabled": enabled}))
+        }
+        "get_auto_lock_on_disconnect" => {
+            parse::<EmptyRequest>(parameters)?;
+            Ok(json!({"enabled": Config::get_option(OPTION_KFR_AUTO_LOCK_ON_DISCONNECT) == "Y"}))
+        }
+        "set_auto_lock_on_disconnect" => {
+            let EnabledRequest { enabled } = parse(parameters)?;
+            save_option(OPTION_KFR_AUTO_LOCK_ON_DISCONNECT, if enabled { "Y" } else { "N" })?;
             service::notify_reload()?;
             Ok(json!({"ok": true, "enabled": enabled}))
         }
@@ -631,4 +641,32 @@ pub(crate) fn verify_multi_protocol_rpcs() {
     assert_eq!(call("get_stream_bitrate", "{}").unwrap(), json!({"bitrate_mbps":500, "chroma_444":true}));
     assert_eq!(call("set_stream_bitrate", r#"{"bitrate_mbps":0}"#).unwrap(),
         json!({"ok":true, "bitrate_mbps":0, "chroma_444":false}));
+}
+
+#[cfg(test)]
+pub(crate) fn verify_auto_lock_rpcs() {
+    use hbb_common::config::{Config2, load_path};
+
+    assert_eq!(call("get_auto_lock_on_disconnect", "{}").unwrap(), json!({"enabled": false}));
+    for enabled in [true, false] {
+        let params = json!({"enabled": enabled});
+        assert_eq!(
+            call("set_auto_lock_on_disconnect", &params.to_string()).unwrap(),
+            json!({"ok": true, "enabled": enabled}),
+        );
+        assert_eq!(call("get_auto_lock_on_disconnect", "{}").unwrap(), params);
+        let stored: Config2 = load_path(Config2::file());
+        assert_eq!(
+            stored.options["kfr-auto-lock-on-disconnect"],
+            if enabled { "Y" } else { "N" },
+        );
+    }
+    for invalid in ["{}", r#"{"enabled":"true"}"#, r#"{"enabled":1}"#, r#"{"enabled":true,"extra":0}"#] {
+        assert_eq!(call("set_auto_lock_on_disconnect", invalid).unwrap_err(), "Invalid RPC parameters");
+    }
+    assert_eq!(
+        call("get_auto_lock_on_disconnect", r#"{"enabled":true}"#).unwrap_err(),
+        "Invalid RPC parameters",
+    );
+    assert_eq!(call("get_auto_lock_on_disconnect", "{}").unwrap(), json!({"enabled": false}));
 }

@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, RwLock,
@@ -31,6 +32,7 @@ const ENDED: u8 = 2;
 const RECONNECTING: u8 = 3;
 const AWAITING_AUTH: u8 = 4;
 pub(crate) const MAX_RECONNECT_ATTEMPTS: u32 = 5;
+const MAX_CURSOR_SHAPES: usize = 64;
 
 #[derive(Clone, Default)]
 pub(crate) struct SessionUi {
@@ -40,7 +42,7 @@ pub(crate) struct SessionUi {
     phase: Arc<AtomicU8>,
     active_display: Arc<AtomicUsize>,
     cursor_visible: Arc<AtomicBool>,
-    hidden_cursor: Arc<Mutex<Option<String>>>,
+    cursor_shapes: Arc<Mutex<CursorShapes>>,
     video: Arc<Callback<VideoCallback>>,
     telemetry: Arc<RwLock<Telemetry>>,
     jobs: Arc<AtomicI32>,
@@ -92,6 +94,30 @@ struct FileProgress {
     speed: f64,
     finished: u64,
     total: u64,
+}
+
+#[derive(Default)]
+struct CursorShapes {
+    seen: VecDeque<(u64, u64)>,
+    hidden_id: Option<String>,
+}
+
+impl CursorShapes {
+    fn remember(&mut self, data: &CursorData) -> bool {
+        let mut hasher = DefaultHasher::new();
+        (data.width, data.height, data.hotx, data.hoty, &data.colors).hash(&mut hasher);
+        let digest = hasher.finish();
+        if let Some(index) = self.seen.iter().position(|(id, _)| *id == data.id) {
+            if self.seen[index].1 == digest {
+                return false;
+            }
+            self.seen.remove(index);
+        } else if self.seen.len() == MAX_CURSOR_SHAPES {
+            self.seen.pop_front();
+        }
+        self.seen.push_back((data.id, digest));
+        true
+    }
 }
 
 impl SessionUi {
@@ -147,6 +173,7 @@ impl SessionUi {
             return false;
         }
         self.transfers.lock().unwrap().clear();
+        *self.cursor_shapes.lock().unwrap() = CursorShapes::default();
         self.events.emit(json!({
             "type": "session_state", "session_handle": self.handle, "state": "reconnecting",
             "attempt": attempt, "max_attempts": MAX_RECONNECT_ATTEMPTS, "reason": reason,
@@ -172,6 +199,7 @@ impl SessionUi {
 
     pub(crate) fn finished(&self) {
         self.begin_stop();
+        *self.cursor_shapes.lock().unwrap() = CursorShapes::default();
         let last_error = self.last_error.lock().ok().and_then(|g| g.clone());
         crate::diagnostics::record_event(
             hbb_common::log::Level::Info,
@@ -501,19 +529,31 @@ impl InvokeUiSession for SessionUi {
     }
 
     fn set_cursor_data(&self, data: CursorData) {
-        if data.width == 1 && data.height == 1 && data.colors.as_ref() == [0, 0, 0, 0] {
-            *self.hidden_cursor.lock().unwrap() = Some(data.id.to_string());
+        let shape = data.id.to_string();
+        let changed = {
+            let mut shapes = self.cursor_shapes.lock().unwrap();
+            if self.ended() {
+                return;
+            }
+            if data.width == 1 && data.height == 1 && data.colors.as_ref() == [0, 0, 0, 0] {
+                shapes.hidden_id = Some(shape.clone());
+            } else if shapes.hidden_id.as_deref() == Some(&shape) {
+                shapes.hidden_id = None;
+            }
+            shapes.remember(&data)
+        };
+        self.set_cursor_id(shape);
+        if changed {
+            self.events.emit(json!({
+                "type": "cursor_shape", "session_handle": self.handle, "cursor_id": data.id,
+                "hotx": data.hotx, "hoty": data.hoty, "width": data.width, "height": data.height,
+                "colors_base64": STANDARD.encode(&data.colors),
+            }));
         }
-        self.set_cursor_id(data.id.to_string());
-        self.events.emit(json!({
-            "type": "cursor_shape", "session_handle": self.handle, "cursor_id": data.id,
-            "hotx": data.hotx, "hoty": data.hoty, "width": data.width, "height": data.height,
-            "colors_base64": STANDARD.encode(&data.colors),
-        }));
     }
 
     fn set_cursor_id(&self, shape: String) {
-        let visible = self.hidden_cursor.lock().unwrap().as_deref() != Some(shape.as_str());
+        let visible = self.cursor_shapes.lock().unwrap().hidden_id.as_deref() != Some(shape.as_str());
         if self.cursor_visible.swap(visible, Ordering::Relaxed) != visible {
             self.events.emit(json!({
                 "type": "cursor_visibility", "session_handle": self.handle, "visible": visible,
@@ -938,6 +978,60 @@ mod tests {
         })));
         let cursor: Vec<_> = all.iter().filter(|event| event["type"] == "cursor").map(|event| event["visible"].clone()).collect();
         assert_eq!(cursor, [json!(false), json!(true), json!(false)]);
+    }
+
+    #[test]
+    fn cursor_shapes_are_emitted_when_new_changed_or_reconnected() {
+        let (events, mut messages) = Events::channel();
+        let ui = SessionUi::new(7, "example.test".into(), events);
+        let shape = CursorData {
+            id: 42,
+            width: 1,
+            height: 1,
+            colors: vec![1; 4].into(),
+            ..Default::default()
+        };
+        let other = CursorData {
+            id: 43,
+            ..shape.clone()
+        };
+        let changed = CursorData {
+            colors: vec![2; 4].into(),
+            ..shape.clone()
+        };
+        ui.set_cursor_data(shape.clone());
+        ui.set_cursor_data(shape.clone());
+        ui.set_cursor_data(other);
+        ui.set_cursor_data(shape);
+        ui.set_cursor_data(changed.clone());
+
+        let events: Vec<_> = std::iter::from_fn(|| messages.try_recv().ok()).collect();
+        let shapes: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "cursor_shape")
+            .map(|event| {
+                (
+                    event["cursor_id"].as_u64().unwrap(),
+                    event["colors_base64"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(shapes, [(42, "AQEBAQ=="), (43, "AQEBAQ=="), (42, "AgICAg==")]);
+        let mut selected: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "cursor")
+            .map(|event| event["shape"].as_str().unwrap())
+            .collect();
+        selected.dedup();
+        assert_eq!(selected, ["42", "43", "42"]);
+
+        assert!(ui.reconnecting(1, "Timeout"));
+        ui.on_connected(ConnType::DEFAULT_CONN);
+        ui.set_cursor_data(changed);
+        let shape = std::iter::from_fn(|| messages.try_recv().ok())
+            .find(|event| event["type"] == "cursor_shape")
+            .unwrap();
+        assert_eq!(shape["cursor_id"], 42);
     }
 
     #[test]

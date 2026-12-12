@@ -224,6 +224,36 @@ mod tests {
     use super::{TransportMode as Mode, TransportTier as Tier, *};
 
     #[test]
+    fn automatic_selection_uses_the_highest_available_tier() {
+        let tiers = [
+            Tier::UsbWired, Tier::LanDirect, Tier::TailscaleVip, Tier::Ipv6Direct,
+            Tier::KfrUdpFec, Tier::RustdeskCompat, Tier::Relay,
+        ];
+        let mut routes = AvailableRoutes {
+            usb_wired: true,
+            lan_direct: true,
+            tailscale_vip: true,
+            ipv6_direct: true,
+            kfr_udp_fec: true,
+            rustdesk_compat: true,
+            relay: true,
+        };
+        for tier in tiers {
+            assert_eq!(routes.select(Mode::Auto), Some(tier));
+            match tier {
+                Tier::UsbWired => routes.usb_wired = false,
+                Tier::LanDirect => routes.lan_direct = false,
+                Tier::TailscaleVip => routes.tailscale_vip = false,
+                Tier::Ipv6Direct => routes.ipv6_direct = false,
+                Tier::KfrUdpFec => routes.kfr_udp_fec = false,
+                Tier::RustdeskCompat => routes.rustdesk_compat = false,
+                Tier::Relay => routes.relay = false,
+            }
+        }
+        assert_eq!(routes.select(Mode::Auto), None);
+    }
+
+    #[test]
     fn respects_overrides_and_reports_only_available_routes() {
         let routes = AvailableRoutes {
             usb_wired: true,

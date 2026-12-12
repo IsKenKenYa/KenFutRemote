@@ -75,6 +75,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use crate::virtual_display_manager;
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
+mod auto_lock;
 mod trusted_devices;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -845,6 +846,7 @@ impl Connection {
                             }
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
+                                conn.update_control_session();
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
@@ -2006,6 +2008,7 @@ impl Connection {
         self.authed_conn_id = Some(self::raii::AuthedConnID::new(
             self.inner.id(),
             auth_conn_type,
+            self.starts_as_control_session(auth_conn_type),
             self.session_key(),
             self.tx_from_authed.clone(),
             self.lr.clone(),
@@ -5287,6 +5290,7 @@ impl Connection {
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_keyboard = q == BoolOption::Yes;
+                self.update_control_session();
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,
@@ -5635,10 +5639,11 @@ impl Connection {
         // But it's not necessary now and we have to consider two audio services(client, server).
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
-        if lock
-            && self.lock_after_session_end
-            && self.keyboard
-            && !raii::AuthedConnID::session_reconnected(self.inner.id(), &self.session_key())
+        if self.auto_lock_on_disconnect()
+            || (lock
+                && self.lock_after_session_end
+                && self.keyboard
+                && !raii::AuthedConnID::session_reconnected(self.inner.id(), &self.session_key()))
         {
             #[cfg(target_os = "macos")]
             privacy_mode::macos::turn_off_before_lock(self.inner.id());
@@ -7205,6 +7210,7 @@ pub fn get_control_permission_state(
 pub struct AuthedConn {
     pub conn_id: i32,
     pub conn_type: AuthConnType,
+    is_control_session: bool,
     pub session_key: SessionKey,
     pub sender: mpsc::UnboundedSender<Data>,
     pub printer: bool,
@@ -7253,6 +7259,7 @@ mod raii {
         pub fn new(
             conn_id: i32,
             conn_type: AuthConnType,
+            is_control_session: bool,
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
@@ -7264,6 +7271,7 @@ mod raii {
             AUTHED_CONNS.lock().unwrap().push(AuthedConn {
                 conn_id,
                 conn_type,
+                is_control_session,
                 session_key,
                 sender,
                 printer,
@@ -8200,6 +8208,7 @@ mod test {
         let conn = |conn_id, conn_type, session_key| AuthedConn {
             conn_id,
             conn_type,
+            is_control_session: false,
             session_key,
             sender: mpsc::unbounded_channel().0,
             printer: false,
