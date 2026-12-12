@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
 
 use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, Message as ControlMessage, VideoFrame as EncodedFrame};
 use hbb_common::{
@@ -250,7 +250,7 @@ async fn authenticated_signaling_opens_direct_and_relay_media() {
     let mut host_media = VideoSession::open(host.clone(), request(false, "controller"));
     assert!(matches!(host_media.next().await, MediaEvent::Listening));
     let mut controller = VideoSession::open(sender.clone(), request(true, "host"));
-    let MediaEvent::Ready(_) = timeout(Duration::from_secs(4), controller.next()).await.unwrap() else {
+    let MediaEvent::Ready(direct_route) = timeout(Duration::from_secs(4), controller.next()).await.unwrap() else {
         panic!("controller did not open UDP video");
     };
     let MediaEvent::Ready(route) = timeout(Duration::from_secs(4), host_media.next()).await.unwrap() else {
@@ -266,24 +266,81 @@ async fn authenticated_signaling_opens_direct_and_relay_media() {
     host_video.install(session_id.into(), Box::new(host_media));
     host_video.ready(route);
     host_video.start();
-    let frame = encoded_frame();
-    let mut message = ControlMessage::new();
-    message.set_video_frame(frame.clone());
-    let before = video_frames_sent();
-
-    host_video.send_service_message(&message, &mut host_stream).await.unwrap();
-    let MediaEvent::Frame(received, stats, _) = timeout(Duration::from_secs(2), controller.next()).await.unwrap() else {
-        panic!("video did not arrive over UDP");
-    };
-    assert_eq!(received, frame);
-    assert_eq!(stats.frames_received, 1);
-    assert!(timeout(Duration::from_millis(30), client_stream.next()).await.is_err());
-    let after = video_frames_sent();
-    assert_eq!(after.tcp_video_frames_sent - before.tcp_video_frames_sent, 0);
-    assert_eq!(after.udp_video_frames_sent - before.udp_video_frames_sent, 1);
-
+    assert_ne!(direct_route.tier, "relay");
+    let fault = Arc::new(PacketLoss::default());
+    let endpoint = sender.media_endpoint().unwrap();
+    *endpoint.drop_received.lock().unwrap() = Some(fault.clone().filter());
+    let host_endpoint = host.media_endpoint().unwrap();
+    *host_endpoint.drop_received.lock().unwrap() = Some(Box::new({
+        let fault = fault.clone();
+        move |_, packet| {
+            if !packet.starts_with(b"KFRF\x02") {
+                return false;
+            }
+            if fault.blocked.load(Relaxed) {
+                return true;
+            }
+            if packet.len() == AUTH_OVERHEAD {
+                fault.reverse_heartbeat.store(true, Relaxed);
+            }
+            false
+        }
+    }));
     let (events, _) = Events::channel();
     let ui = SessionUi::new(1, "host".into(), events);
+    ui.kfr_video_route(Some(direct_route));
+    let mut message = ControlMessage::new();
+    let before = video_frames_sent();
+
+    for index in 0..20 {
+        message.set_video_frame(encoded_frame_at(1_000 + index));
+        send_and_check_frame(&mut host_video, &mut host_stream, &mut controller, &message, &ui).await;
+    }
+    let direct_stats = ui.stats();
+    assert_eq!(direct_stats["udp_video_frames_received"], 20);
+    let fec_rate = direct_stats["fec_recovery_rate"].as_f64().unwrap();
+    assert!(fec_rate > 0.0);
+
+    // 最后一帧交付时可能还有校验包在路上。
+    let frame_packets = packetize(&[0; 16], 1, true, &message.video_frame().write_to_bytes().unwrap(), 4, 1_200 - AUTH_OVERHEAD).unwrap().len();
+    let expected_packets = frame_packets * 20;
+    timeout(Duration::from_secs(1), async {
+        while fault.direct.load(Relaxed) < expected_packets || !fault.reverse_heartbeat.load(Relaxed) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+    let dropped = fault.dropped.load(Relaxed);
+    assert_eq!(fault.direct.load(Relaxed), expected_packets);
+    assert_eq!(dropped * 20, expected_packets);
+    fault.blocked.store(true, Relaxed);
+
+    let migration = Instant::now();
+    let (host_event, controller_event) = timeout(Duration::from_secs(6), async {
+        tokio::join!(host_video.next_media_event(), controller.next())
+    }).await.unwrap();
+    let migration_ms = migration.elapsed().as_millis();
+    let host_route = expect_relay_route(host_event);
+    let controller_route = expect_relay_route(controller_event);
+    host_video.ready(host_route);
+    ui.kfr_video_route(Some(controller_route));
+    for index in 0..5 {
+        message.set_video_frame(encoded_frame_at(1_020 + index));
+        send_and_check_frame(&mut host_video, &mut host_stream, &mut controller, &message, &ui).await;
+    }
+    let relay_stats = ui.stats();
+    assert_eq!(relay_stats["transport_tier"], "relay");
+    assert_eq!(relay_stats["effective_ceiling_mbps"], 120);
+    assert_eq!(relay_stats["ceiling_reason"], "public_relay_cap");
+    assert_eq!(relay_stats["udp_video_frames_received"], 25);
+    assert_eq!(relay_stats["udp_video_frame_sequence_gaps"], 0);
+    assert!(fault.relayed.load(Relaxed) > 0);
+    assert!(timeout(Duration::from_millis(30), client_stream.next()).await.is_err());
+    let after = video_frames_sent();
+    let tcp_frames = after.tcp_video_frames_sent - before.tcp_video_frames_sent;
+    assert_eq!(tcp_frames, 0);
+    assert_eq!(after.udp_video_frames_sent - before.udp_video_frames_sent, 25);
+    println!("kfrs: tcp_video_frames_sent={tcp_frames}, direct_loss={dropped}/{expected_packets}, fec_recovery_rate={fec_rate}, reassembled=20 direct + 5 relay, migrated in {migration_ms} ms to {}", controller_route.peer);
+
     ui.configure_stream(|settings| settings.mode = TransportMode::RustdeskCompat);
     assert_eq!(ui.kfr_video_mode(), Some("rustdesk_compat"));
     host_video.stop();
@@ -308,6 +365,68 @@ async fn authenticated_signaling_opens_direct_and_relay_media() {
     for task in tasks {
         assert!(task.await.unwrap_err().is_cancelled());
     }
+}
+
+#[derive(Default)]
+struct PacketLoss {
+    blocked: AtomicBool,
+    reverse_heartbeat: AtomicBool,
+    direct: AtomicUsize,
+    dropped: AtomicUsize,
+    relayed: AtomicUsize,
+}
+
+impl PacketLoss {
+    fn filter(self: Arc<Self>) -> Box<dyn FnMut(SocketAddr, &[u8]) -> bool + Send> {
+        let mut seed = 0x0786_c2d3_u32;
+        let mut loss_index = 0;
+        Box::new(move |from, packet| {
+            if packet.starts_with(b"KFRU\x02") && from == SocketAddr::from(([127, 0, 0, 1], 21118)) {
+                self.relayed.fetch_add(1, Relaxed);
+            }
+            if !packet.starts_with(b"KFRF\x02") {
+                return false;
+            }
+            if self.blocked.load(Relaxed) {
+                return true;
+            }
+            if packet.len() <= AUTH_OVERHEAD + HEADER_LEN {
+                return false;
+            }
+            // 每 20 个真实视频包随机丢弃 1 个，固定种子使测试可重复。
+            let index = self.direct.fetch_add(1, Relaxed) % 20;
+            if index == 0 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                loss_index = (seed >> 16) as usize % 20;
+            }
+            if index != loss_index {
+                return false;
+            }
+            self.dropped.fetch_add(1, Relaxed);
+            true
+        })
+    }
+}
+
+fn expect_relay_route(event: MediaEvent) -> MediaRoute {
+    let MediaEvent::Ready(route) = event else {
+        panic!("UDP session closed before relay migration");
+    };
+    assert_eq!(route.tier, "relay");
+    assert_eq!(route.peer, "127.0.0.1:21118".parse().unwrap());
+    route
+}
+
+async fn send_and_check_frame(
+    host: &mut HostVideo, stream: &mut Stream, controller: &mut VideoSession,
+    message: &ControlMessage, ui: &SessionUi,
+) {
+    host.send_service_message(message, stream).await.unwrap();
+    let MediaEvent::Frame(received, stats, _) = timeout(Duration::from_secs(2), controller.next()).await.unwrap() else {
+        panic!("video did not arrive over UDP");
+    };
+    assert_eq!(&received, message.video_frame());
+    ui.kfr_video_stats(stats, true);
 }
 
 #[tokio::test]
@@ -353,14 +472,10 @@ async fn udp_loss_requests_refresh_without_waiting_for_the_missing_frame_and_rep
     assert_eq!(stats.frames_recovered, 1);
     let (events, _) = Events::channel();
     let ui = SessionUi::new(2, "example.test".into(), events);
-    let profile = ui.kfr_video_route(Some(MediaRoute {
-        peer: "169.254.0.2:21118".parse().unwrap(),
-        tier: "lan_direct",
-    })).unwrap();
-    assert!(profile.usb_wired);
+    ui.kfr_video_route(Some(MediaRoute { peer: tx.destination(), tier: "lan_direct" }));
     ui.kfr_video_stats(stats, true);
     let json = ui.stats();
-    assert_eq!(json["transport_tier"], "usb_wired");
+    assert_eq!(json["transport_tier"], "lan_direct");
     assert!(json["fec_recovery_rate"].as_f64().unwrap() > 0.0);
     assert!(json["udp_video_packets_received"].as_u64().unwrap() > 0);
     assert_eq!(json["udp_video_frames_dropped"], 1);
@@ -369,11 +484,40 @@ async fn udp_loss_requests_refresh_without_waiting_for_the_missing_frame_and_rep
     assert!(reader.await.unwrap_err().is_cancelled());
 }
 
+#[test]
+fn link_local_media_route_activates_usb_bitrate_ceiling() {
+    let (events, mut receiver) = Events::channel();
+    let ui = SessionUi::new(3, "example.test".into(), events);
+    let profile = ui.kfr_video_route(Some(MediaRoute {
+        peer: "169.254.0.2:21118".parse().unwrap(),
+        tier: "lan_direct",
+    })).unwrap();
+    assert!(ui.available_routes().usb_wired);
+    assert!(profile.usb_wired);
+    assert_eq!(profile.effective_ceiling_mbps, 500);
+    assert_eq!(profile.ceiling_reason, "usb_wired");
+    let stats = ui.stats();
+    assert_eq!(stats["effective_ceiling_mbps"], 500);
+    assert_eq!(stats["transport_tier"], "usb_wired");
+    assert_eq!(stats["ceiling_reason"], "usb_wired");
+    let quality = receiver.try_recv().unwrap();
+    assert_eq!(quality["type"], "quality");
+    assert_eq!(quality["effective_ceiling_mbps"], 500);
+    assert_eq!(quality["ceiling_reason"], "usb_wired");
+    println!("USB: transport_tier={}, effective_ceiling_mbps={}, ceiling_reason={}", stats["transport_tier"], stats["effective_ceiling_mbps"], stats["ceiling_reason"]);
+}
+
 fn encoded_frame() -> EncodedFrame {
+    encoded_frame_at(1_000)
+}
+
+fn encoded_frame_at(pts: i64) -> EncodedFrame {
+    // FFmpeg: testsrc2=s=160x90:r=30, libx264 ultrafast, QP 14, 单个 Annex-B IDR。
     let mut frame = EncodedFrame::new();
     frame.set_h264s(EncodedVideoFrames {
         frames: vec![EncodedVideoFrame {
-            data: vec![0x55; 3_000].into(),
+            data: hbb_common::bytes::Bytes::from_static(include_bytes!("test_pattern.h264")),
+            pts,
             key: true,
             ..Default::default()
         }],

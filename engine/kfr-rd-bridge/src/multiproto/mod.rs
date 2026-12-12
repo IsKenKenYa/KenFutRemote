@@ -86,10 +86,15 @@ impl TransportTier {
     }
 
     pub fn bitrate_ceiling_mbps(self) -> u32 {
-        if self.unpaced() {
-            librustdesk::MAX_STREAM_BITRATE_MBPS
-        } else {
-            librustdesk::DEFAULT_ROUTE_LIMIT_MBPS
+        librustdesk::StreamBitrate::route_ceiling_mbps(self == Self::LanDirect, self == Self::UsbWired)
+    }
+
+    pub(crate) fn ceiling_reason(self) -> &'static str {
+        match self {
+            Self::UsbWired => "usb_wired",
+            Self::LanDirect => "lan_direct",
+            Self::Relay => "public_relay_cap",
+            _ => "direct_cap",
         }
     }
 }

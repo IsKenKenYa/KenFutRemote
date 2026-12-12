@@ -52,11 +52,12 @@ flowchart TD
 ## 3. 全仓现存架构熵、断头线与规范偏离清单（源码取证）
 
 ### A. 底层性能与实测闭环缺口（战役 1）
-1. **硬件编码运行时动态改码率未证伪（P0）**：
-   - 证据：[hwcodec.rs](file:///Volumes/FanXiangMac/MyOpenSource/KenFutRemote/engine/rustdesk/libs/scrap/src/common/hwcodec.rs#L183-L202) 直接调用上游 `self.encoder.set_bitrate()`，macOS `h264_videotoolbox` / `hevc_videotoolbox` 在 FFmpeg 运行期改 `avctx->bit_rate` 未必生效；[VideoToolboxHardwareCodec.swift](file:///Volumes/FanXiangMac/MyOpenSource/KenFutRemote/apps/macos/Sources/KenFutRemoteMac/Media/VideoToolboxHardwareCodec.swift#L243-L253) 仅初始化时写 `AverageBitRate`，无运行期 `setBitrate` 接口。
-   - 证据：[sunshine_bitrate.rs](file:///Volumes/FanXiangMac/MyOpenSource/KenFutRemote/engine/rustdesk/src/server/sunshine_bitrate.rs#L60-L61) 在非 LAN/USB 路由将 `200/500 Mbps` 钳制至 `120 Mbps`，但遥测与 UI 未返回 `effective_ceiling_mbps` 告知用户。
-2. **反作弊端到端集成测试尚未锁死（P0）**：
-   - 尚缺 3 项防回归集成测试：① 真实 `kfrs` + Host + Client 5% 随机丢包下断言 `tcp_video_frames_sent == 0`、`fec_recovery_rate > 0.0` 及阻断直连后自动切 `:21118/udp` `KFRU` 中继；② 模拟 `169.254.x.x` USB 网桥连接断言 `routes.usb_wired == true`、`effective_ceiling_mbps == 500` 且绕过 ABR；③ macOS 高熵噪点帧 10→80 Mbps 运行期动态提码率字节翻 >=4 倍。
+1. **运行时视频码率与路由上限（T-003）**
+   - Rust 的 VideoToolbox 编码器在自适应码率相对当前值变化达到 15%，或用户修改手动码率时，按新目标创建编码会话并从 IDR 开始。原生 Swift 编码器直接更新 `AverageBitRate` 与 `DataRateLimits`。Windows VRAM 编码器接收以 kbps 为单位的精确目标值。
+   - 手动码率在连接畅通时直接使用路由允许的目标值。USB 与 LAN 上限为 500 Mbps，公网直连与中继上限为 120 Mbps。`KfrStreamBitrate`、会话统计与 `quality` 事件通过 `effective_ceiling_mbps` 和 `ceiling_reason` 返回当前路由上限和原因。
+2. **视频传输与编码回归测试（T-003）**
+   - `udp_channel_tests.rs` 通过真实 `kfrs` 验证 5% 丢包下的 UDP 视频、FEC 恢复，以及直连中断后同一会话切换至 `21118/udp` 的 `KFRU` 中继。`169.254.x.x` 路由测试和 `VideoQoS` 测试覆盖 USB 上限与 ABR 绕过。
+   - Swift 和 Rust VideoToolbox 测试分别用 60 帧高熵滚动纹理 NV12 核验 10→80 Mbps 切换，要求后 30 帧字节数至少达到前 30 帧的 4 倍且切换首帧为 IDR。当前 Apple Silicon 实测通过：Swift HEVC `1,627,776 -> 7,888,021 bytes (4.85x)`，Rust `h264_videotoolbox` `1,363,611 -> 6,426,928 bytes (4.71x)`，Rust `hevc_videotoolbox` `1,326,219 -> 8,900,101 bytes (6.71x)`。Windows VRAM 实机待在 Windows 环境运行。
 3. **跨端重复逻辑与浅模块残留（P1）**：
    - 证据：`FormatDeviceId` 在 `CcTheme.swift`、`RemoteAssistView.swift`、`RemoteSecurityViews.swift`、`MainWindow.xaml.cs`、`UiFactory.cs`、`RemoteAssistView.cs` 重复实现；`apps/windows/MainWindow.xaml:96-120` 残留 `Visibility="Collapsed"` 废弃容器；`engine/kfr-rd-bridge/src/tests.rs` 达 1,424 非空行逼近 1,500 行红线。
    - 证据：UI 层阻塞隐患：[MacSystemServiceHost.swift:124](file:///Volumes/FanXiangMac/MyOpenSource/KenFutRemote/apps/macos/Sources/KenFutRemoteMac/Host/MacSystemServiceHost.swift#L124) 使用同步 `task.waitUntilExit()`（虽放进异步方法但需确保不落主线程）。

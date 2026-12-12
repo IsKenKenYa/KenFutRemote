@@ -85,18 +85,11 @@ impl VideoSession {
                     }
                 }
                 let mut channel = punch.open_media(&request.key).await?;
-                publish(
-                    &events,
-                    MediaEvent::Ready(MediaRoute {
-                        peer: channel.destination(),
-                        tier: channel.tier().as_str(),
-                    }),
-                )
-                .await?;
+                publish_route(&channel, &events).await?;
                 if request.controller {
                     receive_video(&mut channel, &events).await
                 } else {
-                    send_video(&mut channel, frame_rx).await
+                    send_video(&mut channel, frame_rx, &events).await
                 }
             }
             .await;
@@ -147,13 +140,23 @@ impl VideoMedia for VideoSession {
 async fn send_video(
     channel: &mut UdpMediaChannel,
     mut frames: mpsc::Receiver<OutgoingFrame>,
+    events: &mpsc::Sender<MediaEvent>,
 ) -> io::Result<()> {
     let mut heartbeat = time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut last_frame = None;
+    let mut direct_alive_until = None;
     loop {
-        tokio::select! {
-            _ = heartbeat.tick() => channel.heartbeat().await?,
+        let watch_direct = channel.can_fallback();
+        let switch = tokio::select! {
+            _ = heartbeat.tick() => channel.heartbeat().await.map(|()| false),
+            event = channel.receive_event(), if watch_direct => {
+                if matches!(event.as_ref(), Ok(ReceiveEvent::Heartbeat)) {
+                    direct_alive_until = Some(Instant::now() + MEDIA_TIMEOUT);
+                }
+                event.map(|event| matches!(event, ReceiveEvent::RelayRequested))
+            }
+            _ = time::sleep_until(direct_alive_until.unwrap_or_else(Instant::now)), if watch_direct && direct_alive_until.is_some() => Ok(true),
             frame = frames.recv() => {
                 let Some(frame) = frame else { return Ok(()) };
                 let payload = frame.frame.write_to_bytes().map_err(io::Error::other)?;
@@ -167,10 +170,20 @@ async fn send_video(
                     WIRE_MTU,
                     u64::from(frame.target_kbps) * 1_000,
                     interval,
-                ).await?;
-                kfr_video::record_udp_frame_sent();
+                ).await.map(|()| {
+                    kfr_video::record_udp_frame_sent();
+                    false
+                })
             }
+        };
+        match switch {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(error) if watch_direct && direct_path_error(&error) => {}
+            Err(error) => return Err(error),
         }
+        channel.fallback_to_relay(MEDIA_TIMEOUT).await?;
+        publish_route(channel, events).await?;
     }
 }
 
@@ -181,9 +194,30 @@ pub(super) async fn receive_video(
     let mut alive_until = Instant::now() + MEDIA_TIMEOUT;
     let mut refresh_at = Instant::now();
     let mut refresh_pending = false;
+    let mut heartbeat = time::interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {
+        let can_fallback = channel.can_fallback();
         let event = tokio::select! {
-            event = time::timeout_at(alive_until, channel.receive_event()) => event??,
+            event = channel.receive_event() => event?,
+            _ = heartbeat.tick(), if can_fallback => {
+                if let Err(error) = channel.heartbeat().await {
+                    if !direct_path_error(&error) {
+                        return Err(error);
+                    }
+                    alive_until = Instant::now();
+                }
+                continue;
+            }
+            _ = time::sleep_until(alive_until) => {
+                if can_fallback {
+                    channel.request_relay().await;
+                }
+                channel.fallback_to_relay(MEDIA_TIMEOUT).await?;
+                publish_route(channel, events).await?;
+                alive_until = Instant::now() + MEDIA_TIMEOUT;
+                continue;
+            }
             _ = time::sleep_until(refresh_at), if refresh_pending => {
                 publish(events, MediaEvent::Refresh(stats(channel))).await?;
                 refresh_pending = false;
@@ -194,6 +228,7 @@ pub(super) async fn receive_video(
         let snapshot = stats(channel);
         match event {
             ReceiveEvent::Heartbeat => alive_until = Instant::now() + MEDIA_TIMEOUT,
+            ReceiveEvent::RelayRequested => {},
             ReceiveEvent::Loss => refresh_pending = true,
             ReceiveEvent::Frame(frame, skipped) => {
                 alive_until = Instant::now() + MEDIA_TIMEOUT;
@@ -212,6 +247,17 @@ pub(super) async fn receive_video(
             }
         }
     }
+}
+
+fn direct_path_error(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable | io::ErrorKind::ConnectionRefused)
+}
+
+async fn publish_route(channel: &UdpMediaChannel, events: &mpsc::Sender<MediaEvent>) -> io::Result<()> {
+    publish(events, MediaEvent::Ready(MediaRoute {
+        peer: channel.destination(),
+        tier: channel.tier().as_str(),
+    })).await
 }
 
 fn stats(channel: &UdpMediaChannel) -> MediaStats {

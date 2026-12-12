@@ -39,6 +39,8 @@ impl StreamSettings {
             chroma_444: self.bitrate.chroma_444,
             lan_direct: tier == TransportTier::LanDirect,
             usb_wired: tier.bypass_abr(),
+            effective_ceiling_mbps: tier.bitrate_ceiling_mbps(),
+            ceiling_reason: tier.ceiling_reason().into(),
             ..Default::default()
         }
     }

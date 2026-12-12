@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    convert::TryFrom,
     ffi::c_void,
     sync::{Arc, Mutex},
 };
@@ -180,8 +181,8 @@ impl EncoderApi for VRamEncoder {
         #[cfg(feature = "kfr-high-fps")]
         let bitrate = crate::hwcodec::bitrate_at_fps(bitrate, self.ctx.d.framerate as u32);
         let bitrate = kbps.unwrap_or(bitrate);
-        if bitrate > 0 {
-            self.encoder.set_bitrate(bitrate as _).map_err(|code| {
+        if bitrate > 0 && bitrate != self.bitrate {
+            self.encoder.set_bitrate(i32::try_from(bitrate)?).map_err(|code| {
                 anyhow!("failed to set VRAM encoder bitrate to {bitrate} kbps: {code}")
             })?;
             self.bitrate = bitrate;

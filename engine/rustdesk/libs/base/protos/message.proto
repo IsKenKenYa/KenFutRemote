@@ -683,6 +683,8 @@ message KfrStreamBitrate {
   bool chroma_444 = 2;
   bool lan_direct = 3;
   bool usb_wired = 4;
+  uint32 effective_ceiling_mbps = 5;
+  string ceiling_reason = 6;
 }
 
 message OptionMessage {

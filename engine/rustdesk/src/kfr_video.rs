@@ -162,6 +162,10 @@ pub struct HostVideo {
 }
 
 impl HostVideo {
+    pub async fn next_media_event(&mut self) -> MediaEvent {
+        next(&mut self.media).await
+    }
+
     pub fn install(&mut self, session_id: String, media: Box<dyn VideoMedia>) {
         self.session_id = session_id;
         self.media = Some(media);

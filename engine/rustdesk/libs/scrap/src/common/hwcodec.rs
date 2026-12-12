@@ -1,3 +1,5 @@
+use std::convert::TryFrom;
+
 use crate::{
     codec::{base_bitrate, codec_thread_num, enable_hwcodec_option, EncoderApi, EncoderCfg},
     convert::*,
@@ -27,6 +29,8 @@ use hwcodec::{
 
 #[cfg(all(test, windows, feature = "vram"))]
 mod tests;
+#[cfg(all(test, target_os = "macos"))]
+mod bitrate_tests;
 
 const DEFAULT_PIXFMT: AVPixelFormat = AVPixelFormat::AV_PIX_FMT_NV12;
 pub const DEFAULT_FPS: i32 = 30;
@@ -181,24 +185,11 @@ impl EncoderApi for HwRamEncoder {
     }
 
     fn set_quality_with_bitrate(&mut self, ratio: f32, kbps: Option<u32>) -> ResultType<()> {
-        let bitrate = Self::bitrate(
-            &self.config.name,
-            self.config.width,
-            self.config.height,
-            ratio,
-        );
-        #[cfg(feature = "kfr-high-fps")]
-        let bitrate = bitrate_at_fps(bitrate, self.config.fps);
-        let bitrate = kbps.unwrap_or(bitrate);
-        if bitrate > 0 {
-            let bitrate = Self::check_bitrate_range(&self.config, bitrate);
-            self.encoder
-                .set_bitrate(bitrate as _)
-                .map_err(|()| anyhow!("failed to set hardware encoder bitrate to {bitrate} kbps"))?;
-            self.bitrate = bitrate;
-        }
-        self.config.quality = ratio;
-        Ok(())
+        self.update_quality(ratio, kbps, kbps.is_some())
+    }
+
+    fn set_adaptive_quality(&mut self, ratio: f32, kbps: Option<u32>) -> ResultType<()> {
+        self.update_quality(ratio, kbps, false)
     }
 
     fn bitrate(&self) -> u32 {
@@ -221,6 +212,50 @@ impl EncoderApi for HwRamEncoder {
 
     fn disable(&self) {
         HwCodecConfig::clear(false, true);
+    }
+}
+
+impl HwRamEncoder {
+    fn update_quality(&mut self, ratio: f32, kbps: Option<u32>, manual: bool) -> ResultType<()> {
+        let bitrate = Self::bitrate(
+            &self.config.name,
+            self.config.width,
+            self.config.height,
+            ratio,
+        );
+        #[cfg(feature = "kfr-high-fps")]
+        let bitrate = bitrate_at_fps(bitrate, self.config.fps);
+        let bitrate = kbps.unwrap_or(bitrate);
+        self.config.quality = ratio;
+        if bitrate == 0 {
+            return Ok(());
+        }
+        let bitrate = Self::check_bitrate_range(&self.config, bitrate);
+        if bitrate == self.bitrate {
+            return Ok(());
+        }
+        let kbs = i32::try_from(bitrate)?;
+        if cfg!(target_os = "macos")
+            && matches!(self.config.name.as_str(), "h264_videotoolbox" | "hevc_videotoolbox")
+        {
+            const MIN_REBUILD_CHANGE_PERCENT: u64 = 15;
+            if !manual && u64::from(self.bitrate.abs_diff(bitrate)) * 100
+                < u64::from(self.bitrate) * MIN_REBUILD_CHANGE_PERCENT
+            {
+                return Ok(());
+            }
+            // FFmpeg 只在创建 VideoToolbox 会话时应用码率。新会话从 IDR 开始。
+            let mut ctx = self.encoder.ctx.clone();
+            ctx.kbs = kbs;
+            self.encoder = Encoder::new(ctx)
+                .map_err(|()| anyhow!("failed to recreate VideoToolbox encoder at {bitrate} kbps"))?;
+        } else {
+            self.encoder
+                .set_bitrate(kbs)
+                .map_err(|()| anyhow!("failed to set hardware encoder bitrate to {bitrate} kbps"))?;
+        }
+        self.bitrate = bitrate;
+        Ok(())
     }
 }
 
@@ -255,6 +290,13 @@ impl HwRamEncoder {
     }
 
     pub fn encode(&mut self, yuv: &[u8], ms: i64) -> ResultType<Vec<EncodeFrame>> {
+        let required = self.encoder.length as usize;
+        if yuv.len() < required {
+            bail!(
+                "RAM encode input is too short: got {} bytes, need {required}",
+                yuv.len()
+            );
+        }
         match self.encoder.encode(yuv, ms) {
             Ok(v) => {
                 let mut data = Vec::<EncodeFrame>::new();

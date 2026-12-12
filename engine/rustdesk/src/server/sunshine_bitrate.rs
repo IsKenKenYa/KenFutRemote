@@ -22,6 +22,18 @@ pub struct StreamBitrate {
 }
 
 impl StreamBitrate {
+    pub fn route_ceiling_mbps(lan: bool, usb: bool) -> u32 {
+        if lan || usb {
+            MAX_STREAM_BITRATE_MBPS
+        } else {
+            DEFAULT_ROUTE_LIMIT_MBPS
+        }
+    }
+
+    pub(crate) fn is_manual(self) -> bool {
+        self.bitrate_mbps > 0
+    }
+
     pub fn new(bitrate_mbps: u32, chroma_444: bool) -> Option<Self> {
         (bitrate_mbps == 0
             || (MIN_STREAM_BITRATE_MBPS..=MAX_STREAM_BITRATE_MBPS).contains(&bitrate_mbps))

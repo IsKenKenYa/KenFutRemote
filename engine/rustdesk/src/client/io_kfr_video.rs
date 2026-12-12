@@ -118,6 +118,10 @@ impl<T: InvokeUiSession> Remote<T> {
     ) -> ResultType<()> {
         match event {
             MediaEvent::Ready(route) => {
+                if self.kfr_video.active {
+                    self.update_kfr_video_profile(peer, Some(route)).await?;
+                    return peer.send(&kfr_video::refresh()).await;
+                }
                 let Some(offer) = &self.kfr_video.offer else {
                     return Ok(());
                 };

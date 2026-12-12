@@ -774,3 +774,10 @@ pub(crate) fn refresh() {
     });
     process.client.configure(settings);
 }
+
+#[cfg(test)]
+impl SignalClient {
+    pub(super) fn media_endpoint(&self) -> Option<Arc<MediaEndpoint>> {
+        self.ready.borrow().as_ref().map(|registration| registration.endpoint.clone())
+    }
+}

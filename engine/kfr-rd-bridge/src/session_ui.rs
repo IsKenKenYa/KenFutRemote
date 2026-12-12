@@ -68,26 +68,34 @@ struct Telemetry {
     routes: AvailableRoutes,
     control_routes: AvailableRoutes,
     udp_tier: Option<TransportTier>,
-    video_is_udp: bool,
     udp_stats: MediaStats,
     tcp_video_frames_received: u64,
     peer_platform: String,
 }
 
 impl Telemetry {
+    fn active_udp_tier(&self) -> Option<TransportTier> {
+        self.udp_tier.filter(|_| self.stream_settings.mode != crate::multiproto::TransportMode::RustdeskCompat)
+    }
+
+    fn bitrate_tier(&self) -> TransportTier {
+        use crate::multiproto::TransportMode;
+        if self.stream_settings.mode == TransportMode::RustdeskCompat {
+            return self.control_routes.select(TransportMode::Auto).unwrap_or_default();
+        }
+        self.active_udp_tier().or_else(|| self.routes.select(TransportMode::Auto)).unwrap_or_default()
+    }
+
     fn profile(&self) -> KfrStreamBitrate {
-        let tier = self.udp_tier
-            .filter(|_| self.stream_settings.mode != crate::multiproto::TransportMode::RustdeskCompat)
-            .or_else(|| self.routes.select(self.stream_settings.mode))
-            .unwrap_or_default();
-        self.stream_settings.profile(tier)
+        self.stream_settings.profile(self.bitrate_tier())
     }
 
     fn json(&self) -> Value {
         let display = self.displays.get(self.active);
         let (width, height) = display.map(dimensions).unwrap_or_default();
-        let tier = if self.video_is_udp {
-            self.udp_tier.unwrap_or_default()
+        let bitrate_tier = self.bitrate_tier();
+        let tier = if let Some(tier) = self.active_udp_tier() {
+            tier
         } else if self.control_routes.relay {
             TransportTier::Relay
         } else {
@@ -97,6 +105,8 @@ impl Telemetry {
             "fps": self.fps, "rtt_ms": self.rtt_ms, "route_tag": self.route, "codec": self.codec,
             "width": width, "height": height, "bitrate_kbps": self.bitrate_kbps,
             "transport_tier": tier,
+            "effective_ceiling_mbps": bitrate_tier.bitrate_ceiling_mbps(),
+            "ceiling_reason": bitrate_tier.ceiling_reason(),
             "fec_recovery_rate": self.udp_stats.fec_recovery_rate,
             "udp_video_packets_received": self.udp_stats.packets_received,
             "udp_video_frames_received": self.udp_stats.frames_received,
@@ -240,6 +250,12 @@ impl SessionUi {
 
     pub(crate) fn stats(&self) -> Value {
         self.telemetry.read().unwrap().json()
+    }
+
+    fn emit_quality(&self, mut quality: Value) {
+        quality["type"] = json!("quality");
+        quality["session_handle"] = json!(self.handle);
+        self.events.emit(quality);
     }
 
     pub(crate) fn configure_stream(&self, apply: impl FnOnce(&mut StreamSettings)) -> KfrStreamBitrate {
@@ -522,7 +538,6 @@ impl InvokeUiSession for SessionUi {
         data.control_routes = AvailableRoutes::from_rustdesk(direct, local_ip, stream_type, &usb_interfaces);
         data.routes = data.control_routes;
         data.udp_tier = None;
-        data.video_is_udp = false;
         data.udp_stats = MediaStats::default();
         data.tcp_video_frames_received = 0;
         data.target_bitrate_mbps = 0.0;
@@ -537,23 +552,28 @@ impl InvokeUiSession for SessionUi {
     fn kfr_video_route(&self, route: Option<MediaRoute>) -> Option<KfrStreamBitrate> {
         let tier = route.map(crate::multiproto::active_media_tier);
         let mut data = self.telemetry.write().unwrap();
+        let previous = data.udp_tier;
         data.udp_tier = tier;
         data.routes = tier.map_or(data.control_routes, |tier| data.control_routes.with_media(tier));
-        data.video_is_udp = false;
-        data.udp_stats = MediaStats::default();
-        Some(data.profile())
+        if tier.is_none() {
+            data.udp_stats = MediaStats::default();
+        }
+        let profile = data.profile();
+        if previous != tier {
+            let quality = data.json();
+            drop(data);
+            self.emit_quality(quality);
+        }
+        Some(profile)
     }
 
-    fn kfr_video_stats(&self, stats: MediaStats, frame_received: bool) {
-        let mut data = self.telemetry.write().unwrap();
-        data.udp_stats = stats;
-        data.video_is_udp |= frame_received;
+    fn kfr_video_stats(&self, stats: MediaStats, _frame_received: bool) {
+        self.telemetry.write().unwrap().udp_stats = stats;
     }
 
     fn kfr_tcp_video_frame(&self) {
         let mut data = self.telemetry.write().unwrap();
         data.tcp_video_frames_received += 1;
-        data.video_is_udp = false;
     }
 
     fn update_quality_status(&self, quality: QualityStatus) {
@@ -580,11 +600,9 @@ impl InvokeUiSession for SessionUi {
         {
             data.bitrate_kbps = speed * 8.192;
         }
-        let mut quality = data.json();
+        let quality = data.json();
         drop(data);
-        quality["type"] = json!("quality");
-        quality["session_handle"] = json!(self.handle);
-        self.events.emit(quality);
+        self.emit_quality(quality);
     }
 
     fn set_cursor_data(&self, data: CursorData) {
@@ -960,6 +978,13 @@ fn is_transient_dial_error(text: &str) -> bool {
 }
 
 #[cfg(test)]
+impl SessionUi {
+    pub(crate) fn available_routes(&self) -> AvailableRoutes {
+        self.telemetry.read().unwrap().routes
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -990,6 +1015,7 @@ mod tests {
             "fps":120, "rtt_ms":11, "route_tag":"relay", "codec":"",
             "width":2560, "height":1440, "bitrate_kbps":40_960.0,
             "transport_tier":"relay", "target_bitrate_mbps":50.0,
+            "effective_ceiling_mbps":120, "ceiling_reason":"public_relay_cap",
             "fec_recovery_rate":f64::default(), "udp_video_packets_received":0,
             "udp_video_frames_received":0, "udp_video_frames_recovered":0,
             "udp_video_frames_dropped":0, "tcp_video_frames_received":0,

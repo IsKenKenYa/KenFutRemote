@@ -1142,7 +1142,7 @@ impl Connection {
                         break;
                     }
                 },
-                event = crate::kfr_video::next(&mut conn.kfr_video.media) => {
+                event = conn.kfr_video.next_media_event() => {
                     if let Err(err) = conn.handle_kfr_video_event(event).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;

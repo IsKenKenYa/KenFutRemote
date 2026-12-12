@@ -59,7 +59,12 @@ impl Connection {
                 self.stream.send(&kfr_video::control(response)).await
             }
             MediaEvent::Ready(route) => {
+                let was_active = self.kfr_video.active_route().is_some();
                 self.kfr_video.ready(route);
+                if was_active {
+                    self.apply_kfr_video_profile();
+                    return Ok(());
+                }
                 self.activate_kfr_video().await
             }
             MediaEvent::Closed => self.stop_kfr_video(true).await,

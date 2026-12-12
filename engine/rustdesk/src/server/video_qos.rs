@@ -1,5 +1,5 @@
 use super::*;
-use super::sunshine_bitrate::{DEFAULT_ROUTE_LIMIT_MBPS, MAX_STREAM_BITRATE_MBPS, MIN_STREAM_BITRATE_MBPS, StreamBitrate};
+use super::sunshine_bitrate::{MIN_STREAM_BITRATE_MBPS, StreamBitrate};
 use scrap::codec::{Quality, BR_BALANCED, BR_BEST};
 use std::{
     collections::VecDeque,
@@ -428,7 +428,7 @@ impl VideoQoS {
 
     pub fn set_stream_bitrate(&mut self, id: i32, bitrate: StreamBitrate, lan: bool, usb: bool) {
         if let Some(user) = self.users.get_mut(&id) {
-            let ceiling = if lan || usb { MAX_STREAM_BITRATE_MBPS } else { DEFAULT_ROUTE_LIMIT_MBPS };
+            let ceiling = StreamBitrate::route_ceiling_mbps(lan, usb);
             user.stream_bitrate = Some((bitrate, ceiling, usb));
             self.adjust_fps();
         }
@@ -442,14 +442,25 @@ impl VideoQoS {
             .min()
     }
 
-    pub fn encoder_target_kbps(&self, width: u32, height: u32) -> Option<u32> {
-        self.sunshine_target_kbps(width, height).map(|target| {
-            if !self.in_vbr_state() {
-                return target;
-            }
-            let scale = (self.ratio / self.latest_quality().ratio()).clamp(0.0, 1.0);
-            ((target as f32 * scale).round() as u32).max(MIN_STREAM_BITRATE_MBPS * 1_000)
-        })
+    #[cfg(test)]
+    fn encoder_target_kbps(&self, width: u32, height: u32) -> Option<u32> {
+        self.encoder_bitrate_target(width, height).map(|(kbps, _)| kbps)
+    }
+
+    pub(super) fn encoder_bitrate_target(&self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let fps = self.highest_fps();
+        let abr = self.in_vbr_state();
+        let scale = (self.ratio / self.latest_quality().ratio()).clamp(0.0, 1.0);
+        self.users.values().filter_map(|user| {
+            let (bitrate, ceiling, usb) = user.stream_bitrate?;
+            let target = bitrate.target_mbps(width, height, fps, ceiling) * 1_000.0;
+            let kbps = if abr && !usb && (!bitrate.is_manual() || user.delay.needs_bitrate_reduction()) {
+                ((target * f64::from(scale)).round() as u32).max(MIN_STREAM_BITRATE_MBPS * 1_000)
+            } else {
+                target.round() as u32
+            };
+            Some((kbps, bitrate.bitrate_mbps))
+        }).min()
     }
 
     pub fn sharpening_refresh_enabled(&self) -> bool {
@@ -1029,6 +1040,21 @@ mod tests {
     }
 
     #[test]
+    fn manual_bitrate_uses_full_ceiling_after_the_link_recovers() {
+        let mut qos = bitrate_qos();
+        qos.set_stream_bitrate(1, StreamBitrate::new(400, false).unwrap(), false, false);
+        assert_eq!(qos.encoder_target_kbps(1920, 1080), Some(120_000));
+        for _ in 0..6 {
+            qos.advance_ms(1_000);
+            qos.user_network_delay(1, 800);
+            qos.update_display_data("screen", 30);
+        }
+        assert!(qos.encoder_target_kbps(1920, 1080).unwrap() < 120_000);
+        qos.user_network_delay(1, 10);
+        assert_eq!(qos.encoder_target_kbps(1920, 1080), Some(120_000));
+    }
+
+    #[test]
     fn sunshine_recovers_proportionally_and_bypasses_congestion_on_usb() {
         let mut qos = bitrate_qos();
         let bitrate = StreamBitrate::new(120, false).unwrap();
@@ -1054,7 +1080,10 @@ mod tests {
             qos.user_delay_response_elapsed(1, 3_000);
         }
         assert_eq!(qos.fps(), 60);
-        assert_eq!(qos.encoder_target_kbps(3840, 2160), Some(500_000));
+        let target = qos.encoder_target_kbps(3840, 2160).unwrap();
+        assert_eq!(target, 500_000);
+        assert!(!qos.in_vbr_state());
+        println!("USB VideoQoS: {target} kbps at {} FPS with congestion samples", qos.fps());
     }
 
     #[test]

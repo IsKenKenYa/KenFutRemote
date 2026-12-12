@@ -214,6 +214,10 @@ pub trait EncoderApi {
 
     fn set_quality_with_bitrate(&mut self, ratio: f32, kbps: Option<u32>) -> ResultType<()>;
 
+    fn set_adaptive_quality(&mut self, ratio: f32, kbps: Option<u32>) -> ResultType<()> {
+        self.set_quality_with_bitrate(ratio, kbps)
+    }
+
     fn bitrate(&self) -> u32;
 
     fn support_changing_quality(&self) -> bool;

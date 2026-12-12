@@ -59,8 +59,11 @@ const SELECT_ACK: u8 = 4;
 const VIDEO: u8 = 5;
 const CONFIRM: u8 = 6;
 const MEDIA_HEARTBEAT: u8 = 7;
+const MEDIA_RELAY_REQUEST: u8 = 8;
 
 type Packets = HashMap<SessionToken, mpsc::Sender<Packet>>;
+#[cfg(test)]
+type PacketFilter = Arc<Mutex<Option<Box<dyn FnMut(SocketAddr, &[u8]) -> bool + Send>>>>;
 
 #[derive(Clone)]
 struct Packet {
@@ -74,6 +77,8 @@ pub struct MediaEndpoint {
     inboxes: Arc<Mutex<Packets>>,
     stun_replies: broadcast::Sender<Packet>,
     receiver: JoinHandle<()>,
+    #[cfg(test)]
+    pub(super) drop_received: PacketFilter,
 }
 
 impl MediaEndpoint {
@@ -105,16 +110,22 @@ impl MediaEndpoint {
         let socket = Arc::new(socket);
         let inboxes = Arc::new(Mutex::new(Packets::new()));
         let (stun_replies, _) = broadcast::channel(8);
+        #[cfg(test)]
+        let drop_received = PacketFilter::default();
         let receiver = tokio::spawn(receive_packets(
             socket.clone(),
             inboxes.clone(),
             stun_replies.clone(),
+            #[cfg(test)]
+            drop_received.clone(),
         ));
         Arc::new(Self {
             socket,
             inboxes,
             stun_replies,
             receiver,
+            #[cfg(test)]
+            drop_received,
         })
     }
 
@@ -186,12 +197,12 @@ impl MediaEndpoint {
                     io::ErrorKind::TimedOut,
                     "No direct UDP reply",
                 ))?;
-                punch.relay(relay).await?;
+                pair_relay(&mut punch.route, &punch.cipher.token, relay, RELAY_WINDOW).await?;
                 (relay, TransportTier::Relay)
             }
         };
         let tier = super::media_tier(destination, tier);
-        Ok(UdpMediaChannel::new(punch, destination, tier))
+        Ok(UdpMediaChannel::new(punch, destination, tier, relay))
     }
 }
 
@@ -211,30 +222,22 @@ pub struct UdpMediaChannel {
     last_completed: u64,
     skipped_frames: u64,
     packets_received: u64,
-    _keepalive: Option<RelayKeepalive>,
+    relay: Option<SocketAddr>,
+    keepalive: Option<RelayKeepalive>,
 }
 
 pub(crate) enum ReceiveEvent {
     Frame(VideoFrame, bool),
     Loss,
     Heartbeat,
+    RelayRequested,
 }
 
 impl UdpMediaChannel {
-    fn new(punch: Punch, destination: SocketAddr, tier: TransportTier) -> Self {
+    fn new(punch: Punch, destination: SocketAddr, tier: TransportTier, relay: Option<SocketAddr>) -> Self {
         let token = punch.cipher.token;
-        let keepalive = (tier == TransportTier::Relay).then(|| {
-            let socket = punch.route.endpoint.socket.clone();
-            RelayKeepalive(tokio::spawn(async move {
-                let packet = relay_header(KEEPALIVE, &token);
-                loop {
-                    tokio::time::sleep(RELAY_KEEPALIVE).await;
-                    if let Err(error) = socket.send_to(&packet, dual_stack(destination)).await {
-                        hbb_common::log::trace!("UDP relay keepalive: {}", error.kind());
-                    }
-                }
-            }))
-        });
+        let keepalive = (tier == TransportTier::Relay)
+            .then(|| RelayKeepalive::start(&punch.route, token, destination));
         let mut pacer = Pacer::default();
         pacer.set_unpaced(tier.unpaced());
         Self {
@@ -247,7 +250,8 @@ impl UdpMediaChannel {
             last_completed: 0,
             skipped_frames: 0,
             packets_received: 0,
-            _keepalive: keepalive,
+            relay,
+            keepalive,
         }
     }
 
@@ -257,6 +261,21 @@ impl UdpMediaChannel {
 
     pub fn tier(&self) -> TransportTier {
         self.tier
+    }
+
+    pub(crate) fn can_fallback(&self) -> bool {
+        self.tier != TransportTier::Relay && self.relay.is_some()
+    }
+
+    pub(crate) async fn fallback_to_relay(&mut self, peer_timeout: Duration) -> io::Result<()> {
+        let relay = self.relay.filter(|_| self.can_fallback())
+            .ok_or(io::Error::new(io::ErrorKind::TimedOut, "UDP media timed out"))?;
+        pair_relay(&mut self.route, &self.cipher.token, relay, RELAY_WINDOW + peer_timeout).await?;
+        self.destination = relay;
+        self.tier = TransportTier::Relay;
+        self.pacer = Pacer::default();
+        self.keepalive = Some(RelayKeepalive::start(&self.route, self.cipher.token, relay));
+        Ok(())
     }
 
     pub fn stats(&self) -> FecStats {
@@ -274,6 +293,11 @@ impl UdpMediaChannel {
     pub(crate) async fn heartbeat(&self) -> io::Result<()> {
         let packet = self.cipher.seal(MEDIA_HEARTBEAT, &[]);
         self.route.send(&self.wrap(packet), self.destination).await
+    }
+
+    pub(crate) async fn request_relay(&self) {
+        let packet = self.cipher.seal(MEDIA_RELAY_REQUEST, &[]);
+        self.route.probe(&packet, self.destination).await;
     }
 
     fn wrap(&self, packet: Vec<u8>) -> Vec<u8> {
@@ -394,6 +418,7 @@ impl UdpMediaChannel {
                     }
                 }
                 Some((&MEDIA_HEARTBEAT, [])) => return Ok(ReceiveEvent::Heartbeat),
+                Some((&MEDIA_RELAY_REQUEST, [])) => return Ok(ReceiveEvent::RelayRequested),
                 _ => {}
             }
         }
@@ -401,6 +426,21 @@ impl UdpMediaChannel {
 }
 
 struct RelayKeepalive(JoinHandle<()>);
+
+impl RelayKeepalive {
+    fn start(route: &Subscription, token: SessionToken, destination: SocketAddr) -> Self {
+        let socket = route.endpoint.socket.clone();
+        Self(tokio::spawn(async move {
+            let packet = relay_header(KEEPALIVE, &token);
+            loop {
+                tokio::time::sleep(RELAY_KEEPALIVE).await;
+                if let Err(error) = socket.send_to(&packet, dual_stack(destination)).await {
+                    hbb_common::log::trace!("UDP relay keepalive: {}", error.kind());
+                }
+            }
+        }))
+    }
+}
 
 impl Drop for RelayKeepalive {
     fn drop(&mut self) {
@@ -502,25 +542,28 @@ impl Punch {
         }
     }
 
-    async fn relay(&mut self, relay: SocketAddr) -> io::Result<()> {
-        let register = relay_header(REGISTER, &self.cipher.token);
-        let mut paired = relay_header(REGISTER_ACK, &self.cipher.token);
-        paired[5] = 1;
-        let mut retry = tokio::time::interval(RELAY_RETRY);
-        timeout_at(Instant::now() + RELAY_WINDOW, async {
-            loop {
-                tokio::select! {
-                    _ = retry.tick() => self.route.send(&register, relay).await?,
-                    packet = self.route.recv() => {
-                        let packet = packet?;
-                        if packet.from == relay && packet.bytes == paired { return Ok(()); }
-                    }
+}
+
+async fn pair_relay(
+    route: &mut Subscription, token: &SessionToken, relay: SocketAddr, window: Duration,
+) -> io::Result<()> {
+    let register = relay_header(REGISTER, token);
+    let mut paired = relay_header(REGISTER_ACK, token);
+    paired[5] = 1;
+    let mut retry = tokio::time::interval(RELAY_RETRY);
+    timeout_at(Instant::now() + window, async {
+        loop {
+            tokio::select! {
+                _ = retry.tick() => route.send(&register, relay).await?,
+                packet = route.recv() => {
+                    let packet = packet?;
+                    if packet.from == relay && packet.bytes == paired { return Ok(()); }
                 }
             }
-        })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDP relay did not pair"))?
-    }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDP relay did not pair"))?
 }
 
 struct Cipher {
@@ -646,6 +689,7 @@ async fn receive_packets(
     socket: Arc<UdpSocket>,
     inboxes: Arc<Mutex<Packets>>,
     stun_replies: broadcast::Sender<Packet>,
+    #[cfg(test)] drop_received: PacketFilter,
 ) {
     let mut buffer = vec![0; MAX_DATAGRAM_LEN + 1];
     loop {
@@ -657,6 +701,10 @@ async fn receive_packets(
             }
         };
         let bytes = &buffer[..size];
+        #[cfg(test)]
+        if drop_received.lock().unwrap().as_mut().is_some_and(|drop| drop(canonical(from), bytes)) {
+            continue;
+        }
         if bytes.get(..2) == Some(&[1, 1]) && bytes.get(4..8) == Some(&[0x21, 0x12, 0xa4, 0x42]) {
             if stun_replies.receiver_count() != 0 && size <= 1024 {
                 stun_replies

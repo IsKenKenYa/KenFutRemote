@@ -691,7 +691,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
-    let mut bitrate_target = video_qos.encoder_target_kbps(c.width as u32, c.height as u32);
+    let mut bitrate_target = video_qos.encoder_bitrate_target(c.width as u32, c.height as u32);
     let record_incoming = config::option2bool(
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
@@ -702,7 +702,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         &c,
         sp.name(),
         quality,
-        bitrate_target,
+        bitrate_target.map(|(kbps, _)| kbps),
         client_record,
         record_incoming,
         last_portable_service_running,
@@ -723,7 +723,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 &c,
                 sp.name(),
                 quality,
-                bitrate_target,
+                bitrate_target.map(|(kbps, _)| kbps),
                 client_record,
                 record_incoming,
                 last_portable_service_running,
@@ -1023,7 +1023,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     ms,
                     &mut encoder,
                     &mut frame_controller,
-                    bitrate_target,
+                    bitrate_target.map(|(kbps, _)| kbps),
                 )?;
             }
             Err(err) => {
@@ -1574,7 +1574,7 @@ fn check_qos(
     config: &EncoderCfg,
     ratio: &mut f32,
     (width, height): (u32, u32),
-    bitrate_target: &mut Option<u32>,
+    bitrate_target: &mut Option<(u32, u32)>,
     spf: &mut Duration,
     client_record: bool,
     send_counter: &mut usize,
@@ -1584,14 +1584,24 @@ fn check_qos(
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
     let next_ratio = video_qos.ratio();
-    let next_bitrate = video_qos.encoder_target_kbps(width, height);
+    let next_bitrate = video_qos.encoder_bitrate_target(width, height);
     if *ratio != next_ratio || *bitrate_target != next_bitrate {
         if encoder.support_changing_quality() {
+            drop(video_qos);
             if bitrate_target.is_none() && next_bitrate.is_none() {
                 allow_err!(encoder.set_quality(next_ratio));
             } else {
-                encoder.set_quality_with_bitrate(next_ratio, next_bitrate)?;
+                let kbps = next_bitrate.map(|(kbps, _)| kbps);
+                let manual_changed = next_bitrate.is_some_and(|(_, manual)| {
+                    manual != 0 && bitrate_target.map(|(_, previous)| previous) != Some(manual)
+                });
+                if manual_changed {
+                    encoder.set_quality_with_bitrate(next_ratio, kbps)?;
+                } else {
+                    encoder.set_adaptive_quality(next_ratio, kbps)?;
+                }
             }
+            video_qos = VIDEO_QOS.lock().unwrap();
             video_qos.store_bitrate(encoder.bitrate());
         } else {
             // Now only vaapi doesn't support changing quality

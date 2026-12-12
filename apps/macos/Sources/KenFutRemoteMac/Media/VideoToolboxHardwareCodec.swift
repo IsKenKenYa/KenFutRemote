@@ -14,6 +14,7 @@ public enum VideoToolboxCodecError: LocalizedError, Sendable, Equatable {
     case encoderUnavailable(codec: VideoCodec, osStatus: Int32)
     case encoderPrepareFailed(codec: VideoCodec, osStatus: Int32)
     case profileLevelRejected(codec: VideoCodec, osStatus: Int32)
+    case bitrateRejected(codec: VideoCodec, property: String, osStatus: Int32)
     case decoderUnavailable(codec: VideoCodec, pixelFormat: String, osStatus: Int32)
 
     public var errorDescription: String? {
@@ -24,6 +25,8 @@ public enum VideoToolboxCodecError: LocalizedError, Sendable, Equatable {
             "VideoToolbox \(codec.displayName) 编码器初始化失败（OSStatus \(status)）。请结束串流后重试，仍失败请在对端改选 H.264。"
         case .profileLevelRejected(let codec, let status):
             "VideoToolbox \(codec.displayName) 编码器不接受协商出的 Profile Level（OSStatus \(status)）。请在对端关闭 HDR10 / 4:4:4 后重新连接。"
+        case .bitrateRejected(let codec, let property, let status):
+            "VideoToolbox \(codec.displayName) 无法设置 \(property)（OSStatus \(status)）。请调整码率后重试。"
         case .decoderUnavailable(let codec, let pixelFormat, let status):
             "VideoToolbox 无法创建 \(codec.displayName) 解码器（输出格式 \(pixelFormat)，OSStatus \(status)）。请在对端把视频编码格式改为 H.264 或 HEVC。"
         }
@@ -81,7 +84,7 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
     private let width: Int
     private let height: Int
     private let targetFps: Int
-    private let bitrateKbps: Int
+    private var bitrateKbps: Int
     private let chroma444: Bool
     private let hdr10: Bool
     private var nextFrameId: UInt64 = 1
@@ -162,8 +165,8 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
         self.codec = codec
         self.width = max(2, (width / 2) * 2)
         self.height = max(2, (height / 2) * 2)
-        self.targetFps = targetFps
-        self.bitrateKbps = bitrateKbps
+        self.targetFps = max(1, min(240, targetFps))
+        self.bitrateKbps = min(max(bitrateKbps, 1_000), 500_000)
         self.chroma444 = chroma444
         self.hdr10 = hdr10
         self.onEncoded = onEncoded
@@ -172,17 +175,13 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
             codec: codec,
             width: self.width,
             height: self.height,
-            targetFps: targetFps,
-            bitrateKbps: bitrateKbps,
+            targetFps: self.targetFps,
+            bitrateKbps: self.bitrateKbps,
             chroma444: chroma444,
             hdr10: hdr10
         )
     }
 
-    /// 硬件低延迟编码会话创建阶梯（参考 MiniRTC / CrossDesk）：
-    /// 1. 优先硬件加速 + `EnableLowLatencyRateControl`；
-    /// 2. 回退到硬件加速但不强制低延迟码控键（兼容不支持该键的芯片/编解码组合）；
-    /// 3. 兜底允许系统默认编码器，避免初始化阶段硬崩溃。
     private static func createConfiguredSession(
         codec: VideoCodec,
         width: Int,
@@ -193,16 +192,16 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
         hdr10: Bool
     ) throws -> VTCompressionSession {
         let cmCodec = Self.cmCodecType(for: codec)
-        let specs: [[String: Any]] = [
-            [
-                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
-                kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true,
-            ],
-            [
-                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
-            ],
-            [:],
+        let hardwareSpec: [String: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
         ]
+        var specs = [hardwareSpec, [:]]
+        // Apple 的低延迟码控模式使用 H.264 High Profile。HEVC 通过会话属性关闭帧重排。
+        if codec == .h264 {
+            var lowLatencySpec = hardwareSpec
+            lowLatencySpec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = true
+            specs.insert(lowLatencySpec, at: 0)
+        }
 
         var sessOpt: VTCompressionSession?
         var lastStatus: OSStatus = noErr
@@ -230,8 +229,6 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
             throw VideoToolboxCodecError.encoderUnavailable(codec: codec, osStatus: lastStatus)
         }
 
-        let fps = max(30, min(240, targetFps))
-        let bps = max(1_000_000, min(500_000_000, bitrateKbps * 1000))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
@@ -240,17 +237,8 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
             key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
             value: kCFBooleanTrue
         )
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
-        // 零延迟单帧 VBV 码率平滑：限制任意 1 秒窗口不超过目标字节率，抑制大关键帧突发冲击 UDP 缓冲。
-        let bytesPerSec = max(125_000, bps / 8)
-        let dataRateLimits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1.0)]
-        VTSessionSetProperty(
-            sess,
-            key: kVTCompressionPropertyKey_DataRateLimits,
-            value: dataRateLimits as CFArray
-        )
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: targetFps))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: targetFps * 2))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
 
         if let profile = Self.profileLevel(for: codec, chroma444: chroma444, hdr10: hdr10) {
@@ -265,6 +253,21 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
             }
         }
 
+        let averageStatus = Self.setAverageBitRate(sess, kbps: bitrateKbps)
+        guard averageStatus == noErr else {
+            VTCompressionSessionInvalidate(sess)
+            throw VideoToolboxCodecError.bitrateRejected(
+                codec: codec, property: "AverageBitRate", osStatus: averageStatus
+            )
+        }
+        let limitStatus = Self.setDataRateLimit(sess, kbps: bitrateKbps)
+        guard limitStatus == noErr || limitStatus == kVTPropertyNotSupportedErr else {
+            VTCompressionSessionInvalidate(sess)
+            throw VideoToolboxCodecError.bitrateRejected(
+                codec: codec, property: "DataRateLimits", osStatus: limitStatus
+            )
+        }
+
         let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(sess)
         guard prepareStatus == noErr else {
             VTCompressionSessionInvalidate(sess)
@@ -276,21 +279,25 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
     /// 硬件编码会话失效后原地重建并强制下一帧发送 IDR 关键帧（1 秒内防抖避免死循环）。
     @discardableResult
     public func resetSessionIfNeeded(for status: OSStatus) -> Bool {
+        resetSessionIfNeeded(for: status, failedSessionID: nil)
+    }
+
+    private func resetSessionIfNeeded(for status: OSStatus, failedSessionID: ObjectIdentifier?) -> Bool {
         guard Self.shouldResetEncoderSession(for: status) else { return false }
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
-        guard session != nil, now - lastAutoResetAt >= 1.0 else {
+        guard let oldSession = session,
+              failedSessionID == nil || failedSessionID == ObjectIdentifier(oldSession),
+              now - lastAutoResetAt >= 1.0 else {
             lock.unlock()
             return false
         }
         lastAutoResetAt = now
-        let oldSession = session
+        let bitrateKbps = self.bitrateKbps
         session = nil
         lock.unlock()
 
-        if let oldSession {
-            VTCompressionSessionInvalidate(oldSession)
-        }
+        VTCompressionSessionInvalidate(oldSession)
         do {
             let rebuilt = try Self.createConfiguredSession(
                 codec: codec,
@@ -314,6 +321,42 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
 
     deinit {
         invalidate()
+    }
+
+    public func setBitrate(kbps: Int) {
+        let target = min(max(kbps, 1_000), 500_000)
+        lock.lock()
+        guard let oldSession = session, target != bitrateKbps else {
+            lock.unlock()
+            return
+        }
+        do {
+            session = try Self.createConfiguredSession(
+                codec: codec, width: width, height: height, targetFps: targetFps,
+                bitrateKbps: target, chroma444: chroma444, hdr10: hdr10
+            )
+            bitrateKbps = target
+            forceNextKeyframe = true
+            lock.unlock()
+        } catch {
+            lock.unlock()
+            onEncodeError?(error.localizedDescription)
+            return
+        }
+        let status = VTCompressionSessionCompleteFrames(oldSession, untilPresentationTimeStamp: .invalid)
+        VTCompressionSessionInvalidate(oldSession)
+        if status != noErr {
+            onEncodeError?("VideoToolbox 切换码率时未能完成旧会话的编码帧（OSStatus \(status)）。")
+        }
+    }
+
+    private static func setAverageBitRate(_ session: VTCompressionSession, kbps: Int) -> OSStatus {
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: kbps * 1_000))
+    }
+
+    private static func setDataRateLimit(_ session: VTCompressionSession, kbps: Int) -> OSStatus {
+        let limits = [NSNumber(value: kbps * 125), NSNumber(value: 1.0)]
+        return VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
     }
 
     public func requestKeyframe() {
@@ -352,23 +395,25 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
         let cb = self.onEncoded
         let errCb = onEncodeError
         let encodeStartUs = timingNowUs?() ?? 0
+        let sessionID = ObjectIdentifier(sess)
 
         let submitStatus = VTCompressionSessionEncodeFrame(
             sess,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
-            duration: .invalid,
+            duration: CMTime(value: 1, timescale: Int32(targetFps)),
             frameProperties: props,
             infoFlagsOut: nil
-        ) { [weak self] status, _, sampleBuffer in
-            guard status == noErr, let sampleBuffer else {
-                if self?.resetSessionIfNeeded(for: status) == true {
+        ) { [weak self] status, flags, sampleBuffer in
+            guard status == noErr else {
+                if self?.resetSessionIfNeeded(for: status, failedSessionID: sessionID) == true {
                     errCb?("VideoToolbox \(codecLocal.displayName) 遇到会话失效（OSStatus \(status)），已自动重建硬件编码器并请求关键帧。")
                 } else {
                     errCb?("VideoToolbox \(codecLocal.displayName) 编码回调失败（OSStatus \(status)），已跳过该帧。")
                 }
                 return
             }
+            guard !flags.contains(.frameDropped), let sampleBuffer else { return }
             guard let (annexB, isIdr) = Self.extractAnnexB(from: sampleBuffer, codec: codecLocal) else {
                 errCb?("VideoToolbox \(codecLocal.displayName) 编码输出无法转换为 Annex-B，已跳过该帧。")
                 return
@@ -380,7 +425,7 @@ public final class VideoToolboxAnnexBEncoder: @unchecked Sendable {
             )
         }
         if submitStatus != noErr {
-            if resetSessionIfNeeded(for: submitStatus) {
+            if resetSessionIfNeeded(for: submitStatus, failedSessionID: sessionID) {
                 errCb?("VideoToolbox \(codecLocal.displayName) 提交编码帧触发硬件重置（OSStatus \(submitStatus)），已自动重建编码器。")
             } else {
                 errCb?("VideoToolbox \(codecLocal.displayName) 提交编码帧失败（OSStatus \(submitStatus)），请在对端降低分辨率或帧率后重试。")
