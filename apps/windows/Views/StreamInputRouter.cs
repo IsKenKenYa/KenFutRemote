@@ -49,6 +49,7 @@ public interface IStreamInputSink
     void SendMouseWheel(int x, int y);
     void SendKey(ushort scancode, bool pressed, byte modifiers);
     void SendText(string text);
+    void SendReleaseAll();
 }
 
 internal sealed class StreamInputRouter
@@ -189,9 +190,10 @@ internal sealed class StreamInputRouter
 
     public void ReleaseAllInputs(IStreamInputSink client)
     {
-        OnPointerCaptureLost(client);
+        _leftHeld = _rightHeld = _middleHeld = false;
+        _pressedKeys.Clear();
         _surface.ReleasePointerCaptures();
-        ReleaseKeys(client);
+        client.SendReleaseAll();
     }
 
     public void ReleaseKeys(IStreamInputSink client) => _pressedKeys.Release(client);
@@ -230,6 +232,8 @@ internal sealed class StreamPressedKeys
     {
         foreach (ushort code in _pressedKeys.Values.Distinct())
             client.SendKey(code, false, 0);
-        _pressedKeys.Clear();
+        Clear();
     }
+
+    public void Clear() => _pressedKeys.Clear();
 }

@@ -11,10 +11,13 @@ public sealed partial class StreamSessionWindow
     private bool _imeComposing;
     private bool _imeProcessKey;
     private char _imeHighSurrogate;
+    private IntPtr _hotKeySubclassHwnd;
+    internal bool LocalCapsLockOn { get; private set; }
     private bool VideoHasFocus =>
         VideoInputSurface.FocusState != FocusState.Unfocused || ImeInput.FocusState != FocusState.Unfocused;
     private bool HookActive => _keyboardHook?.IsCapturing == true;
-    private bool CanRouteVideoKeys => !_hudMenuOpen && VideoHasFocus && AllowMainRemoteInput;
+    private bool CanRouteVideoKeys =>
+        !_hudMenuOpen && VideoHasFocus && AllowMainRemoteInput && _keyboardHook?.CapturePaused != true;
 
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e) => OnVideoKey(e, pressed: true);
     private void OnRootPreviewKeyUp(object sender, KeyRoutedEventArgs e) => OnVideoKey(e, pressed: false);
@@ -29,7 +32,6 @@ public sealed partial class StreamSessionWindow
         }
         if (_imeComposing) return;
         if (pressed) _imeProcessKey = false;
-        if (_keyboardHook?.CapturePaused == true) return;
         e.Handled = true;
         _inputRouter.OnKey(client, e, pressed);
     }
@@ -107,7 +109,7 @@ public sealed partial class StreamSessionWindow
     private void ReleaseMainWindowInput()
     {
         if (_keyboardHook is { } hook) hook.InputActive = false;
-        if (InputSink is { } client) _inputRouter.ReleaseAllInputs(client);
+        if (_directFlipWindow is null && InputSink is { } client) _inputRouter.ReleaseAllInputs(client);
         _imeProcessKey = false;
         _imeHighSurrogate = '\0';
     }
@@ -117,12 +119,13 @@ public sealed partial class StreamSessionWindow
         ReleaseMainWindowInput();
         _directFlipWindow?.SetRemoteInputEnabled(false);
         _clipboard?.SetEnabled(false);
+        _capsuleBar.SetClipboardSync(_clipboardSyncEnabled, available: false);
     }
 
     private void UpdateRemoteControlAvailability()
     {
         bool allowed = AllowRemoteInput;
         _directFlipWindow?.SetRemoteInputEnabled(allowed);
-        _clipboard?.SetEnabled(allowed);
+        UpdateClipboardSync();
     }
 }

@@ -7,8 +7,14 @@
     Title="远控画面">
 
     <Grid Background="{ThemeResource KfrCanvasBrush}" PreviewKeyDown="OnRootPreviewKeyDown" PreviewKeyUp="OnRootPreviewKeyUp">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Grid x:Name="WindowedTopBarHost" Grid.Row="0" RequestedTheme="Dark" />
         <local:StreamVideoInputGrid
             x:Name="VideoInputSurface"
+            Grid.Row="1"
             Background="#0A0D12"
             IsTabStop="True"
             AllowDrop="True"
@@ -87,6 +93,7 @@
 
         <Border
             x:Name="DirectFlipActiveOverlay"
+            Grid.Row="1"
             Visibility="Collapsed"
             Background="{ThemeResource KfrCanvasBrush}">
             <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12">
@@ -102,12 +109,13 @@
             </StackPanel>
         </Border>
 
-        <Grid x:Name="ToolSessionHost" Margin="16" />
-        <Grid x:Name="ConnectionQualityHost" RequestedTheme="Dark" HorizontalAlignment="Right" VerticalAlignment="Center" />
+        <Grid x:Name="ToolSessionHost" Grid.Row="1" Margin="16" />
+        <Grid x:Name="ConnectionQualityHost" Grid.Row="1" RequestedTheme="Dark" HorizontalAlignment="Right" VerticalAlignment="Center" />
 
             <!-- Actionable Error Overlay (hidden unless capture fails) -->
             <Border
                 x:Name="ErrorOverlay"
+                Grid.Row="1"
                 Visibility="Collapsed"
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
@@ -191,11 +199,13 @@
             </Border>
         <Grid
             x:Name="FloatingCapsuleHost"
+            Grid.Row="1"
             RequestedTheme="Dark"
             VerticalAlignment="Top"
             Margin="12,10,12,0" />
         <InfoBar
             x:Name="StreamWarningBar"
+            Grid.Row="1"
             RequestedTheme="Dark"
             Severity="Warning"
             IsOpen="False"
@@ -209,6 +219,7 @@
             Closed="OnStreamWarningBarClosed" />
         <Grid
             x:Name="TransferProgressHost"
+            Grid.Row="1"
             HorizontalAlignment="Right"
             VerticalAlignment="Bottom"
             IsHitTestVisible="False"

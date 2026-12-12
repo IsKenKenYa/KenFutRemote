@@ -12,8 +12,8 @@ namespace KenFutRemote.WinUI.Views;
 internal static class SettingsView
 {
     private static readonly string[] TabLabels = ["常规", "安全", "串流", "键盘", "网络", "诊断", "关于"];
-    private static readonly string[] StreamPresetKeys = ["balanced_60", "smooth_144", "ultra_240"];
-    private static readonly string[] StreamPresetLabels = ["均衡 60Hz", "流畅高刷 120/144Hz", "极速原画 165/240Hz"];
+    private static readonly string[] StreamPresetKeys = ["auto", "balanced_60", "smooth_144", "ultra_240"];
+    private static readonly string[] StreamPresetLabels = ["自动", "均衡 60Hz", "流畅高刷 120/144Hz", "极速原画 165/240Hz"];
     private static readonly string[] CodecKeys = ["auto", "h265", "h264", "av1"];
     private static readonly string[] CodecLabels = ["自动（硬件优先）", "H.265", "H.264", "AV1"];
     private static readonly string[] ThemeLabels = ["跟随系统", "浅色", "深色"];
@@ -441,16 +441,23 @@ internal static class SettingsView
         var presetSegment = UiFactory.SegmentedControl(StreamPresetLabels, presetIndex >= 0 ? presetIndex : 0, async index =>
         {
             string preset = StreamPresetKeys[index];
-            shell.SetStreamPreference(preset, AppShellController.PresetTargetFps(preset));
+            int refreshHz = shell.GpuReport.PrimaryDisplay.RefreshHz;
+            int targetFps = AppShellController.PresetTargetFps(preset, refreshHz);
+            shell.SetStreamPreference(preset, preset == "auto" ? 0 : targetFps);
             presetWarning.IsOpen = preset == "ultra_240";
             feedback.Text = "正在保存串流预设…";
             feedback.Foreground = UiFactory.MutedText;
             try
             {
-                var result = await shell.RustDesk.SetStreamPresetAsync(preset);
+                var result = await shell.RustDesk.SetStreamPresetAsync(AppShellController.ResolveEffectivePreset(preset, refreshHz));
                 if (shell.StreamPreset != preset) return;
-                if (result.TargetFps > 0) shell.SetStreamPreference(preset, result.TargetFps);
-                feedback.Text = $"已切换为「{StreamPresetLabels[index]}」（目标 {shell.TargetFps} FPS）。";
+                if (!result.Ok) throw new KfrRdBridgeException("串流预设未保存，请重试。");
+                if (preset != "auto" && result.TargetFps > 0)
+                {
+                    targetFps = result.TargetFps;
+                    shell.SetStreamPreference(preset, targetFps);
+                }
+                feedback.Text = $"已切换为「{StreamPresetLabels[index]}」（目标 {targetFps} FPS）。";
                 feedback.Foreground = UiFactory.SuccessText;
             }
             catch (KfrRdBridgeException error)

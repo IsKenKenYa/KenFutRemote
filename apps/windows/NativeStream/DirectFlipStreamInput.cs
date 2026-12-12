@@ -85,13 +85,10 @@ internal sealed class DirectFlipStreamInput(
 
     public void ReleaseAll(IntPtr hwnd)
     {
-        _keys.Release(sink);
-        for (int button = 0; button < 3; button++)
-        {
-            if ((_heldButtons & (1 << button)) != 0) sink.SendMouseButton(button, false);
-        }
+        _keys.Clear();
         _heldButtons = 0;
         ReleaseMouseCapture(hwnd);
+        sink.SendReleaseAll();
     }
 
     public void OnCaptureChanged(IntPtr hwnd)

@@ -14,8 +14,8 @@ internal sealed record WinUiPreferences
         "KenFutRemote", "winui-prefs.json");
 
     public ElementTheme AppTheme { get; init; } = ElementTheme.Default;
-    public string StreamPreset { get; init; } = "balanced_60";
-    public int TargetFps { get; init; } = 60;
+    public string StreamPreset { get; init; } = "auto";
+    public int TargetFps { get; init; } = 0;
     public string PreferredCodec { get; init; } = "auto";
     public KeyboardMapping KeyboardMapping { get; init; } = new();
     public bool BlockLocalScreenOnControl { get; init; }

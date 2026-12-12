@@ -2,7 +2,6 @@ using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Rendering;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 
 namespace KenFutRemote.WinUI.Views;
@@ -10,21 +9,21 @@ namespace KenFutRemote.WinUI.Views;
 internal sealed class StreamConnectionQualityPanel : StackPanel
 {
     private readonly Border _card;
-    private readonly Button _handle;
-    private readonly FontIcon _chevron;
     private readonly TextBlock _status = UiFactory.Caption("等待中", UiFactory.OverlayWarning, wrap: false);
     private readonly TextBlock _route;
+    private readonly TextBlock? _transport;
     private readonly TextBlock _codec;
     private readonly TextBlock _resolution;
     private readonly TextBlock _fps;
     private readonly TextBlock _rtt;
     private readonly TextBlock _bitrate;
+    private readonly TextBlock? _targetBitrate;
     private readonly TextBlock? _render;
     private readonly TextBlock? _drops;
     private KfrRdSessionStats? _remote;
     private LoopbackTelemetry? _preview;
 
-    public StreamConnectionQualityPanel(bool localPreview, Action onReturnFocus)
+    public StreamConnectionQualityPanel(bool localPreview)
     {
         Orientation = Orientation.Horizontal;
         HorizontalAlignment = HorizontalAlignment.Right;
@@ -48,12 +47,14 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
         metrics.Children.Add(header);
 
         _route = AddMetric(metrics, "路径");
+        if (!localPreview) _transport = AddMetric(metrics, "传输协议");
         _codec = AddMetric(metrics, localPreview ? "像素格式" : "编码");
         _resolution = AddMetric(metrics, "分辨率");
         metrics.Children.Add(new Border { Background = UiFactory.OverlayBorder, Height = 1 });
         _rtt = AddMetric(metrics, "往返延迟 RTT");
         _fps = AddMetric(metrics, "帧率");
-        _bitrate = AddMetric(metrics, "码率");
+        _bitrate = AddMetric(metrics, "实际码率");
+        if (!localPreview) _targetBitrate = AddMetric(metrics, "目标码率");
         if (localPreview)
         {
             _drops = AddMetric(metrics, "丢帧");
@@ -68,29 +69,7 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
             Background = UiFactory.OverlayBg, BorderBrush = UiFactory.OverlayBorder,
             BorderThickness = new Thickness(1), Child = metrics, Visibility = Visibility.Collapsed,
         };
-        _chevron = UiFactory.Icon("\uE76B", 10, UiFactory.OverlayMuted);
-        _handle = new Button
-        {
-            Width = 24, MinWidth = 0, Height = 72, Padding = new Thickness(0),
-            VerticalAlignment = VerticalAlignment.Center, HorizontalContentAlignment = HorizontalAlignment.Center,
-            CornerRadius = new CornerRadius(10, 0, 0, 10),
-            Background = UiFactory.OverlayBg, BorderBrush = UiFactory.OverlayBorder,
-            BorderThickness = new Thickness(1, 1, 0, 1), AllowFocusOnInteraction = false,
-            Content = new StackPanel
-            {
-                Spacing = 6,
-                Children = { UiFactory.Icon("\uE968", 13, UiFactory.OverlayText), _chevron },
-            },
-        };
-        UiFactory.SetButtonHover(_handle, UiFactory.OverlayButtonHover, UiFactory.OverlayText);
-        _handle.Click += (_, _) =>
-        {
-            Toggle();
-            if (_handle.FocusState != FocusState.Keyboard) onReturnFocus();
-        };
-        Children.Add(_handle);
         Children.Add(_card);
-        UpdateHandle(expanded: false);
     }
 
     public void Toggle()
@@ -98,10 +77,15 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
         bool expanded = _card.Visibility == Visibility.Collapsed;
         if (expanded) RenderMetrics();
         _card.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
-        UpdateHandle(expanded);
     }
 
     public void SetRoute(string route) => _route.Text = string.IsNullOrWhiteSpace(route) ? "—" : route;
+
+    public void SetTransportTier(string? tier)
+    {
+        if (_transport is not null)
+            _transport.Text = string.IsNullOrWhiteSpace(tier) ? "—" : StreamFloatingCapsuleBar.TransportLabel(tier);
+    }
 
     public void UpdateRemote(KfrRdSessionStats stats)
     {
@@ -145,23 +129,23 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
             : local is { CaptureWidth: > 0, CaptureHeight: > 0 } capture ? $"{capture.CaptureWidth} × {capture.CaptureHeight}" : "—";
         _fps.Text = FormatMetric(remote?.Fps ?? local?.RenderFps, "FPS");
         _rtt.Text = FormatMetric(remote?.RttMs, "ms");
-        _bitrate.Text = remote is null ? "—" : FormatBitrate(remote.BitrateKbps);
+        _bitrate.Text = remote is null ? "—" : FormatBitrate(remote);
+        if (_targetBitrate is not null)
+            _targetBitrate.Text = remote?.TargetBitrateMbps switch
+            {
+                0 => "Auto",
+                { } mbps => FormatMetric(mbps, "Mbps"),
+                _ => "—",
+            };
         if (_render is not null) _render.Text = FormatMetric(local?.RenderMs, "ms");
         if (_drops is not null) _drops.Text = local?.DroppedFrames.ToString() ?? "—";
-    }
-
-    private void UpdateHandle(bool expanded)
-    {
-        string label = expanded ? "收起连接质量面板" : "展开连接质量面板";
-        _chevron.Glyph = expanded ? "\uE76C" : "\uE76B";
-        ToolTipService.SetToolTip(_handle, label);
-        AutomationProperties.SetName(_handle, label);
     }
 
     private static string FormatMetric(double? value, string unit) =>
         value is > 0 ? $"{value.Value:F1} {unit}" : "—";
 
-    internal static string FormatBitrate(double kbps) => $"{kbps / 1000.0:F2} Mbps";
+    internal static string FormatBitrate(KfrRdSessionStats stats) =>
+        $"{stats.ActualBitrateMbps ?? stats.BitrateKbps / 1000.0:F2} Mbps";
 
     private static TextBlock AddMetric(StackPanel metrics, string label)
     {
