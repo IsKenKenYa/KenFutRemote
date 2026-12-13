@@ -147,10 +147,20 @@ extract_zip() {
     mkdir -p -- "$dest"
     if command -v unzip >/dev/null; then
         unzip -q "$archive" -d "$dest"
-    elif command -v tar >/dev/null; then
-        tar -xf "$archive" -C "$dest"
+    elif command -v python3 >/dev/null; then
+        python3 -m zipfile -e "$archive" "$dest"
+    elif command -v powershell.exe >/dev/null; then
+        local win_archive=$archive win_dest=$dest
+        if command -v cygpath >/dev/null; then
+            win_archive=$(cygpath -w "$archive")
+            win_dest=$(cygpath -w "$dest")
+        fi
+        win_archive=${win_archive//\'/\'\'}
+        win_dest=${win_dest//\'/\'\'}
+        powershell.exe -NoProfile -NonInteractive -Command \
+            "Expand-Archive -LiteralPath '$win_archive' -DestinationPath '$win_dest' -Force"
     else
-        printf 'Neither unzip nor tar is available to extract %s\n' "$archive" >&2
+        printf 'No zip extractor (unzip, python3, powershell) available for %s\n' "$archive" >&2
         return 1
     fi
 }
