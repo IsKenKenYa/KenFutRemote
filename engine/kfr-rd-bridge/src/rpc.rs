@@ -154,18 +154,32 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
     let response = match method {
         "get_assembly_status" => {
             parse::<EmptyRequest>(parameters)?;
-            let easytier = STATE
-                .lock()
-                .unwrap()
-                .as_mut()
-                .ok_or("Bridge is not initialized")?
-                .easytier
-                .status();
+            let assembly = STATE.lock().unwrap().as_ref()
+                .ok_or("Bridge is not initialized")?.assembly.clone();
+            let mut assembly = assembly.lock().unwrap();
+            let peer_caps = crate::multiproto::ws_signal_client::process_client()
+                .map_or_else(Default::default, |client| client.peer_caps());
             Ok(json!({
-                "easytier": easytier,
-                "apollo": { "available": false, "running": false },
+                "easytier": assembly.easytier.status(),
+                "apollo": assembly.apollo.status(),
+                "peer_caps": peer_caps,
                 "moonlight_available": false,
             }))
+        }
+        "set_apollo_host_enabled" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ApolloEnabled {
+                enabled: bool,
+                #[serde(default)]
+                virtual_display: bool,
+            }
+            let ApolloEnabled { enabled, virtual_display } = parse(parameters)?;
+            let assembly = STATE.lock().unwrap().as_ref()
+                .ok_or("Bridge is not initialized")?.assembly.clone();
+            let mut assembly = assembly.lock().unwrap();
+            assembly.apollo.set_enabled(enabled, virtual_display).map_err(|error| error.to_string())?;
+            Ok(json!({"ok": true, "apollo": assembly.apollo.status()}))
         }
         "get_service_status" => {
             parse::<EmptyRequest>(parameters)?;

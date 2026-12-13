@@ -177,8 +177,10 @@ migrations/
 
 - `GET /api/v1/mesh/config` 使用账号 Bearer 令牌。服务端签名密钥与账号 ID 决定 EasyTier 网络名和凭据。传入 `peer_id` 时返回 `10.144.0.0/16` 中的确定性 IPv4 地址。未传入时 `mesh_ipv4` 为 `null`。可通过 `KFR_EASYTIER_PEERS` 提供逗号分隔的引导节点，默认列表为空。
 - `/api/v1/signal/ws` 在同账号设备间转发 `apollo_pair_request` 和 `apollo_pair_response`。`assembly_caps` 向同账号在线设备广播。使用 `assembly_caps_query` 和 `target_peer_id` 可查询在线连接上已发布的能力。转发消息的 `from_peer_id` 由服务端按连接身份填写。
-- `scripts/setup-super-assembly.sh` 将校验过的 EasyTier 发布版装入 `~/.cache/kfr-assembly/bin/`。`--check` 仅检查该目录。Bridge 初始化时优先使用 `KFR_EASYTIER_BIN` 指定的文件，其次检查可执行文件旁和 macOS 应用资源目录，最后检查缓存目录。
-- EasyTier 使用 `--no-tun` 和 `--secure-mode`。Mesh 入站只开放 Apollo 的 TCP 47984、47989、48010 和 UDP 47998、47999、48000，客户端通过本地回环端口转发。建立连接需要引导节点或已知的对端监听地址。`get_assembly_status` 返回 EasyTier 可用状态及进程状态，`peer_count` 统计当前进程配置的引导节点。登录后启动进程、Apollo 和 Moonlight 运行接入留给后续步骤。
+- `scripts/setup-super-assembly.sh` 将校验过的 EasyTier 发布版装入 `~/.cache/kfr-assembly/bin/`。`--check` 同时报告 EasyTier 和 Apollo/Sunshine 的可用情况。桥接优先使用 `KFR_EASYTIER_BIN` 或 `KFR_APOLLO_BIN`，其次检查可执行文件旁、macOS 应用资源目录和缓存目录。Apollo/Sunshine 还会检查 macOS 和 Windows 的标准安装位置。
+- 桌面进程连接或刷新已认证的信令时获取 Mesh 配置。找到 EasyTier 后自动启动，退出账号时停止。EasyTier 使用 `--no-tun` 和 `--secure-mode`。Mesh 入站只开放 Apollo 的 TCP 47984、47989、48010 和 UDP 47998、47999、48000，客户端通过本地回环端口转发。建立连接需要引导节点或已知的对端监听地址。
+- `set_apollo_host_enabled` 启停托管主机，接收 `enabled` 和可选的 Windows `virtual_display`。配置、配对记录、证书和管理凭据保存在 KenFutRemote 的用户配置目录内。Windows 使用 `%LOCALAPPDATA%\KenFutRemote`。配对经已认证的同账号信令转交 PIN，再向回环地址 `https://127.0.0.1:47990/api/pin` 提交。主机版本必须支持 Basic Auth 和仅含 `pin`、`name` 的请求。要求 Cookie、CSRF 令牌或 `pairing_id` 的版本需要相应的配对流程。
+- `get_assembly_status` 返回 EasyTier、Apollo 及最近 30 秒收到的 `peer_caps`。`peer_count` 统计 EasyTier 进程配置的引导节点。桥接退出时停止两个托管进程。
 
 ## 平台能力与路线
 

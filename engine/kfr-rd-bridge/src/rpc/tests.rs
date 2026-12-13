@@ -5,7 +5,14 @@ pub(crate) fn verify_multi_protocol_rpcs() {
     let assembly = call("get_assembly_status", "{}").unwrap();
     assert_eq!(assembly["easytier"]["running"], false);
     assert!(assembly["easytier"]["available"].is_boolean());
-    assert_eq!(assembly["apollo"], json!({"available": false, "running": false}));
+    assert!(assembly["apollo"]["available"].is_boolean());
+    assert_eq!(assembly["apollo"]["running"], false);
+    assert_eq!(assembly["apollo"]["admin_port"], 47990);
+    assert_eq!(assembly["peer_caps"], json!({}));
+    assert_eq!(
+        call("set_apollo_host_enabled", r#"{"enabled":false}"#).unwrap()["apollo"]["running"],
+        false
+    );
     assert_eq!(assembly["moonlight_available"], false);
     assert!(call("get_assembly_status", r#"{"unexpected":true}"#).is_err());
 

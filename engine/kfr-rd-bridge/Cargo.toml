@@ -20,6 +20,7 @@ base = { path = "../rustdesk/libs/base" }
 bytecodec = "0.4"
 futures-util = { version = "0.3", features = ["sink"] }
 if-addrs = "0.15"
+quick-xml = "0.31"
 scrap = { path = "../rustdesk/libs/scrap" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -27,6 +28,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 stun_codec = "0.3"
+tempfile = "3"
 tokio-tungstenite = { git = "https://github.com/rustdesk-org/tokio-tungstenite", rev = "c241b11b03de4881faf1ecd2fe6e867c92f3013b", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 rdev = { git = "https://github.com/rustdesk-org/rdev" }
 
@@ -50,7 +52,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 axum = "0.8"
 kfr-server = { path = "../../crates/kfr-server" }
 rcgen = "0.13"
-tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 totp-rs = { version = "5.4", default-features = false, features = ["otpauth"] }
 

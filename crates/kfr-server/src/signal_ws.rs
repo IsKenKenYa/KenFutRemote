@@ -252,9 +252,9 @@ impl Connection<'_> {
                 host,
             } => self.register(peer_id, candidates, host).await.map(Some),
             Incoming::PunchRequest(request) => self.punch(request),
-            Incoming::ApolloPairRequest(request) => self.assembly(Control::PairRequest(request)),
+            Incoming::ApolloPairRequest(request) => self.relay_pair(Control::PairRequest(request)),
             Incoming::ApolloPairResponse(response) => {
-                self.assembly(Control::PairResponse(response))
+                self.relay_pair(Control::PairResponse(response))
             }
             Incoming::AssemblyCaps(caps) => self.assembly(Control::PublishCaps(caps)),
             Incoming::AssemblyCapsQuery { target_peer_id } => {

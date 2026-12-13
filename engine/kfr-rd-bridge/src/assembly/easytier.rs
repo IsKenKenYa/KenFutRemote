@@ -7,6 +7,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use super::stop_child;
+
 const BINARY: &str = if cfg!(windows) {
     "easytier-core.exe"
 } else {
@@ -22,7 +24,7 @@ const APOLLO_PORTS: [(Protocol, u16); 6] = [
     (Protocol::Udp, 48000),
 ];
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 pub struct MeshConfig {
     pub network_name: String,
     pub network_secret: String,
@@ -74,8 +76,6 @@ pub fn build_args(config: &MeshConfig, rules: &[PortForwardRule]) -> EasyTierArg
         "--secure-mode",
         "--network-name",
         config.network_name.as_str(),
-        "--network-secret",
-        config.network_secret.as_str(),
         "--ipv4",
         &format!("{}/16", config.mesh_ipv4),
         "--listeners",
@@ -154,6 +154,12 @@ impl Default for EasyTierSidecar {
 }
 
 impl EasyTierSidecar {
+    pub(super) fn refresh_binary(&mut self) {
+        if self.binary_path.is_none() {
+            self.binary_path = discover_binary();
+        }
+    }
+
     pub fn start(&mut self, config: &MeshConfig, rules: &[PortForwardRule]) -> io::Result<()> {
         self.stop()?;
         let result = self.spawn(config, rules);
@@ -226,7 +232,7 @@ impl EasyTierSidecar {
                 command.env_remove(key);
             }
         }
-        command.spawn()
+        command.env("ET_NETWORK_SECRET", &config.network_secret).spawn()
     }
 }
 
@@ -236,20 +242,6 @@ impl Drop for EasyTierSidecar {
             hbb_common::log::error!("Could not stop EasyTier: {error}");
         }
     }
-}
-
-fn stop_child(child: &mut Child) -> io::Result<()> {
-    if child.try_wait()?.is_none() {
-        if let Err(error) = child.kill() {
-            return if child.try_wait()?.is_some() {
-                Ok(())
-            } else {
-                Err(error)
-            };
-        }
-        child.wait()?;
-    }
-    Ok(())
 }
 
 fn discover_binary() -> Option<PathBuf> {
@@ -319,8 +311,6 @@ mod tests {
                 "--secure-mode",
                 "--network-name",
                 "kfr-u-test",
-                "--network-secret",
-                "TEST_TOKEN",
                 "--ipv4",
                 "10.144.2.3/16",
                 "--listeners",

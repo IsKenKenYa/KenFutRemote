@@ -4217,6 +4217,7 @@ dependencies = [
  "kfr-server",
  "libc",
  "plist",
+ "quick-xml 0.31.0",
  "rcgen",
  "rdev",
  "reqwest",

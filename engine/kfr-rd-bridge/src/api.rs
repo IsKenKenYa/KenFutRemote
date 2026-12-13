@@ -1,21 +1,30 @@
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
-use std::{error::Error, net::IpAddr, time::Duration};
 
-use hbb_common::config::{Ab, AbEntry, AbPeer, Config, LocalConfig};
-use hbb_common::{base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD}, sha2::{Digest, Sha256}};
-use librustdesk::embedded_cm::{self, ALLOW_SAME_ACCOUNT_OPTION, SessionCredential, TrustTicket};
-use reqwest::{
-    StatusCode, Url,
-    blocking::{Client, RequestBuilder, Response},
-    redirect::Policy,
-};
+use hbb_common::config::{Ab, Config, LocalConfig};
+use librustdesk::embedded_cm::{self, ALLOW_SAME_ACCOUNT_OPTION};
+use reqwest::{Url, blocking::Client};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::config::ServerConfig;
+use crate::{assembly::easytier::MeshConfig, config::ServerConfig};
 
-const TIMEOUT: Duration = Duration::from_secs(8);
+mod address_book;
+mod bootstrap;
+mod http;
+mod trust_ticket;
+
+pub(crate) use address_book::address_book;
+pub(crate) use bootstrap::bootstrap_server;
+#[cfg(test)]
+pub(crate) use bootstrap::parse_bootstrap_response;
+pub(crate) use trust_ticket::{SessionCredentialError, session_credential};
+use http::{
+    async_http_client_for, decode, endpoint, http_client_for, json_response,
+    json_response_with_status, parse_server, response_error, server_url, transport_error,
+};
+use trust_ticket::allows_trust_ticket_api;
+
 const TOKEN: &str = "access_token";
 const ACCOUNT_SERVER: &str = "kfr-account-server";
 const ACCOUNT_ID_SERVER: &str = "kfr-account-id-server";
@@ -23,123 +32,6 @@ const ACCOUNT_USERNAME: &str = "kfr-account-username";
 const ACCOUNT_AB_GUID: &str = "kfr-account-ab-guid";
 const USER_INFO: &str = "user_info";
 const RESPONSE_ERROR: &str = "Invalid RustDesk API response";
-
-#[derive(Deserialize)]
-pub(crate) struct BootstrapResponse {
-    pub(crate) api_url: String,
-    pub(crate) id_server: String,
-    pub(crate) relay_server: String,
-    pub(crate) public_key: String,
-    pub(crate) stun_addr: Option<String>,
-    pub(crate) signal_ws_url: Option<String>,
-    pub(crate) udp_relay_addr: Option<String>,
-    pub(crate) access_code: Option<String>,
-    #[allow(dead_code)]
-    pub(crate) derp_ws_url: Option<String>,
-    pub(crate) allow_register: Option<bool>,
-    pub(crate) server_version: Option<String>,
-}
-
-pub(crate) fn parse_bootstrap_response(body: &str) -> Result<BootstrapResponse, &'static str> {
-    let mut response: BootstrapResponse = serde_json::from_str(body).map_err(|_| RESPONSE_ERROR)?;
-    for value in [
-        &response.api_url,
-        &response.id_server,
-        &response.relay_server,
-        &response.public_key,
-    ] {
-        if value.trim().is_empty() || value.contains('\0') || value.len() > 4096 {
-            return Err("Invalid bootstrap server configuration");
-        }
-    }
-    response.api_url = bootstrap_url(&response.api_url)?
-        .as_str()
-        .trim_end_matches('/')
-        .to_owned();
-    Ok(response)
-}
-
-pub(crate) fn bootstrap_server(server_url: &str) -> Result<Value, String> {
-    let (server, fingerprint) = bootstrap_endpoint(server_url.trim())?;
-    let code_origin = fingerprint.as_ref().map(|_| server.origin());
-    let body = json_response(
-        http_client_for(&server)?.get(server),
-        &[],
-    )?;
-    let response = parse_bootstrap_response(&body.to_string())?;
-    if let Some(fingerprint) = fingerprint
-        && format!("{:x}", Sha256::digest(response.public_key.as_bytes())) != fingerprint
-    {
-        return Err("Bootstrap public key does not match the access code".into());
-    }
-    if let Some(origin) = code_origin
-        && bootstrap_url(&response.api_url)?.origin() != origin
-    {
-        return Err("Bootstrap API origin does not match the access code".into());
-    }
-    let saved = ServerConfig {
-        id_server: response.id_server,
-        relay_server: response.relay_server,
-        api_server: response.api_url,
-        key: response.public_key,
-        signal_ws_url: response.signal_ws_url.unwrap_or_default(),
-        udp_relay_addr: response.udp_relay_addr.unwrap_or_default(),
-        stun_addr: response.stun_addr.unwrap_or_default(),
-        access_code: response.access_code.unwrap_or_else(|| {
-            if server_url.trim_start().starts_with("kfr://") { server_url.trim().into() } else { String::new() }
-        }),
-    }
-    .save()?;
-    let mut result = serde_json::to_value(saved).map_err(|_| RESPONSE_ERROR)?;
-    if let Some(allow_register) = response.allow_register {
-        result["allow_register"] = json!(allow_register);
-    }
-    if let Some(server_version) = response.server_version {
-        result["server_version"] = json!(server_version);
-    }
-    Ok(result)
-}
-
-fn bootstrap_endpoint(input: &str) -> Result<(Url, Option<String>), &'static str> {
-    const BOOTSTRAP_PATH: &str = "/api/v1/bootstrap";
-    if let Some(encoded) = input.strip_prefix("kfr://") {
-        #[derive(Deserialize)]
-        struct AccessCode {
-            u: String,
-            fp: String,
-        }
-        if encoded.len() > 4096 {
-            return Err("Invalid server access code");
-        }
-        let payload = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| "Invalid server access code")?;
-        let code: AccessCode = serde_json::from_slice(&payload).map_err(|_| "Invalid server access code")?;
-        let url = bootstrap_url(&code.u)?;
-        if code.fp.len() != 64 || !code.fp.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || !url.path().ends_with(BOOTSTRAP_PATH)
-        {
-            return Err("Invalid server access code");
-        }
-        return Ok((url, Some(code.fp.to_ascii_lowercase())));
-    }
-    let url = bootstrap_url(input)?;
-    if url.path().ends_with(BOOTSTRAP_PATH) {
-        Ok((url, None))
-    } else {
-        Ok((endpoint(&url, BOOTSTRAP_PATH), None))
-    }
-}
-
-fn bootstrap_url(server: &str) -> Result<Url, &'static str> {
-    let server = server.trim();
-    if !server.starts_with("https://") && !server.starts_with("http://") {
-        return Err("Server URL must start with https:// or http://");
-    }
-    parse_server(server)
-}
-
-fn allows_trust_ticket_api(server: &Url) -> bool {
-    matches!(server.scheme(), "https" | "http")
-}
 
 #[derive(Deserialize)]
 pub(crate) struct Credentials {
@@ -445,117 +337,6 @@ pub(crate) fn sync_same_account_secret() -> Result<(), &'static str> {
     embedded_cm::set_same_account(same_account_secret(), user_id)
 }
 
-pub(crate) enum SessionCredentialError {
-    Transient(String),
-    Fatal(String),
-}
-
-impl From<String> for SessionCredentialError {
-    fn from(error: String) -> Self {
-        Self::Fatal(error)
-    }
-}
-
-pub(crate) async fn session_credential(
-    peer_id: &str,
-    password: String,
-) -> Result<SessionCredential, SessionCredentialError> {
-    if !password.is_empty() {
-        return Ok(SessionCredential::Password(password));
-    }
-    let Some((server, token)) = signed_in_server() else {
-        hbb_common::log::info!("trust-ticket fallback: not_signed_in");
-        return Ok(SessionCredential::Password(password));
-    };
-    let legacy = || SessionCredential::Password(same_account_secret().unwrap_or_default());
-    if librustdesk::common::is_direct_ip_access(peer_id) || !allows_trust_ticket_api(&server) {
-        hbb_common::log::info!("trust-ticket fallback: direct_address_or_unsupported_api");
-        return Ok(legacy());
-    }
-    let client = async_http_client_for(&server)?;
-    let response = client
-        .post(endpoint(&server, "/api/v1/sessions/trust-ticket"))
-        .bearer_auth(&token)
-        .json(&json!({"target_peer_id": peer_id, "bind_target_key": true}))
-        .send()
-        .await;
-    if !signed_in_server().is_some_and(|(current_server, current_token)| {
-        current_server == server && current_token == token
-    }) {
-        hbb_common::log::info!("trust-ticket fallback: account_changed");
-        return Ok(SessionCredential::Password(password));
-    }
-    let response = response.map_err(|error| {
-        hbb_common::log::warn!("trust-ticket request failed: transport_error");
-        let transient = error.is_timeout() || error.is_connect();
-        let message = transport_error(error);
-        if transient {
-            SessionCredentialError::Transient(message)
-        } else {
-            SessionCredentialError::Fatal(message)
-        }
-    })?;
-    match response.status() {
-        StatusCode::NOT_FOUND => {
-            let reason = if response.json::<Value>().await.is_ok_and(|body| body["error"] == "Device not found") {
-                "device_not_found"
-            } else {
-                "unsupported_api"
-            };
-            hbb_common::log::info!("trust-ticket fallback: {reason}");
-            Ok(legacy())
-        }
-        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
-            hbb_common::log::info!("trust-ticket fallback: unsupported_api");
-            Ok(legacy())
-        }
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            hbb_common::log::warn!("trust-ticket rejected: account_unauthorized");
-            Ok(SessionCredential::Password(password))
-        }
-        StatusCode::CONFLICT => {
-            hbb_common::log::warn!("trust-ticket rejected: device_uuid_mismatch");
-            Err("The target device conflicts with its rendezvous registration".to_owned().into())
-        }
-        status if status.is_success() => {
-            let ticket: TrustTicket = response.json().await.map_err(transport_error)?;
-            if !signed_in_server().is_some_and(|(current, active)| current == server && active == token) {
-                hbb_common::log::info!("trust-ticket fallback: account_changed");
-                return Ok(SessionCredential::Password(password));
-            }
-            if ticket.payload.target_peer_id != peer_id {
-                hbb_common::log::warn!("trust-ticket rejected: peer_id_mismatch");
-                return Err(RESPONSE_ERROR.to_owned().into());
-            }
-            if !ticket.matches_server_key(&ServerConfig::get().key) {
-                hbb_common::log::warn!("trust-ticket rejected: key_mismatch");
-                return Err(RESPONSE_ERROR.to_owned().into());
-            }
-            hbb_common::log::info!("trust-ticket issued");
-            Ok(SessionCredential::TrustTicket {
-                ticket: ticket.encode().map_err(str::to_owned)?,
-                legacy_password: same_account_secret().unwrap_or_default(),
-            })
-        }
-        status => {
-            hbb_common::log::warn!("trust-ticket request failed: HTTP {}", status.as_u16());
-            let bytes = response.bytes().await.map_err(transport_error)?;
-            let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            let error = response_error(status, &body, &[&token]);
-            if matches!(
-                status,
-                StatusCode::BAD_GATEWAY
-                    | StatusCode::SERVICE_UNAVAILABLE
-                    | StatusCode::GATEWAY_TIMEOUT
-            ) {
-                Err(SessionCredentialError::Transient(error))
-            } else {
-                Err(error.into())
-            }
-        }
-    }
-}
-
 pub(crate) fn signed_in_server() -> Option<(Url, String)> {
     let [token, account_server, account_id_server] =
         LocalConfig::get_options([TOKEN, ACCOUNT_SERVER, ACCOUNT_ID_SERVER]).ok()?;
@@ -610,203 +391,19 @@ pub(crate) fn logout() -> Result<Value, String> {
     Ok(json!({"ok": true}))
 }
 
-pub(crate) fn address_book() -> Result<Vec<AbPeer>, String> {
-    let token = LocalConfig::get_option(TOKEN);
-    if token.is_empty() {
-        return Ok(Vec::new());
-    }
-    let server = server_url()?;
-    if LocalConfig::get_option(ACCOUNT_SERVER) != server.as_str() {
-        return Ok(Vec::new());
-    }
-    let client = http_client_for(&server)?;
-    let fetched = fetch_address_book(&client, &server, &token);
-    let _rpc = crate::config::RPC.lock().unwrap();
-    if LocalConfig::get_option(TOKEN) != token
-        || LocalConfig::get_option(ACCOUNT_SERVER) != server.as_str()
-        || server_url()? != server
-    {
-        return Ok(Vec::new());
-    }
-    match fetched {
-        Ok(entries) => {
-            let peers = entries
-                .iter()
-                .flat_map(|entry| entry.peers.iter().cloned())
-                .collect();
-            let cache = Ab {
-                access_token: token,
-                ab_entries: entries,
-            };
-            Ab::store(serde_json::to_string(&cache).map_err(|_| RESPONSE_ERROR)?);
-            Ok(peers)
-        }
-        Err(error) => {
-            let cache = Ab::load();
-            if cache.access_token == token {
-                Ok(cache
-                    .ab_entries
-                    .into_iter()
-                    .flat_map(|entry| entry.peers)
-                    .collect())
-            } else {
-                Err(error)
-            }
-        }
-    }
-}
-
-fn fetch_address_book(client: &Client, server: &Url, token: &str) -> Result<Vec<AbEntry>, String> {
-    let profile = client
-        .post(endpoint(server, "/api/ab/personal"))
+pub(crate) async fn fetch_mesh_config(peer_id: &str, server: &Url, token: &str) -> Result<MeshConfig, String> {
+    async_http_client_for(server)?
+        .get(endpoint(server, "/api/v1/mesh/config"))
+        .query(&[("peer_id", peer_id)])
         .bearer_auth(token)
-        .json(&json!({}))
         .send()
-        .map_err(transport_error)?;
-    if profile.status() == StatusCode::NOT_FOUND {
-        let legacy = json_response(
-            client.get(endpoint(server, "/api/ab")).bearer_auth(token),
-            &[token],
-        )?;
-        if legacy.is_null() {
-            return Ok(Vec::new());
-        }
-        let data = legacy["data"].as_str().ok_or(RESPONSE_ERROR)?;
-        let mut entry: AbEntry = serde_json::from_str(data).map_err(|_| RESPONSE_ERROR)?;
-        entry.name = "Legacy address book".to_owned();
-        return Ok(vec![entry]);
-    }
-    let profile = decode(profile, &[token])?;
-    let guid = profile["guid"]
-        .as_str()
-        .filter(|guid| !guid.is_empty())
-        .ok_or(RESPONSE_ERROR)?;
-    let mut entry = AbEntry {
-        guid: guid.to_owned(),
-        name: "My address book".to_owned(),
-        ..Default::default()
-    };
-    const PAGE_SIZE: usize = 100;
-    for page in 1..=100 {
-        let result = json_response(
-            client
-                .post(endpoint(server, "/api/ab/peers"))
-                .bearer_auth(token)
-                .query(&[
-                    ("current", page.to_string()),
-                    ("pageSize", PAGE_SIZE.to_string()),
-                    ("ab", guid.to_owned()),
-                ])
-                .json(&json!({})),
-            &[token],
-        )?;
-        let total = result["total"].as_u64().ok_or(RESPONSE_ERROR)?;
-        let peers = serde_json::from_value::<Vec<AbPeer>>(result["data"].clone())
-            .map_err(|_| RESPONSE_ERROR)?;
-        entry.peers.extend(peers);
-        if (page * PAGE_SIZE) as u64 >= total {
-            let mut result_entries = vec![entry];
-            if let Ok(group_peers) = fetch_accessible_device_groups(client, server, token) {
-                if !group_peers.is_empty() {
-                    result_entries.push(AbEntry {
-                        guid: "device-group".to_owned(),
-                        name: "Accessible devices".to_owned(),
-                        peers: group_peers,
-                        ..Default::default()
-                    });
-                }
-            }
-            return Ok(result_entries);
-        }
-    }
-    Err("RustDesk address book exceeds the page limit".into())
-}
-
-fn fetch_accessible_device_groups(
-    client: &Client,
-    server: &Url,
-    token: &str,
-) -> Result<Vec<AbPeer>, String> {
-    let response = client
-        .post(endpoint(server, "/api/device-group/accessible"))
-        .bearer_auth(token)
-        .query(&[("current", "1"), ("pageSize", "100")])
-        .json(&json!({}))
-        .send()
-        .map_err(transport_error)?;
-    if !response.status().is_success() {
-        return Ok(Vec::new());
-    }
-    let body = decode(response, &[token])?;
-    let Some(items) = body["data"].as_array() else {
-        return Ok(Vec::new());
-    };
-    let mut peers = Vec::new();
-    for item in items {
-        let Some(id) = item["id"].as_str().filter(|value| !value.is_empty()) else {
-            continue;
-        };
-        let info = &item["info"];
-        let hostname = info["device_name"]
-            .as_str()
-            .or_else(|| item["hostname"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let platform = info["os"]
-            .as_str()
-            .or_else(|| item["platform"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let username = info["username"]
-            .as_str()
-            .or_else(|| item["username"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let alias = item["alias"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| hostname.clone());
-        peers.push(AbPeer {
-            id: id.to_owned(),
-            hostname,
-            platform,
-            username,
-            alias,
-            ..Default::default()
-        });
-    }
-    Ok(peers)
-}
-
-fn is_ip_https_server(server: &Url) -> bool {
-    server.scheme() == "https"
-        && server
-            .host_str()
-            .is_some_and(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok())
-}
-
-fn http_client_for(server: &Url) -> Result<Client, String> {
-    let mut builder = Client::builder()
-        .use_rustls_tls()
-        .redirect(Policy::none())
-        .timeout(TIMEOUT);
-    if is_ip_https_server(server) {
-        // 纯 IP 自建服务器使用 kfrs --tls-auto 自签证书，域名仍严格校验系统信任链。
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    builder.build().map_err(transport_error)
-}
-
-fn async_http_client_for(server: &Url) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .use_rustls_tls()
-        .redirect(Policy::none())
-        .timeout(TIMEOUT);
-    if is_ip_https_server(server) {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    builder.build().map_err(transport_error)
+        .await
+        .map_err(transport_error)?
+        .error_for_status()
+        .map_err(transport_error)?
+        .json()
+        .await
+        .map_err(transport_error)
 }
 
 fn is_generic_hostname(name: &str) -> bool {
@@ -843,30 +440,6 @@ fn friendly_device_name(fallback: Option<&str>) -> String {
         .to_owned()
 }
 
-fn server_url() -> Result<Url, &'static str> {
-    parse_server(&ServerConfig::get().api_server)
-}
-
-fn parse_server(server: &str) -> Result<Url, &'static str> {
-    let server = Url::parse(server).map_err(|_| "Configure a RustDesk API server")?;
-    if !matches!(server.scheme(), "http" | "https")
-        || !server.has_host()
-        || !server.username().is_empty()
-        || server.password().is_some()
-        || server.query().is_some()
-        || server.fragment().is_some()
-    {
-        return Err("Invalid RustDesk API server URL");
-    }
-    Ok(server)
-}
-
-fn endpoint(server: &Url, path: &str) -> Url {
-    let mut url = server.clone();
-    url.set_path(&format!("{}{path}", server.path().trim_end_matches('/')));
-    url
-}
-
 fn identity() -> Value {
     json!({
         "id": Config::get_id(),
@@ -876,183 +449,4 @@ fn identity() -> Value {
 
 fn requires_totp(body: &Value) -> bool {
     body["type"] == "tfa_check" || body["totp_required"] == true || body["requires_totp"] == true
-}
-
-fn json_response(request: RequestBuilder, secrets: &[&str]) -> Result<Value, String> {
-    json_response_with_status(request, secrets).map(|(_, body)| body)
-}
-
-fn json_response_with_status(
-    request: RequestBuilder,
-    secrets: &[&str],
-) -> Result<(StatusCode, Value), String> {
-    let response = request.send().map_err(transport_error)?;
-    Ok((response.status(), decode(response, secrets)?))
-}
-
-fn decode(response: Response, secrets: &[&str]) -> Result<Value, String> {
-    let status = response.status();
-    let bytes = response.bytes().map_err(transport_error)?;
-    let body = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(body) => body,
-        Err(_) => return Err(format!("RustDesk API HTTP {status}: {RESPONSE_ERROR}")),
-    };
-    if status.is_success() && body["error"].is_null() && body["ok"] != false {
-        Ok(body)
-    } else {
-        Err(response_error(status, &body, secrets))
-    }
-}
-
-fn response_error(status: StatusCode, body: &Value, secrets: &[&str]) -> String {
-    let mut error = format!("RustDesk API HTTP {status}");
-    let detail = [
-        &body["message"],
-        &body["msg"],
-        &body["error"]["message"],
-        &body["error"],
-    ]
-    .into_iter()
-    .find_map(|field| {
-        field
-            .as_str()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-    });
-    if let Some(detail) = detail {
-        let mut detail = detail.to_owned();
-        for secret in secrets
-            .iter()
-            .copied()
-            .chain(
-                [
-                    "password",
-                    "access_token",
-                    "token",
-                    "secret",
-                    "refresh_token",
-                ]
-                .into_iter()
-                .filter_map(|key| body[key].as_str()),
-            )
-            .filter(|secret| !secret.is_empty())
-        {
-            detail = detail.replace(secret, "[redacted]");
-        }
-        let detail: String = detail
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .take(512)
-            .collect();
-        error.push_str(": ");
-        error.push_str(&detail);
-    } else if requires_totp(body) {
-        error.push_str(": Two-factor authentication (TOTP) required");
-    } else if status.is_success() {
-        error.push_str(": The server response did not contain a successful result");
-    }
-    error
-}
-
-fn transport_error(error: reqwest::Error) -> String {
-    let error = error.without_url();
-    let mut message = if error.is_timeout() {
-        "RustDesk API request timed out".to_owned()
-    } else {
-        format!("RustDesk API: {error}")
-    };
-    let mut cause = error.source();
-    while let Some(error) = cause {
-        let detail = error.to_string();
-        if !message.ends_with(&detail) {
-            message.push_str(": ");
-            message.push_str(&detail);
-        }
-        cause = error.source();
-    }
-    message
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-        thread,
-    };
-
-    #[test]
-    fn api_preserves_http_status_and_messages_without_credentials() {
-        for field in ["error", "message", "msg"] {
-            let body = json!({(field): "Wrong password TEST_PASSWORD; token TEST_TOKEN", "token": "TEST_TOKEN"});
-            let error = response_error(StatusCode::UNAUTHORIZED, &body, &["TEST_PASSWORD"]);
-            assert!(error.contains("401"));
-            assert!(error.contains("Wrong password"));
-            assert!(!error.contains("TEST_PASSWORD") && !error.contains("TEST_TOKEN"));
-        }
-        assert!(
-            response_error(StatusCode::FORBIDDEN, &json!({"totp_required": true}), &[])
-                .contains("TOTP")
-        );
-    }
-
-    #[test]
-    fn non_json_http_error_keeps_the_status() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut client, _) = listener.accept().unwrap();
-            let mut request = [0; 1024];
-            assert!(client.read(&mut request).unwrap() > 0);
-            client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops").unwrap();
-        });
-        let client = Client::builder()
-            .no_proxy()
-            .timeout(TIMEOUT)
-            .build()
-            .unwrap();
-        let response = json_response(client.get(format!("http://{address}/")), &[]);
-        server.join().unwrap();
-        assert!(response.unwrap_err().contains("503 Service Unavailable"));
-    }
-
-    #[test]
-    fn transport_causes_are_reported_without_request_urls() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        let client = Client::builder()
-            .no_proxy()
-            .timeout(TIMEOUT)
-            .build()
-            .unwrap();
-        let error = json_response(
-            client.get(format!("http://{address}/?token=TEST_TOKEN")),
-            &[],
-        )
-        .unwrap_err();
-        assert!(error.to_ascii_lowercase().contains("refused"), "{error}");
-        assert!(!error.contains("TEST_TOKEN"));
-    }
-
-    #[test]
-    fn request_timeout_has_an_actionable_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let (finished, done) = std::sync::mpsc::channel();
-        let server = thread::spawn(move || {
-            let (_connection, _) = listener.accept().unwrap();
-            done.recv_timeout(TIMEOUT).unwrap();
-        });
-        let client = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_millis(200))
-            .build()
-            .unwrap();
-        let error = json_response(client.get(format!("http://{address}/")), &[]).unwrap_err();
-        finished.send(()).unwrap();
-        server.join().unwrap();
-        assert!(error.contains("timed out"), "{error}");
-    }
 }

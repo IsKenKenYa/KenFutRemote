@@ -156,7 +156,7 @@ pub fn initialize_host() -> Result<(), String> {
     probe_hwcodec()?;
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(1)
         .thread_name("kfr-host-signal").build().map_err(|error| error.to_string())?;
-    crate::multiproto::ws_signal_client::start_process(runtime.handle(), true);
+    crate::multiproto::ws_signal_client::start_process(runtime.handle(), true, None);
     std::thread::Builder::new()
         .name("kfr-config-reload".into())
         .spawn(move || {

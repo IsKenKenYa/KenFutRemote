@@ -315,13 +315,7 @@ final class AppStore {
         eventTask = nil
         privacyScreen.deactivate()
         for input in streamInputs.values { input.detach() }
-        let service = rdService
-        await withCheckedContinuation { continuation in
-            service.sessionTeardownQueue.async {
-                service.closeAllSessionsSync()
-                continuation.resume()
-            }
-        }
+        await rdService.shutdownForExit()
     }
 
     private static func loadPreference<Value: Decodable>(

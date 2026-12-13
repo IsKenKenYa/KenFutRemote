@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    assembly::easytier::EasyTierSidecar,
+    assembly::Assembly,
     ffi::{EventCallback, INVALID, UNAVAILABLE},
     session::Connection,
 };
@@ -35,7 +35,7 @@ const OPTION_KFR_ACCESS_CODE: &str = "kfr-access-code";
 pub(crate) type Callback<T> = RwLock<Option<(T, usize)>>;
 
 pub(crate) struct Bridge {
-    pub(crate) easytier: EasyTierSidecar,
+    pub(crate) assembly: Arc<Mutex<Assembly>>,
     pub(crate) sessions: HashMap<u64, Arc<Connection>>,
     pub(crate) runtime: Runtime,
     pub(crate) events: Events,
@@ -207,7 +207,15 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
         .thread_name("kfr-rd")
         .build()
         .map_err(|_| UNAVAILABLE)?;
-    crate::multiproto::ws_signal_client::start_process(runtime.handle(), !service_running);
+    #[cfg(windows)]
+    let assembly_dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(UNAVAILABLE)?)
+        .join("KenFutRemote");
+    #[cfg(not(windows))]
+    let assembly_dir = PathBuf::from(path);
+    let assembly = Arc::new(Mutex::new(Assembly::new(assembly_dir)));
+    crate::multiproto::ws_signal_client::start_process(
+        runtime.handle(), !service_running, Some(assembly.clone()),
+    );
     let (events, mut receiver) = Events::channel();
     let callback = events.callback.clone();
     runtime.spawn(async move {
@@ -285,7 +293,7 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
         });
     runtime.spawn_blocking(crate::api::sync_self_device_if_logged_in);
     *state = Some(Bridge {
-        easytier: EasyTierSidecar::default(),
+        assembly,
         runtime,
         events,
         sessions: HashMap::new(),
@@ -309,10 +317,7 @@ pub(crate) fn shutdown() {
     let _lifecycle = LIFECYCLE.lock().unwrap();
     let _rpc = RPC.lock().unwrap();
     let bridge = STATE.lock().unwrap().take();
-    if let Some(mut bridge) = bridge {
-        if let Err(error) = bridge.easytier.stop() {
-            hbb_common::log::error!("Could not stop EasyTier during bridge shutdown: {error}");
-        }
+    if let Some(bridge) = bridge {
         crate::multiproto::ws_signal_client::stop_process();
         *bridge.events.callback.write().unwrap() = None;
         embedded_cm::clear_hook();
@@ -320,6 +325,13 @@ pub(crate) fn shutdown() {
             session.stop();
         }
         drop(bridge.runtime);
+        let mut assembly = bridge.assembly.lock().unwrap();
+        if let Err(error) = assembly.stop_mesh() {
+            hbb_common::log::error!("Could not stop EasyTier during bridge shutdown: {error}");
+        }
+        if let Err(error) = assembly.apollo.stop() {
+            hbb_common::log::error!("Could not stop Apollo during bridge shutdown: {error}");
+        }
         Config::reset_online();
     }
 }

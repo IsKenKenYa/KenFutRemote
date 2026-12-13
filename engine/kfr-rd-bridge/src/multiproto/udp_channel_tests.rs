@@ -8,9 +8,7 @@ use hbb_common::{
 };
 use librustdesk::{InvokeUiSession, kfr_video::{HostVideo, MediaEvent, MediaRequest, MediaRoute, VideoMedia, video_frames_sent}};
 use reqwest::Url;
-use rustls::{ServerConfig, crypto::ring::default_provider, pki_types::PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
-use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use super::*;
 use crate::{
@@ -21,29 +19,10 @@ use crate::{
         ws_signal_client::{CandidateKind, SignalClient, SignalConfig},
     },
     session_ui::SessionUi,
+    tests::TlsListener,
 };
 
 const ADMIN_TOKEN: &str = "TEST_ADMIN_TOKEN_FOR_KFRS";
-
-struct TlsListener(TcpListener, TlsAcceptor);
-
-impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (tcp, address) = self.0.accept().await.unwrap();
-            if let Ok(tls) = self.1.accept(tcp).await {
-                return (tls, address);
-            }
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0.local_addr()
-    }
-}
 
 async fn launch(directory: &Path) -> (kfr_server::ServerInfo, Vec<JoinHandle<()>>) {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -59,22 +38,12 @@ async fn launch(directory: &Path) -> (kfr_server::ServerInfo, Vec<JoinHandle<()>
     let state = kfr_server::State::open(directory, "127.0.0.1", ports, true, 200, ADMIN_TOKEN)
         .await
         .unwrap();
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.der().clone()],
-            PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        )
-        .unwrap();
     let info = state.info().clone();
     let router = state.router(None);
     let rendezvous = state.rendezvous(stun);
     let tasks = vec![
         tokio::spawn(async move {
-            axum::serve(TlsListener(tcp, Arc::new(config).into()), router)
+            axum::serve(TlsListener::new(tcp), router)
                 .await
                 .unwrap()
         }),

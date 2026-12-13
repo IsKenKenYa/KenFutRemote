@@ -15,6 +15,44 @@ if [[ "$binary" == *.exe ]]; then
     files=(Packet.dll "$binary")
 fi
 
+check_apollo() {
+    local directory name candidate script_dir project_dir
+    local names=(apollo sunshine) standard=()
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    project_dir=$(dirname -- "$script_dir")
+    case "$os" in
+        Darwin) standard=(/Applications/Sunshine.app/Contents/MacOS/sunshine) ;;
+        MINGW*|MSYS*|CYGWIN*)
+            names=(apollo.exe sunshine.exe)
+            standard=("C:/Program Files/Apollo/sunshine.exe" "C:/Program Files/Sunshine/sunshine.exe")
+            ;;
+    esac
+    if [[ -n "${KFR_APOLLO_BIN:-}" ]]; then
+        if [[ -f "$KFR_APOLLO_BIN" && -x "$KFR_APOLLO_BIN" ]]; then
+            printf 'Apollo/Sunshine installed: %s\n' "$KFR_APOLLO_BIN"
+        else
+            printf 'Apollo/Sunshine missing (KFR_APOLLO_BIN is not an executable)\n'
+        fi
+        return
+    fi
+    for directory in "$project_dir/apps/macos/.build/KenFutRemote.app/Contents/MacOS" \
+        "$project_dir/apps/macos/.build/KenFutRemote.app/Contents/Resources" "$bin_dir"; do
+        for name in "${names[@]}"; do
+            if [[ -f "$directory/$name" && -x "$directory/$name" ]]; then
+                printf 'Apollo/Sunshine installed: %s\n' "$directory/$name"
+                return
+            fi
+        done
+    done
+    for candidate in "${standard[@]}"; do
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
+            printf 'Apollo/Sunshine installed: %s\n' "$candidate"
+            return
+        fi
+    done
+    printf 'Apollo/Sunshine missing\n'
+}
+
 case "${1:-}" in
     --check)
         for file in "${files[@]}"; do
@@ -24,6 +62,7 @@ case "${1:-}" in
                 printf 'Missing: %s\n' "$bin_dir/$file"
             fi
         done
+        check_apollo
         exit 0
         ;;
     '') ;;

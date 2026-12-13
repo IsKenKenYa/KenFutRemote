@@ -42,6 +42,21 @@ pub(super) enum Control {
 }
 
 impl Connection<'_> {
+    pub(super) fn relay_pair(&self, message: Control) -> ApiResult<Option<Value>> {
+        let id = match &message {
+            Control::PairRequest(request) => &request.request_id,
+            Control::PairResponse(response) => &response.request_id,
+            _ => return self.assembly(message),
+        };
+        let request_id = valid_request_id(id).then(|| id.clone());
+        match self.assembly(message) {
+            Err(error) if request_id.is_some() => Ok(Some(json!({
+                "type": "error", "request_id": request_id, "error": error.message(),
+            }))),
+            result => result,
+        }
+    }
+
     pub(super) fn assembly(&self, message: Control) -> ApiResult<Option<Value>> {
         let from = self
             .registration
@@ -84,7 +99,8 @@ impl Connection<'_> {
             Control::PairRequest(request) => {
                 if request.pin.len() != 4
                     || !request.pin.bytes().all(|byte| byte.is_ascii_digit())
-                    || !(1..=256).contains(&request.client_name.len())
+                    || request.client_name.trim().is_empty()
+                    || request.client_name.chars().count() > 64
                     || !valid_request_id(&request.request_id)
                 {
                     return Err(ApiError::bad("invalid_apollo_pair_request"));

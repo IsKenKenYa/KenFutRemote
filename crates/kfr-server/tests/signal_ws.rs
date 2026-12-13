@@ -194,7 +194,7 @@ async fn assembly_messages_stay_within_the_account() {
     .await;
     assert_eq!(
         next(&mut a).await,
-        json!({"type":"error", "error":"peer_unavailable"})
+        json!({"type":"error", "request_id":"test-cross", "error":"peer_unavailable"})
     );
 
     send(
