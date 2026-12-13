@@ -195,10 +195,14 @@ struct SettingsSheetView: View {
             }
 
             MacSettingsGroup(title: "电源") {
-                MacSettingsRow(title: "始终保持唤醒（无连接时也不休眠）") {
-                    Toggle("始终保持唤醒（无连接时也不休眠）", isOn: $store.keepAwakeAlways)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
+                MacSettingsRow(title: "防止本机休眠", subtitle: "关闭时仅在会话期间保持唤醒") {
+                    Picker("防止本机休眠", selection: $store.sleepPreventionMode) {
+                        ForEach(SleepPreventionMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 180)
                 }
             }
 
@@ -219,7 +223,8 @@ struct SettingsSheetView: View {
 
     private var securityTab: some View {
         VStack(alignment: .leading, spacing: CcSpace.s4) {
-            PermanentPasswordSettingsView(service: store.rdService)
+            if !store.canEnableIncomingControl { ScreenRecordingWarning(store: store) }
+            PermanentPasswordSettingsView(store: store)
 
             MacSettingsGroup(title: "连接") {
                 MacSettingsRow(title: "断开连接时自动锁屏", subtitle: autoLockError) {
@@ -324,6 +329,8 @@ struct SettingsSheetView: View {
         )
 
         return VStack(alignment: .leading, spacing: CcSpace.s4) {
+            AssemblySettingsGroup(store: store)
+
             MacSettingsGroup(title: "画面") {
                 MacSettingsRow(
                     title: "采集分辨率",

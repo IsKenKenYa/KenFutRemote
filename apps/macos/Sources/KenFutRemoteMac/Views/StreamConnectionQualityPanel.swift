@@ -49,6 +49,9 @@ struct StreamConnectionQualityPanel: View {
                     .background(.quaternary, in: Capsule())
             }
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 5) {
+                if let engine = rdStats?.engine {
+                    metric("串流引擎", PreferredStreamEngine.sessionLabel(engine))
+                }
                 metric("RTT", format(rdStats?.rttMs ?? (isLocalMacLoopback ? 0 : nil), "%.0f ms"))
                 metric("帧率", format(positive(rdStats?.fps ?? measuredCaptureFps) ?? positive(measuredRenderFps), "%.0f FPS"))
                 metric("分辨率", resolutionLabel)

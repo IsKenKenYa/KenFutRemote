@@ -183,6 +183,7 @@ migrations/
 - `get_assembly_status` 返回 EasyTier、Apollo、最近 30 秒的 `peer_caps`、`moonlight_available` 和 `preferred_engine`。`get_preferred_engine` 读取偏好，`set_preferred_engine` 接收 `engine` 并将 `auto`、`apollo_moonlight` 或 `rustdesk` 存入本地配置。`peer_count` 统计 EasyTier 进程配置的引导节点。桥接退出时停止两个托管进程。
 - 控制与观看会话读取对端缓存的 `apollo_ready`。Moonlight 优先使用 LAN 发现缓存中同一网段的对端地址，其次将 EasyTier `mesh_ipv4` 的 GameStream 端口转发至回环。客户端证书、RSA 私钥和配对后的主机证书保存在用户配置目录的 `moonlight/` 下。`auto` 在 Apollo 不可用或首帧建立失败时连接 RustDesk。`apollo_moonlight` 显示连接错误。文件、终端和端口转发继续使用 RustDesk。
 - Moonlight 每进程支持一个媒体会话。macOS 的视频回调接收 H.264 或 HEVC Annex-B 数据。Windows 使用已有解码器将 Annex-B 转为 D3D11 共享句柄，交给同一个播放入口。会话统计与画质事件包含 `engine`，控制会话通过二进制批量输入及 `send_gamepad_event` 传送操作。
+- 两端的「设置 → 串流」可选择优先引擎、查看 Moonlight 和 EasyTier 状态，并启停已安装的 Apollo/Sunshine 宿主。「连接质量」显示当前会话所用的引擎。
 - EasyTier 客户端回环转发端口比 Apollo 主机端口高 1000，避免托管主机与客户端共用本机端口。
 - `kfr-moonlight` 编译 vendored Moonlight C、ENet 和 nanors。macOS 使用 SDK 的 Expat 与 Homebrew/OpenSSL，Linux 使用系统 OpenSSL 与 Expat 开发库，Windows vcpkg 安装 `openssl` 和 `expat`。
 
@@ -191,6 +192,8 @@ migrations/
 - **Windows**：桌面态进程内采集/编码/渲染与 `WDA_EXCLUDEFROMCAPTURE` 防窥隐私屏；`kfrd` 服务态负责 Session 0 活动控制台会话进程拉起（`WTSQueryUserToken`/`CreateProcessAsUserW`/`OpenInputDesktop`/`SetThreadDesktop`/`SendSAS`）、隐私屏 helper 托管与本地 IPC（服务态自身不采集桌面画面，IddCx 虚拟屏驱动分发待后续版本接入）。
 - **macOS**：ScreenCaptureKit/VideoToolbox 采集编码、TCC 权限引导、`CGVirtualDisplay` 运行期虚拟屏（主队列 `CFRelease`）及通过 `:52888` 远控开关与本地 IPC 调用。
 - **物理主机身份**：Windows `%LOCALAPPDATA%` 与 macOS `~/Library/Application Support` 下唯一状态根，读取失败/损坏即显式报错，不静默回退。
+- **防止本机休眠**：「关闭」仅在会话期间保持唤醒，「始终」在应用运行期间保持唤醒，「仅接通电源」在系统切换到电池供电时释放休眠限制。macOS 原有的布尔设置分别映射到「关闭」与「始终」，Windows 保留原有的默认唤醒行为。
+- **macOS 屏幕录制**：在系统设置授权后重启应用，才能在客户端启用远程协助、允许同账号控制或启动托管宿主。
 
 ## 历史遗留（已移除）
 

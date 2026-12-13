@@ -68,15 +68,50 @@ struct KfrRdSessionStats: Decodable, Sendable {
     let displayRefreshHz: UInt32?
     let effectiveCeilingMbps: UInt32?
     let ceilingReason: String?
+    let engine: String?
 
     private enum CodingKeys: String, CodingKey {
-        case fps, codec, width, height
+        case fps, codec, width, height, engine
         case rttMs = "rtt_ms", routeTag = "route_tag", bitrateKbps = "bitrate_kbps"
         case transportTier = "transport_tier", fecRecoveryRate = "fec_recovery_rate"
         case targetBitrateMbps = "target_bitrate_mbps", actualBitrateMbps = "actual_bitrate_mbps"
         case displayRefreshHz = "display_refresh_hz"
         case effectiveCeilingMbps = "effective_ceiling_mbps", ceilingReason = "ceiling_reason"
     }
+}
+
+enum PreferredStreamEngine: String, CaseIterable, Codable, Sendable {
+    case auto
+    case apolloMoonlight = "apollo_moonlight"
+    case rustdesk
+
+    var title: String {
+        switch self {
+        case .auto: "自动优选"
+        case .apolloMoonlight: "高刷低延迟"
+        case .rustdesk: "兼容模式"
+        }
+    }
+
+    static func sessionLabel(_ engine: String) -> String {
+        switch engine {
+        case apolloMoonlight.rawValue: "Apollo · Moonlight"
+        case rustdesk.rawValue: "RustDesk"
+        default: engine
+        }
+    }
+}
+
+struct AssemblyStatus: Decodable, Sendable {
+    struct Sidecar: Decodable, Sendable {
+        let available: Bool
+        let running: Bool
+    }
+
+    let moonlightAvailable: Bool
+    let preferredEngine: PreferredStreamEngine
+    let easytier: Sidecar
+    var apollo: Sidecar
 }
 
 enum KfrRdSessionMode: Int32, CaseIterable, Sendable {

@@ -1,9 +1,13 @@
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using KenFutRemote.WinUI.Diagnostics;
 using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Xaml;
 
 namespace KenFutRemote.WinUI.Bridge;
+
+internal enum SleepPreventionMode { Off, Always, AcPowerOnly }
 
 internal sealed class AppShellController : IDisposable
 {
@@ -12,6 +16,9 @@ internal sealed class AppShellController : IDisposable
     private Task _pendingSave = Task.CompletedTask;
     private readonly SemaphoreSlim _startupChange = new(1);
     private string? _localDeviceDisplayId;
+    private readonly WindowsSleepAssertion _sleepAssertion;
+    private bool _hasActiveSession;
+    private bool _closing;
 
     public KfrRdBridgeClient RustDesk { get; } = new();
     public GpuDiagnosticReport GpuReport { get; } = IntelGpuDiagnostics.Run();
@@ -20,6 +27,16 @@ internal sealed class AppShellController : IDisposable
     public KeyboardMapping KeyboardMapping => _preferences.KeyboardMapping;
     public ElementTheme AppTheme => _preferences.AppTheme;
     public bool AutoStartEnabled { get; private set; }
+    public SleepPreventionMode SleepPreventionMode
+    {
+        get => _preferences.SleepPreventionMode;
+        set
+        {
+            if (_closing || SleepPreventionMode == value) return;
+            SavePreferences(_preferences with { SleepPreventionMode = value });
+            RefreshSleepPrevention();
+        }
+    }
     public bool BlockLocalScreenOnControl
     {
         get => _preferences.BlockLocalScreenOnControl;
@@ -65,6 +82,20 @@ internal sealed class AppShellController : IDisposable
         {
             StartupPreferenceError = $"{StartupPreferenceError} 无法读取开机启动设置，请检查注册表权限。".Trim();
         }
+        _sleepAssertion = new WindowsSleepAssertion(Diagnostics);
+        RefreshSleepPrevention();
+    }
+
+    public void SetActiveSessions(bool hasActiveSession)
+    {
+        if (_hasActiveSession == hasActiveSession) return;
+        _hasActiveSession = hasActiveSession;
+        RefreshSleepPrevention();
+    }
+
+    public void RefreshSleepPrevention()
+    {
+        if (!_closing) _sleepAssertion.Update(SleepPreventionMode, _hasActiveSession);
     }
 
     private Task SavePreferences(WinUiPreferences next, Action? apply = null)
@@ -191,9 +222,90 @@ internal sealed class AppShellController : IDisposable
 
     public async Task CloseAsync()
     {
+        _closing = true;
         await _pendingSave;
         await Task.Run(Dispose);
     }
 
-    public void Dispose() => RustDesk.Dispose();
+    public void Dispose()
+    {
+        _sleepAssertion.Dispose();
+        RustDesk.Dispose();
+    }
+}
+
+internal sealed class WindowsSleepAssertion : IDisposable
+{
+    private const uint EsContinuous = 0x80000000;
+    private const uint EsSystemRequired = 0x00000001;
+    private const byte AcConnected = 1;
+    private readonly BlockingCollection<(SleepPreventionMode Mode, bool HasSession)> _updates = new();
+    private readonly WindowsDiagnosticsManager _diagnostics;
+    private readonly Thread _worker;
+
+    internal WindowsSleepAssertion(WindowsDiagnosticsManager diagnostics)
+    {
+        _diagnostics = diagnostics;
+        _worker = new Thread(Run) { IsBackground = true, Name = "KenFutRemote power" };
+        _worker.Start();
+    }
+
+    internal void Update(SleepPreventionMode mode, bool hasSession) => _updates.Add((mode, hasSession));
+
+    private void Run()
+    {
+        // Windows 将唤醒请求与调用线程绑定，设置和释放都在这里执行。
+        bool held = false;
+        foreach (var (mode, hasSession) in _updates.GetConsumingEnumerable())
+        {
+            bool required = mode switch
+            {
+                SleepPreventionMode.Off => hasSession,
+                SleepPreventionMode.Always => true,
+                SleepPreventionMode.AcPowerOnly => IsOnAcPower(),
+                _ => false,
+            };
+            if (held != required && SetAssertion(required)) held = required;
+        }
+        if (held) SetAssertion(false);
+    }
+
+    private bool IsOnAcPower()
+    {
+        if (GetSystemPowerStatus(out var status)) return status.AcLineStatus == AcConnected;
+        _diagnostics.Log("WARN", "power", $"无法读取当前电源（{Marshal.GetLastWin32Error()}）。");
+        return false;
+    }
+
+    private bool SetAssertion(bool required)
+    {
+        if (SetThreadExecutionState(EsContinuous | (required ? EsSystemRequired : 0u)) != 0) return true;
+        _diagnostics.Log("WARN", "power", required ? "无法防止本机休眠。" : "无法释放休眠限制。");
+        return false;
+    }
+
+    public void Dispose()
+    {
+        _updates.CompleteAdding();
+        _worker.Join();
+        _updates.Dispose();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SystemPowerStatus
+    {
+        public byte AcLineStatus;
+        public byte BatteryFlag;
+        public byte BatteryLifePercent;
+        public byte SystemStatusFlag;
+        public uint BatteryLifeTime;
+        public uint BatteryFullLifeTime;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint flags);
 }

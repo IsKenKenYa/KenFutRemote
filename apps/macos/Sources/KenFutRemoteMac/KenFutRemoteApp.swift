@@ -14,10 +14,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
-        store.onSleepPreventionChanged = { [weak self] shouldPreventSleep in
-            self?.updateSleepPrevention(shouldPreventSleep)
+        serviceHost.startPowerMonitoring()
+        store.onSleepPreventionChanged = { [weak self] mode, hasActiveSession in
+            self?.serviceHost.updateSleepPrevention(mode, hasActiveSession: hasActiveSession)
         }
-        updateSleepPrevention(store.shouldPreventSleep)
+        serviceHost.updateSleepPrevention(store.sleepPreventionMode, hasActiveSession: store.hasActiveSession)
         incomingApproval.configureNotifications()
         store.onIncomingRequestsChanged = { [weak self] previous in
             guard let self else { return }
@@ -25,14 +26,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Task { await store.bootstrap() }
         Task { await serviceHost.refreshServiceStatus() }
-    }
-
-    private func updateSleepPrevention(_ enabled: Bool) {
-        if enabled {
-            serviceHost.beginPreventSleep()
-        } else {
-            serviceHost.endPreventSleep()
-        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -59,7 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         store.onSleepPreventionChanged = nil
-        serviceHost.endPreventSleep()
+        serviceHost.stopPowerMonitoring()
         Task {
             await store.shutdownForExit()
             await serviceHost.waitForPowerUpdates()
@@ -102,9 +95,20 @@ struct KenFutRemoteApp: App {
         WindowGroup("远控画面", id: "stream-session", for: String.self) { $sessionId in
             if let id = sessionId, let session = store.activeSessionsById[id],
                let input = store.streamInputs[id] {
-                StreamSessionWindowHost(session: session, input: input, store: store)
-                    .frame(minWidth: 960, minHeight: 540)
-                    .preferredColorScheme(preferredScheme)
+                if let target = session.rdTarget, target.mode == .terminal {
+                    TerminalSessionView(service: store.rdService, peerId: session.device.id,
+                                        peerName: session.device.displayName, cachedPassword: target.password)
+                        .onDisappear { store.disconnect(sessionId: id) }
+                        .preferredColorScheme(preferredScheme)
+                } else if let target = session.rdTarget, target.mode == .fileTransfer {
+                    FileTransferSessionView(service: store.rdService, device: session.device, password: target.password)
+                        .onDisappear { store.disconnect(sessionId: id) }
+                        .preferredColorScheme(preferredScheme)
+                } else {
+                    StreamSessionWindowHost(session: session, input: input, store: store)
+                        .frame(minWidth: 960, minHeight: 540)
+                        .preferredColorScheme(preferredScheme)
+                }
             } else {
                 EndedStreamWindowAutoDismissView()
             }

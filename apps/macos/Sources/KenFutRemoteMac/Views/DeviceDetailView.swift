@@ -6,14 +6,17 @@ import SwiftUI
 struct DeviceDetailView: View {
     @Bindable var store: AppStore
     let device: DeviceItem
-    let onLaunchSession: (DeviceItem, Bool) -> Void
+    let onLaunchSession: (DeviceItem, KfrRdSessionMode) -> Void
     let onOpenStreamWindow: (String) -> Void
+    let peerActions: DevicePeerMenuActions
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var heroHovering = false
 
     private var activeForThisDevice: ActiveStreamSession? {
-        store.activeSession?.device.id == device.id ? store.activeSession : nil
+        store.activeSessionsById.values.first {
+            $0.device.id == device.id && ($0.rdTarget == nil || $0.rdTarget?.mode == .control || $0.rdTarget?.mode == .viewOnly)
+        }
     }
 
     private var isRustDesk: Bool { store.rustDeskPeers.contains { $0.id == device.id } }
@@ -74,7 +77,7 @@ struct DeviceDetailView: View {
             .buttonStyle(KfrActionButtonStyle(variant: .primary, large: true))
         } else if canLaunch {
             Button {
-                onLaunchSession(device, false)
+                onLaunchSession(device, .control)
             } label: {
                 HStack(spacing: CcSpace.s2) {
                     Text(device.isLocalPreview ? "本机画面自测" : "进入桌面")
@@ -124,10 +127,42 @@ struct DeviceDetailView: View {
     }
 
     private var heroToolStrip: some View {
-        toolStripButton(icon: .viewOnly, label: "仅观看", enabled: canLaunch) {
-            onLaunchSession(device, true)
+        HStack(spacing: 0) {
+            toolStripButton(icon: .fileTransfer, label: "文件传输", enabled: isRustDesk) {
+                onLaunchSession(device, .fileTransfer)
+            }
+            verticalDividerLine
+            toolStripButton(icon: .viewOnly, label: "仅观看", enabled: canLaunch) {
+                onLaunchSession(device, .viewOnly)
+            }
+            verticalDividerLine
+            toolStripButton(icon: .terminal, label: "终端", enabled: isRustDesk) {
+                onLaunchSession(device, .terminal)
+            }
+            if isRustDesk {
+                verticalDividerLine
+                Menu {
+                    peerActions
+                } label: {
+                    Image(systemName: KfrIcon.more.rawValue)
+                        .foregroundStyle(CcPalette.textSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("更多")
+                .help("更多")
+            }
         }
         .frame(height: 44)
+    }
+
+    private var verticalDividerLine: some View {
+        Rectangle()
+            .fill(CcPalette.borderHairline)
+            .frame(width: 1)
     }
 
     private func toolStripButton(
@@ -159,6 +194,24 @@ struct DeviceDetailView: View {
         Rectangle()
             .fill(CcPalette.borderHairline)
             .frame(height: 1)
+    }
+}
+
+struct DevicePeerMenuActions: View {
+    let device: DeviceItem
+    let toggleFavorite: (DeviceItem) -> Void
+    let editAlias: (DeviceItem) -> Void
+    let remove: (DeviceItem) -> Void
+
+    var body: some View {
+        Button(device.favorite == true ? "取消收藏" : "收藏", systemImage: KfrIcon.favorite.rawValue) {
+            toggleFavorite(device)
+        }
+        Button("编辑别名…", systemImage: KfrIcon.edit.rawValue) { editAlias(device) }
+        Divider()
+        Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive) {
+            remove(device)
+        }
     }
 }
 

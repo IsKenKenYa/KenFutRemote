@@ -162,13 +162,20 @@ struct MainSidebarView: View {
     }
 
     private func activeSessionBanner(_ session: ActiveStreamSession) -> some View {
-        Button {
+        let title = switch session.rdTarget?.mode {
+        case .fileTransfer?: "文件传输"
+        case .terminal?: "远程终端"
+        case .viewOnly?: "仅观看"
+        case nil: "本机预览"
+        default: "远程控制中"
+        }
+        return Button {
             openWindow(id: "stream-session", value: session.id)
         } label: {
             HStack(spacing: CcSpace.s2) {
                 CcStatusDot(color: CcPalette.overlayLiveDot)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("远程控制中")
+                    Text(title)
                         .font(CcType.bodySemibold)
                         .foregroundStyle(CcPalette.onAccent)
                     Text(session.device.displayName)
@@ -186,7 +193,7 @@ struct MainSidebarView: View {
             .background(CcPalette.accent, in: .rect(cornerRadius: CcRadius.row))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("返回正在进行的远控会话：\(session.device.displayName)")
+        .accessibilityLabel("返回\(title)会话，\(session.device.displayName)")
     }
 
     private var sidebarPermissionNotice: some View {
@@ -268,12 +275,11 @@ struct MainSidebarView: View {
                     DeviceDetailView(
                         store: store,
                         device: device,
-                        onLaunchSession: { dev, viewOnly in
-                            launchSession(device: dev, viewOnly: viewOnly)
-                        },
+                        onLaunchSession: launchSession,
                         onOpenStreamWindow: { sessionId in
                             openWindow(id: "stream-session", value: sessionId)
-                        }
+                        },
+                        peerActions: peerMenuActions(device)
                     )
                 } else {
                     emptyStage
@@ -281,15 +287,15 @@ struct MainSidebarView: View {
             case .directDevices:
                 DirectDevicesView(
                     store: store,
-                    onConnect: { launchSession(device: $0, viewOnly: false) },
+                    onConnect: { launchSession(device: $0, mode: .control) },
                     onRemove: { peerToRemove = $0 }
                 )
             case .allDevices:
                 DeviceGridView(
                     devices: store.rustDeskDevices,
                     onSelect: { device in store.selectedDestination = .device(device.id) },
-                    onConnect: { device in launchSession(device: device, viewOnly: false) },
-                    onWatch: { device in launchSession(device: device, viewOnly: true) },
+                    onConnect: { launchSession(device: $0, mode: .control) },
+                    onWatch: { launchSession(device: $0, mode: .viewOnly) },
                     onToggleFavorite: { device in toggleFavorite(device) },
                     onEditAddressBook: { device in beginEditAddressBook(device) },
                     onRevokeOrRemove: { peerToRemove = $0 },
@@ -398,15 +404,7 @@ struct MainSidebarView: View {
             }
             if store.rustDeskPeers.contains(where: { $0.id == device.id }) {
                 Divider()
-                Button(
-                    device.favorite == true ? "取消收藏" : "收藏设备",
-                    systemImage: KfrIcon.favorite.rawValue
-                ) { toggleFavorite(device) }
-                Button("编辑别名…", systemImage: KfrIcon.edit.rawValue) { beginEditAddressBook(device) }
-                Divider()
-                Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive) {
-                    peerToRemove = device
-                }
+                peerMenuActions(device)
             }
         } label: {
             Image(systemName: KfrIcon.more.rawValue)
@@ -497,10 +495,15 @@ struct MainSidebarView: View {
         }
     }
 
-    private func launchSession(device: DeviceItem, viewOnly: Bool) {
+    private func peerMenuActions(_ device: DeviceItem) -> DevicePeerMenuActions {
+        DevicePeerMenuActions(device: device, toggleFavorite: toggleFavorite,
+                              editAlias: beginEditAddressBook, remove: { peerToRemove = $0 })
+    }
+
+    private func launchSession(device: DeviceItem, mode: KfrRdSessionMode) {
         let session = device.id == "local-this-mac"
             ? store.openLocalPreview()
-            : store.openRustDeskSession(peerId: device.id, password: "", platform: device.platform, viewOnly: viewOnly)
+            : store.openRustDeskSession(peerId: device.id, password: "", platform: device.platform, mode: mode)
         openWindow(id: "stream-session", value: session.id)
     }
 

@@ -12,7 +12,7 @@ struct BatchB2Tests {
         #expect(store.settings == .default)
         #expect(store.streamKeyboardSettings == StreamKeyboardSettings())
         #expect(!store.diagnostics.verboseLoggingEnabled)
-        #expect(!store.keepAwakeAlways)
+        #expect(store.sleepPreventionMode == .off)
 
         store.settings.captureResolution = .nativeHiDPI
         store.settings.targetFps = 144
@@ -26,14 +26,14 @@ struct BatchB2Tests {
         store.streamKeyboardSettings.naturalScroll = true
         store.diagnostics.perfRecordingEnabled = true
         store.diagnostics.verboseLoggingEnabled = true
-        store.keepAwakeAlways = true
+        store.sleepPreventionMode = .acPowerOnly
 
         let restored = AppStore(defaults: defaults)
         #expect(restored.settings == store.settings)
         #expect(restored.streamKeyboardSettings == store.streamKeyboardSettings)
         #expect(restored.diagnostics.verboseLoggingEnabled)
         #expect(restored.diagnostics.perfRecordingEnabled)
-        #expect(restored.keepAwakeAlways)
+        #expect(restored.sleepPreventionMode == .acPowerOnly)
     }
 
     @Test func sessionStateDecodesPasswordChallenge() throws {
@@ -80,19 +80,15 @@ struct BatchB2Tests {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let store = AppStore(defaults: defaults)
-        #expect(!store.shouldPreventSleep)
-        store.keepAwakeAlways = true
-        #expect(store.shouldPreventSleep)
-        store.keepAwakeAlways = false
-        #expect(!store.shouldPreventSleep)
+        #expect(!store.hasActiveSession)
 
         let outbound = store.openRustDeskSession(peerId: "123", password: "", platform: .windows, viewOnly: true)
-        #expect(store.shouldPreventSleep)
+        #expect(store.hasActiveSession)
         store.applyRustDeskEvent(try decode(#"{"type":"incoming_connected","conn_id":42,"peer_id":"456","name":"Remote","ip":"127.0.0.1"}"#))
         store.disconnect(sessionId: outbound.id)
-        #expect(store.shouldPreventSleep)
+        #expect(store.hasActiveSession)
         store.applyRustDeskEvent(try decode(#"{"type":"incoming_closed","conn_id":42,"peer_id":"456"}"#))
-        #expect(!store.shouldPreventSleep)
+        #expect(!store.hasActiveSession)
     }
 
     private func decode(_ json: String) throws -> KfrRdEvent {

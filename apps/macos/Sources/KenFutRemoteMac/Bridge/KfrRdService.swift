@@ -86,6 +86,19 @@ actor KfrRdService {
         try connection().setAllowSameAccount(enabled)
     }
 
+    func getAssemblySettings() throws -> (PreferredStreamEngine, AssemblyStatus) {
+        let bridge = try connection()
+        return try (bridge.getPreferredEngine(), bridge.getAssemblyStatus())
+    }
+
+    func setPreferredEngine(_ engine: PreferredStreamEngine) throws -> PreferredStreamEngine {
+        try connection().setPreferredEngine(engine)
+    }
+
+    func setApolloHostEnabled(_ enabled: Bool) throws -> AssemblyStatus.Sidecar {
+        try connection().setApolloHostEnabled(enabled)
+    }
+
     func perform<T: Sendable>(_ command: @Sendable (KfrRdBridge) throws -> T) throws -> T {
         try command(connection())
     }

@@ -12,6 +12,8 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
     private readonly TextBlock _status = UiFactory.Caption("等待中", UiFactory.OverlayWarning, wrap: false);
     private readonly TextBlock _route;
     private readonly TextBlock? _transport;
+    private readonly Grid? _engineRow;
+    private readonly TextBlock? _engine;
     private readonly TextBlock _codec;
     private readonly TextBlock _resolution;
     private readonly TextBlock _fps;
@@ -49,7 +51,13 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
         metrics.Children.Add(header);
 
         _route = AddMetric(metrics, "路径");
-        if (!localPreview) _transport = AddMetric(metrics, "传输协议");
+        if (!localPreview)
+        {
+            _transport = AddMetric(metrics, "传输协议");
+            _engine = AddMetric(metrics, "串流引擎", out var engineRow);
+            _engineRow = engineRow;
+            _engineRow.Visibility = Visibility.Collapsed;
+        }
         _codec = AddMetric(metrics, localPreview ? "像素格式" : "编码");
         _resolution = AddMetric(metrics, "分辨率");
         metrics.Children.Add(new Border { Background = UiFactory.OverlayBorder, Height = 1 });
@@ -129,6 +137,17 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
     {
         var remote = _remote;
         var local = _preview;
+        if (_engineRow is not null && _engine is not null)
+        {
+            _engineRow.Visibility = remote?.Engine is null ? Visibility.Collapsed : Visibility.Visible;
+            _engine.Text = remote?.Engine switch
+            {
+                KfrRdPreferredEngine.ApolloMoonlight => "Apollo · Moonlight",
+                KfrRdPreferredEngine.RustDesk => "RustDesk",
+                { } name => name,
+                _ => "",
+            };
+        }
         string? codec = remote?.Codec ?? local?.PixelFormat;
         _codec.Text = string.IsNullOrWhiteSpace(codec) ? "—" : codec;
         _resolution.Text = remote is { Width: > 0, Height: > 0 }
@@ -172,9 +191,11 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
         return label is null ? $"{mbps} Mbps" : $"{mbps} Mbps · {label}";
     }
 
-    private static TextBlock AddMetric(StackPanel metrics, string label)
+    private static TextBlock AddMetric(StackPanel metrics, string label) => AddMetric(metrics, label, out _);
+
+    private static TextBlock AddMetric(StackPanel metrics, string label, out Grid row)
     {
-        var row = new Grid { ColumnSpacing = 12 };
+        row = new Grid { ColumnSpacing = 12 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition());
         row.Children.Add(UiFactory.Caption(label, UiFactory.OverlayText, wrap: false));

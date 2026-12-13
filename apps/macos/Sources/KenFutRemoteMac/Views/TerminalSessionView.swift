@@ -31,7 +31,7 @@ struct TerminalSessionView: View {
     let peerId: String
     let peerName: String
     let cachedPassword: String?
-    let onAuthenticated: (String) -> Void
+    var onAuthenticated: ((String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var handle: UInt64?
     @State private var attempt = UUID()
@@ -125,7 +125,7 @@ struct TerminalSessionView: View {
                     if event.type == .sessionState {
                         if event.state == "connected", openingSize == nil {
                             challenge = nil
-                            onAuthenticated(password)
+                            onAuthenticated?(password)
                             status = "正在打开远端终端…"
                             guard let terminalSize = surface.gridSize ?? size ?? TerminalSize(columns: 80, rows: 24) else {
                                 throw KfrRdBridgeError.invalidResponse("读取终端尺寸")

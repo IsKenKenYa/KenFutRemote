@@ -20,7 +20,7 @@ struct IncomingPrivacyTests {
     }
 
     @Test
-    func privacyStartsOnConnectAndEndsWhenTheLastControllerCloses() async throws {
+    func privacyFollowsScreenRecordingPermissionAndEndsWithTheLastController() async throws {
         _ = NSApplication.shared
         let suite = "kfr.tests.incoming-privacy.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -32,6 +32,7 @@ struct IncomingPrivacyTests {
         let firstClosed = try peerEvent("incoming_closed", id: 1, authorized: true)
         let secondClosed = try peerEvent("incoming_closed", id: 2, authorized: true)
         let store = AppStore(defaults: defaults)
+        let mayReceiveControl = store.canEnableIncomingControl
 
         store.applyRustDeskEvent(first)
         #expect(!store.privacyScreen.isActive)
@@ -44,10 +45,10 @@ struct IncomingPrivacyTests {
 
         store.applyRustDeskEvent(first)
         #expect(store.incomingRequests.isEmpty)
-        #expect(store.privacyScreen.isActive)
+        #expect(store.privacyScreen.isActive == mayReceiveControl)
         store.applyRustDeskEvent(second)
         store.applyRustDeskEvent(firstClosed)
-        #expect(store.privacyScreen.isActive)
+        #expect(store.privacyScreen.isActive == mayReceiveControl)
         store.applyRustDeskEvent(secondClosed)
         #expect(!store.privacyScreen.isActive)
         await store.shutdownForExit()

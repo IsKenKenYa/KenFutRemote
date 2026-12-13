@@ -141,7 +141,7 @@ struct IncomingRequestDialogView: View {
                 .buttonStyle(KfrActionButtonStyle(variant: .primary))
                 .frame(maxWidth: .infinity)
                 .keyboardShortcut(.defaultAction)
-                .disabled(busy)
+                .disabled(busy || !store.canEnableIncomingControl)
             }
         }
         .padding(CcSpace.s5)
@@ -164,7 +164,7 @@ final class IncomingRequestPresenter: NSObject, UNUserNotificationCenterDelegate
     }
 
     func update(store: AppStore, previous: [KfrRdIncomingPeer]) {
-        let requests = store.incomingRequests
+        let requests = store.canEnableIncomingControl ? store.incomingRequests : []
         if let peer = requests.first {
             if displayedPeerId != peer.id {
                 let approvalPanel = panel ?? makePanel()
@@ -237,8 +237,57 @@ final class IncomingRequestPresenter: NSObject, UNUserNotificationCenterDelegate
 }
 
 /// 设置「安全」页签中的访问权限与密码分组表单。
+struct ScreenRecordingWarning: View {
+    let store: AppStore
+    @State private var couldNotOpenSettings = false
+
+    var body: some View {
+        HStack(spacing: CcSpace.s3) {
+            Label(AppStore.screenRecordingRequiredMessage, systemImage: KfrIcon.warning.rawValue)
+                .font(CcType.footnote)
+                .foregroundStyle(CcPalette.textPrimary)
+            Spacer(minLength: CcSpace.s2)
+            Button("打开系统设置") {
+                Task {
+                    do { try await store.permissions.openSystemSettings(for: .screenCapture) }
+                    catch { couldNotOpenSettings = true }
+                }
+            }
+            .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+        }
+        .padding(CcSpace.s3)
+        .background(CcPalette.warningBg, in: .rect(cornerRadius: CcRadius.row))
+        .alert("无法打开系统设置", isPresented: $couldNotOpenSettings) {
+            Button("好", role: .cancel) { couldNotOpenSettings = false }
+        } message: {
+            Text("请在「隐私与安全性」中打开「屏幕与系统音频录制」。")
+        }
+    }
+}
+
+struct RemoteAssistPermissionToggle: View {
+    let store: AppStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: CcSpace.s2) {
+            Toggle("允许他人远程协助", isOn: Binding(
+                get: { store.remoteAssistEnabled == true },
+                set: { enabled in Task { await store.updateRemoteAssist(enabled) } }
+            ))
+            .toggleStyle(.switch)
+            .disabled(store.remoteAssistEnabled == nil || store.updatingRemoteAssist
+                      || (!store.canEnableIncomingControl && store.remoteAssistEnabled != true))
+
+            if let error = store.remoteAssistError {
+                Text(error).font(CcType.footnote).foregroundStyle(CcPalette.danger)
+            }
+        }
+    }
+}
+
 struct PermanentPasswordSettingsView: View {
-    let service: KfrRdService
+    let store: AppStore
+    private var service: KfrRdService { store.rdService }
     @State private var status: KfrRdPermanentPasswordStatus?
     @State private var password = ""
     @State private var busy = false
@@ -252,16 +301,21 @@ struct PermanentPasswordSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: CcSpace.s4) {
             MacSettingsGroup(title: "访问权限") {
+                MacSettingsRow(title: "允许他人远程协助") {
+                    RemoteAssistPermissionToggle(store: store)
+                        .labelsHidden()
+                }
+                MacFormDivider()
                 MacSettingsRow(
                     title: "允许同账号设备控制本机",
                     subtitle: "已登录同一账号的设备可以直接连接"
                 ) {
                     Toggle("允许同账号设备控制本机", isOn: Binding(
-                        get: { status?.allowSameAccount ?? true },
+                        get: { status?.allowSameAccount == true },
                         set: { enabled in
                             Task {
                                 await update {
-                                    try await service.setAllowSameAccount(enabled)
+                                    try await store.setAllowSameAccount(enabled)
                                     status?.allowSameAccount = enabled
                                 }
                             }
@@ -269,9 +323,10 @@ struct PermanentPasswordSettingsView: View {
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
-                    .disabled(status == nil || busy)
+                    .disabled(status == nil || busy || (!store.canEnableIncomingControl && status?.allowSameAccount != true))
                 }
             }
+            .task { await store.updateRemoteAssist() }
 
             MacSettingsGroup(title: "密码") {
                 MacSettingsRow(title: "密码验证方式") {

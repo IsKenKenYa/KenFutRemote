@@ -1,5 +1,5 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// 原生 Win32 系统托盘常驻、防休眠（SetThreadExecutionState）与 Session 0 系统服务管理。
+// 原生 Win32 系统托盘常驻与 Session 0 系统服务管理。
 
 using System.ComponentModel;
 using System.Diagnostics;
@@ -13,6 +13,9 @@ internal sealed class WindowsSystemTray : IDisposable
     private const uint WmUser = 0x0400;
     private const uint WmTrayIcon = WmUser + 0x51;
     private const uint WmCommand = 0x0111;
+    private const uint WmPowerBroadcast = 0x0218;
+    private const uint PbtApmPowerStatusChange = 0x000A;
+    private const uint PbtApmResumeAutomatic = 0x0012;
     private const uint WmLButtonUp = 0x0202;
     private const uint WmLButtonDblClk = 0x0203;
     private const uint WmRButtonUp = 0x0205;
@@ -33,9 +36,6 @@ internal sealed class WindowsSystemTray : IDisposable
     private const uint TpmRightButton = 0x0002;
     private const uint TpmReturnCmd = 0x0100;
 
-    private const uint EsContinuous = 0x80000000;
-    private const uint EsSystemRequired = 0x00000001;
-
     private const uint CmdShowWindow = 1001;
     private const uint CmdInstallService = 1002;
     private const uint CmdExitUiOnly = 1003;
@@ -51,6 +51,7 @@ internal sealed class WindowsSystemTray : IDisposable
     private readonly DispatcherQueue _dispatcher = DispatcherQueue.GetForCurrentThread();
     private readonly Action _onShow;
     private readonly Action _onExit;
+    private readonly Action _onPowerChanged;
     private readonly WndProcDelegate _wndProc;
     private IntPtr _hwnd;
     private IntPtr _hIcon;
@@ -61,12 +62,12 @@ internal sealed class WindowsSystemTray : IDisposable
 
     internal bool IsIconAdded => _iconAdded;
 
-    internal WindowsSystemTray(Action onShow, Action onExit)
+    internal WindowsSystemTray(Action onShow, Action onExit, Action onPowerChanged)
     {
         _onShow = onShow;
         _onExit = onExit;
+        _onPowerChanged = onPowerChanged;
         _wndProc = WindowProc;
-        SetThreadExecutionState(EsContinuous | EsSystemRequired);
         InitializeHiddenWindowAndIcon();
     }
 
@@ -218,6 +219,12 @@ internal sealed class WindowsSystemTray : IDisposable
             HandleMenuCommand((uint)wParam.ToInt64() & 0xFFFF);
             return IntPtr.Zero;
         }
+        else if (msg == WmPowerBroadcast && !_disposed &&
+                 wParam.ToInt64() is PbtApmPowerStatusChange or PbtApmResumeAutomatic)
+        {
+            _onPowerChanged();
+            return new IntPtr(1);
+        }
         return DefWindowProc(hWnd, msg, wParam, lParam);
     }
 
@@ -336,7 +343,6 @@ internal sealed class WindowsSystemTray : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        SetThreadExecutionState(EsContinuous);
         if (_iconAdded && _hwnd != IntPtr.Zero)
         {
             var nid = CreateNotifyIconData();
@@ -433,9 +439,6 @@ internal sealed class WindowsSystemTray : IDisposable
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandle(string? lpModuleName);
-
-    [DllImport("kernel32.dll")]
-    private static extern uint SetThreadExecutionState(uint esFlags);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern ushort RegisterClassEx(ref WndClassEx lpwcx);

@@ -5,6 +5,7 @@ using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 
 namespace KenFutRemote.WinUI.Views;
@@ -178,6 +179,19 @@ internal static class SettingsView
         });
         panel.Children.Add(UiFactory.SettingsCard(
             "\uE793", "外观", "切换浅色、深色或跟随系统主题", themeSelector));
+
+        panel.Children.Add(UiFactory.SettingsGroupTitle("电源"));
+        var sleepMode = new ComboBox
+        {
+            ItemsSource = new[] { "关闭", "始终", "仅接通电源" },
+            SelectedIndex = (int)shell.SleepPreventionMode,
+        };
+        AutomationProperties.SetName(sleepMode, "防止本机休眠");
+        sleepMode.SelectionChanged += (_, _) =>
+        {
+            if (sleepMode.SelectedIndex >= 0) shell.SleepPreventionMode = (SleepPreventionMode)sleepMode.SelectedIndex;
+        };
+        panel.Children.Add(UiFactory.SettingsCard(KfrIcons.Power, "防止本机休眠", "关闭时仅在会话期间保持唤醒", sleepMode));
 
         panel.Children.Add(UiFactory.SettingsGroupTitle("被控"));
         var privacyToggle = UiFactory.SettingsToggle(shell.BlockLocalScreenOnControl);
@@ -427,7 +441,9 @@ internal static class SettingsView
         var panel = new StackPanel { Spacing = 4 };
         var feedback = UiFactory.Caption("");
 
-        panel.Children.Add(UiFactory.SettingsGroupTitle("画面", isFirst: true));
+        panel.Children.Add(UiFactory.SettingsGroupTitle("超级拼装引擎", isFirst: true));
+        panel.Children.Add(AssemblySettingsView.Build(shell.RustDesk));
+        panel.Children.Add(UiFactory.SettingsGroupTitle("画面"));
         var presetWarning = new InfoBar
         {
             Severity = InfoBarSeverity.Warning,

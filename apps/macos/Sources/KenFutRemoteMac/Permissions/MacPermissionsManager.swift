@@ -233,10 +233,9 @@ public final class MacPermissionsManager {
         refreshAllNoPrompt()
     }
 
-    public func openSystemSettings(for kind: MacPermissionKind) {
-        if let url = kind.systemSettingsURL {
-            NSWorkspace.shared.open(url)
-        }
+    public func openSystemSettings(for kind: MacPermissionKind) async throws {
+        guard let url = kind.systemSettingsURL else { throw URLError(.badURL) }
+        _ = try await NSWorkspace.shared.open(url, configuration: NSWorkspace.OpenConfiguration())
     }
 
     /// Cleanly relaunches the `.app` bundle via LaunchServices so newly granted TCC permissions take effect.

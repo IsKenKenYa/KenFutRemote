@@ -140,7 +140,27 @@ public sealed record KfrRdSessionStats(
     [property: JsonPropertyName("actual_bitrate_mbps")] double? ActualBitrateMbps = null,
     [property: JsonPropertyName("display_refresh_hz")] int? DisplayRefreshHz = null,
     [property: JsonPropertyName("effective_ceiling_mbps")] uint? EffectiveCeilingMbps = null,
-    [property: JsonPropertyName("ceiling_reason")] string? CeilingReason = null);
+    [property: JsonPropertyName("ceiling_reason")] string? CeilingReason = null,
+    [property: JsonPropertyName("engine")] string? Engine = null);
+
+internal sealed record KfrRdPreferredEngine([property: JsonPropertyName("engine")] string Engine)
+{
+    internal const string Auto = "auto";
+    internal const string ApolloMoonlight = "apollo_moonlight";
+    internal const string RustDesk = "rustdesk";
+}
+
+internal sealed record KfrRdSidecarStatus(
+    [property: JsonPropertyName("available")] bool Available,
+    [property: JsonPropertyName("running")] bool Running);
+
+internal sealed record KfrRdAssemblyStatus(
+    [property: JsonPropertyName("moonlight_available")] bool MoonlightAvailable,
+    [property: JsonPropertyName("easytier")] KfrRdSidecarStatus EasyTier,
+    [property: JsonPropertyName("apollo")] KfrRdSidecarStatus Apollo);
+
+internal sealed record KfrRdApolloHostResult(
+    [property: JsonPropertyName("apollo")] KfrRdSidecarStatus Apollo);
 
 public sealed record KfrRdServiceStatus(
     [property: JsonPropertyName("installed")] bool Installed,
@@ -382,6 +402,18 @@ public sealed class KfrRdBridgeClient : IDisposable
 
     internal Task<KfrRdAutoLock> GetAutoLockOnDisconnectAsync() =>
         Task.Run(() => Call<KfrRdAutoLock>("get_auto_lock_on_disconnect", "读取断开时锁屏设置"));
+
+    internal Task<KfrRdPreferredEngine> GetPreferredEngineAsync() =>
+        Task.Run(() => Call<KfrRdPreferredEngine>("get_preferred_engine", "读取优先引擎"));
+
+    internal Task<KfrRdPreferredEngine> SetPreferredEngineAsync(string engine) =>
+        Task.Run(() => Call<KfrRdPreferredEngine>("set_preferred_engine", "更新优先引擎", new { engine }));
+
+    internal Task<KfrRdAssemblyStatus> GetAssemblyStatusAsync() =>
+        Task.Run(() => Call<KfrRdAssemblyStatus>("get_assembly_status", "读取拼装引擎状态"));
+
+    internal Task<KfrRdApolloHostResult> SetApolloHostEnabledAsync(bool enabled) =>
+        Task.Run(() => Call<KfrRdApolloHostResult>("set_apollo_host_enabled", "更新 Apollo/Sunshine 宿主", new { enabled }));
 
     public KfrRdLocalIdentity GetLocalIdentity()
     {

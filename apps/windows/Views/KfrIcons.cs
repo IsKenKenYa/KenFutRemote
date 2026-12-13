@@ -8,6 +8,10 @@ namespace KenFutRemote.WinUI.Views;
 
 internal static class KfrIcons
 {
+    internal const string Power = "\uE708";
+    internal const string StreamEngine = "\uE7F8";
+    internal const string Host = "\uE977";
+
     private static readonly Dictionary<string, SvgImageSource> Brands = [];
 
     public static Border PlatformBadge(DevicePlatform platform, double size)

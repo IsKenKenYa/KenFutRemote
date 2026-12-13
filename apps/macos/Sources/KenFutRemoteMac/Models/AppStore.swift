@@ -13,14 +13,16 @@ enum MainNavDestination: Hashable {
 @MainActor
 @Observable
 final class AppStore {
-    let permissions = MacPermissionsManager()
+    let permissions: MacPermissionsManager
+    private let screenRecordingGrantedAtLaunch: Bool
     let diagnostics: MacDiagnosticsManager
     let privacyScreen = MacPrivacyScreenController()
     let rdService = KfrRdService()
     let ownedDevices: [DeviceItem]
     private let defaults: UserDefaults
     private static let autoPrivacyScreenKey = "kfr.autoPrivacyScreenOnIncoming"
-    private static let keepAwakeKey = "kfr.keepAwakeAlways"
+    private static let legacyKeepAwakeKey = "kfr.keepAwakeAlways"
+    private static let sleepPreventionKey = "kfr.sleepPreventionMode"
     private static let streamSettingsKey = "kfr.streamSettings"
     private static let keyboardSettingsKey = "kfr.streamKeyboardSettings"
     var rdIdentity: KfrRdLocalIdentity?
@@ -33,11 +35,14 @@ final class AppStore {
     private(set) var incomingControllers: [KfrRdIncomingPeer] = [] {
         didSet {
             if oldValue.isEmpty != incomingControllers.isEmpty {
-                onSleepPreventionChanged?(shouldPreventSleep)
+                onSleepPreventionChanged?(sleepPreventionMode, hasActiveSession)
             }
         }
     }
     private(set) var pendingIncomingActions: Set<UInt32> = []
+    private(set) var remoteAssistEnabled: Bool?
+    private(set) var updatingRemoteAssist = false
+    private(set) var remoteAssistError: String?
 
     var settings: StreamSettings {
         didSet { savePreference(settings, key: Self.streamSettingsKey) }
@@ -47,7 +52,7 @@ final class AppStore {
     private(set) var activeSessionsById: [String: ActiveStreamSession] = [:] {
         didSet {
             if oldValue.isEmpty != activeSessionsById.isEmpty {
-                onSleepPreventionChanged?(shouldPreventSleep)
+                onSleepPreventionChanged?(sleepPreventionMode, hasActiveSession)
             }
         }
     }
@@ -60,24 +65,29 @@ final class AppStore {
     var autoPrivacyScreenOnIncoming: Bool {
         didSet { defaults.set(autoPrivacyScreenOnIncoming, forKey: Self.autoPrivacyScreenKey) }
     }
-    var keepAwakeAlways: Bool {
+    var sleepPreventionMode: SleepPreventionMode {
         didSet {
-            defaults.set(keepAwakeAlways, forKey: Self.keepAwakeKey)
-            onSleepPreventionChanged?(shouldPreventSleep)
+            defaults.set(sleepPreventionMode.rawValue, forKey: Self.sleepPreventionKey)
+            onSleepPreventionChanged?(sleepPreventionMode, hasActiveSession)
         }
     }
-    var shouldPreventSleep: Bool {
-        keepAwakeAlways || !activeSessionsById.isEmpty || !incomingControllers.isEmpty
+    var hasActiveSession: Bool {
+        !activeSessionsById.isEmpty || !incomingControllers.isEmpty
     }
     var alertMessage: String?
     private var hostBridge: KfrRdBridge?
     var engineAbiVersion: UInt32? { hostBridge?.abiVersion }
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored var onIncomingRequestsChanged: (([KfrRdIncomingPeer]) -> Void)?
-    @ObservationIgnored var onSleepPreventionChanged: ((Bool) -> Void)?
+    @ObservationIgnored var onSleepPreventionChanged: ((SleepPreventionMode, Bool) -> Void)?
     @ObservationIgnored var showSettings: (() -> Void)?
 
     init(defaults: UserDefaults = .standard) {
+        let permissions = MacPermissionsManager()
+        self.permissions = permissions
+        screenRecordingGrantedAtLaunch = Self.permitsIncomingControl(
+            screenRecording: permissions.states[.screenCapture] ?? .unknown
+        )
         self.defaults = defaults
         let diagnostics = MacDiagnosticsManager(defaults: defaults)
         self.diagnostics = diagnostics
@@ -86,7 +96,11 @@ final class AppStore {
         streamKeyboardSettings = Self.loadPreference(StreamKeyboardSettings(), defaults: defaults,
                                                      key: Self.keyboardSettingsKey, diagnostics: diagnostics)
         autoPrivacyScreenOnIncoming = defaults.bool(forKey: Self.autoPrivacyScreenKey)
-        keepAwakeAlways = defaults.bool(forKey: Self.keepAwakeKey)
+        if let saved = defaults.string(forKey: Self.sleepPreventionKey) {
+            sleepPreventionMode = SleepPreventionMode(rawValue: saved) ?? .off
+        } else {
+            sleepPreventionMode = defaults.bool(forKey: Self.legacyKeepAwakeKey) ? .always : .off
+        }
         let screen = NSScreen.main
         let width = Int((screen?.frame.width ?? 0) * (screen?.backingScaleFactor ?? 1))
         let height = Int((screen?.frame.height ?? 0) * (screen?.backingScaleFactor ?? 1))
@@ -167,12 +181,55 @@ final class AppStore {
         }
     }
 
+    nonisolated static func permitsIncomingControl(
+        screenRecording: PermissionGrantState, grantedAtLaunch: Bool = true
+    ) -> Bool {
+        grantedAtLaunch && screenRecording == .granted
+    }
+
+    var canEnableIncomingControl: Bool {
+        Self.permitsIncomingControl(
+            screenRecording: permissions.states[.screenCapture] ?? .unknown,
+            grantedAtLaunch: screenRecordingGrantedAtLaunch
+        )
+    }
+
+    nonisolated static let screenRecordingRequiredMessage = "接收远程连接需要屏幕录制权限。授权后请重启应用。"
+
+    func requireIncomingControlPermission(enabling: Bool) throws {
+        if enabling && !canEnableIncomingControl {
+            throw IncomingControlPermissionError.screenRecordingRequired
+        }
+    }
+
+    func setAllowSameAccount(_ enabled: Bool) async throws {
+        try requireIncomingControlPermission(enabling: enabled)
+        try await rdService.setAllowSameAccount(enabled)
+    }
+
+    func updateRemoteAssist(_ enabled: Bool? = nil) async {
+        guard !updatingRemoteAssist else { return }
+        updatingRemoteAssist = true
+        remoteAssistError = nil
+        defer { updatingRemoteAssist = false }
+        do {
+            try requireIncomingControlPermission(enabling: enabled == true)
+            remoteAssistEnabled = try await rdService.perform { bridge in
+                if let enabled { return try bridge.setRemoteAssistEnabled(enabled) }
+                return try bridge.getRemoteAssistEnabled()
+            }
+        } catch {
+            remoteAssistError = error.localizedDescription
+        }
+    }
+
     func respondToIncoming(_ action: KfrRdIncomingAction, peer: KfrRdIncomingPeer) async {
         let matching = action == .disconnect ? incomingControllers : incomingRequests
         guard let hostBridge, matching.contains(where: { $0.id == peer.id }),
               pendingIncomingActions.insert(peer.id).inserted else { return }
         defer { pendingIncomingActions.remove(peer.id) }
         do {
+            try requireIncomingControlPermission(enabling: action == .accept)
             try await Task.detached(priority: .userInitiated) {
                 try hostBridge.incoming(action, connectionId: peer.id)
             }.value
@@ -188,6 +245,9 @@ final class AppStore {
             if peer.authorized == false, !incomingRequests.contains(where: { $0.id == peer.id }),
                !incomingControllers.contains(where: { $0.id == peer.id }) {
                 incomingRequests.append(peer)
+                if !canEnableIncomingControl {
+                    Task { await respondToIncoming(.reject, peer: peer) }
+                }
             }
         case .incomingConnected(let peer):
             incomingRequests.removeAll { $0.id == peer.id }
@@ -196,7 +256,11 @@ final class AppStore {
             } else {
                 incomingControllers.append(peer)
             }
-            if autoPrivacyScreenOnIncoming { privacyScreen.activate(muteLocalSpeaker: true) }
+            if !canEnableIncomingControl {
+                Task { await respondToIncoming(.disconnect, peer: peer) }
+            } else if autoPrivacyScreenOnIncoming {
+                privacyScreen.activate(muteLocalSpeaker: true)
+            }
         case .incomingClosed(let peer):
             incomingRequests.removeAll { $0.id == peer.connectionId }
             incomingControllers.removeAll { $0.id == peer.connectionId }
@@ -273,12 +337,18 @@ final class AppStore {
     func openRustDeskSession(
         peerId: String, password: String, platform: DevicePlatform, viewOnly: Bool
     ) -> ActiveStreamSession {
+        openRustDeskSession(peerId: peerId, password: password, platform: platform,
+                            mode: viewOnly ? .viewOnly : .control)
+    }
+
+    func openRustDeskSession(
+        peerId: String, password: String, platform: DevicePlatform, mode: KfrRdSessionMode
+    ) -> ActiveStreamSession {
         let device = rustDeskDevices.first(where: { $0.id == peerId }) ?? DeviceItem(
             id: peerId, displayName: peerId, platform: platform, isOnline: false, route: .l1DirectUdp
         )
         return registerSession(
-            device: device, target: KfrRdTarget(password: password, mode: viewOnly ? .viewOnly : .control),
-            viewOnly: viewOnly
+            device: device, target: KfrRdTarget(password: password, mode: mode), viewOnly: mode != .control
         )
     }
 
@@ -337,6 +407,12 @@ final class AppStore {
             alertMessage = "无法保存设置，请重试。"
         }
     }
+}
+
+private enum IncomingControlPermissionError: LocalizedError {
+    case screenRecordingRequired
+
+    var errorDescription: String? { AppStore.screenRecordingRequiredMessage }
 }
 
 enum StreamInputEvent: Equatable, Sendable {

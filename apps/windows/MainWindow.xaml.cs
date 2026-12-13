@@ -56,7 +56,8 @@ public sealed partial class MainWindow : Window
             {
                 _exitRequested = true;
                 Close();
-            }));
+            }),
+            onPowerChanged: _ctrl.RefreshSleepPrevention);
         RefreshAll();
         _ctrl.RustDesk.EventReceived += OnRustDeskEvent;
         _ctrl.ThemeChanged += ApplyRequestedTheme;
@@ -294,6 +295,7 @@ public sealed partial class MainWindow : Window
         if (!tool) DisconnectActiveSession();
         var window = new StreamSessionWindow(session, _ctrl, OnSessionClosed, OpenToolSession);
         _sessions.Add(window);
+        UpdateSleepPrevention();
         if (!tool)
         {
             _streamWindow = window;
@@ -308,11 +310,15 @@ public sealed partial class MainWindow : Window
     private void OnSessionClosed(StreamSessionWindow window)
     {
         _sessions.Remove(window);
+        UpdateSleepPrevention();
         if (!ReferenceEquals(_streamWindow, window)) return;
         _streamWindow = null;
         _activeSession = null;
         RefreshAll();
     }
+
+    private void UpdateSleepPrevention() =>
+        _ctrl.SetActiveSessions(_sessions.Count != 0 || _incomingConnected.Count != 0);
 
     private void DisconnectActiveSession()
     {
@@ -360,11 +366,13 @@ public sealed partial class MainWindow : Window
             case "incoming_connected":
                 if (_pendingRequestDialogs.TryGetValue(id, out var pending)) pending.Hide();
                 _incomingConnected[id] = message;
+                UpdateSleepPrevention();
                 UpdateIncomingPrivacy();
                 RebuildIncomingBanner();
                 break;
             case "incoming_closed":
                 _incomingConnected.Remove(id);
+                UpdateSleepPrevention();
                 UpdateIncomingPrivacy();
                 if (_pendingRequestDialogs.TryGetValue(id, out var dialog))
                 {

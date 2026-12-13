@@ -1,5 +1,98 @@
 import SwiftUI
 
+struct FileTransferSessionView: View {
+    let service: KfrRdService
+    let device: DeviceItem
+    let password: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var handle: UInt64?
+    @State private var connected = false
+    @State private var challenge: KfrRdAuthenticationChallenge?
+    @State private var nextPassword: String?
+    @State private var attempt = UUID()
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Group {
+            if let handle, connected {
+                FileTransferSplitView(service: service, handle: handle, peerName: device.displayName)
+            } else {
+                VStack(spacing: CcSpace.s3) {
+                    if let errorMessage {
+                        Text(errorMessage).foregroundStyle(CcPalette.danger)
+                    } else if challenge == nil {
+                        ProgressView("正在连接文件传输…").controlSize(.small)
+                    } else {
+                        Text("等待身份验证")
+                    }
+                    Button("关闭") { dismiss() }
+                        .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(minWidth: 720, minHeight: 440)
+        .task(id: attempt) { await connect(attempt) }
+        .sheet(item: $challenge) { required in
+            SessionAuthenticationSheet(challenge: required, submit: { code, trusted in
+                guard let handle, challenge?.id == required.id else { return }
+                if required.isTwoFactor {
+                    try await service.perform { try $0.submitTwoFactor(handle, code: code, trustDevice: trusted) }
+                    if challenge?.id == required.id { challenge = nil }
+                } else {
+                    challenge = nil
+                    nextPassword = code
+                    attempt = UUID()
+                }
+            }, cancel: { dismiss() })
+            .id(required.id)
+        }
+    }
+
+    private func connect(_ current: UUID) async {
+        let credential = nextPassword ?? password
+        nextPassword = nil
+        var link: KfrRdSessionLink?
+        do {
+            let opened = try await service.openSession(peerId: device.id, password: credential, mode: .fileTransfer)
+            link = opened
+            guard opened.supportsFileTransfer else {
+                throw KfrRdBridgeError.missingSymbol("kfr_rd_session_fs_call")
+            }
+            if current == attempt && !Task.isCancelled {
+                handle = opened.handle
+                for await event in opened.events where event.sessionHandle == opened.handle {
+                    guard current == attempt, !Task.isCancelled else { break }
+                    if case .authentication(let required) = event.payload {
+                        challenge = required
+                        connected = false
+                    } else if event.type == .sessionState {
+                        if event.state == "connected" {
+                            challenge = nil
+                            connected = true
+                        } else if event.state == "reconnecting" {
+                            connected = false
+                        } else if challenge == nil,
+                                  ["closed", "disconnected", "failed", "error"].contains(event.state ?? "") {
+                            break
+                        }
+                    }
+                }
+                if current == attempt && !Task.isCancelled {
+                    errorMessage = "文件传输连接已结束，请检查对方设备后重新连接。"
+                }
+            }
+        } catch {
+            if current == attempt && !Task.isCancelled { errorMessage = error.localizedDescription }
+        }
+        if current == attempt {
+            handle = nil
+            connected = false
+        }
+        if let link { await service.closeSession(link.handle) }
+    }
+}
+
 struct FileTransferSplitView: View {
     let service: KfrRdService
     let handle: UInt64

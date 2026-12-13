@@ -198,6 +198,31 @@ final class KfrRdBridge: @unchecked Sendable {
 
     func localIdentity() throws -> KfrRdLocalIdentity { try call("get_local_identity") }
 
+    private struct EnginePreference: Codable {
+        let engine: PreferredStreamEngine
+    }
+
+    func getPreferredEngine() throws -> PreferredStreamEngine {
+        let result: EnginePreference = try call("get_preferred_engine")
+        return result.engine
+    }
+
+    func setPreferredEngine(_ engine: PreferredStreamEngine) throws -> PreferredStreamEngine {
+        let result: EnginePreference = try call("set_preferred_engine", json: Self.json(EnginePreference(engine: engine)))
+        return result.engine
+    }
+
+    func getAssemblyStatus() throws -> AssemblyStatus {
+        try call("get_assembly_status")
+    }
+
+    func setApolloHostEnabled(_ enabled: Bool) throws -> AssemblyStatus.Sidecar {
+        struct Request: Encodable { let enabled: Bool }
+        struct Reply: Decodable { let apollo: AssemblyStatus.Sidecar }
+        let result: Reply = try call("set_apollo_host_enabled", json: Self.json(Request(enabled: enabled)))
+        return result.apollo
+    }
+
     func permanentPasswordStatus() throws -> KfrRdPermanentPasswordStatus {
         try call("get_permanent_password_status")
     }
@@ -301,6 +326,10 @@ final class KfrRdBridge: @unchecked Sendable {
         case "set_approve_mode": "更新密码验证方式"
         case "get_remote_assist_enabled": "读取远程协助设置"
         case "set_remote_assist_enabled": "更新远程协助设置"
+        case "get_preferred_engine": "读取优先引擎"
+        case "set_preferred_engine": "更新优先引擎"
+        case "get_assembly_status": "读取拼装引擎状态"
+        case "set_apollo_host_enabled": "更新 Apollo/Sunshine 宿主"
         case "get_auto_lock_on_disconnect": "读取断开连接时自动锁屏设置"
         case "set_auto_lock_on_disconnect": "更新断开连接时自动锁屏设置"
         case "list_audio_devices": "读取音频设备列表"
