@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
-    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -17,14 +16,11 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sodiumoxide::utils::memcmp;
 use tokio::{
-    sync::{
-        Semaphore,
-        mpsc::{self, error::TrySendError},
-    },
+    sync::{Semaphore, mpsc},
     time::{Instant, MissedTickBehavior, interval, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -33,13 +29,16 @@ use crate::{
     State,
     api::{ApiError, ApiResult, bearer_hash, session_user},
     identity::token_hash,
-    relay::valid_uuid,
     storage::{now, valid_peer_id},
 };
 
+mod assembly;
+mod punch;
+
+use assembly::{AssemblyCaps, Control};
+use punch::{Candidate, PunchRequest, valid_candidates};
+
 pub(crate) const PATH: &str = "/api/v1/signal/ws";
-const PUNCH_DELAY_MS: u64 = 15;
-const MAX_CANDIDATES: usize = 32;
 const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 const OUTBOUND_QUEUE: usize = 16;
 const CONNECTION_LIMIT: usize = 128;
@@ -103,6 +102,10 @@ impl SignalHub {
                 if old.conn_id != peer.conn_id {
                     old.cancel.cancel();
                 }
+                let mut peer = peer;
+                if old.conn_id == peer.conn_id {
+                    peer.assembly_caps = old.assembly_caps;
+                }
                 entry.insert(peer);
             }
             Entry::Vacant(entry) => {
@@ -110,50 +113,6 @@ impl SignalHub {
             }
         }
         true
-    }
-
-    fn punch(&self, from: &(String, bool), conn_id: u64, request: PunchRequest) -> Option<Value> {
-        let peers = self.peers.lock().expect("signal peers lock poisoned");
-        let error = |error| {
-            Some(json!({
-                "type":"punch_error", "session_id":request.session_id,
-                "target_peer_id":request.target_peer_id, "error":error
-            }))
-        };
-        let Some(source) = peers
-            .get(from)
-            .filter(|peer| peer.conn_id == conn_id && peer.is_current())
-        else {
-            return error("invalid_sender");
-        };
-        let Some(target) = peers
-            .get(&(request.target_peer_id.clone(), true))
-            .filter(|peer| peer.is_current())
-        else {
-            return error("peer_offline");
-        };
-        let Ok(source_slot) = source.outbound.try_reserve() else {
-            return error("peer_busy");
-        };
-        let target_slot = match target.outbound.try_reserve() {
-            Ok(slot) => slot,
-            Err(TrySendError::Closed(_)) => return error("peer_offline"),
-            Err(TrySendError::Full(_)) => return error("peer_busy"),
-        };
-        let start_at = unix_ms() + PUNCH_DELAY_MS;
-        let deadline = Instant::now() + Duration::from_millis(PUNCH_DELAY_MS);
-        let start = |from: &str, candidates: &[Candidate]| Outbound {
-            value: json!({
-                "type":"punch_start", "from_peer_id":from, "session_id":request.session_id,
-                "candidates":candidates, "start_at_unix_ms":start_at
-            }),
-            deadline: Some(deadline),
-        };
-        let for_source = start(&request.target_peer_id, &target.candidates);
-        let for_target = start(&from.0, &request.candidates);
-        source_slot.send(for_source);
-        target_slot.send(for_target);
-        None
     }
 }
 
@@ -229,30 +188,6 @@ impl FromRequestParts<Arc<State>> for SignalAuth {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum CandidateKind {
-    Usb,
-    Lan,
-    Tailscale,
-    Ipv6,
-    Srflx,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Candidate {
-    kind: CandidateKind,
-    addr: SocketAddr,
-}
-
-#[derive(Deserialize)]
-struct PunchRequest {
-    from_peer_id: Option<String>,
-    target_peer_id: String,
-    session_id: String,
-    candidates: Vec<Candidate>,
-}
-
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Incoming {
@@ -263,6 +198,12 @@ enum Incoming {
         host: bool,
     },
     PunchRequest(PunchRequest),
+    ApolloPairRequest(assembly::PairRequest),
+    ApolloPairResponse(assembly::PairResponse),
+    AssemblyCaps(AssemblyCaps),
+    AssemblyCapsQuery {
+        target_peer_id: String,
+    },
     Ping,
 }
 
@@ -274,6 +215,7 @@ struct Peer {
     conn_id: u64,
     session: Option<Arc<SignalSession>>,
     candidates: Vec<Candidate>,
+    assembly_caps: Option<AssemblyCaps>,
     outbound: mpsc::Sender<Outbound>,
     cancel: CancellationToken,
 }
@@ -309,23 +251,14 @@ impl Connection<'_> {
                 candidates,
                 host,
             } => self.register(peer_id, candidates, host).await.map(Some),
-            Incoming::PunchRequest(request) => {
-                let from = self
-                    .registration
-                    .as_ref()
-                    .ok_or_else(|| ApiError::bad("peer_not_registered"))?;
-                if request
-                    .from_peer_id
-                    .as_deref()
-                    .is_some_and(|id| id != from.0)
-                    || request.target_peer_id == from.0
-                    || !valid_peer_id(&request.target_peer_id)
-                    || !valid_uuid(&request.session_id)
-                    || !valid_candidates(&request.candidates)
-                {
-                    return Err(ApiError::bad("invalid_punch_request"));
-                }
-                Ok(self.state.signal.punch(from, self.conn_id, request))
+            Incoming::PunchRequest(request) => self.punch(request),
+            Incoming::ApolloPairRequest(request) => self.assembly(Control::PairRequest(request)),
+            Incoming::ApolloPairResponse(response) => {
+                self.assembly(Control::PairResponse(response))
+            }
+            Incoming::AssemblyCaps(caps) => self.assembly(Control::PublishCaps(caps)),
+            Incoming::AssemblyCapsQuery { target_peer_id } => {
+                self.assembly(Control::QueryCaps(target_peer_id))
             }
             Incoming::Ping => Ok(Some(json!({"type":"pong", "ts_unix_ms":unix_ms()}))),
         }
@@ -373,6 +306,7 @@ impl Connection<'_> {
             conn_id: self.conn_id,
             session: self.auth.session.clone(),
             candidates,
+            assembly_caps: None,
             outbound: self.outbound.clone(),
             cancel: self.cancel.clone(),
         };
@@ -499,75 +433,9 @@ async fn watch_session(state: &State, session: Option<&SignalSession>) {
     }
 }
 
-fn valid_candidates(candidates: &[Candidate]) -> bool {
-    candidates.len() <= MAX_CANDIDATES
-        && candidates.iter().all(|candidate| {
-            let ip = candidate.addr.ip();
-            candidate.addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast()
-        })
-}
-
 fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_full_outbound_queue_prevents_a_one_sided_punch() {
-        let hub = SignalHub::default();
-        let (source, mut source_inbox) = mpsc::channel(1);
-        let (target, mut target_inbox) = mpsc::channel(1);
-        for (id, conn_id, outbound) in [("source", 0, source.clone()), ("target", 1, target)] {
-            assert!(hub.register(
-                (id.into(), true),
-                Peer {
-                    conn_id,
-                    session: None,
-                    candidates: Vec::new(),
-                    outbound,
-                    cancel: CancellationToken::new(),
-                }
-            ));
-        }
-        assert!(
-            source
-                .try_send(Outbound {
-                    value: json!({"type":"pong"}),
-                    deadline: None
-                })
-                .is_ok()
-        );
-        let request = || PunchRequest {
-            from_peer_id: None,
-            target_peer_id: "target".into(),
-            session_id: "session-1".into(),
-            candidates: Vec::new(),
-        };
-        let sender = ("source".into(), true);
-        assert_eq!(
-            hub.punch(&sender, 0, request()).unwrap()["error"],
-            "peer_busy"
-        );
-        assert!(matches!(
-            target_inbox.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-
-        assert_eq!(source_inbox.try_recv().unwrap().value["type"], "pong");
-        assert!(hub.punch(&sender, 0, request()).is_none());
-        let left = source_inbox.try_recv().unwrap();
-        let right = target_inbox.try_recv().unwrap();
-        assert_eq!(left.value["type"], "punch_start");
-        assert_eq!(right.value["type"], "punch_start");
-        assert_eq!(
-            left.value["start_at_unix_ms"],
-            right.value["start_at_unix_ms"]
-        );
-    }
 }

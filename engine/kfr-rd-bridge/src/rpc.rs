@@ -1,28 +1,27 @@
-use std::collections::{BTreeMap, HashSet};
-
 use base::config::keys::{
     OPTION_KFR_AUTO_LOCK_ON_DISCONNECT, OPTION_KFR_CHROMA_444, OPTION_KFR_REMOTE_ASSIST,
     OPTION_KFR_STREAM_BITRATE_MBPS, OPTION_KFR_TRANSPORT_MODE,
 };
 use hbb_common::config::{
-    Config, LanPeers, LocalConfig, OVERWRITE_SETTINGS, PeerConfig,
-    preset_permanent_password_storage_is_usable_for_auth,
+    Config, OVERWRITE_SETTINGS, preset_permanent_password_storage_is_usable_for_auth,
 };
-use librustdesk::{audio_service, peer_online};
+use librustdesk::audio_service;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
     api,
     config::{self, RPC, STATE, ServerConfig},
-    multiproto::{
-        TransportMode, settings::parse_bitrate, usb_wired,
-    },
+    multiproto::{TransportMode, settings::parse_bitrate, usb_wired},
     service::{self, Action},
     session,
 };
 
 type Response = Result<Value, String>;
+
+mod peers;
+
+pub(crate) use peers::{format_device_id, validate_peer};
 
 const VERIFICATION_METHOD: &str = "verification-method";
 
@@ -94,11 +93,6 @@ impl VerificationMethod {
 }
 
 #[derive(Deserialize)]
-struct PeerId {
-    id: String,
-}
-
-#[derive(Deserialize)]
 struct BootstrapServer {
     server_url: String,
 }
@@ -139,29 +133,6 @@ struct BitratePreference {
     target: StreamTarget,
 }
 
-#[derive(Deserialize)]
-struct PeerAlias {
-    id: String,
-    alias: String,
-}
-
-#[derive(Deserialize)]
-struct PeerFavorite {
-    id: String,
-    favorite: bool,
-}
-
-#[derive(Default, Serialize)]
-struct Peer {
-    id: String,
-    alias: String,
-    formatted_id: String,
-    display_name: String,
-    platform: String,
-    online: bool,
-    favorite: bool,
-}
-
 pub(crate) fn call(method: &str, parameters: &str) -> Response {
     if parameters.len() > 64 * 1024 {
         return Err("RPC parameters are too large".into());
@@ -171,7 +142,7 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
         return Err("RPC parameters must be an object".into());
     }
     if method == "list_peers" {
-        return list_peers();
+        return peers::list_peers();
     }
     let _rpc = RPC.lock().unwrap();
     let events = STATE
@@ -181,6 +152,21 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
         .map(|bridge| bridge.events.clone())
         .ok_or("Bridge is not initialized")?;
     let response = match method {
+        "get_assembly_status" => {
+            parse::<EmptyRequest>(parameters)?;
+            let easytier = STATE
+                .lock()
+                .unwrap()
+                .as_mut()
+                .ok_or("Bridge is not initialized")?
+                .easytier
+                .status();
+            Ok(json!({
+                "easytier": easytier,
+                "apollo": { "available": false, "running": false },
+                "moonlight_available": false,
+            }))
+        }
         "get_service_status" => {
             parse::<EmptyRequest>(parameters)?;
             encode(service::status()?)
@@ -384,38 +370,9 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
             service::notify_reload()?;
             Ok(json!({"ok": true}))
         }
-        "set_peer_alias" => {
-            let PeerAlias { id, alias } = parse(parameters)?;
-            validate_peer(&id)?;
-            if alias.len() > 256 || alias.contains('\0') {
-                return Err("Invalid peer alias".into());
-            }
-            let key = format!("kfr-peer-alias-{id}");
-            let alias = serde_json::to_string(alias.trim()).map_err(|_| "Invalid peer alias")?;
-            update_peers(|options, _| {
-                options.insert(key, alias);
-            })
-        }
-        "set_peer_favorite" => {
-            let PeerFavorite { id, favorite } = parse(parameters)?;
-            validate_peer(&id)?;
-            update_peers(|_, favorites| {
-                favorites.retain(|peer| peer != &id);
-                if favorite {
-                    favorites.push(id);
-                }
-            })
-        }
-        "remove_peer" => {
-            let PeerId { id } = parse(parameters)?;
-            validate_peer(&id)?;
-            PeerConfig::remove_checked(&id).map_err(|_| "Could not remove peer")?;
-            update_peers(|options, favorites| {
-                options.remove(&format!("kfr-peer-alias-{id}"));
-                options.insert(format!("kfr-peer-hidden-{id}"), "Y".to_owned());
-                favorites.retain(|peer| peer != &id);
-            })
-        }
+        "set_peer_alias" => peers::set_alias(parameters),
+        "set_peer_favorite" => peers::set_favorite(parameters),
+        "remove_peer" => peers::remove(parameters),
         "api_login" => api::login(parse(parameters)?),
         "api_logout" | "logout" => api::logout(),
         "get_diagnostic_logs" => Ok(crate::diagnostics::snapshot_json()),
@@ -435,138 +392,6 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
         events.emit(json!({"type": "peers_changed"}));
     }
     response
-}
-
-fn list_peers() -> Response {
-    let (runtime, online, events) = {
-        let state = STATE.lock().unwrap();
-        let bridge = state.as_ref().ok_or("Bridge is not initialized")?;
-        (
-            bridge.runtime.handle().clone(),
-            bridge.online_peers.clone(),
-            bridge.events.clone(),
-        )
-    };
-    let self_id = Config::get_id();
-    let mut peers = BTreeMap::new();
-    for peer in api::address_book()? {
-        if peer.id == self_id {
-            continue;
-        }
-        if validate_peer(&peer.id).is_ok()
-            && LocalConfig::get_option(&format!("kfr-peer-hidden-{}", peer.id)).is_empty()
-        {
-            let alias = if peer.alias.trim().is_empty() {
-                peer.hostname
-            } else {
-                peer.alias
-            };
-            peers.insert(
-                peer.id.clone(),
-                Peer {
-                    id: peer.id,
-                    alias,
-                    platform: peer.platform,
-                    ..Peer::default()
-                },
-            );
-        }
-    }
-    let lan_online = librustdesk::lan::online_peer_ids();
-    for lan_peer in LanPeers::load().peers {
-        if lan_peer.id == self_id || validate_peer(&lan_peer.id).is_err() {
-            continue;
-        }
-        if !LocalConfig::get_option(&format!("kfr-peer-hidden-{}", lan_peer.id)).is_empty() {
-            continue;
-        }
-        let online = lan_online.contains(&lan_peer.id);
-        let entry = peers.entry(lan_peer.id.clone()).or_insert_with(|| Peer {
-            id: lan_peer.id,
-            alias: lan_peer.hostname.clone(),
-            platform: lan_peer.platform.clone(),
-            online,
-            ..Peer::default()
-        });
-        if entry.alias.trim().is_empty() && !lan_peer.hostname.trim().is_empty() {
-            entry.alias = lan_peer.hostname;
-        }
-        if entry.platform.trim().is_empty() && !lan_peer.platform.trim().is_empty() {
-            entry.platform = lan_peer.platform;
-        }
-        entry.online |= online;
-    }
-    for (id, _, config) in PeerConfig::peers(None) {
-        if id == self_id || validate_peer(&id).is_err() {
-            continue;
-        }
-        let peer = peers.entry(id.clone()).or_insert_with(|| Peer {
-            id,
-            ..Peer::default()
-        });
-        if let Some(alias) = config.options.get("alias") {
-            peer.alias.clone_from(alias);
-        }
-        if !config.info.platform.is_empty() {
-            peer.platform = config.info.platform;
-        }
-    }
-    let favorites: HashSet<_> = LocalConfig::get_fav().into_iter().collect();
-    for id in &favorites {
-        if id == &self_id || validate_peer(id).is_err() {
-            continue;
-        }
-        peers.entry(id.clone()).or_insert_with(|| Peer {
-            id: id.clone(),
-            ..Peer::default()
-        });
-    }
-    {
-        let online = online.read().unwrap();
-        for peer in peers.values_mut() {
-            peer.favorite = favorites.contains(&peer.id);
-            peer.online |= online.contains(&peer.id);
-            let alias = LocalConfig::get_option(&format!("kfr-peer-alias-{}", peer.id));
-            if let Ok(alias) = serde_json::from_str(&alias) {
-                peer.alias = alias;
-            }
-        }
-    }
-    let _ = std::thread::Builder::new()
-        .name("kfr-lan-discover".to_owned())
-        .spawn(|| {
-            if let Err(err) = librustdesk::lan::discover() {
-                hbb_common::log::debug!("LAN discovery refresh failed: {err}");
-            }
-        });
-    if !peers.is_empty() {
-        let ids = peers.keys().cloned().collect();
-        runtime.spawn(peer_online::query_online_states(ids, move |on, off| {
-            let mut online = online.write().unwrap();
-            let added = on
-                .into_iter()
-                .filter(|id| online.insert(id.clone()))
-                .count();
-            let removed = off.into_iter().filter(|id| online.remove(id)).count();
-            if added + removed != 0 {
-                events.emit(json!({"type": "peers_changed"}));
-            }
-        }));
-    }
-    let peers: Vec<_> = peers
-        .into_values()
-        .map(|mut peer| {
-            peer.formatted_id = format_device_id(&peer.id);
-            let alias = peer.alias.trim();
-            peer.display_name = if alias.is_empty() {
-                peer.formatted_id.clone()
-            } else {
-                alias.to_owned()
-            };
-            peer
-        })
-        .collect();
-    Ok(json!({"peers": peers}))
 }
 
 #[derive(Serialize)]
@@ -610,49 +435,6 @@ fn save_option(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn update_peers(
-    update: impl FnOnce(&mut std::collections::HashMap<String, String>, &mut Vec<String>),
-) -> Response {
-    LocalConfig::update_options(update).map_err(|_| "Could not save peers")?;
-    Ok(json!({"ok": true}))
-}
-
-pub(crate) fn format_device_id(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "—".to_owned();
-    }
-    let digits = trimmed.replace(' ', "");
-    if digits.len() < 6 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return trimmed.to_owned();
-    }
-
-    let mut formatted = String::with_capacity(digits.len() + (digits.len() - 1) / 3);
-    for (index, digit) in digits.bytes().enumerate() {
-        if index > 0 && index % 3 == 0 {
-            formatted.push(' ');
-        }
-        formatted.push(char::from(digit));
-    }
-    formatted
-}
-
-pub(crate) fn validate_peer(id: &str) -> Result<(), &'static str> {
-    if id.is_empty()
-        || id == "0"
-        || id.len() > 128
-        || matches!(id, "." | "..")
-        || !id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-        || id.starts_with("base64_")
-        || id.ends_with('.')
-    {
-        return Err("Invalid peer ID");
-    }
-    Ok(())
-}
-
 fn parse<T: DeserializeOwned>(parameters: Value) -> Result<T, &'static str> {
     serde_json::from_value(parameters).map_err(|_| "Invalid RPC parameters")
 }
@@ -662,50 +444,6 @@ fn encode(value: impl Serialize) -> Response {
 }
 
 #[cfg(test)]
-pub(crate) fn verify_multi_protocol_rpcs() {
-    assert_eq!(call("get_transport_mode", "{}").unwrap()["mode"], "auto");
-    assert_eq!(call("set_transport_mode", r#"{"mode":"usb_wired"}"#).unwrap(),
-        json!({"ok":true, "mode":"usb_wired"}));
-    assert_eq!(call("get_transport_mode", "{}").unwrap()["mode"], "usb_wired");
-    assert!(call("get_transport_mode", "{}").unwrap()["usb_interfaces"].is_array());
-    assert!(call("set_transport_mode", r#"{"mode":"unsupported"}"#).is_err());
-    call("set_transport_mode", r#"{"mode":"auto"}"#).unwrap();
-    assert_eq!(call("get_stream_bitrate", "{}").unwrap(), json!({"bitrate_mbps":0, "chroma_444":false}));
-    for bitrate in [-1, 1, 4, 501] {
-        let error = call("set_stream_bitrate", &json!({"bitrate_mbps":bitrate}).to_string()).unwrap_err();
-        assert!(error.contains("5 through 500"));
-    }
-    assert_eq!(call("set_stream_bitrate", r#"{"bitrate_mbps":500,"chroma_444":true}"#).unwrap(),
-        json!({"ok":true, "bitrate_mbps":500, "chroma_444":true}));
-    assert_eq!(call("get_stream_bitrate", "{}").unwrap(), json!({"bitrate_mbps":500, "chroma_444":true}));
-    assert_eq!(call("set_stream_bitrate", r#"{"bitrate_mbps":0}"#).unwrap(),
-        json!({"ok":true, "bitrate_mbps":0, "chroma_444":false}));
-}
-
+mod tests;
 #[cfg(test)]
-pub(crate) fn verify_auto_lock_rpcs() {
-    use hbb_common::config::{Config2, load_path};
-
-    assert_eq!(call("get_auto_lock_on_disconnect", "{}").unwrap(), json!({"enabled": false}));
-    for enabled in [true, false] {
-        let params = json!({"enabled": enabled});
-        assert_eq!(
-            call("set_auto_lock_on_disconnect", &params.to_string()).unwrap(),
-            json!({"ok": true, "enabled": enabled}),
-        );
-        assert_eq!(call("get_auto_lock_on_disconnect", "{}").unwrap(), params);
-        let stored: Config2 = load_path(Config2::file());
-        assert_eq!(
-            stored.options["kfr-auto-lock-on-disconnect"],
-            if enabled { "Y" } else { "N" },
-        );
-    }
-    for invalid in ["{}", r#"{"enabled":"true"}"#, r#"{"enabled":1}"#, r#"{"enabled":true,"extra":0}"#] {
-        assert_eq!(call("set_auto_lock_on_disconnect", invalid).unwrap_err(), "Invalid RPC parameters");
-    }
-    assert_eq!(
-        call("get_auto_lock_on_disconnect", r#"{"enabled":true}"#).unwrap_err(),
-        "Invalid RPC parameters",
-    );
-    assert_eq!(call("get_auto_lock_on_disconnect", "{}").unwrap(), json!({"enabled": false}));
-}
+pub(crate) use tests::{verify_auto_lock_rpcs, verify_multi_protocol_rpcs};

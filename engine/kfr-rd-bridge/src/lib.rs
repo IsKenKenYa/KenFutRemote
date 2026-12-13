@@ -1,4 +1,5 @@
 mod api;
+pub mod assembly;
 mod config;
 mod diagnostics;
 mod ffi;

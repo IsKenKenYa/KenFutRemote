@@ -11,7 +11,7 @@ use base64::{
 };
 use prost::Message;
 use ring::{
-    digest,
+    digest, hmac,
     rand::{SecureRandom, SystemRandom},
 };
 use sodiumoxide::crypto::sign;
@@ -62,6 +62,14 @@ impl Identity {
 
     pub fn sign_detached(&self, message: &[u8]) -> String {
         STANDARD.encode(sign::sign_detached(message, &self.secret).to_bytes())
+    }
+
+    pub(crate) fn mesh_digest(&self, user_id: &str) -> hmac::Tag {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.secret.as_ref());
+        let mut context = hmac::Context::with_key(&key);
+        context.update(b"kfr/easytier/v1\0");
+        context.update(user_id.as_bytes());
+        context.sign()
     }
 
     pub fn signed_id_pk(&self, id: String, pk: Vec<u8>) -> Vec<u8> {

@@ -173,6 +173,13 @@ migrations/
 - **LAN Direct**：离线/专线场景 `kfr-daemon` 监听 `:52888` 提供认证与控制面本地 IPC（不直接承担桌面视频采集）；`--attach`、`--dry-run`、`--relay-addr` 等 M1 legacy attach 已移除，调用时显式返回 `legacy attach removed`（退出码 1）。
 - **CLI**：`kfr-cli` 提供确定性 `--json` 工具链（探测、脱敏、候选排序、端口校验与本地 PTY 命令执行），统一 `{"success","data","error","timestamp"}` 信封；`KFR_IN_MUX=1` 防止远端会话内嵌套。
 
+## Super-Assembly
+
+- `GET /api/v1/mesh/config` 使用账号 Bearer 令牌。服务端签名密钥与账号 ID 决定 EasyTier 网络名和凭据。传入 `peer_id` 时返回 `10.144.0.0/16` 中的确定性 IPv4 地址。未传入时 `mesh_ipv4` 为 `null`。可通过 `KFR_EASYTIER_PEERS` 提供逗号分隔的引导节点，默认列表为空。
+- `/api/v1/signal/ws` 在同账号设备间转发 `apollo_pair_request` 和 `apollo_pair_response`。`assembly_caps` 向同账号在线设备广播。使用 `assembly_caps_query` 和 `target_peer_id` 可查询在线连接上已发布的能力。转发消息的 `from_peer_id` 由服务端按连接身份填写。
+- `scripts/setup-super-assembly.sh` 将校验过的 EasyTier 发布版装入 `~/.cache/kfr-assembly/bin/`。`--check` 仅检查该目录。Bridge 初始化时优先使用 `KFR_EASYTIER_BIN` 指定的文件，其次检查可执行文件旁和 macOS 应用资源目录，最后检查缓存目录。
+- EasyTier 使用 `--no-tun` 和 `--secure-mode`。Mesh 入站只开放 Apollo 的 TCP 47984、47989、48010 和 UDP 47998、47999、48000，客户端通过本地回环端口转发。建立连接需要引导节点或已知的对端监听地址。`get_assembly_status` 返回 EasyTier 可用状态及进程状态，`peer_count` 统计当前进程配置的引导节点。登录后启动进程、Apollo 和 Moonlight 运行接入留给后续步骤。
+
 ## 平台能力与路线
 
 - **Windows**：桌面态进程内采集/编码/渲染与 `WDA_EXCLUDEFROMCAPTURE` 防窥隐私屏；`kfrd` 服务态负责 Session 0 活动控制台会话进程拉起（`WTSQueryUserToken`/`CreateProcessAsUserW`/`OpenInputDesktop`/`SetThreadDesktop`/`SendSAS`）、隐私屏 helper 托管与本地 IPC（服务态自身不采集桌面画面，IddCx 虚拟屏驱动分发待后续版本接入）。
@@ -181,7 +188,7 @@ migrations/
 
 ## 历史遗留（已移除）
 
-- Apollo / Sunshine attach、GameStream HTTP/RTSP/UDP 端口族（47989/47984/48010/47998–48000/47990）、`kfr-daemon --attach`、`quic_bridge`、`:52889` 媒体端口均已删除。
+- M1 的 Apollo / Sunshine attach、`kfr-daemon --attach`、`quic_bridge`、`:52889` 媒体端口均已删除。
 - 旧 ABI `kfr_media_*` 已改名为 `kfr_core_media_*`；旧 JSON 的 `gamestream_port` 仅由 serde alias 兼容。
 
 ## 构建与验证

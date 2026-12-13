@@ -32,7 +32,10 @@ The unified `kfrs` server implements the rendezvous protobuf subset, TCP frame f
 | **CrossDesk** | `https://github.com/kunkundi/crossdesk` | `cc2ca42` | GPL-3.0-only | OS-native file clipboard offers (`apps/macos/.../Host/MacFileClipboardOffer.swift` from `clipboard_file_offer.mm`, `apps/windows/Media/WindowsFileClipboardOffer.cs` from `clipboard_file_offer.cpp`) |
 | **crossdesk-server** | `https://github.com/kunkundi/crossdesk-server` | `0212530` | LGPL-3.0 | Reference for lightweight signaling registration and relay session coordination |
 | **MiniRTC** | `https://github.com/kunkundi/minirtc` | `eb20825` | LGPL-3.0 | Reference for transport metrics and cross-platform media pipeline modularity |
-| **EasyTier** | `https://github.com/EasyTier/EasyTier` | `dbd665d247bfdb50a5a31e9897c72dc0a3e44154` | LGPL-3.0 | Reference for STUN, NAT traversal and gateway discovery |
+| **EasyTier** | `https://github.com/EasyTier/EasyTier` | `v2.6.4` (`8428a89d2dabc94c97d370ec607c6ca142473626`) | LGPL-3.0 | Optional no-TUN sidecar, installed separately using the official release |
+| **Apollo** | `https://github.com/ClassicOldSong/Apollo` | `adc5c5a0bd80831ce495434bb16aee2cd4175fb8` | GPL-3.0 | Reference for assembly host pairing and streaming ports |
+| **Sunshine** | `https://github.com/LizardByte/Sunshine` | `aa1510907ffddef57a7675cb51d6d2d24e1151a9` | GPL-3.0 | Reference for GameStream host interoperability |
+| **moonlight-common-c** | `https://github.com/moonlight-stream/moonlight-common-c` | `ff760406382ab819c1d371e954ac6a3de4f9984a` | GPL-3.0 | Reference for GameStream client interoperability |
 | **Osmium** | `https://github.com/OsmiumRemote/Osmium` | `9a80da0` | MIT | Reference for lean client ergonomics and foreground keyboard focus/hook handling |
 | **SwiftTerm** | `https://github.com/migueldeicaza/SwiftTerm` | `v1.11.2` (`b1262db5b6bea699a8260a8c66999436c508ca56`) | [MIT](https://github.com/migueldeicaza/SwiftTerm/blob/v1.11.2/LICENSE) | Native macOS VT100/xterm remote terminal emulation (`apps/macos/Sources/KenFutRemoteMac/Views/TerminalSessionView.swift`) |
 | **libopus** | `https://gitlab.xiph.org/xiph/opus` | vcpkg manifest or Homebrew bottle | BSD-3-Clause | RustDesk audio codec |
@@ -45,6 +48,8 @@ The unified `kfrs` server implements the rendezvous protobuf subset, TCP frame f
 | **socket2** | `https://github.com/rust-lang/socket2` | `4104b6ab46442f9de31bb8452b2d78143b0cb3ee` | MIT OR Apache-2.0 | Dual-stack media UDP sockets and socket buffers |
 | **stun_codec** | `https://github.com/sile/stun_codec` | `0f05f42dbd513851e98f0bcd44942c5c9787b45a` | MIT | STUN address discovery and binding responses |
 | **bytecodec** | `https://github.com/sile/bytecodec` | `6f71222f535118571160bd2695e323bec78fd158` | MIT | Encoding and decoding STUN messages |
+
+On Windows, the setup helper also extracts `Packet.dll` from the same verified EasyTier release archive. The executable loads this companion file at startup. The helper downloads these files directly from the upstream release.
 
 ## Verification before release
 

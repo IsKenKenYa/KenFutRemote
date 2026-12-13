@@ -1,5 +1,7 @@
 use std::{path::Path, sync::Arc};
 
+mod trust;
+
 use axum::{
     Json, Router,
     extract::FromRequestParts,
@@ -18,12 +20,11 @@ use crate::{
     auth::{Totp, hash_password, totp_step, verify_password},
     compat,
     identity::{random_token, token_hash},
-    signal_ws,
+    mesh, signal_ws,
     storage::{self, USER_COLUMNS, User, now, valid_password, valid_peer_id, valid_username},
 };
 
 const SESSION_TTL: i64 = 24 * 60 * 60;
-const TICKET_TTL: i64 = 120;
 const INDEX: &str = include_str!("admin.html");
 const DEFAULT_WEB_ADMIN_DIR: &str = "web-admin/dist";
 
@@ -104,13 +105,14 @@ pub(crate) fn router(state: Arc<State>, path: Option<&Path>) -> Router {
         )
         .route("/api/v1/bootstrap", get(bootstrap))
         .route(signal_ws::PATH, get(signal_ws::upgrade))
+        .route("/api/v1/mesh/config", get(mesh::config))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/me", get(me))
         .route("/api/v1/auth/register", post(register))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/devices", get(devices))
         .route("/api/v1/devices/heartbeat", post(heartbeat))
-        .route("/api/v1/sessions/trust-ticket", post(trust_ticket))
+        .route("/api/v1/sessions/trust-ticket", post(trust::trust_ticket))
         .nest("/api/v1/admin", admin::router())
         .nest("/api", compat::router());
     let index = dist.join("index.html");
@@ -482,63 +484,4 @@ async fn devices(
         device.online = online.contains(&device.peer_id);
     }
     Ok(Json(devices))
-}
-
-#[derive(Deserialize)]
-struct TicketRequest {
-    target_peer_id: String,
-    #[serde(default)]
-    bind_target_key: bool,
-}
-
-#[derive(Serialize)]
-struct Ticket<'a> {
-    nonce: String,
-    caller_user_id: &'a str,
-    target_peer_id: String,
-    exp: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    target_public_key: Option<String>,
-}
-
-async fn trust_ticket(
-    axum::extract::State(state): axum::extract::State<Arc<State>>,
-    auth: Authenticated,
-    Json(req): Json<TicketRequest>,
-) -> ApiResult<Json<Value>> {
-    let _write = state.peers.writes.lock().await;
-    // 旧设备缺少 UUID 时，将票据绑定到当前登记的设备公钥。
-    let device: Option<(Option<Vec<u8>>, bool)> = sqlx::query_as(
-        "SELECT CASE WHEN d.rendezvous_uuid IS NULL THEN k.pk END,
-                coalesce(k.uuid != d.rendezvous_uuid, 0)
-         FROM devices d LEFT JOIN rendezvous_keys k ON k.peer_id = d.peer_id
-         WHERE d.peer_id = ? AND d.user_id = ?
-          AND EXISTS(SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = d.user_id AND expires_at > ?)",
-    )
-    .bind(&req.target_peer_id)
-    .bind(&auth.user.id)
-    .bind(&auth.hash)
-    .bind(now())
-    .fetch_optional(&state.db)
-    .await?;
-    let (target_public_key, uuid_conflict) =
-        device.ok_or_else(|| ApiError::missing("Device not found"))?;
-    if uuid_conflict {
-        return Err(ApiError::conflict("Device UUID conflicts with rendezvous"));
-    }
-    if target_public_key.is_some() && !req.bind_target_key {
-        return Err(ApiError::missing("Device not found"));
-    }
-    let ticket = Ticket {
-        nonce: random_token(24)?,
-        caller_user_id: &auth.user.id,
-        target_peer_id: req.target_peer_id,
-        exp: now() + TICKET_TTL,
-        target_public_key: target_public_key.map(|key| STANDARD.encode(key)),
-    };
-    let canonical = serde_json::to_vec(&ticket).map_err(anyhow::Error::from)?;
-    let mut result = serde_json::to_value(ticket).map_err(anyhow::Error::from)?;
-    result["signature"] = state.identity.sign_detached(&canonical).into();
-    result["public_key"] = state.info.public_key.clone().into();
-    Ok(Json(result))
 }

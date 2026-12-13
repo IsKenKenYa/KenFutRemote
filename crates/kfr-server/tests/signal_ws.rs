@@ -24,6 +24,7 @@ use support::{ADMIN_TOKEN, directory, json_request, request};
 const PATH: &str = "/api/v1/signal/ws";
 const A: &str = "peer-a";
 const B: &str = "peer-b";
+const C: &str = "peer-c";
 type Client = WebSocketStream<TcpStream>;
 
 async fn connect(
@@ -66,9 +67,13 @@ async fn next(client: &mut Client) -> Value {
 }
 
 async fn register(client: &mut Client, peer_id: &str, candidates: &Value) {
+    register_role(client, peer_id, candidates, true).await;
+}
+
+async fn register_role(client: &mut Client, peer_id: &str, candidates: &Value, host: bool) {
     send(
         client,
-        json!({"type":"candidates", "peer_id":peer_id, "candidates":candidates}),
+        json!({"type":"candidates", "peer_id":peer_id, "candidates":candidates, "host":host}),
     )
     .await;
     assert_eq!(
@@ -82,6 +87,133 @@ fn unix_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis()
+}
+
+#[tokio::test]
+async fn assembly_messages_stay_within_the_account() {
+    let dir = directory();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ports = Ports {
+        http: addr.port(),
+        id: 21116,
+        nat: 21115,
+        relay: 21117,
+        udp_relay: 21118,
+    };
+    let state = State::open(dir.path(), "127.0.0.1", ports, false, 200, ADMIN_TOKEN)
+        .await
+        .unwrap();
+    let router = state.router(None);
+    for username in ["member", "other"] {
+        json_request(
+            &router,
+            "POST",
+            "/api/v1/admin/users",
+            Some(ADMIN_TOKEN),
+            json!({"username":username, "password":"TEST_PASSWORD_member"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    }
+    let mut tasks = JoinSet::new();
+    let listener = listener.tap_io(|socket| socket.set_nodelay(true).unwrap());
+    let serving = router.clone();
+    tasks.spawn(async move { axum::serve(listener, serving).await.unwrap() });
+
+    let mut peers = Vec::new();
+    let mut desktop = None;
+    for (username, peer_id) in [("member", A), ("member", B), ("other", C)] {
+        let login = json_request(
+            &router,
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            json!({"username":username, "password":"TEST_PASSWORD_member"}),
+            StatusCode::OK,
+        )
+        .await;
+        let token = login["token"].as_str().unwrap();
+        json_request(
+            &router,
+            "POST",
+            "/api/v1/devices/heartbeat",
+            Some(token),
+            json!({"peer_id":peer_id, "name":peer_id, "platform":"test"}),
+            StatusCode::OK,
+        )
+        .await;
+        let mut peer = connect(addr, None, Some(token)).await.unwrap();
+        register(&mut peer, peer_id, &json!([])).await;
+        if peer_id == B {
+            let mut controller = connect(addr, None, Some(token)).await.unwrap();
+            register_role(&mut controller, peer_id, &json!([]), false).await;
+            desktop = Some(controller);
+        }
+        peers.push(peer);
+    }
+    let [mut a, b, mut c]: [_; 3] = peers.try_into().unwrap();
+    let mut desktop = desktop.unwrap();
+
+    let caps = json!({"type":"assembly_caps", "apollo_ready":true,
+        "mesh_ipv4":"10.144.2.3", "supports_virtual_display":true, "supports_hdr":false});
+    send(&mut desktop, caps.clone()).await;
+    let mut presence = caps;
+    presence["from_peer_id"] = B.into();
+    assert_eq!(next(&mut a).await, presence);
+    register_role(&mut desktop, B, &json!([]), false).await;
+
+    send(
+        &mut a,
+        json!({"type":"apollo_pair_request", "target_peer_id":B, "pin":"0000",
+        "client_name":"Test client", "request_id":"test-pair", "from_peer_id":C}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut desktop).await,
+        json!({"type":"apollo_pair_request", "from_peer_id":A,
+        "pin":"0000", "client_name":"Test client", "request_id":"test-pair"})
+    );
+    send(
+        &mut desktop,
+        json!({"type":"apollo_pair_response", "target_peer_id":A, "request_id":"test-pair",
+        "ok":true, "error":null}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut a).await,
+        json!({"type":"apollo_pair_response", "from_peer_id":B,
+        "request_id":"test-pair", "ok":true, "error":null})
+    );
+
+    send(
+        &mut a,
+        json!({"type":"apollo_pair_request", "target_peer_id":C, "pin":"0000",
+        "client_name":"Test client", "request_id":"test-cross"}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut a).await,
+        json!({"type":"error", "error":"peer_unavailable"})
+    );
+
+    send(
+        &mut a,
+        json!({"type":"assembly_caps_query", "target_peer_id":B}),
+    )
+    .await;
+    assert_eq!(next(&mut a).await, presence);
+    send(
+        &mut c,
+        json!({"type":"assembly_caps_query", "target_peer_id":B}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut c).await,
+        json!({"type":"error", "error":"peer_unavailable"})
+    );
+    drop((a, b, c, desktop));
+    tasks.shutdown().await;
 }
 
 #[tokio::test]

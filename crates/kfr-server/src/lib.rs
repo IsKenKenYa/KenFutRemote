@@ -4,6 +4,7 @@ mod auth;
 mod cli;
 mod compat;
 mod identity;
+mod mesh;
 pub mod relay;
 pub mod rendezvous;
 mod signal_ws;
@@ -103,6 +104,7 @@ pub struct State {
     pub signal: Arc<signal_ws::SignalHub>,
     pub udp_relay: Arc<udp_relay::UdpRelay>,
     identity: Arc<Identity>,
+    easytier_peers: Vec<String>,
     admin_token_hash: Vec<u8>,
     settings_write: Mutex<()>,
     started: Instant,
@@ -155,6 +157,13 @@ impl State {
         sqlx::query("INSERT INTO settings(id, relay_max_mbps_per_session) VALUES (1, ?) ON CONFLICT(id) DO NOTHING")
             .bind(max_mbps as u32).execute(&db).await?;
         let settings = storage::settings(&db).await?;
+        let easytier_peers = match std::env::var(mesh::PEERS_ENV) {
+            Ok(value) => mesh::parse_peers(&value),
+            Err(std::env::VarError::NotPresent) => Vec::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("KFR_EASYTIER_PEERS must be UTF-8")
+            }
+        };
         let relay = Arc::new(Relay::new(max_mbps));
         relay
             .max_mbps
@@ -166,6 +175,7 @@ impl State {
             peers: Arc::new(Peers::default()),
             signal: Arc::new(signal_ws::SignalHub::default()),
             identity,
+            easytier_peers,
             admin_token_hash: token_hash(admin_token),
             settings_write: Mutex::new(()),
             started: Instant::now(),

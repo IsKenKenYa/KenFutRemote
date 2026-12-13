@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    assembly::easytier::EasyTierSidecar,
     ffi::{EventCallback, INVALID, UNAVAILABLE},
     session::Connection,
 };
@@ -34,6 +35,7 @@ const OPTION_KFR_ACCESS_CODE: &str = "kfr-access-code";
 pub(crate) type Callback<T> = RwLock<Option<(T, usize)>>;
 
 pub(crate) struct Bridge {
+    pub(crate) easytier: EasyTierSidecar,
     pub(crate) sessions: HashMap<u64, Arc<Connection>>,
     pub(crate) runtime: Runtime,
     pub(crate) events: Events,
@@ -283,6 +285,7 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
         });
     runtime.spawn_blocking(crate::api::sync_self_device_if_logged_in);
     *state = Some(Bridge {
+        easytier: EasyTierSidecar::default(),
         runtime,
         events,
         sessions: HashMap::new(),
@@ -306,7 +309,10 @@ pub(crate) fn shutdown() {
     let _lifecycle = LIFECYCLE.lock().unwrap();
     let _rpc = RPC.lock().unwrap();
     let bridge = STATE.lock().unwrap().take();
-    if let Some(bridge) = bridge {
+    if let Some(mut bridge) = bridge {
+        if let Err(error) = bridge.easytier.stop() {
+            hbb_common::log::error!("Could not stop EasyTier during bridge shutdown: {error}");
+        }
         crate::multiproto::ws_signal_client::stop_process();
         *bridge.events.callback.write().unwrap() = None;
         embedded_cm::clear_hook();
