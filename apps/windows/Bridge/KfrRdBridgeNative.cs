@@ -217,6 +217,8 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("shape")] string? Cursor = null,
     [property: JsonPropertyName("text")] string? Text = null,
     [property: JsonPropertyName("percent")] int? Percent = null,
+    [property: JsonPropertyName("progress")] int? Progress = null,
+    [property: JsonPropertyName("message")] string? Message = null,
     [property: JsonPropertyName("handle")] ulong? FeatureHandle = null,
     [property: JsonPropertyName("conn_id")] uint? ConnectionId = null,
     [property: JsonPropertyName("peer_id")] string? PeerId = null,
@@ -428,6 +430,27 @@ public sealed class KfrRdBridgeClient : IDisposable
 
     internal Task<KfrRdAssemblyStatus> GetAssemblyStatusAsync() =>
         Task.Run(() => Call<KfrRdAssemblyStatus>("get_assembly_status", "读取拼装引擎状态"));
+
+    internal async Task<KfrRdAssemblyStatus> InstallAssemblyComponentsAsync(Action<int, string> onProgress)
+    {
+        void Report(KfrRdEvent update)
+        {
+            if (update is { Type: "assembly_install_progress", Progress: int percent, Message: string message })
+                onProgress(percent, message);
+        }
+
+        EventReceived += Report;
+        try
+        {
+            return await Task.Run(() =>
+            {
+                lock (_lifecycle) EnsureInitialized();
+                return Decode<KfrRdAssemblyStatus>(
+                    KfrRdBridgeNative.RpcCall("install_assembly_components", "{}"), "下载并初始化组件");
+            }).ConfigureAwait(false);
+        }
+        finally { EventReceived -= Report; }
+    }
 
     internal Task<KfrRdApolloHostResult> SetApolloHostEnabledAsync(bool enabled) =>
         Task.Run(() => Call<KfrRdApolloHostResult>("set_apollo_host_enabled", "更新 Apollo/Sunshine 宿主", new { enabled }));

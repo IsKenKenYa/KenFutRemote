@@ -58,6 +58,7 @@ zh_CN.ConfigureFirewall=添加 Windows 防火墙规则，允许设备直连
 zh_CN.StartAutomatically=开机自动启动 KenFutRemote
 zh_CN.LaunchApp=立即启动 KenFutRemote
 zh_CN.FirewallError=无法更新 KenFutRemote 的防火墙规则。请检查 Windows 防火墙服务后重试。
+zh_CN.EasyTierStopError=无法停止 KenFutRemote 随附的 EasyTier。请退出应用后重试。
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:Shortcuts}"
@@ -84,6 +85,8 @@ Filename: "{app}\KenFutRemote.WinUI.exe"; Description: "{cm:LaunchApp}"; Flags: 
 Filename: "{app}\kfr-service.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallKfrService"; Check: FileExists(ExpandConstant('{app}\kfr-service.exe'))
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""KenFutRemote Client"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveClientFw"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""KenFutRemote Service"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveServiceFw"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""KenFutRemote EasyTier"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveEasyTierFw"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""KenFutRemote Sunshine"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveSunshineFw"
 
 [Code]
 const
@@ -117,12 +120,15 @@ begin
     RaiseException(CustomMessage('FirewallError'));
   AddFirewallRule('KenFutRemote Client', ExpandConstant('{app}\KenFutRemote.WinUI.exe'));
   AddFirewallRule('KenFutRemote Service', ExpandConstant('{app}\kfr-service.exe'));
+  AddFirewallRule('KenFutRemote EasyTier', ExpandConstant('{app}\sidecars\easytier-core.exe'));
+  AddFirewallRule('KenFutRemote Sunshine', ExpandConstant('{app}\sidecars\apollo\sunshine.exe'));
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
   TrayWindow: HWND;
+  EasyTierPath: String;
 begin
   // 使用托盘现有的退出命令，让应用在释放文件前移除通知区域图标。
   TrayWindow := FindWindowByWindowName('KenFutRemoteTray');
@@ -138,4 +144,15 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM kfr-service.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(400);
   Result := '';
+  // 应用退出后只清理当前安装目录内残留的 EasyTier。
+  EasyTierPath := ExpandConstant('{app}\sidecars\easytier-core.exe');
+  if not FileExists(EasyTierPath) then
+    Exit;
+  StringChangeEx(EasyTierPath, '''', '''''', True);
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -NonInteractive -Command "$ErrorActionPreference = ''Stop''; ' +
+      'Get-Process -Name easytier-core -ErrorAction SilentlyContinue | ' +
+      'Where-Object { $_.Path -eq ''' + EasyTierPath + ''' } | Stop-Process"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    Result := CustomMessage('EasyTierStopError');
 end;

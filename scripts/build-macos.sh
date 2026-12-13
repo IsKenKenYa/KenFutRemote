@@ -37,6 +37,15 @@ cp "$info_plist" "$contents/Info.plist"
 mkdir -p "$resources/Brands"
 cp "$repo_dir"/assets/icons/brands/*.svg "$resources/Brands/"
 
+sidecar_source="${KFR_SIDECARS_DIR:-$HOME/.cache/kfr-assembly/bin}"
+sidecars="$resources/sidecars"
+for component in easytier-core apollo sunshine; do
+    if [[ -e "$sidecar_source/$component" ]]; then
+        mkdir -p "$sidecars"
+        ditto "$sidecar_source/$component" "$sidecars/$component"
+    fi
+done
+
 if [[ ! -f "$bridge_dir/target/release/libkfr_rd_bridge.dylib" ]]; then
     echo "error: expected $bridge_dir/target/release/libkfr_rd_bridge.dylib after cargo build" >&2
     exit 1
@@ -75,6 +84,16 @@ echo "Signing KenFutRemote.app with identity: $codesign_identity" >&2
 codesign --force --sign "$codesign_identity" "$frameworks/libkfr_rd_bridge.dylib"
 if [[ -f "$contents/MacOS/kfr-service" ]]; then
     codesign --force --sign "$codesign_identity" "$contents/MacOS/kfr-service"
+fi
+if [[ -d "$sidecars" ]]; then
+    find "$sidecars" -depth \( -type f -o -type d \( -name '*.app' -o -name '*.framework' -o -name '*.xpc' \) \) -print0 |
+    while IFS= read -r -d '' item; do
+        if [[ -d "$item" ]]; then
+            codesign --force --sign "$codesign_identity" --preserve-metadata=entitlements,flags "$item"
+        elif [[ "$item" == *.dylib || -x "$item" ]] && [[ "$(file -b "$item")" == *Mach-O* ]]; then
+            codesign --force --sign "$codesign_identity" --preserve-metadata=entitlements,flags "$item"
+        fi
+    done
 fi
 codesign --force --sign "$codesign_identity" "$staged_app"
 rm -rf "$app_path"

@@ -91,6 +91,26 @@ actor KfrRdService {
         return try (bridge.getPreferredEngine(), bridge.getAssemblyStatus())
     }
 
+    func installAssemblyComponents(
+        onProgress: @escaping @MainActor @Sendable (AssemblyInstallProgress) -> Void
+    ) async throws -> AssemblyStatus {
+        let bridge = try connection()
+        let updates = bridge.eventStream { $0.type == .assemblyInstallProgress }
+        let progressTask = Task {
+            for await update in updates {
+                if case let .assemblyInstallProgress(progress)? = update.payload {
+                    await onProgress(progress)
+                }
+            }
+        }
+        defer { progressTask.cancel() }
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result { try bridge.call("install_assembly_components") })
+            }
+        }
+    }
+
     func setPreferredEngine(_ engine: PreferredStreamEngine) throws -> PreferredStreamEngine {
         try connection().setPreferredEngine(engine)
     }

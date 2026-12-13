@@ -1,109 +1,187 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version=v2.6.4
+repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 bin_dir="$HOME/.cache/kfr-assembly/bin"
-binary=easytier-core
+check=false
+with_host=false
+target=
 os=$(uname -s)
-arch=$(uname -m)
-case "$os" in
-    MINGW*|MSYS*|CYGWIN*) binary=easytier-core.exe ;;
+case "$os/$(uname -m)" in
+    Darwin/arm64) native_target=macos-arm64 ;;
+    Darwin/x86_64) native_target=macos-x64 ;;
+    MINGW*/x86_64|MSYS*/x86_64|CYGWIN*/x86_64) native_target=windows-x64 ;;
+    Linux/x86_64) native_target=linux-x64 ;;
+    *) native_target= ;;
 esac
-files=("$binary")
-# Windows 在进程启动时加载 Packet.dll，即使 EasyTier 使用 no-TUN。
-if [[ "$binary" == *.exe ]]; then
-    files=(Packet.dll "$binary")
-fi
 
-check_apollo() {
-    local directory name candidate script_dir project_dir
-    local names=(apollo sunshine) standard=()
-    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-    project_dir=$(dirname -- "$script_dir")
-    case "$os" in
-        Darwin) standard=(/Applications/Sunshine.app/Contents/MacOS/sunshine) ;;
-        MINGW*|MSYS*|CYGWIN*)
-            names=(apollo.exe sunshine.exe)
-            standard=("C:/Program Files/Apollo/sunshine.exe" "C:/Program Files/Sunshine/sunshine.exe")
-            ;;
-    esac
-    if [[ -n "${KFR_APOLLO_BIN:-}" ]]; then
-        if [[ -f "$KFR_APOLLO_BIN" && -x "$KFR_APOLLO_BIN" ]]; then
-            printf 'Apollo/Sunshine installed: %s\n' "$KFR_APOLLO_BIN"
-        else
-            printf 'Apollo/Sunshine missing (KFR_APOLLO_BIN is not an executable)\n'
-        fi
-        return
-    fi
-    for directory in "$project_dir/apps/macos/.build/KenFutRemote.app/Contents/MacOS" \
-        "$project_dir/apps/macos/.build/KenFutRemote.app/Contents/Resources" "$bin_dir"; do
-        for name in "${names[@]}"; do
-            if [[ -f "$directory/$name" && -x "$directory/$name" ]]; then
-                printf 'Apollo/Sunshine installed: %s\n' "$directory/$name"
-                return
-            fi
-        done
-    done
-    for candidate in "${standard[@]}"; do
-        if [[ -f "$candidate" && -x "$candidate" ]]; then
-            printf 'Apollo/Sunshine installed: %s\n' "$candidate"
-            return
-        fi
-    done
-    printf 'Apollo/Sunshine missing\n'
+usage() {
+    printf 'Usage: %s [--check] [--target macos-arm64|macos-x64|windows-x64|linux-x64] [--output-dir dir] [--with-host]\n' "$0" >&2
+    exit 2
 }
 
-case "${1:-}" in
-    --check)
-        for file in "${files[@]}"; do
-            if [[ -f "$bin_dir/$file" && ( "$file" != "$binary" || -x "$bin_dir/$file" ) ]]; then
-                printf 'Installed: %s\n' "$bin_dir/$file"
-            else
-                printf 'Missing: %s\n' "$bin_dir/$file"
-            fi
-        done
-        check_apollo
-        exit 0
+while (( $# )); do
+    case "$1" in
+        --check) check=true; shift ;;
+        --with-host) with_host=true; shift ;;
+        --target|--output-dir)
+            [[ -n "${2:-}" && "$2" != --* ]] || usage
+            if [[ "$1" == --target ]]; then target=$2; else bin_dir=$2; fi
+            shift 2
+            ;;
+        *) usage ;;
+    esac
+done
+target=${target:-$native_target}
+binary="easytier-core"
+files=("$binary")
+case "$target" in
+    macos-arm64|macos-x64|linux-x64) ;;
+    windows-x64)
+        binary="easytier-core.exe"
+        # 进程启动时需要 Packet.dll，因此先安装 DLL。
+        files=(Packet.dll "$binary")
         ;;
-    '') ;;
-    *) printf 'Usage: %s [--check]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Unsupported target: %s\n' "${target:-$os/$(uname -m)}" >&2; usage ;;
 esac
 
-case "$os/$arch" in
-    Darwin/arm64)
-        platform=macos-aarch64
-        sha256=4be1882d1aa36d31c1d6ba0596f2cf8a097e371f8da124212324b2e0f8df7e4b
-        ;;
-    Linux/x86_64)
-        platform=linux-x86_64
-        sha256=61b659eaedba658fa66fe47d17e1426cdd77e5d02fa15fed447bb4357c09dfd6
-        ;;
-    MINGW*/x86_64|MSYS*/x86_64|CYGWIN*/x86_64)
-        platform=windows-x86_64
-        sha256=27af91e270e554709b048bd32327fefd2dfce5062ae1e8701af7550c6f525f84
-        ;;
-    *) printf 'EasyTier archive unavailable for %s/%s\n' "$os" "$arch" >&2; exit 1 ;;
-esac
+check_component() {
+    local label=$1 file
+    shift
+    for file in "$@"; do
+        [[ -f "$file" && ( "$target" == windows-x64 || -x "$file" ) ]] || continue
+        if [[ "$label" == EasyTier && "$target" == windows-x64 && ! -f "$(dirname -- "$file")/Packet.dll" ]]; then
+            continue
+        fi
+        printf '%s installed: %s\n' "$label" "$file"
+        return
+    done
+    printf '%s missing\n' "$label"
+}
 
-mkdir -p "$bin_dir"
-stage=$(mktemp -d "$bin_dir/.easytier.XXXXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
-archive="easytier-$platform-$version"
-curl --fail --silent --show-error --location --output "$stage/$archive.zip" \
-    "https://github.com/EasyTier/EasyTier/releases/download/$version/$archive.zip"
-if command -v sha256sum >/dev/null; then
-    actual=$(sha256sum < "$stage/$archive.zip")
-else
-    actual=$(shasum -a 256 < "$stage/$archive.zip")
+if $check; then
+    easytier=("$bin_dir/$binary")
+    hosts=("")
+    standard_hosts=("")
+    case "$target" in
+        macos-*)
+            contents="$repo_dir/apps/macos/.build/KenFutRemote.app/Contents"
+            easytier+=("$contents/Resources/sidecars/$binary" "$contents/MacOS/$binary" "$contents/Resources/$binary"
+                "/opt/homebrew/bin/$binary" "/usr/local/bin/$binary" "/usr/bin/$binary")
+            hosts=("$bin_dir/apollo/Sunshine.app/Contents/MacOS/Sunshine"
+                "$bin_dir/apollo/Sunshine.app/Contents/MacOS/sunshine" "$bin_dir/apollo/sunshine" "$bin_dir/sunshine"
+                "$contents/Resources/sidecars/apollo/Sunshine.app/Contents/MacOS/Sunshine"
+                "$contents/Resources/sidecars/apollo/Sunshine.app/Contents/MacOS/sunshine"
+                "$contents/Resources/sidecars/apollo/sunshine" "$contents/Resources/sidecars/sunshine"
+                "$contents/MacOS/apollo" "$contents/MacOS/sunshine" "$contents/Resources/apollo" "$contents/Resources/sunshine")
+            standard_hosts=(/Applications/Sunshine.app/Contents/MacOS/Sunshine /Applications/Sunshine.app/Contents/MacOS/sunshine
+                /opt/homebrew/bin/sunshine /usr/local/bin/sunshine)
+            ;;
+        windows-x64)
+            easytier+=("${ProgramFiles:-C:/Program Files}/EasyTier/$binary")
+            hosts=("$bin_dir/apollo/apollo.exe" "$bin_dir/apollo/sunshine.exe" "$bin_dir/apollo.exe" "$bin_dir/sunshine.exe")
+            standard_hosts=("${ProgramFiles:-C:/Program Files}/Apollo/sunshine.exe" "${ProgramFiles:-C:/Program Files}/Sunshine/sunshine.exe")
+            ;;
+        linux-x64)
+            easytier+=("/usr/local/bin/$binary" "/usr/bin/$binary")
+            hosts=("$bin_dir/apollo/sunshine" "$bin_dir/sunshine")
+            standard_hosts=(/usr/local/bin/sunshine /usr/bin/sunshine)
+            ;;
+    esac
+    if [[ "$target" == "$native_target" ]]; then
+        easytier+=("$(type -P "$binary" || true)")
+    fi
+    if [[ -n "${KFR_EASYTIER_BIN:-}" ]]; then easytier=("$KFR_EASYTIER_BIN"); fi
+    if [[ -n "${KFR_APOLLO_BIN:-}" ]]; then hosts=("$KFR_APOLLO_BIN"); standard_hosts=(""); fi
+    check_component EasyTier "${easytier[@]}"
+    check_component Apollo/Sunshine "${hosts[@]}" "${standard_hosts[@]}"
+    exit 0
 fi
-if [[ "${actual%% *}" != "$sha256" ]]; then
-    printf 'EasyTier archive checksum mismatch\n' >&2
-    exit 1
+
+if $with_host; then
+    case "$target/$os" in
+        macos-*/Darwin|windows-x64/*) ;;
+        macos-*/*) printf 'Extracting Sunshine DMG requires macOS (hdiutil).\n' >&2; exit 1 ;;
+        *) printf 'No verified Sunshine runtime for %s.\n' "$target" >&2; exit 1 ;;
+    esac
 fi
+
+mkdir -p -- "$bin_dir"
+bin_dir=$(cd -- "$bin_dir" && pwd)
+stage=$(mktemp -d "$bin_dir/.assembly.XXXXXXXX")
+mount=
+cleanup() {
+    if [[ -n "$mount" ]] && ! hdiutil detach "$mount" >/dev/null 2>&1 && ! rmdir -- "$mount"; then
+        printf 'Unable to detach Sunshine disk image at %s\n' "$mount" >&2
+        return 1
+    fi
+    rm -rf -- "$stage"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+download() {
+    local component=$1 destination=$2 platform name url sha256 actual
+    while IFS=$'\t' read -r platform name url sha256; do
+        [[ "$platform" == "$target" && "$name" == "$component" ]] || continue
+        curl --fail --silent --show-error --location --connect-timeout 15 --max-time 300 --output "$destination" "$url"
+        if command -v sha256sum >/dev/null; then
+            actual=$(sha256sum < "$destination")
+        else
+            actual=$(shasum -a 256 < "$destination")
+        fi
+        if [[ "${actual%% *}" != "$sha256" ]]; then
+            printf '%s archive checksum mismatch\n' "$component" >&2
+            return 1
+        fi
+        return
+    done < "$repo_dir/config/kfr-assembly-releases.tsv"
+    printf 'No verified %s release for %s\n' "$component" "$target" >&2
+    return 1
+}
+
+download easytier "$stage/easytier.zip"
+case "$target" in
+    macos-arm64) archive_dir="easytier-macos-aarch64" ;;
+    *) archive_dir="easytier-${target%-x64}-x86_64" ;;
+esac
 for file in "${files[@]}"; do
-    unzip -p "$stage/$archive.zip" "easytier-$platform/$file" > "$stage/$file"
+    unzip -p "$stage/easytier.zip" "$archive_dir/$file" > "$stage/$file"
 done
 chmod 755 "$stage/$binary"
+
+if $with_host; then
+    if [[ "$target" == windows-x64 && ! -f "$bin_dir/apollo/sunshine.exe" ]]; then
+        download apollo "$stage/sunshine.zip"
+        unzip -q "$stage/sunshine.zip" -d "$stage/host"
+        runtime="$stage/host"
+        if [[ ! -f "$runtime/sunshine.exe" ]]; then
+            entries=("$runtime"/*)
+            [[ "${#entries[@]}" -eq 1 && -d "${entries[0]}" ]]
+            runtime=${entries[0]}
+        fi
+        [[ -f "$runtime/sunshine.exe" && -d "$runtime/assets" ]]
+        if [[ -d "$bin_dir/apollo" ]]; then rmdir "$bin_dir/apollo"; fi
+        mv -- "$runtime" "$bin_dir/apollo"
+        printf 'Installed: %s\n' "$bin_dir/apollo/sunshine.exe"
+    elif [[ "$target" == macos-* && ! -x "$bin_dir/apollo/Sunshine.app/Contents/MacOS/Sunshine" &&
+            ! -x "$bin_dir/apollo/Sunshine.app/Contents/MacOS/sunshine" ]]; then
+        download apollo "$stage/sunshine.dmg"
+        mkdir -- "$stage/mount"
+        mount="$stage/mount"
+        hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$stage/sunshine.dmg"
+        ditto "$mount/Sunshine.app" "$stage/Sunshine.app"
+        hdiutil detach "$mount"
+        mount=
+        [[ -x "$stage/Sunshine.app/Contents/MacOS/Sunshine" ]]
+        mkdir -p -- "$bin_dir/apollo"
+        [[ ! -e "$bin_dir/apollo/Sunshine.app" ]]
+        mv -- "$stage/Sunshine.app" "$bin_dir/apollo/"
+        printf 'Installed: %s\n' "$bin_dir/apollo/Sunshine.app"
+    fi
+fi
+
 for file in "${files[@]}"; do
     mv -f -- "$stage/$file" "$bin_dir/$file"
     printf 'Installed: %s\n' "$bin_dir/$file"

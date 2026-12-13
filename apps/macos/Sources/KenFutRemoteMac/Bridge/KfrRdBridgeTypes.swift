@@ -7,6 +7,7 @@ enum KfrRdBridgeError: LocalizedError, Equatable {
     case nativeError(String, Int32)
     case invalidResponse(String)
     case rejected(String)
+    case assemblyInstallFailed(String)
     case invalidServerConfig
     case invalidText
     case connectionFailed
@@ -19,6 +20,7 @@ enum KfrRdBridgeError: LocalizedError, Equatable {
         case .nativeError(let operation, let code): "\(operation)失败（\(code)），请检查设置或连接后重试。"
         case .invalidResponse(let operation): "\(operation)失败，请检查 RustDesk 连接组件与服务器设置。"
         case .rejected(let operation): "\(operation)未完成，请检查服务器配置或权限后重试。"
+        case .assemblyInstallFailed(let message): message
         case .invalidServerConfig: "配置格式不正确，请检查 ID 服务器及其余三项。"
         case .invalidText: "输入含有无效字符，请检查后重试。"
         case .connectionFailed: "无法创建远程会话，请检查设备 ID、密码和服务器设置。"
@@ -125,6 +127,12 @@ struct AssemblyStatus: Decodable, Sendable {
     let preferredEngine: PreferredStreamEngine
     let easytier: Sidecar
     var apollo: Sidecar
+}
+
+struct AssemblyInstallProgress: Decodable, Sendable {
+    let stage: String
+    let progress: Int
+    let message: String
 }
 
 enum KfrRdSessionMode: Int32, CaseIterable, Sendable {

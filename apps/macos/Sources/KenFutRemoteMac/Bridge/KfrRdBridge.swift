@@ -329,6 +329,7 @@ final class KfrRdBridge: @unchecked Sendable {
         case "get_preferred_engine": "读取优先引擎"
         case "set_preferred_engine": "更新优先引擎"
         case "get_assembly_status": "读取拼装引擎状态"
+        case "install_assembly_components": "下载并初始化组件"
         case "set_apollo_host_enabled": "更新 Apollo/Sunshine 宿主"
         case "get_auto_lock_on_disconnect": "读取断开连接时自动锁屏设置"
         case "set_auto_lock_on_disconnect": "更新断开连接时自动锁屏设置"
@@ -342,7 +343,8 @@ final class KfrRdBridge: @unchecked Sendable {
         case "api_logout": "退出登录"
         default: "执行 RustDesk 操作"
         }
-        return try decode(rpc(method, json), operation: operation)
+        return try decode(rpc(method, json), operation: operation,
+                          assemblyInstall: method == "install_assembly_components")
     }
 
     func connect(peerId: String, password: String, mode: KfrRdSessionMode) throws -> UInt64 {
@@ -440,7 +442,8 @@ final class KfrRdBridge: @unchecked Sendable {
         guard status == 0 else { throw KfrRdBridgeError.nativeError(operation, status) }
     }
 
-    private func decode<T: Decodable>(_ pointer: UnsafeMutablePointer<CChar>?, operation: String) throws -> T {
+    private func decode<T: Decodable>(_ pointer: UnsafeMutablePointer<CChar>?, operation: String,
+                                      assemblyInstall: Bool = false) throws -> T {
         guard let pointer else { throw KfrRdBridgeError.invalidResponse(operation) }
         defer { freeString(pointer) }
         guard let json = String(validatingCString: UnsafePointer(pointer)) else {
@@ -450,6 +453,13 @@ final class KfrRdBridge: @unchecked Sendable {
         let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         if let response, response["ok"] as? Bool == false ||
             response["error"].map({ !($0 is NSNull) }) == true {
+            if assemblyInstall {
+                if let message = response["error"] as? String,
+                   message != "Unknown RPC method", message != "Bridge operation failed" {
+                    throw KfrRdBridgeError.assemblyInstallFailed(message)
+                }
+                throw KfrRdBridgeError.assemblyInstallFailed("组件初始化未完成，请检查应用版本后重试。")
+            }
             throw KfrRdBridgeError.rejected(operation)
         }
         do {

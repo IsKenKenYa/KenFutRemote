@@ -15,6 +15,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <KfrSidecarsDir Condition="'$(KfrSidecarsDir)' == ''">$(MSBuildProjectDirectory)\..\..\dist\sidecars</KfrSidecarsDir>
   </PropertyGroup>
 
   <ItemGroup>
@@ -23,6 +24,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="$(KfrSidecarsDir)\**\*" Condition="Exists('$(KfrSidecarsDir)')">
+      <Link>sidecars\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
     <None Include="$(KfrRdBridgePath)" Condition="'$(KfrRdBridgePath)' != ''">
       <Link>kfr_rd_bridge.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

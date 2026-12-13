@@ -32,6 +32,31 @@ async fn apollo_cookie_login_submits_pin_over_https() {
 }
 
 #[test]
+fn staged_windows_runtime_keeps_assets_and_managed_credentials() {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let portable = root.path().join("sidecars/apollo");
+    fs::create_dir_all(portable.join("assets/web")).unwrap();
+    fs::write(portable.join("assets/web/index.html"), b"web assets").unwrap();
+    fs::write(portable.join("sunshine.exe"), b"host executable").unwrap();
+    fs::write(portable.join("zlib1.dll"), b"host dependency").unwrap();
+    fs::create_dir(portable.join("config")).unwrap();
+    fs::write(portable.join("config/admin.json"), b"personal credentials").unwrap();
+
+    let host = ApolloHostSidecar::new(root.path().join("managed"), false);
+    let managed = host.prepare().unwrap();
+    let credentials = app_data(&managed.home).join("admin.json");
+    let previous = fs::read(&credentials).unwrap();
+    let exe = stage_windows_runtime(&portable.join("sunshine.exe"), &managed.home).unwrap();
+    assert_eq!(exe, managed.home.join("sunshine.exe"));
+    assert_eq!(fs::read(exe).unwrap(), b"host executable");
+    assert_eq!(fs::read(managed.home.join("zlib1.dll")).unwrap(), b"host dependency");
+    assert_eq!(fs::read(managed.home.join("assets/web/index.html")).unwrap(), b"web assets");
+    assert_eq!(fs::read(credentials).unwrap(), previous);
+    assert_eq!(fs::read(portable.join("config/admin.json")).unwrap(), b"personal credentials");
+    assert!(managed.config.ends_with("kfr-apollo.conf"));
+}
+
+#[test]
 fn managed_install_keeps_credential_and_config_files_private() {
     let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let personal = root.path().join("personal-sunshine.conf");

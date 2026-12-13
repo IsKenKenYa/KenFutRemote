@@ -7,6 +7,7 @@ namespace KenFutRemote.WinUI.Views;
 
 internal static class AssemblySettingsView
 {
+    private const string InstallLabel = "一键下载并初始化组件";
     private static readonly string[] EngineKeys =
         [KfrRdPreferredEngine.Auto, KfrRdPreferredEngine.ApolloMoonlight, KfrRdPreferredEngine.RustDesk];
 
@@ -20,19 +21,26 @@ internal static class AssemblySettingsView
         AutomationProperties.SetName(engine, "优先引擎");
         var apollo = UiFactory.SettingsToggle(false);
         AutomationProperties.SetName(apollo, "Apollo/Sunshine 宿主");
-        var apolloCard = UiFactory.SettingsCard(KfrIcons.Host, "Apollo/Sunshine 宿主", null, apollo);
+        var apolloCard = UiFactory.SettingsCard(KfrIcons.Host, "Apollo/Sunshine 宿主",
+            "支持高刷 HDR，虚拟屏需 Apollo 支持。", apollo);
         apolloCard.Visibility = Visibility.Collapsed;
         var summary = UiFactory.Caption("正在读取引擎状态…");
+        var install = UiFactory.PrimaryButton(InstallLabel);
+        install.Visibility = Visibility.Collapsed;
         var error = UiFactory.Caption("", UiFactory.DangerRed);
         error.Visibility = Visibility.Collapsed;
         var panel = new StackPanel { Spacing = 4 };
         panel.Children.Add(UiFactory.SettingsCard(KfrIcons.StreamEngine, "优先引擎", null, engine));
         panel.Children.Add(summary);
         panel.Children.Add(apolloCard);
+        panel.Children.Add(install);
         panel.Children.Add(error);
 
         int savedIndex = -1;
         KfrRdSidecarStatus? host = null;
+        bool needsInstall = false;
+        bool installFailed = false;
+        bool installing = false;
         bool busy = false;
 
         void SetError(string? message)
@@ -48,14 +56,27 @@ internal static class AssemblySettingsView
             apollo.IsOn = host?.Running == true;
             apollo.IsEnabled = host?.Available == true;
             apolloCard.Visibility = apollo.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            install.Content = installFailed ? "重试" : InstallLabel;
+            install.Visibility = needsInstall || installFailed ? Visibility.Visible : Visibility.Collapsed;
+            install.IsEnabled = true;
             busy = false;
+        }
+
+        void ApplyStatus(KfrRdAssemblyStatus status)
+        {
+            host = status.Apollo;
+            needsInstall = !host.Available || !status.EasyTier.Available;
+            string moonlight = status.MoonlightAvailable ? "已就绪" : "不可用";
+            string easyTier = status.EasyTier.Running ? "已运行" : status.EasyTier.Available ? "未运行" : "未安装";
+            summary.Text = $"Moonlight 内核 {moonlight} · EasyTier P2P {easyTier}";
+            summary.Visibility = Visibility.Visible;
         }
 
         async Task UpdateAsync(Func<Task> change)
         {
             if (busy) return;
             busy = true;
-            engine.IsEnabled = apollo.IsEnabled = false;
+            engine.IsEnabled = apollo.IsEnabled = install.IsEnabled = false;
             SetError(null);
             try { await change(); }
             catch (KfrRdBridgeException ex)
@@ -71,13 +92,30 @@ internal static class AssemblySettingsView
             var preferred = await bridge.GetPreferredEngineAsync();
             var status = await bridge.GetAssemblyStatusAsync();
             savedIndex = Array.IndexOf(EngineKeys, preferred.Engine);
-            host = status.Apollo;
-            string moonlight = status.MoonlightAvailable ? "已就绪" : "不可用";
-            string easyTier = status.EasyTier.Running ? "已运行" : status.EasyTier.Available ? "未运行" : "未安装";
-            summary.Text = $"Moonlight 内核 {moonlight} · EasyTier P2P {easyTier}";
-            summary.Visibility = Visibility.Visible;
-            if (!host.Available) summary.Text += "\n请安装 Apollo 或 Sunshine 并重启应用。可用 scripts/setup-super-assembly.sh --check 确认。";
+            ApplyStatus(status);
             if (savedIndex < 0) SetError("无法识别优先引擎，请检查连接组件版本。");
+        });
+
+        install.Click += async (_, _) => await UpdateAsync(async () =>
+        {
+            var dispatcher = panel.DispatcherQueue;
+            installing = true;
+            install.Content = "正在准备 · 0%";
+            try
+            {
+                ApplyStatus(await bridge.InstallAssemblyComponentsAsync((percent, message) =>
+                    dispatcher.TryEnqueue(() =>
+                    {
+                        if (installing) install.Content = $"{message} · {percent}%";
+                    })));
+                installFailed = false;
+            }
+            catch (KfrRdBridgeException)
+            {
+                installFailed = true;
+                throw;
+            }
+            finally { installing = false; }
         });
 
         engine.SelectionChanged += async (_, _) =>

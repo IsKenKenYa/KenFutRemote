@@ -30,6 +30,7 @@ serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 stun_codec = "0.3"
 tempfile = "3"
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 tokio-tungstenite = { git = "https://github.com/rustdesk-org/tokio-tungstenite", rev = "c241b11b03de4881faf1ecd2fe6e867c92f3013b", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 rdev = { git = "https://github.com/rustdesk-org/rdev" }
 

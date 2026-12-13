@@ -177,13 +177,14 @@ migrations/
 
 - `GET /api/v1/mesh/config` 使用账号 Bearer 令牌。服务端签名密钥与账号 ID 决定 EasyTier 网络名和凭据。传入 `peer_id` 时返回 `10.144.0.0/16` 中的确定性 IPv4 地址。未传入时 `mesh_ipv4` 为 `null`。可通过 `KFR_EASYTIER_PEERS` 提供逗号分隔的引导节点，默认列表为空。
 - `/api/v1/signal/ws` 在同账号设备间转发 `apollo_pair_request` 和 `apollo_pair_response`。`assembly_caps` 向同账号在线设备广播。使用 `assembly_caps_query` 和 `target_peer_id` 可查询在线连接上已发布的能力。转发消息的 `from_peer_id` 由服务端按连接身份填写。
-- `scripts/setup-super-assembly.sh` 将校验过的 EasyTier 发布版装入 `~/.cache/kfr-assembly/bin/`。`--check` 同时报告 EasyTier 和 Apollo/Sunshine 的可用情况。桥接优先使用 `KFR_EASYTIER_BIN` 或 `KFR_APOLLO_BIN`，其次检查可执行文件旁、macOS 应用资源目录和缓存目录。Apollo/Sunshine 还会检查 macOS 和 Windows 的标准安装位置。
+- `scripts/setup-super-assembly.sh` 默认把 EasyTier 装入 `~/.cache/kfr-assembly/bin/`。`--target` 可指定打包平台，`--output-dir` 可指定打包目录，`--with-host` 同时安装 Windows 或 macOS 的 Sunshine，macOS 宿主包需在 macOS 上解包。`--check` 报告两个组件的可用情况。脚本与桥接共用发布清单，解包前校验 SHA-256。
+- 桥接依次查找环境变量指定路径、随包 `sidecars/`、应用原有的可执行文件与资源目录、缓存目录和系统安装位置。macOS 将组件复制到 `Contents/Resources/sidecars/` 并在签署应用前逐个签名。Windows 发布包使用 `KfrSidecarsDir`，默认目录为 `dist/sidecars`，安装器将其中的组件一并安装。
 - 桌面进程连接或刷新已认证的信令时获取 Mesh 配置。找到 EasyTier 后自动启动，退出账号时停止。EasyTier 使用 `--no-tun` 和 `--secure-mode`。Mesh 入站只开放 Apollo 的 TCP 47984、47989、48010 和 UDP 47998、47999、48000，客户端通过本地回环端口转发。建立连接需要引导节点或已知的对端监听地址。
-- `set_apollo_host_enabled` 启停托管主机，接收 `enabled` 和可选的 Windows `virtual_display`。配置、配对记录、证书和管理凭据保存在 KenFutRemote 的用户配置目录内。配对通过已认证的同账号信令转交 PIN，再调用回环上的 `/api/pin`。Sunshine 使用 Basic Auth，Apollo 使用 `/api/login` 返回的 `auth` Cookie。
+- `set_apollo_host_enabled` 启停托管主机，接收 `enabled` 和可选的 Windows `virtual_display`。配置、配对记录、证书和管理凭据保存在 KenFutRemote 的配置目录内。Windows 在托管目录内运行宿主，并在该目录保留可执行文件、DLL 和运行资源。配对通过已认证的同账号信令转交 PIN，再调用回环上的 `/api/pin`。Sunshine 使用 Basic Auth，Apollo 使用 `/api/login` 返回的 `auth` Cookie。
 - `get_assembly_status` 返回 EasyTier、Apollo、最近 30 秒的 `peer_caps`、`moonlight_available` 和 `preferred_engine`。`get_preferred_engine` 读取偏好，`set_preferred_engine` 接收 `engine` 并将 `auto`、`apollo_moonlight` 或 `rustdesk` 存入本地配置。`peer_count` 统计 EasyTier 进程配置的引导节点。桥接退出时停止两个托管进程。
 - 控制与观看会话读取对端缓存的 `apollo_ready`。Moonlight 优先使用 LAN 发现缓存中同一网段的对端地址，其次将 EasyTier `mesh_ipv4` 的 GameStream 端口转发至回环。客户端证书、RSA 私钥和配对后的主机证书保存在用户配置目录的 `moonlight/` 下。`auto` 在 Apollo 不可用或首帧建立失败时连接 RustDesk，并通过会话统计、`quality` 和 `route_changed` 提供 `engine_fallback_reason`。`apollo_moonlight` 在连接失败时显示具体原因并结束会话。文件、终端和端口转发继续使用 RustDesk。
 - Moonlight 每进程支持一个媒体会话。macOS 的视频回调接收 H.264 或 HEVC Annex-B 数据。Windows 通过显存解码器接收 H.264 和 H.265，通过 FFmpeg D3D11VA 接收显式选用的 AV1 Main 8 位视频。三种编码都通过 D3D11 共享句柄进入同一个播放入口，像素始终留在 GPU。控制会话通过二进制批量输入及 `send_gamepad_event` 传送操作。
-- 两端的「设置 → 串流」可选择优先引擎、查看 Moonlight 和 EasyTier 状态，并启停已安装的 Apollo/Sunshine 宿主。「连接质量」与控制栏提示显示当前引擎和自动回退原因。
+- 两端的「设置 → 串流」可选择优先引擎、查看组件状态、下载缺失组件并启停已安装的 Apollo/Sunshine 宿主。`install_assembly_components` 通过 `assembly_install_progress` 推送阶段、百分比和提示，完成后返回与 `get_assembly_status` 相同的状态。当前登录状态已有 Mesh 配置时会启动 EasyTier。「连接质量」与控制栏提示显示当前引擎和自动回退原因。
 - EasyTier 按 100 递增检查 10000 至 16900 的端口偏移量。六个 TCP 和 UDP 回环端口均可绑定时选用该偏移量。同一 Mesh 对端的转发进程仍运行时复用已选端口。Moonlight 使用同一偏移量连接 RTSP 和协商后的 UDP 端口。
 - `kfr-moonlight` 编译 vendored Moonlight C、ENet 和 nanors。macOS 使用 SDK 的 Expat 与 Homebrew/OpenSSL，Linux 使用系统 OpenSSL 与 Expat 开发库，Windows vcpkg 安装 `openssl` 和 `expat`。
 

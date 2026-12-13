@@ -1,10 +1,11 @@
-use std::{io, net::Ipv4Addr, path::PathBuf, process::Child};
+use std::{env, io, net::Ipv4Addr, path::{Path, PathBuf}, process::Child};
 
 use hbb_common::config::Config;
 use serde::{Deserialize, Serialize};
 
 pub mod apollo_host;
 pub mod easytier;
+pub(crate) mod installer;
 
 use apollo_host::ApolloHostSidecar;
 use easytier::{EasyTierSidecar, MeshConfig, PortForwardRule, allocate_apollo_forward_offset};
@@ -81,13 +82,21 @@ impl Assembly {
                 forward.map(|(target, offset)| PortForwardRule::apollo_with_offset(target, offset));
             self.easytier.start(&config, rules.as_slice().as_flattened())?;
             self.forward = forward;
-            self.mesh_config = Some(config);
+        }
+        self.mesh_config = Some(config);
+        Ok(())
+    }
+
+    pub(crate) fn resume_mesh(&mut self) -> io::Result<()> {
+        if let Some(config) = self.mesh_config.clone() {
+            self.start_mesh(config)?;
         }
         Ok(())
     }
 
     pub(crate) fn forward_apollo(&mut self, target: Ipv4Addr) -> io::Result<u16> {
-        let config = self.mesh_config.as_ref().ok_or_else(|| {
+        let available = self.easytier.status().available;
+        let config = self.mesh_config.as_ref().filter(|_| available).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "EasyTier is unavailable")
         })?;
         if target == config.mesh_ipv4 {
@@ -115,6 +124,34 @@ impl Assembly {
         self.forward = None;
         Ok(())
     }
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    env::home_dir().map(|home| home.join(".cache/kfr-assembly/bin"))
+}
+
+fn find_binary(
+    exe_dir: Option<&Path>,
+    cache: Option<&Path>,
+    names: &[&str],
+    probe: fn(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let in_dir = |dir: &Path| names.iter().find_map(|name| probe(&dir.join(name)));
+    if let Some(dir) = exe_dir {
+        let resources = if cfg!(target_os = "macos") && dir.ends_with("Contents/MacOS") {
+            dir.parent().map(|contents| contents.join("Resources"))
+        } else {
+            None
+        };
+        let sidecars = resources.as_deref().unwrap_or(dir).join("sidecars");
+        if let Some(found) = in_dir(&sidecars)
+            .or_else(|| in_dir(dir))
+            .or_else(|| resources.as_deref().and_then(in_dir))
+        {
+            return Some(found);
+        }
+    }
+    cache.and_then(in_dir)
 }
 
 fn stop_child(child: &mut Child) -> io::Result<()> {

@@ -1,3 +1,8 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use base::config::keys::{
     OPTION_KFR_AUTO_LOCK_ON_DISCONNECT, OPTION_KFR_CHROMA_444, OPTION_KFR_REMOTE_ASSIST,
     OPTION_KFR_STREAM_BITRATE_MBPS, OPTION_KFR_TRANSPORT_MODE,
@@ -11,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{
     api,
-    assembly::PreferredEngine,
+    assembly::{Assembly, PreferredEngine, installer},
     config::{self, RPC, STATE, ServerConfig},
     multiproto::{TransportMode, settings::parse_bitrate, usb_wired},
     service::{self, Action},
@@ -25,6 +30,7 @@ mod peers;
 pub(crate) use peers::{format_device_id, validate_peer};
 
 const VERIFICATION_METHOD: &str = "verification-method";
+static ASSEMBLY_INSTALLING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Deserialize)]
 struct PermanentPassword {
@@ -142,8 +148,13 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
     if !parameters.is_object() {
         return Err("RPC parameters must be an object".into());
     }
-    if method == "list_peers" {
-        return peers::list_peers();
+    match method {
+        "list_peers" => return peers::list_peers(),
+        "install_assembly_components" => {
+            parse::<EmptyRequest>(parameters)?;
+            return install_assembly_components();
+        }
+        _ => {}
     }
     let _rpc = RPC.lock().unwrap();
     let events = STATE
@@ -155,18 +166,10 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
     let response = match method {
         "get_assembly_status" => {
             parse::<EmptyRequest>(parameters)?;
-            let assembly = STATE.lock().unwrap().as_ref()
+            let assembly = STATE.lock().map_err(|_| "Bridge is unavailable")?.as_ref()
                 .ok_or("Bridge is not initialized")?.assembly.clone();
-            let mut assembly = assembly.lock().unwrap();
-            let peer_caps = crate::multiproto::ws_signal_client::process_client()
-                .map_or_else(Default::default, |client| client.peer_caps());
-            Ok(json!({
-                "easytier": assembly.easytier.status(),
-                "apollo": assembly.apollo.status(),
-                "peer_caps": peer_caps,
-                "moonlight_available": !kfr_moonlight::launch_url_query_parameters().is_empty(),
-                "preferred_engine": PreferredEngine::get(),
-            }))
+            let mut assembly = assembly.lock().map_err(|_| "Assembly is unavailable")?;
+            Ok(assembly_status(&mut assembly))
         }
         "get_preferred_engine" => {
             parse::<EmptyRequest>(parameters)?;
@@ -470,6 +473,68 @@ fn save_option(key: &str, value: &str) -> Result<(), String> {
         return Err(format!("Could not save {key}"));
     }
     Ok(())
+}
+
+fn assembly_status(assembly: &mut Assembly) -> Value {
+    let peer_caps = crate::multiproto::ws_signal_client::process_client()
+        .map_or_else(Default::default, |client| client.peer_caps());
+    json!({
+        "easytier": assembly.easytier.status(),
+        "apollo": assembly.apollo.status(),
+        "peer_caps": peer_caps,
+        "moonlight_available": !kfr_moonlight::launch_url_query_parameters().is_empty(),
+        "preferred_engine": PreferredEngine::get(),
+    })
+}
+
+fn install_assembly_components() -> Response {
+    if ASSEMBLY_INSTALLING.swap(true, Ordering::AcqRel) {
+        return Err("组件正在下载或安装，请等待完成。".into());
+    }
+    struct InstallGuard;
+    impl Drop for InstallGuard {
+        fn drop(&mut self) {
+            ASSEMBLY_INSTALLING.store(false, Ordering::Release);
+        }
+    }
+    let _install = InstallGuard;
+    let unavailable = "连接组件已关闭，请重新打开应用后重试。";
+    let (shared, events) = {
+        let state = STATE.lock().map_err(|_| unavailable)?;
+        let bridge = state.as_ref().ok_or(unavailable)?;
+        (bridge.assembly.clone(), bridge.events.clone())
+    };
+    let missing = {
+        let mut assembly = shared.lock().map_err(|_| unavailable)?;
+        assembly.easytier.refresh_binary();
+        assembly.apollo.refresh_binary();
+        (!assembly.easytier.status().available, !assembly.apollo.status().available)
+    };
+    let progress = |stage: &str, progress: u8, message: &str| {
+        events.emit(json!({
+            "type": "assembly_install_progress", "stage": stage, "progress": progress, "message": message,
+        }));
+    };
+    let installed = installer::install_missing(missing.0, missing.1, progress);
+    {
+        let state = STATE.lock().map_err(|_| unavailable)?;
+        if !state.as_ref().is_some_and(|bridge| Arc::ptr_eq(&bridge.assembly, &shared)) {
+            return Err(unavailable.into());
+        }
+    }
+    let status = {
+        let mut assembly = shared.lock().map_err(|_| unavailable)?;
+        assembly.easytier.refresh_binary();
+        assembly.apollo.refresh_binary();
+        installed?;
+        if !assembly.easytier.status().available || !assembly.apollo.status().available {
+            return Err("无法找到已安装的组件，请检查自定义组件路径后重试。".into());
+        }
+        assembly.resume_mesh().map_err(|_| "EasyTier 无法启动，请检查系统权限后重试。")?;
+        assembly_status(&mut assembly)
+    };
+    progress("complete", 100, "组件已就绪");
+    Ok(status)
 }
 
 fn parse<T: DeserializeOwned>(parameters: Value) -> Result<T, &'static str> {

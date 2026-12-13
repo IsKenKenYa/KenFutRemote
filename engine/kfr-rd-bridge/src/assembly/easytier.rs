@@ -7,7 +7,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::stop_child;
+use super::{cache_dir, find_binary, stop_child};
 
 #[cfg(all(test, unix))]
 mod forwarded_stream;
@@ -27,7 +27,7 @@ const APOLLO_PORTS: [(Protocol, u16); 6] = [
     (Protocol::Udp, 48000),
 ];
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 pub struct MeshConfig {
     pub network_name: String,
     pub network_secret: String,
@@ -185,7 +185,7 @@ impl Default for EasyTierSidecar {
 }
 
 impl EasyTierSidecar {
-    pub(super) fn refresh_binary(&mut self) {
+    pub(crate) fn refresh_binary(&mut self) {
         if self.binary_path.is_none() {
             self.binary_path = discover_binary();
         }
@@ -279,25 +279,30 @@ fn discover_binary() -> Option<PathBuf> {
     if let Some(path) = env::var_os(BINARY_ENV).filter(|value| !value.is_empty()) {
         return executable(Path::new(&path));
     }
-    if let Ok(exe) = env::current_exe()
-        && let Some(directory) = exe.parent()
-    {
-        if let Some(binary) = executable(&directory.join(BINARY)) {
-            return Some(binary);
-        }
-        if cfg!(target_os = "macos")
-            && directory.ends_with("Contents/MacOS")
-            && let Some(contents) = directory.parent()
-            && let Some(binary) = executable(&contents.join("Resources").join(BINARY))
-        {
-            return Some(binary);
-        }
-    }
-    executable(
-        &env::home_dir()?
-            .join(".cache/kfr-assembly/bin")
-            .join(BINARY),
+    let exe = env::current_exe().ok();
+    find_binary(
+        exe.as_deref().and_then(Path::parent),
+        cache_dir().as_deref(),
+        &[BINARY],
+        executable,
     )
+        .or_else(|| {
+            if cfg!(windows) {
+                let program_files = env::var_os("ProgramFiles")
+                    .map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from);
+                return executable(&program_files.join("EasyTier").join(BINARY));
+            }
+            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+                .iter()
+                .find_map(|dir| executable(&Path::new(dir).join(BINARY)))
+        })
+        .or_else(|| {
+            env::var_os("PATH").and_then(|paths| {
+                env::split_paths(&paths)
+                    .filter(|dir| dir.is_absolute())
+                    .find_map(|dir| executable(&dir.join(BINARY)))
+            })
+        })
 }
 
 fn executable(path: &Path) -> Option<PathBuf> {
@@ -384,6 +389,36 @@ mod tests {
         assert_eq!(
             build_args(&config, &[]).as_slice().last().unwrap(),
             "--peers"
+        );
+    }
+
+    #[test]
+    fn bundled_binary_wins_over_legacy_and_cached_binaries() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let cache = root.path().join("cache");
+        let (directory, sidecars) = if cfg!(target_os = "macos") {
+            (
+                root.path().join("Example.app/Contents/MacOS"),
+                root.path().join("Example.app/Contents/Resources/sidecars"),
+            )
+        } else {
+            (root.path().join("app"), root.path().join("app/sidecars"))
+        };
+        for dir in [&cache, &directory, &sidecars] {
+            fs::create_dir_all(dir).unwrap();
+            let path = dir.join(BINARY);
+            fs::write(&path, "test executable").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            #[cfg(windows)]
+            fs::write(dir.join("Packet.dll"), "test companion file").unwrap();
+        }
+        assert_eq!(
+            find_binary(Some(&directory), Some(&cache), &[BINARY], executable),
+            Some(sidecars.join(BINARY).canonicalize().unwrap())
         );
     }
 

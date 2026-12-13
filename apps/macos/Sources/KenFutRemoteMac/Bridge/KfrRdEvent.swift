@@ -10,6 +10,7 @@ struct KfrRdEvent: Decodable, Sendable {
         case cursorShape = "cursor_shape"
         case cursorVisibility = "cursor_visibility"
         case fileProgress = "file_progress"
+        case assemblyInstallProgress = "assembly_install_progress"
         case incomingRequest = "incoming_request"
         case incomingConnected = "incoming_connected"
         case incomingClosed = "incoming_closed"
@@ -32,6 +33,7 @@ struct KfrRdEvent: Decodable, Sendable {
         case terminal(KfrRdTerminalOutput)
         case cursorShape(KfrRdCursorShape)
         case quality(KfrRdSessionStats)
+        case assemblyInstallProgress(AssemblyInstallProgress)
     }
 
     let type: Kind
@@ -104,6 +106,7 @@ struct KfrRdEvent: Decodable, Sendable {
         verboseMode = try values.decodeIfPresent(Bool.self, forKey: .verboseMode)
         diagnosticReport = try values.decodeIfPresent(String.self, forKey: .diagnosticReport)
         payload = switch type {
+        case .assemblyInstallProgress: .assemblyInstallProgress(try AssemblyInstallProgress(from: decoder))
         case .incomingRequest: .incomingRequest(try KfrRdIncomingPeer(from: decoder))
         case .incomingConnected: .incomingConnected(try KfrRdIncomingPeer(from: decoder))
         case .incomingClosed: .incomingClosed(try KfrRdIncomingClosure(from: decoder))

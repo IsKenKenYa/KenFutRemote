@@ -17,7 +17,7 @@ use hbb_common::{
 use serde::Serialize;
 use serde_json::json;
 
-use super::stop_child;
+use super::{cache_dir, find_binary, stop_child};
 
 mod http;
 
@@ -81,13 +81,17 @@ impl ApolloHostSidecar {
         if self.status().running {
             return Ok(());
         }
-        if self.binary_path.is_none() {
-            self.binary_path = discover_binary();
-        }
+        self.refresh_binary();
         let result = self.spawn();
         self.last_error = result.as_ref().err().map(ToString::to_string);
         self.running = Some(result?);
         Ok(())
+    }
+
+    pub(crate) fn refresh_binary(&mut self) {
+        if self.binary_path.is_none() {
+            self.binary_path = discover_binary();
+        }
     }
 
     pub(crate) fn set_enabled(&mut self, enabled: bool, virtual_display: bool) -> io::Result<()> {
@@ -183,8 +187,13 @@ impl ApolloHostSidecar {
 
     fn supports_virtual_display(&self) -> bool {
         cfg!(windows) && self.binary_path.as_ref().is_some_and(|path| {
-            path.components().any(|part| part.as_os_str().eq_ignore_ascii_case("Apollo"))
-                || path.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("Apollo"))
+            path.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("Apollo"))
+                || path.parent().is_some_and(|dir| {
+                    dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Apollo"))
+                        && !dir.parent().and_then(Path::file_name).is_some_and(|name| {
+                            name.eq_ignore_ascii_case("sidecars") || name.eq_ignore_ascii_case("bin")
+                        })
+                })
         })
     }
 
@@ -202,10 +211,10 @@ impl ApolloHostSidecar {
             })?;
         }
         let managed = self.prepare()?;
-        let directory = binary.parent().ok_or(io::ErrorKind::InvalidInput)?;
         #[cfg(windows)]
-        let binary = stage_windows_binary(binary, &managed.home)?;
-        let mut command = Command::new(binary);
+        let binary = stage_windows_runtime(binary, &managed.home)?;
+        let directory = binary.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut command = Command::new(&binary);
         command
             .current_dir(directory)
             .arg(&managed.config)
@@ -347,59 +356,88 @@ fn private_write(path: &Path, bytes: &[u8], create: bool) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn stage_windows_binary(binary: &Path, home: &Path) -> io::Result<PathBuf> {
-    // Windows Sunshine 以可执行文件的目录为准，创建 config 并保存显示状态。
+#[cfg(any(windows, test))]
+fn stage_windows_runtime(binary: &Path, home: &Path) -> io::Result<PathBuf> {
+    // Windows Sunshine 在可执行文件旁读资源和 DLL，并在 config 中保存显示状态。
+    let source_dir = binary.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    for name in ["assets", "tools", "scripts"] {
+        let source = source_dir.join(name);
+        if source.try_exists()? {
+            copy_runtime_dir(&source, &home.join(name))?;
+        }
+    }
+    for entry in fs::read_dir(source_dir)? {
+        let source = entry?.path();
+        if source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+            && let Some(name) = source.file_name()
+        {
+            stage_windows_file(&source, &home.join(name))?;
+        }
+    }
     let path = home.join("sunshine.exe");
-    let mut source = fs::File::open(binary)?;
-    let mut staged = tempfile::NamedTempFile::new_in(home)?;
-    io::copy(&mut source, &mut staged)?;
-    staged.persist(&path)?;
+    stage_windows_file(binary, &path)?;
     Ok(path)
+}
+
+#[cfg(any(windows, test))]
+fn stage_windows_file(source: &Path, target: &Path) -> io::Result<()> {
+    let directory = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    io::copy(&mut fs::File::open(source)?, &mut staged)?;
+    staged.persist(target)?;
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn copy_runtime_dir(source: &Path, target: &Path) -> io::Result<()> {
+    fs::create_dir_all(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let target = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_runtime_dir(&entry.path(), &target)?;
+        } else {
+            stage_windows_file(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 fn discover_binary() -> Option<PathBuf> {
     const NAMES: &[&str] = if cfg!(windows) {
-        &["apollo.exe", "sunshine.exe"]
+        &["apollo/apollo.exe", "apollo/sunshine.exe", "apollo.exe", "sunshine.exe"]
     } else {
-        &["apollo", "sunshine"]
+        &[
+            "apollo/Sunshine.app/Contents/MacOS/Sunshine",
+            "apollo/Sunshine.app/Contents/MacOS/sunshine",
+            "apollo/sunshine",
+            "apollo",
+            "sunshine",
+        ]
     };
     if let Some(path) = env::var_os(BIN_ENV).filter(|value| !value.is_empty()) {
         return executable(Path::new(&path));
     }
-    let in_dir = |directory: &Path| {
-        NAMES
-            .iter()
-            .find_map(|name| executable(&directory.join(name)))
-    };
-    if let Ok(exe) = env::current_exe()
-        && let Some(directory) = exe.parent()
-    {
-        if let Some(binary) = in_dir(directory) {
-            return Some(binary);
-        }
-        if cfg!(target_os = "macos")
-            && directory.ends_with("Contents/MacOS")
-            && let Some(contents) = directory.parent()
-            && let Some(binary) = in_dir(&contents.join("Resources"))
-        {
-            return Some(binary);
-        }
-    }
-    if let Some(binary) =
-        env::home_dir().and_then(|home| in_dir(&home.join(".cache/kfr-assembly/bin")))
-    {
+    let exe = env::current_exe().ok();
+    if let Some(binary) = find_binary(exe.as_deref().and_then(Path::parent), cache_dir().as_deref(), NAMES, executable) {
         return Some(binary);
     }
+    if cfg!(windows) {
+        let program_files = env::var_os("ProgramFiles")
+            .map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from);
+        return ["Apollo/sunshine.exe", "Sunshine/sunshine.exe"]
+            .iter()
+            .find_map(|name| executable(&program_files.join(name)));
+    }
     let standard: &[&str] = if cfg!(target_os = "macos") {
-        &["/Applications/Sunshine.app/Contents/MacOS/sunshine"]
-    } else if cfg!(windows) {
         &[
-            r"C:\Program Files\Apollo\sunshine.exe",
-            r"C:\Program Files\Sunshine\sunshine.exe",
+            "/Applications/Sunshine.app/Contents/MacOS/Sunshine",
+            "/Applications/Sunshine.app/Contents/MacOS/sunshine",
+            "/opt/homebrew/bin/sunshine",
+            "/usr/local/bin/sunshine",
         ]
     } else {
-        &[]
+        &["/usr/local/bin/sunshine", "/usr/bin/sunshine"]
     };
     standard.iter().find_map(|path| executable(Path::new(path)))
 }

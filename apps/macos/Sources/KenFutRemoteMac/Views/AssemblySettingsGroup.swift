@@ -6,6 +6,8 @@ struct AssemblySettingsGroup: View {
     @State private var status: AssemblyStatus?
     @State private var saving = false
     @State private var errorMessage: String?
+    @State private var installProgress: AssemblyInstallProgress?
+    @State private var installFailed = false
 
     var body: some View {
         MacSettingsGroup(title: "超级拼装引擎") {
@@ -39,9 +41,8 @@ struct AssemblySettingsGroup: View {
                 MacFormDivider()
                 MacSettingsRow(
                     title: "Apollo/Sunshine 宿主",
-                    subtitle: status.apollo.available
-                        ? (!store.canEnableIncomingControl && !status.apollo.running ? "请授予屏幕录制权限并重启应用。" : nil)
-                        : "请安装 Sunshine 并重启应用。可用 scripts/setup-super-assembly.sh --check 确认。"
+                    subtitle: status.apollo.available && !store.canEnableIncomingControl && !status.apollo.running
+                        ? "请授予屏幕录制权限并重启应用。" : nil
                 ) {
                     if status.apollo.available {
                         Toggle("Apollo/Sunshine 宿主", isOn: Binding(
@@ -56,6 +57,19 @@ struct AssemblySettingsGroup: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .disabled(saving || (!store.canEnableIncomingControl && !status.apollo.running))
+                    } else {
+                        statusLabel("未安装", ready: false)
+                    }
+                }
+                if !status.easytier.available || !status.apollo.available || installFailed {
+                    MacFormDivider()
+                    MacSettingsRow(title: "组件初始化") {
+                        Button(installProgress.map { "\($0.message) · \($0.progress)%" }
+                               ?? (installFailed ? "重试" : "一键下载并初始化组件")) {
+                            install()
+                        }
+                        .buttonStyle(KfrActionButtonStyle())
+                        .disabled(saving)
                     }
                 }
             } else if errorMessage == nil {
@@ -93,14 +107,32 @@ struct AssemblySettingsGroup: View {
         status = assembly
     }
 
+    private func install() {
+        guard !saving else { return }
+        installProgress = AssemblyInstallProgress(stage: "prepare", progress: 0, message: "正在准备")
+        save {
+            defer { installProgress = nil }
+            do {
+                status = try await store.rdService.installAssemblyComponents { update in
+                    if installProgress != nil { installProgress = update }
+                }
+                installFailed = false
+            } catch {
+                installFailed = true
+                if let (_, latest) = try? await store.rdService.getAssemblySettings() { status = latest }
+                throw error
+            }
+        }
+    }
+
     private func save(_ operation: @escaping @MainActor () async throws -> Void) {
         guard !saving else { return }
         saving = true
+        errorMessage = nil
         Task {
             defer { saving = false }
             do {
                 try await operation()
-                errorMessage = nil
             } catch {
                 errorMessage = error.localizedDescription
             }

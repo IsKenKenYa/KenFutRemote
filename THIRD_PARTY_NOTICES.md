@@ -32,9 +32,10 @@ The unified `kfrs` server implements the rendezvous protobuf subset, TCP frame f
 | **CrossDesk** | `https://github.com/kunkundi/crossdesk` | `cc2ca42` | GPL-3.0-only | OS-native file clipboard offers (`apps/macos/.../Host/MacFileClipboardOffer.swift` from `clipboard_file_offer.mm`, `apps/windows/Media/WindowsFileClipboardOffer.cs` from `clipboard_file_offer.cpp`) |
 | **crossdesk-server** | `https://github.com/kunkundi/crossdesk-server` | `0212530` | LGPL-3.0 | Reference for lightweight signaling registration and relay session coordination |
 | **MiniRTC** | `https://github.com/kunkundi/minirtc` | `eb20825` | LGPL-3.0 | Reference for transport metrics and cross-platform media pipeline modularity |
-| **EasyTier** | `https://github.com/EasyTier/EasyTier` | `v2.6.4` (`8428a89d2dabc94c97d370ec607c6ca142473626`) | LGPL-3.0 | Optional no-TUN sidecar, installed separately using the official release |
+| **EasyTier** | `https://github.com/EasyTier/EasyTier` | `v2.6.4` (`8428a89d2dabc94c97d370ec607c6ca142473626`) | LGPL-3.0 | Optional no-TUN sidecar from the official release, downloaded in Settings or distributed with the app |
 | **Apollo** | `https://github.com/ClassicOldSong/Apollo` | `adc5c5a0bd80831ce495434bb16aee2cd4175fb8` | GPL-3.0 | Optional host sidecar with `/api/login` and cookie-authenticated `/api/pin` |
-| **Sunshine** | `https://github.com/LizardByte/Sunshine` | `aa1510907ffddef57a7675cb51d6d2d24e1151a9` | GPL-3.0 | Optional separately installed GameStream host sidecar |
+| **Sunshine** | `https://github.com/LizardByte/Sunshine` | `v2026.914.233613` (`63d35f702ee9e362e43263742981836ec0710384`) | GPL-3.0 | Optional GameStream host, downloaded in Settings or distributed with the app |
+| **zip** | `https://github.com/zip-rs/zip2` | `2.4.2` | MIT | Extracts verified ZIP component releases |
 | **moonlight-common-c** | `https://github.com/moonlight-stream/moonlight-common-c` | `ff760406382ab819c1d371e954ac6a3de4f9984a` | GPL-3.0 | Compiled GameStream pairing, RTSP, video and input. KenFutRemote adapts RTSP for local port forwarding and cancellation, exposes termination state, and suppresses startup mouse movement for view-only sessions. |
 | **ENet** | `https://github.com/cgutman/enet` | `dc2b340ad5014bdda041b331a118410569475e04` | MIT | Moonlight's vendored reliable UDP transport |
 | **nanors** | `https://github.com/sleepybishop/nanors` | `a9b1636f9c98dbfdd0daeaf6982ccd24d1c30f29` | MIT | Moonlight's vendored Reed–Solomon FEC |
@@ -53,7 +54,7 @@ The unified `kfrs` server implements the rendezvous protobuf subset, TCP frame f
 | **stun_codec** | `https://github.com/sile/stun_codec` | `0f05f42dbd513851e98f0bcd44942c5c9787b45a` | MIT | STUN address discovery and binding responses |
 | **bytecodec** | `https://github.com/sile/bytecodec` | `6f71222f535118571160bd2695e323bec78fd158` | MIT | Encoding and decoding STUN messages |
 
-On Windows, the setup helper also extracts `Packet.dll` from the same verified EasyTier release archive. The executable loads this companion file at startup. The helper downloads these files directly from the upstream release.
+On Windows, component installation includes `Packet.dll` from the same verified EasyTier release archive. EasyTier loads this companion file at startup. The pinned upstream releases and their checksums are recorded in `config/kfr-assembly-releases.tsv`.
 
 ## Verification before release
 
