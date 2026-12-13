@@ -36,6 +36,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         build.file(vendor.join("nanors").join(path));
     }
     if windows {
+        if env::var("CARGO_CFG_TARGET_FEATURE")
+            .is_ok_and(|features| features.split(',').any(|feature| feature == "crt-static"))
+        {
+            build.static_crt(true);
+        }
         let expat = vcpkg::Config::new()
             .cargo_metadata(false)
             .find_package("expat")?;

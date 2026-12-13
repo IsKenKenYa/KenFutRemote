@@ -33,6 +33,9 @@ async fn desktop_launch_uses_pinned_tls_client_identity_and_real_c_extension_que
     acceptor.set_certificate(&certificate).unwrap();
     acceptor.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
     acceptor
+        .set_session_id_context(b"kfr-moonlight-launch")
+        .unwrap();
+    acceptor
         .cert_store_mut()
         .add_cert(client_certificate)
         .unwrap();

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, refactor/day1-autonomous]
     tags: ['v*']
   pull_request:
 
@@ -10,6 +10,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  arch-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/arch_guard.py
+      - run: bash -n scripts/setup-super-assembly.sh
+      - run: bash -n scripts/build-macos.sh
+      - name: Validate Windows XAML syntax
+        run: |
+          python3 -c 'import xml.etree.ElementTree as ET
+          from pathlib import Path
+          for path in Path("apps/windows").rglob("*.xaml"):
+              ET.parse(path)'
+
   rustdesk-engine:
     strategy:
       fail-fast: false
@@ -44,14 +58,15 @@ jobs:
             libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libpulse-dev libunwind-dev libva-dev libvdpau-dev libx11-dev \
             libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxdo-dev libxfixes-dev nasm pkg-config yasm
+            libxdo-dev libxfixes-dev libssl-dev libexpat1-dev nasm pkg-config yasm
           # libwebm 的 mkvparser 在 GCC 13 及以上版本需要显式包含 cstdint。
           echo 'CXXFLAGS=-include cstdint' >> "$GITHUB_ENV"
       - name: Install macOS build tools
         if: runner.os == 'macOS'
         run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm nasm pkgconf
-          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm nasm pkgconf openssl@3
+          printf '%s\n' "LIBCLANG_PATH=$(brew --prefix llvm)/lib" \
+            "OPENSSL_DIR=$(brew --prefix openssl@3)" 'OPENSSL_STATIC=1' >> "$GITHUB_ENV"
       - name: Configure libclang on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -77,12 +92,23 @@ jobs:
           vcpkgJsonGlob: '**/engine/rustdesk/vcpkg.json'
           runVcpkgInstall: true
           runVcpkgFormatString: '[`install`, `--x-install-root`, `$[env.VCPKG_INSTALLED_DIR]`, `--triplet`, `$[env.VCPKG_DEFAULT_TRIPLET]`, `--host-triplet`, `$[env.VCPKG_DEFAULT_HOST_TRIPLET]`, `--clean-after-build`]'
+      - name: Configure static vcpkg libraries on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Join-Path $env:RUNNER_TEMP 'vcpkg'
+          "VCPKG_ROOT=$vcpkgRoot" >> $env:GITHUB_ENV
+          "OPENSSL_DIR=$(Join-Path $vcpkgRoot 'installed/x64-windows-static')" >> $env:GITHUB_ENV
+          'OPENSSL_STATIC=1' >> $env:GITHUB_ENV
+          'VCPKGRS_TRIPLET=x64-windows-static' >> $env:GITHUB_ENV
       - name: Install vcpkg manifest dependencies
         shell: bash
         run: |
           bash -n scripts/setup-vcpkg-prebuilt.sh
       - name: Check RustDesk library
         run: cargo --config engine/rustdesk/.cargo/config.toml check --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-default,kfr-embedded
+      - name: Test kfr-moonlight
+        run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml test --locked --manifest-path engine/kfr-moonlight/Cargo.toml
       - name: Run KenFutRemote engine tests
         run: cargo --config engine/rustdesk/.cargo/config.toml test --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-embedded kfr_
       - name: Test RustDesk bridge
@@ -103,12 +129,16 @@ jobs:
         shell: pwsh
         run: |
           $output = 'dist/KenFutRemote-Windows-x64'
+          & "$env:ProgramFiles\Git\bin\bash.exe" ./scripts/setup-super-assembly.sh --target windows-x64 --output-dir dist/sidecars --with-host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet publish apps/windows/KenFutRemote.WinUI.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item -LiteralPath 'engine/kfr-rd-bridge/target/release/kfr-service.exe' -Destination "$output/kfr-service.exe" -Force
-          foreach ($file in 'KenFutRemote.WinUI.exe', 'kfr_rd_bridge.dll', 'kfr-service.exe') {
-            if ((Get-Item -LiteralPath "$output/$file").Length -eq 0) {
-              throw "Published file is empty: $output/$file"
+          foreach ($file in 'KenFutRemote.WinUI.exe', 'kfr_rd_bridge.dll', 'kfr-service.exe',
+              'sidecars/easytier-core.exe', 'sidecars/Packet.dll', 'sidecars/apollo/sunshine.exe') {
+            $publishedFile = Get-Item -LiteralPath "$output/$file" -ErrorAction Stop
+            if ($publishedFile.PSIsContainer -or $publishedFile.Length -eq 0) {
+              throw "Expected a non-empty published file: $output/$file"
             }
           }
           $isccPath = (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
@@ -142,9 +172,17 @@ jobs:
         env:
           KFR_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'dev' }}
         run: |
-          KFR_CODESIGN_IDENTITY="-" ./scripts/build-macos.sh
+          ./scripts/setup-super-assembly.sh --target macos-arm64 --output-dir dist/sidecars --with-host
+          KFR_SIDECARS_DIR="$PWD/dist/sidecars" KFR_CODESIGN_IDENTITY="-" ./scripts/build-macos.sh
           app=apps/macos/.build/KenFutRemote.app
           test -d "$app"
+          for executable in "$app/Contents/Resources/sidecars/easytier-core" \
+              "$app/Contents/Resources/sidecars/apollo/Sunshine.app/Contents/MacOS/Sunshine"; do
+            if [[ ! -f "$executable" || ! -x "$executable" ]]; then
+              echo "Missing executable sidecar: $executable" >&2
+              exit 1
+            fi
+          done
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "$app" dist/KenFutRemote-macOS-arm64.zip
           python3 -m pip install --user --quiet dmgbuild || pip3 install --break-system-packages --quiet dmgbuild
