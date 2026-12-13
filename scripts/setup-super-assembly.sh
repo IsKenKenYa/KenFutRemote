@@ -124,6 +124,7 @@ trap 'exit 143' TERM
 download() {
     local component=$1 destination=$2 platform name url sha256 actual
     while IFS=$'\t' read -r platform name url sha256; do
+        sha256=${sha256%$'\r'}
         [[ "$platform" == "$target" && "$name" == "$component" ]] || continue
         curl --fail --silent --show-error --location --connect-timeout 15 --max-time 300 --output "$destination" "$url"
         if command -v sha256sum >/dev/null; then
