@@ -1,82 +1,98 @@
-use kfr_moonlight::VideoFrame;
+#[cfg(windows)]
+use std::sync::Mutex;
 
+#[cfg(windows)]
+use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, video_frame};
+use kfr_moonlight::VideoFrame;
+use scrap::CodecFormat;
+#[cfg(windows)]
+use scrap::codec::{
+    Decoder,
+    egress::{FrameContext, Target, hook_for},
+};
+
+#[cfg(windows)]
+use super::moonlight_av1::Av1Decoder;
 use super::{DisplayInfo, InvokeUiSession, SessionUi, json};
+
+#[cfg(windows)]
+enum D3d11Decoder {
+    H26x(Decoder),
+    Av1(Av1Decoder),
+}
 
 impl SessionUi {
     #[cfg(not(windows))]
     pub(crate) fn moonlight_presenter(
         &self,
         _: u64,
-    ) -> impl Fn(VideoFrame) -> Result<bool, ()> + Send + Sync + use<> {
+    ) -> impl Fn(VideoFrame) -> Result<bool, String> + Send + Sync + use<> {
         let ui = self.clone();
-        move |frame| {
-            if ui.moonlight_frame(&frame) {
-                Ok(true)
-            } else {
-                Err(())
-            }
-        }
+        move |frame| ui.moonlight_frame(&frame)
     }
 
     #[cfg(windows)]
     pub(crate) fn moonlight_presenter(
         &self,
         session_id: u64,
-    ) -> impl Fn(VideoFrame) -> Result<bool, ()> + Send + Sync + use<> {
-        use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, video_frame};
-        use scrap::{
-            CodecFormat,
-            codec::{
-                Decoder,
-                egress::{FrameContext, Target, hook_for},
-            },
-        };
-        use std::sync::Mutex;
-
-        let decoder = Mutex::new(None::<Decoder>);
-        let hook = hook_for(session_id);
+    ) -> impl Fn(VideoFrame) -> Result<bool, String> + Send + Sync + use<> {
+        let decoder = Mutex::new(None::<((CodecFormat, u64), Result<D3d11Decoder, String>)>);
+        let ui = self.clone();
         move |frame| {
-            let hook = hook.as_ref().ok_or(())?;
+            let hook = hook_for(session_id).ok_or("Moonlight D3D11 视频钩子尚未注册")?;
             let Target::D3d11 { adapter_luid } = hook.target() else {
-                return Err(());
+                return Err("Moonlight 需要 D3D11 视频钩子".into());
             };
-            let (kind, _) = codec(frame.codec).ok_or(())?;
-            let format = if kind == 0 {
-                CodecFormat::H264
-            } else {
-                CodecFormat::H265
-            };
-            let frames = EncodedVideoFrames {
-                frames: vec![EncodedVideoFrame {
-                    data: frame.annex_b.into(),
-                    key: frame.keyframe,
-                    pts: (frame.pts_us / 1000) as i64,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
-            let encoded = if kind == 0 {
-                video_frame::Union::H264s(frames)
-            } else {
-                video_frame::Union::H265s(frames)
-            };
-            let mut decoder = decoder.lock().map_err(|_| ())?;
-            let decoder =
-                decoder.get_or_insert_with(|| Decoder::new_for_d3d11(format, adapter_luid as i64));
-            // Moonlight 和 RustDesk 共用 Windows 解码器及 D3D11 共享纹理回调。
-            match decoder.handle_d3d11_egress(
-                &encoded,
-                &mut Default::default(),
-                hook,
-                FrameContext {
-                    session_id,
-                    display: 0,
-                },
-            ) {
-                Ok(Some((false, _))) => Ok(false),
-                Ok(Some((true, true))) => Ok(true),
-                _ => Err(()),
+            let format = video_codec(frame.codec).ok_or("Moonlight 视频格式不受支持")?;
+            let key = (format, adapter_luid);
+            let mut decoder = decoder.lock().unwrap();
+            if decoder.as_ref().is_none_or(|(active, _)| *active != key) {
+                *decoder = None;
+                let next = if format == CodecFormat::AV1 {
+                    Av1Decoder::new(adapter_luid).map(D3d11Decoder::Av1)
+                } else {
+                    Ok(D3d11Decoder::H26x(Decoder::new_for_d3d11(
+                        format,
+                        adapter_luid as i64,
+                    )))
+                };
+                *decoder = Some((key, next));
             }
+            let context = FrameContext {
+                session_id,
+                display: 0,
+            };
+            let (_, decoder) = decoder.as_mut().ok_or("Moonlight D3D11 解码器尚未初始化")?;
+            let (produced, handled) = match decoder.as_mut().map_err(|error| error.clone())? {
+                D3d11Decoder::Av1(decoder) => match decoder.decode(&frame, adapter_luid)? {
+                    Some(shared) => (true, hook.d3d11(context, &shared)),
+                    None => (false, false),
+                },
+                D3d11Decoder::H26x(decoder) => {
+                    let frames = EncodedVideoFrames {
+                        frames: vec![EncodedVideoFrame {
+                            data: frame.annex_b.into(),
+                            key: frame.keyframe,
+                            pts: (frame.pts_us / 1000) as i64,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+                    let encoded = if format == CodecFormat::H264 {
+                        video_frame::Union::H264s(frames)
+                    } else {
+                        video_frame::Union::H265s(frames)
+                    };
+                    decoder
+                        .handle_d3d11_egress(&encoded, &mut Default::default(), &hook, context)
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| format!("D3D11 显存解码器不支持 {format:?}"))?
+                }
+            };
+            if produced && !handled && ui.video.read().unwrap().is_some() {
+                return Err("Moonlight D3D11 共享纹理无法交给播放窗口".into());
+            }
+            Ok(produced && handled)
         }
     }
 
@@ -106,13 +122,15 @@ impl SessionUi {
     }
 
     #[cfg(not(windows))]
-    fn moonlight_frame(&self, frame: &VideoFrame) -> bool {
-        let Some((kind, _)) = codec(frame.codec) else {
-            return false;
+    fn moonlight_frame(&self, frame: &VideoFrame) -> Result<bool, String> {
+        let kind = match video_codec(frame.codec) {
+            Some(CodecFormat::H264) => 0,
+            Some(CodecFormat::H265) => 1,
+            _ => return Err("macOS Moonlight 视频回调需要 H.264 或 HEVC".into()),
         };
         let callback = self.video.read().unwrap();
         let Some((callback, user_data)) = *callback else {
-            return false;
+            return Err("Moonlight 视频回调尚未注册".into());
         };
         // 与 RustDesk 的 Annex B 回调使用相同的 kind 和微秒时间戳。
         unsafe {
@@ -128,7 +146,7 @@ impl SessionUi {
                 user_data as *mut _,
             );
         }
-        true
+        Ok(true)
     }
 
     pub(crate) fn moonlight_quality(&self, fps: f64, kbps: f64, format: i32, rtt: Option<u32>) {
@@ -136,8 +154,8 @@ impl SessionUi {
             let mut telemetry = self.telemetry.write().unwrap();
             telemetry.fps = fps.round() as i32;
             telemetry.bitrate_kbps = kbps;
-            if let Some((_, name)) = codec(format) {
-                name.clone_into(&mut telemetry.codec);
+            if let Some(codec) = video_codec(format) {
+                telemetry.codec = format!("{codec:?}");
             }
             if let Some(rtt) = rtt {
                 telemetry.rtt_ms = rtt as i32;
@@ -157,13 +175,75 @@ impl SessionUi {
     }
 }
 
-fn codec(format: i32) -> Option<(i32, &'static str)> {
+fn video_codec(format: i32) -> Option<CodecFormat> {
     match format {
-        kfr_moonlight::H264 | kfr_moonlight::H264_444 => Some((0, "H264")),
+        kfr_moonlight::H264 | kfr_moonlight::H264_444 => Some(CodecFormat::H264),
         kfr_moonlight::H265
         | kfr_moonlight::H265_MAIN10
         | kfr_moonlight::H265_444
-        | kfr_moonlight::H265_MAIN10_444 => Some((1, "H265")),
+        | kfr_moonlight::H265_MAIN10_444 => Some(CodecFormat::H265),
+        kfr_moonlight::AV1_MAIN8
+        | kfr_moonlight::AV1_MAIN10
+        | kfr_moonlight::AV1_HIGH8_444
+        | kfr_moonlight::AV1_HIGH10_444 => Some(CodecFormat::AV1),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_negotiated_moonlight_formats_to_decoder_families() {
+        use kfr_moonlight::*;
+
+        for (formats, family) in [
+            (&[H264, H264_444][..], scrap::CodecFormat::H264),
+            (
+                &[H265, H265_MAIN10, H265_444, H265_MAIN10_444][..],
+                scrap::CodecFormat::H265,
+            ),
+            (
+                &[AV1_MAIN8, AV1_MAIN10, AV1_HIGH8_444, AV1_HIGH10_444][..],
+                CodecFormat::AV1,
+            ),
+        ] {
+            for &format in formats {
+                assert_eq!(video_codec(format), Some(family));
+            }
+        }
+        assert_eq!(video_codec(0), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn moonlight_uses_hooks_registered_after_the_presenter_is_created() {
+        use librustdesk::{VideoEgressTarget, register_video_egress};
+
+        let ui = SessionUi::new(17, "example.test".into(), crate::config::Events::default());
+        let session_id = 91;
+        let present = ui.moonlight_presenter(session_id);
+        let invalid_frame = || VideoFrame {
+            codec: 0,
+            width: 1920,
+            height: 1080,
+            pts_us: 0,
+            keyframe: true,
+            annex_b: Vec::new(),
+        };
+        assert_eq!(
+            present(invalid_frame()),
+            Err("Moonlight D3D11 视频钩子尚未注册".into())
+        );
+        let _registration = register_video_egress(
+            Some(session_id),
+            VideoEgressTarget::D3d11 { adapter_luid: 1 },
+            |_, _| unreachable!("无效格式不能交给视频钩子"),
+        );
+        assert_eq!(
+            present(invalid_frame()),
+            Err("Moonlight 视频格式不受支持".into())
+        );
     }
 }

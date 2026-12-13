@@ -42,6 +42,7 @@ struct KfrRdEvent: Decodable, Sendable {
     let reconnectMaxAttempts: Int?
     let reconnectReason: String?
     let routeTag: String?
+    let engineFallbackReason: String?
     let displays: [RemoteDisplayDescriptor]?
     let activeIndex: UInt32?
     let shape: String?
@@ -63,6 +64,7 @@ struct KfrRdEvent: Decodable, Sendable {
         case sessionHandle = "session_handle"
         case onlineState = "online_state"
         case routeTag = "route_tag"
+        case engineFallbackReason = "engine_fallback_reason"
         case activeIndex = "active_index"
         case errorCode = "error_code"
         case errorMessage = "error_message"
@@ -89,6 +91,7 @@ struct KfrRdEvent: Decodable, Sendable {
         reconnectMaxAttempts = reconnecting ? try values.decodeIfPresent(Int.self, forKey: .maxAttempts) : nil
         reconnectReason = reconnecting ? try values.decodeIfPresent(String.self, forKey: .reason) : nil
         routeTag = try values.decodeIfPresent(String.self, forKey: .routeTag)
+        engineFallbackReason = try values.decodeIfPresent(String.self, forKey: .engineFallbackReason)
         displays = try values.decodeIfPresent([RemoteDisplayDescriptor].self, forKey: .displays)
         activeIndex = try values.decodeIfPresent(UInt32.self, forKey: .activeIndex)
         shape = try values.decodeIfPresent(String.self, forKey: .shape)

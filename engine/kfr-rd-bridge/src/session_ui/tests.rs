@@ -1,4 +1,48 @@
 use super::*;
+use crate::{
+    assembly::PreferredEngine,
+    session::{StartError, rustdesk_after_moonlight_failure},
+};
+
+#[test]
+fn auto_reports_why_it_uses_rustdesk() {
+    let (events, mut receiver) = Events::channel();
+    let ui = SessionUi::new(17, "example.test".into(), events);
+    assert!(rustdesk_after_moonlight_failure(
+        &ui,
+        PreferredEngine::Auto,
+        StartError::peer_unavailable(),
+    ));
+    assert_eq!(ui.stats()["engine"], "rustdesk");
+    assert_eq!(ui.stats()["engine_fallback_reason"], "peer_apollo_unavailable");
+    let quality = receiver.try_recv().unwrap();
+    assert_eq!(quality["type"], "quality");
+    assert_eq!(quality["engine"], "rustdesk");
+    assert_eq!(quality["engine_fallback_reason"], "peer_apollo_unavailable");
+    assert!(quality["transport_tier"].is_null());
+    ui.set_connection_type(true, false, "Relay");
+    let route = receiver.try_recv().unwrap();
+    assert_eq!(route["type"], "route_changed");
+    assert_eq!(route["engine"], "rustdesk");
+    assert_eq!(route["engine_fallback_reason"], "peer_apollo_unavailable");
+}
+
+#[test]
+fn forced_moonlight_reports_the_failure_and_declines_rustdesk() {
+    let (events, mut receiver) = Events::channel();
+    let ui = SessionUi::new(17, "example.test".into(), events);
+    assert!(!rustdesk_after_moonlight_failure(
+        &ui,
+        PreferredEngine::ApolloMoonlight,
+        StartError::peer_unavailable(),
+    ));
+    let event = receiver.try_recv().unwrap();
+    assert_eq!(event["type"], "session_state");
+    assert_eq!(event["state"], "error");
+    assert_eq!(event["error_message"], "Apollo is unavailable for this peer");
+    assert_eq!(event["error_detail"], "Apollo/Moonlight: Apollo is unavailable for this peer");
+    assert!(ui.stats()["engine_fallback_reason"].is_null());
+}
 
 #[test]
 fn quality_events_and_stats_use_the_active_displays_refresh_and_measured_bitrate() {
@@ -24,7 +68,7 @@ fn quality_events_and_stats_use_the_active_displays_refresh_and_measured_bitrate
     });
     let stats = ui.stats();
     assert_eq!(stats, json!({
-        "engine":"rustdesk", "fps":120, "rtt_ms":11, "route_tag":"relay", "codec":"",
+        "engine":"rustdesk", "engine_fallback_reason":null, "fps":120, "rtt_ms":11, "route_tag":"relay", "codec":"",
         "width":2560, "height":1440, "bitrate_kbps":40_960.0,
         "transport_tier":"relay", "target_bitrate_mbps":50.0,
         "effective_ceiling_mbps":120, "ceiling_reason":"public_relay_cap",

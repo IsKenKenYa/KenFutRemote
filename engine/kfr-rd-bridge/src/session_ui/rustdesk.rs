@@ -93,14 +93,16 @@ impl InvokeUiSession for SessionUi {
                 self.handle, self.peer_id
             ),
         );
-        {
+        let reason = {
             let mut data = self.telemetry.write().unwrap();
             data.route = route;
             data.control_routes.relay = !direct;
             data.routes = data.control_routes;
-        }
+            data.engine_fallback_reason
+        };
         self.events.emit(
-            json!({"type": "route_changed", "session_handle": self.handle, "route_tag": route, "engine": "rustdesk"}),
+            json!({"type": "route_changed", "session_handle": self.handle, "route_tag": route,
+                "engine": "rustdesk", "engine_fallback_reason": reason}),
         );
     }
 

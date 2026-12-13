@@ -14,6 +14,10 @@ pub const H265: i32 = 0x0100;
 pub const H265_MAIN10: i32 = 0x0200;
 pub const H265_444: i32 = 0x0400;
 pub const H265_MAIN10_444: i32 = 0x0800;
+pub const AV1_MAIN8: i32 = 0x1000;
+pub const AV1_MAIN10: i32 = 0x2000;
+pub const AV1_HIGH8_444: i32 = 0x4000;
+pub const AV1_HIGH10_444: i32 = 0x8000;
 
 #[derive(Clone)]
 pub struct StreamConfig {

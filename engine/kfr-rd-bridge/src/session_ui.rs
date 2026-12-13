@@ -38,6 +38,8 @@ pub(crate) const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 const MAX_CURSOR_SHAPES: usize = 64;
 
 mod moonlight;
+#[cfg(windows)]
+mod moonlight_av1;
 mod rustdesk;
 mod transfer;
 
@@ -64,6 +66,7 @@ struct Telemetry {
     active: usize,
     route: &'static str,
     moonlight: bool,
+    engine_fallback_reason: Option<&'static str>,
     codec: String,
     rtt_ms: i32,
     fps: i32,
@@ -118,6 +121,7 @@ impl Telemetry {
         };
         json!({
             "engine": "rustdesk",
+            "engine_fallback_reason": self.engine_fallback_reason,
             "fps": self.fps, "rtt_ms": self.rtt_ms, "route_tag": self.route, "codec": self.codec,
             "width": width, "height": height, "bitrate_kbps": self.bitrate_kbps,
             "transport_tier": tier,
@@ -266,6 +270,14 @@ impl SessionUi {
 
     pub(crate) fn stats(&self) -> Value {
         self.telemetry.read().unwrap().json()
+    }
+
+    pub(crate) fn engine_fallback(&self, reason: &'static str) {
+        self.telemetry.write().unwrap().engine_fallback_reason = Some(reason);
+        let mut quality = self.stats();
+        // RustDesk 还没有报告传输路径。
+        quality["transport_tier"] = Value::Null;
+        self.emit_quality(quality);
     }
 
     fn emit_quality(&self, mut quality: Value) {

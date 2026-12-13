@@ -35,6 +35,8 @@ use crate::{
 mod commands;
 mod moonlight;
 mod settings;
+#[cfg(test)]
+pub(crate) use moonlight::{StartError, rustdesk_after_moonlight_failure};
 pub(crate) use settings::{set_preferred_codec, set_stream_preset, update_stream_settings};
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -155,15 +157,11 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
             boundary((), || {
                 runtime.block_on(async {
                     if matches!(mode, Mode::Control | Mode::ViewOnly) && engine != PreferredEngine::Rustdesk {
-                        match moonlight::run(&active, &id, assembly, &moonlight_worker, &stop_connect).await {
-                            Ok(()) => return,
-                            Err(error) if engine == PreferredEngine::ApolloMoonlight => {
-                                if !stop_connect.is_cancelled() {
-                                    ui.connection_error("Apollo/Moonlight", &error);
-                                }
-                                return;
-                            }
-                            Err(error) => hbb_common::log::trace!("Apollo/Moonlight unavailable: {error}"),
+                        let Err(error) = moonlight::run(&active, &id, assembly, &moonlight_worker, &stop_connect).await else {
+                            return;
+                        };
+                        if stop_connect.is_cancelled() || !moonlight::rustdesk_after_moonlight_failure(&ui, engine, error) {
+                            return;
                         }
                     }
                     if !stop_connect.is_cancelled() {

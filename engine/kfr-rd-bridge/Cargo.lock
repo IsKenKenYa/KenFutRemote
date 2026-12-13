@@ -4227,6 +4227,7 @@ dependencies = [
  "axum",
  "base",
  "bytecodec",
+ "cc",
  "core-foundation-sys 0.7.0",
  "core-video-sys",
  "futures-util",

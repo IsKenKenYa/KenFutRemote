@@ -69,6 +69,11 @@ struct KfrRdSessionStats: Decodable, Sendable {
     let effectiveCeilingMbps: UInt32?
     let ceilingReason: String?
     let engine: String?
+    let engineFallbackReason: String?
+
+    var engineLabel: String? {
+        engine.map { PreferredStreamEngine.sessionLabel($0, fallbackReason: engineFallbackReason) }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case fps, codec, width, height, engine
@@ -77,6 +82,7 @@ struct KfrRdSessionStats: Decodable, Sendable {
         case targetBitrateMbps = "target_bitrate_mbps", actualBitrateMbps = "actual_bitrate_mbps"
         case displayRefreshHz = "display_refresh_hz"
         case effectiveCeilingMbps = "effective_ceiling_mbps", ceilingReason = "ceiling_reason"
+        case engineFallbackReason = "engine_fallback_reason"
     }
 }
 
@@ -93,10 +99,17 @@ enum PreferredStreamEngine: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    static func sessionLabel(_ engine: String) -> String {
+    static func sessionLabel(_ engine: String, fallbackReason: String? = nil) -> String {
         switch engine {
         case apolloMoonlight.rawValue: "Apollo · Moonlight"
-        case rustdesk.rawValue: "RustDesk"
+        case rustdesk.rawValue:
+            switch fallbackReason {
+            case "peer_apollo_unavailable": "RustDesk（对端 Apollo 未就绪，已自动回退）"
+            case "route_unreachable": "RustDesk（Apollo 路径不可达，已自动回退）"
+            case "moonlight_connection_failed": "RustDesk（Moonlight 连接失败，已自动回退）"
+            case .some(let reason): "RustDesk（\(reason)，已自动回退）"
+            case nil: "RustDesk"
+            }
         default: engine
         }
     }

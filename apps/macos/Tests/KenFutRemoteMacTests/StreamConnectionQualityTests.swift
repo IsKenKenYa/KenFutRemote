@@ -4,6 +4,26 @@ import Testing
 
 struct StreamConnectionQualityTests {
     @Test(arguments: [
+        ("rustdesk", "\"peer_apollo_unavailable\"", "RustDesk（对端 Apollo 未就绪，已自动回退）"),
+        ("rustdesk", "\"route_unreachable\"", "RustDesk（Apollo 路径不可达，已自动回退）"),
+        ("rustdesk", "\"moonlight_connection_failed\"", "RustDesk（Moonlight 连接失败，已自动回退）"),
+        ("apollo_moonlight", "null", "Apollo · Moonlight")
+    ])
+    func formatsEngineFromSessionTelemetry(engine: String, reason: String, label: String) throws {
+        let quality = """
+            {"type":"quality","engine":"\(engine)","engine_fallback_reason":\(reason),
+             "fps":60,"rtt_ms":1,"route_tag":"direct","codec":"H264","width":1920,"height":1080,"bitrate_kbps":1000}
+            """
+        let event = try JSONDecoder().decode(KfrRdEvent.self, from: Data(quality.utf8))
+        guard case .quality(let stats) = event.payload else {
+            Issue.record("缺少连接质量数据")
+            return
+        }
+        #expect(event.engineFallbackReason == stats.engineFallbackReason)
+        #expect(stats.engineLabel == label)
+    }
+
+    @Test(arguments: [
         (500, "usb_wired", "500 Mbps · USB 直连"),
         (500, "lan_direct", "500 Mbps · 局域网直连"),
         (120, "public_relay_cap", "120 Mbps · 公网中继"),

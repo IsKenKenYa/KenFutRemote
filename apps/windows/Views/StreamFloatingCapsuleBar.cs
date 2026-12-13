@@ -504,6 +504,16 @@ internal sealed class StreamFloatingCapsuleBar
     public void SetLiveRouteTag(string tag, string? tier) => SetRouteLabel(
         !string.IsNullOrWhiteSpace(tier) ? TransportLabel(tier) : TransportLabel(tag));
 
+    public void SetEngineLabel(string? label)
+    {
+        ToolTipService.SetToolTip(_collapsedText, label);
+        ToolTipService.SetToolTip(_expandedTelemetry, label);
+        if (!string.IsNullOrEmpty(label) && label.Contains("已自动回退", StringComparison.Ordinal))
+            SetNotice(label);
+        else if (_notice.Text.Contains("已自动回退", StringComparison.Ordinal))
+            SetNotice(null);
+    }
+
     internal static string TransportLabel(string tag) => tag switch
     {
         "" => "等待连接",

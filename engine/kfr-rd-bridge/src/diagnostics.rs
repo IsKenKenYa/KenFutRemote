@@ -212,7 +212,9 @@ pub(crate) fn classify_connection_error(
     let text = sanitize_log_line(raw_text.trim());
     let combined_lower = format!("{title} {text}").to_ascii_lowercase();
 
-    let (error_code, user_message) = if contains_any(
+    let (error_code, user_message) = if title == "Apollo/Moonlight" && !text.is_empty() {
+        ("KFR-CONN-1006", text.as_str())
+    } else if contains_any(
         &combined_lower,
         &[
             "offline",
@@ -288,6 +290,7 @@ pub(crate) fn classify_connection_error(
         ("KFR-CONN-1000", "远端会话已断开，请检查对方设备状态后重试。")
     };
 
+    let error_message = user_message.to_owned();
     let error_detail = match (title.is_empty(), text.is_empty()) {
         (true, true) => "引擎未返回额外错误文本（连接通道已关闭）。".to_owned(),
         (false, true) => title,
@@ -297,11 +300,11 @@ pub(crate) fn classify_connection_error(
     };
 
     let verbose_mode = is_verbose_build();
-    let diagnostic_report = build_report(peer_id, error_code, user_message, &error_detail);
+    let diagnostic_report = build_report(peer_id, error_code, &error_message, &error_detail);
 
     ConnectionErrorDiagnostic {
         error_code,
-        error_message: user_message.to_owned(),
+        error_message,
         error_detail,
         verbose_mode,
         diagnostic_report,

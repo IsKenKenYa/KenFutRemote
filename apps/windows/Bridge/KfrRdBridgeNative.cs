@@ -141,13 +141,28 @@ public sealed record KfrRdSessionStats(
     [property: JsonPropertyName("display_refresh_hz")] int? DisplayRefreshHz = null,
     [property: JsonPropertyName("effective_ceiling_mbps")] uint? EffectiveCeilingMbps = null,
     [property: JsonPropertyName("ceiling_reason")] string? CeilingReason = null,
-    [property: JsonPropertyName("engine")] string? Engine = null);
+    [property: JsonPropertyName("engine")] string? Engine = null,
+    [property: JsonPropertyName("engine_fallback_reason")] string? EngineFallbackReason = null)
+{
+    internal string? EngineLabel => KfrRdPreferredEngine.SessionLabel(Engine, EngineFallbackReason);
+}
 
 internal sealed record KfrRdPreferredEngine([property: JsonPropertyName("engine")] string Engine)
 {
     internal const string Auto = "auto";
     internal const string ApolloMoonlight = "apollo_moonlight";
     internal const string RustDesk = "rustdesk";
+
+    internal static string? SessionLabel(string? engine, string? fallbackReason) => (engine, fallbackReason) switch
+    {
+        (ApolloMoonlight, _) => "Apollo · Moonlight",
+        (RustDesk, "peer_apollo_unavailable") => "RustDesk（对端 Apollo 未就绪，已自动回退）",
+        (RustDesk, "route_unreachable") => "RustDesk（Apollo 路径不可达，已自动回退）",
+        (RustDesk, "moonlight_connection_failed") => "RustDesk（Moonlight 连接失败，已自动回退）",
+        (RustDesk, { } reason) => $"RustDesk（{reason}，已自动回退）",
+        (RustDesk, null) => "RustDesk",
+        _ => engine,
+    };
 }
 
 internal sealed record KfrRdSidecarStatus(
@@ -240,7 +255,9 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("reason")] string? Reason = null,
     [property: JsonPropertyName("visible")] bool? Visible = null,
     [property: JsonPropertyName("transport_tier")] string? TransportTier = null,
-    [property: JsonPropertyName("is_local")] bool? IsLocal = null)
+    [property: JsonPropertyName("is_local")] bool? IsLocal = null,
+    [property: JsonPropertyName("engine")] string? Engine = null,
+    [property: JsonPropertyName("engine_fallback_reason")] string? EngineFallbackReason = null)
 {
     internal ulong? Handle => FeatureHandle ?? SessionHandle;
     [JsonIgnore] internal byte[]? TerminalBytes { get; init; }

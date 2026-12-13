@@ -45,9 +45,13 @@ system-configuration = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 rustdesk = { path = "../rustdesk", features = ["vram"] }
+scrap = { path = "../rustdesk/libs/scrap", features = ["kfr-zero-copy", "vram"] }
 windows = { version = "0.61", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 windows-service = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 axum = "0.8"

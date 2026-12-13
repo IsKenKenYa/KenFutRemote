@@ -49,8 +49,8 @@ struct StreamConnectionQualityPanel: View {
                     .background(.quaternary, in: Capsule())
             }
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 5) {
-                if let engine = rdStats?.engine {
-                    metric("串流引擎", PreferredStreamEngine.sessionLabel(engine))
+                if let engine = rdStats?.engineLabel {
+                    metric("串流引擎", engine)
                 }
                 metric("RTT", format(rdStats?.rttMs ?? (isLocalMacLoopback ? 0 : nil), "%.0f ms"))
                 metric("帧率", format(positive(rdStats?.fps ?? measuredCaptureFps) ?? positive(measuredRenderFps), "%.0f FPS"))
@@ -219,12 +219,20 @@ struct StreamQualityBadge: View {
     @Binding var showQualityPanel: Bool
     let qualityPanel: StreamConnectionQualityPanel
 
+    private var displayLabel: String {
+        if qualityPanel.rdStats?.engineFallbackReason != nil,
+           let engineLabel = qualityPanel.rdStats?.engineLabel {
+            return "\(label) · \(engineLabel)"
+        }
+        return label
+    }
+
     var body: some View {
         Button {
             showQualityPanel.toggle()
         } label: {
             HStack(spacing: 4) {
-                Text(label).lineLimit(1)
+                Text(displayLabel).lineLimit(1)
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
             }
             .font(CcType.footnote)
@@ -234,8 +242,8 @@ struct StreamQualityBadge: View {
             .background(CcPalette.overlayBtn, in: Capsule())
         }
         .buttonStyle(.plain)
-        .help("连接质量")
-        .accessibilityLabel("连接质量，\(label)")
+        .help(qualityPanel.rdStats?.engineLabel ?? "连接质量")
+        .accessibilityLabel(["连接质量", label, qualityPanel.rdStats?.engineLabel].compactMap { $0 }.joined(separator: "，"))
         .popover(isPresented: $showQualityPanel, arrowEdge: .bottom) { qualityPanel }
     }
 }

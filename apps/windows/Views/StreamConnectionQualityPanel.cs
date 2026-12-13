@@ -139,14 +139,9 @@ internal sealed class StreamConnectionQualityPanel : StackPanel
         var local = _preview;
         if (_engineRow is not null && _engine is not null)
         {
-            _engineRow.Visibility = remote?.Engine is null ? Visibility.Collapsed : Visibility.Visible;
-            _engine.Text = remote?.Engine switch
-            {
-                KfrRdPreferredEngine.ApolloMoonlight => "Apollo · Moonlight",
-                KfrRdPreferredEngine.RustDesk => "RustDesk",
-                { } name => name,
-                _ => "",
-            };
+            var engine = remote?.EngineLabel;
+            _engineRow.Visibility = engine is null ? Visibility.Collapsed : Visibility.Visible;
+            _engine.Text = engine ?? "";
         }
         string? codec = remote?.Codec ?? local?.PixelFormat;
         _codec.Text = string.IsNullOrWhiteSpace(codec) ? "—" : codec;

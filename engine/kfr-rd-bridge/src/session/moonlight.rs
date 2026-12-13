@@ -21,7 +21,7 @@ use librustdesk::{InvokeUiSession, Session};
 
 use crate::{
     assembly::{
-        Assembly,
+        Assembly, PreferredEngine,
         apollo_host::{HTTP_PORT, HTTPS_PORT, PIN_REJECTED},
     },
     multiproto::{
@@ -47,12 +47,63 @@ const DEFAULT_DIMENSIONS: (i32, i32) = (1920, 1080);
 const DEFAULT_FPS: i32 = 60;
 const DEFAULT_BITRATE_MBPS: u32 = 20;
 
+pub(crate) struct StartError {
+    reason: &'static str,
+    detail: String,
+}
+
+impl StartError {
+    pub(crate) fn peer_unavailable() -> Self {
+        Self {
+            reason: "peer_apollo_unavailable",
+            detail: "Apollo is unavailable for this peer".into(),
+        }
+    }
+
+    fn route(detail: impl Into<String>) -> Self {
+        Self {
+            reason: "route_unreachable",
+            detail: detail.into(),
+        }
+    }
+}
+
+impl From<String> for StartError {
+    fn from(detail: String) -> Self {
+        Self {
+            reason: "moonlight_connection_failed",
+            detail,
+        }
+    }
+}
+
+impl From<&str> for StartError {
+    fn from(detail: &str) -> Self {
+        detail.to_owned().into()
+    }
+}
+
 #[derive(Default)]
 struct Frames {
     dimensions: (i16, i16),
     codec: i32,
     bytes: usize,
     count: usize,
+    decode_error: Option<String>,
+}
+
+pub(crate) fn rustdesk_after_moonlight_failure(
+    ui: &SessionUi,
+    engine: PreferredEngine,
+    error: StartError,
+) -> bool {
+    if engine == PreferredEngine::ApolloMoonlight {
+        ui.connection_error("Apollo/Moonlight", &error.detail);
+        return false;
+    }
+    hbb_common::log::trace!("Apollo/Moonlight unavailable: {}", error.detail);
+    ui.engine_fallback(error.reason);
+    true
 }
 
 struct Target {
@@ -70,7 +121,7 @@ pub(super) async fn run(
     assembly: Arc<Mutex<Assembly>>,
     active: &SharedSession,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), StartError> {
     let signal = process_client().ok_or("Assembly signaling is unavailable")?;
     validate_peer(id)?;
     let caps = signal
@@ -78,7 +129,7 @@ pub(super) async fn run(
         .get(id)
         .copied()
         .filter(|caps| caps.apollo_ready)
-        .ok_or("Apollo is unavailable for this peer")?;
+        .ok_or_else(StartError::peer_unavailable)?;
     let slot = SessionSlot::acquire().map_err(|error| error.to_string())?;
     let peer = id.to_owned();
     let target = spawn_blocking(move || prepare(assembly, &peer, caps))
@@ -101,7 +152,7 @@ pub(super) async fn run(
     {
         Ok(stream) => stream,
         Err(kfr_moonlight::Error::Cancelled) => return Ok(()),
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(error.to_string().into()),
     };
     let started = Instant::now();
     let mut interval = tokio::time::interval(QUALITY_PERIOD);
@@ -116,8 +167,10 @@ pub(super) async fn run(
             _ = interval.tick() => {}
         }
         if stream.terminated() || started.elapsed() >= FIRST_FRAME_TIMEOUT {
+            let error = frames.lock().unwrap().decode_error.take()
+                .unwrap_or_else(|| "Moonlight did not receive video from the Apollo host".into());
             stop(ActiveSession::new(stream, (0, 0))).await;
-            return Err("Moonlight did not receive video from the Apollo host".into());
+            return Err(error.into());
         }
         let frame = frames.lock().unwrap();
         if frame.count != 0 {
@@ -150,7 +203,11 @@ pub(super) async fn run(
             let mut active = active.lock().unwrap();
             let Some(active) = active.as_mut() else { break };
             if active.stream.terminated() {
-                ui.connection_error("Apollo/Moonlight", "The Apollo host ended the stream");
+                let error = frames.lock().unwrap().decode_error.take();
+                ui.connection_error(
+                    "Apollo/Moonlight",
+                    error.as_deref().unwrap_or("The Apollo host ended the stream"),
+                );
                 break;
             }
             let mut video = frames.lock().unwrap();
@@ -190,7 +247,7 @@ fn prepare(
     assembly: Arc<Mutex<Assembly>>,
     peer: &str,
     caps: AssemblyCaps,
-) -> Result<Target, String> {
+) -> Result<Target, StartError> {
     let (address, route, forward_offset, directory) = {
         let lan = lan_address(peer).filter(|ip| {
             TcpStream::connect_timeout(&(*ip, HTTP_PORT).into(), LAN_PROBE_TIMEOUT).is_ok()
@@ -201,10 +258,10 @@ fn prepare(
         } else if let Some(ip) = caps.mesh_ipv4.filter(valid_address) {
             let offset = assembly
                 .forward_apollo(ip)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| StartError::route(error.to_string()))?;
             (Ipv4Addr::LOCALHOST, "easytier", offset)
         } else {
-            return Err("Apollo has no LAN or EasyTier address".into());
+            return Err(StartError::route("Apollo has no LAN or EasyTier address"));
         };
         (address, route, forward_offset, assembly.config_dir.clone())
     };
@@ -217,7 +274,7 @@ fn prepare(
             false
         }
         Err(kfr_moonlight::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => true,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(error.to_string().into()),
     };
     Ok(Target {
         address,
@@ -235,7 +292,7 @@ async fn launch(
     config: &StreamConfig,
     mut target: Target,
     cancel: &CancellationToken,
-) -> Result<(kfr_moonlight::LaunchResult, &'static str), String> {
+) -> Result<(kfr_moonlight::LaunchResult, &'static str), StartError> {
     let host = target.address.to_string();
     let http_port = HTTP_PORT + target.forward_offset;
     let https_port = HTTPS_PORT + target.forward_offset;
@@ -253,7 +310,11 @@ async fn launch(
         };
         tokio::select! {
             _ = cancel.cancelled() => return Err("Moonlight connection cancelled".into()),
-            result = tokio::time::timeout(FORWARD_READY_TIMEOUT, ready) => result.map_err(|_| "EasyTier Apollo port forward did not start")??,
+            result = tokio::time::timeout(FORWARD_READY_TIMEOUT, ready) => {
+                result
+                    .map_err(|_| StartError::route("EasyTier Apollo port forward did not start"))?
+                    .map_err(|error| StartError::route(error.to_string()))?;
+            }
         }
     }
     if target.needs_pairing {
@@ -332,10 +393,11 @@ fn stream_config(session: &Session<SessionUi>, caps: AssemblyCaps) -> Result<Str
     config.chroma_444 = settings.bitrate.chroma_444;
     config.virtual_display = caps.supports_virtual_display;
     let codec = login.get_option(OPTION_CODEC_PREFERENCE);
-    if codec == "av1" {
+    if codec == "av1" && !cfg!(windows) {
         return Err("The video callback supports H.264 and HEVC Moonlight streams".into());
     }
-    config.hdr = caps.supports_hdr && codec != "h264";
+    // Windows 的 AV1 共享纹理入口使用 8 位 BGRA。
+    config.hdr = caps.supports_hdr && codec != "h264" && codec != "av1";
     let h264 = kfr_moonlight::H264 | kfr_moonlight::H264_444;
     let h265 = kfr_moonlight::H265
         | kfr_moonlight::H265_MAIN10
@@ -344,6 +406,7 @@ fn stream_config(session: &Session<SessionUi>, caps: AssemblyCaps) -> Result<Str
     config.video_format_mask = match codec.as_str() {
         "h264" => h264,
         "h265" => h265,
+        "av1" => kfr_moonlight::AV1_MAIN8,
         _ => h264 | h265,
     };
     Ok(config)
@@ -371,10 +434,15 @@ fn callbacks(ui: &SessionUi, session_id: u64, frames: Arc<Mutex<Frames>>) -> Ses
                     frames.dimensions = (width, height);
                     frames.bytes += bytes;
                     frames.count += 1;
+                    frames.decode_error = None;
                     true
                 }
                 Ok(false) => true,
-                Err(()) => false,
+                Err(error) => {
+                    hbb_common::log::trace!("Moonlight video requested an IDR: {error}");
+                    frames.lock().unwrap().decode_error = Some(error);
+                    false
+                }
             }
         }),
         rumble: Box::new(move |controller, low, high| {

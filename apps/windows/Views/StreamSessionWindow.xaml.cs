@@ -375,7 +375,8 @@ public sealed partial class StreamSessionWindow : Window
         SetViewOnly(target.Mode == KfrRdSessionMode.ViewOnly);
         _capsuleBar.SetControlAvailable(MayControl);
 
-        _capsuleBar.SetStatusText("正在连接 RustDesk 设备…");
+        _capsuleBar.SetEngineLabel(null);
+        _capsuleBar.SetStatusText("正在连接远端设备…");
         var surface = await PrepareSurfaceAsync(local: false);
         if (surface is null) return;
         var frames = new RustDeskStreamFrames(surface, error => DispatcherQueue.TryEnqueue(() =>
@@ -557,9 +558,11 @@ public sealed partial class StreamSessionWindow : Window
                     break;
                 case "route_changed" when message.RouteTag is { } route:
                     SetLiveRoute(route, message.TransportTier);
+                    _capsuleBar.SetEngineLabel(KfrRdPreferredEngine.SessionLabel(message.Engine, message.EngineFallbackReason));
                     break;
-                case "quality" when message.TransportTier is { } tier:
-                    SetLiveRoute(message.RouteTag ?? _liveRouteTag, tier);
+                case "quality":
+                    if (message.TransportTier is { } tier) SetLiveRoute(message.RouteTag ?? _liveRouteTag, tier);
+                    _capsuleBar.SetEngineLabel(KfrRdPreferredEngine.SessionLabel(message.Engine, message.EngineFallbackReason));
                     break;
                 case "displays" when message.Displays is { } displays && message.ActiveIndex is { } active:
                     _diagnostics.Log("INFO", "connection", $"displays count={displays.Length} active_index={active}");
@@ -647,7 +650,11 @@ public sealed partial class StreamSessionWindow : Window
         bool? verboseMode = null)
     {
         if (IsTool) _toolStatus.Text = "";
-        else _capsuleBar.SetStatusText(status);
+        else
+        {
+            _capsuleBar.SetEngineLabel(null);
+            _capsuleBar.SetStatusText(status);
+        }
         _qualityPanel?.Reset(status);
         bool incomingSpecific = !string.IsNullOrEmpty(errorCode) && errorCode != "KFR-CONN-1000";
         if (ErrorOverlay.Visibility == Visibility.Visible && !string.IsNullOrEmpty(_lastErrorCode) && _lastErrorCode != "KFR-CONN-1000" && !incomingSpecific)
@@ -807,6 +814,7 @@ public sealed partial class StreamSessionWindow : Window
             if (_rdSession != handle || !_mediaReady || _reconnecting) return;
             SetLiveRoute(string.IsNullOrWhiteSpace(stats.RouteTag) ? _liveRouteTag : stats.RouteTag, stats.TransportTier);
             _qualityPanel?.UpdateRemote(stats);
+            _capsuleBar.SetEngineLabel(stats.EngineLabel);
             string bitrate = StreamConnectionQualityPanel.FormatBitrate(stats);
             _capsuleBar.UpdateTelemetry(stats.Fps, stats.RttMs,
                 $"{stats.Codec} · {stats.Width}×{stats.Height} · {bitrate}", bitrate);

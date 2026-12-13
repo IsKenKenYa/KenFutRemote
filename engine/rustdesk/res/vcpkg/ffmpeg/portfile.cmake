@@ -139,6 +139,9 @@ elseif(VCPKG_TARGET_IS_WINDOWS)
 --enable-hwaccel=hevc_d3d11va \
 --enable-hwaccel=h264_d3d11va2 \
 --enable-hwaccel=hevc_d3d11va2 \
+--enable-decoder=av1 \
+--enable-hwaccel=av1_d3d11va \
+--enable-hwaccel=av1_d3d11va2 \
 ")
 
     if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x86" OR VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
