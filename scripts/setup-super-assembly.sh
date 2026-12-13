@@ -142,20 +142,35 @@ download() {
     return 1
 }
 
+extract_zip() {
+    local archive=$1 dest=$2
+    mkdir -p -- "$dest"
+    if command -v unzip >/dev/null; then
+        unzip -q "$archive" -d "$dest"
+    elif command -v tar >/dev/null; then
+        tar -xf "$archive" -C "$dest"
+    else
+        printf 'Neither unzip nor tar is available to extract %s\n' "$archive" >&2
+        return 1
+    fi
+}
+
 download easytier "$stage/easytier.zip"
 case "$target" in
     macos-arm64) archive_dir="easytier-macos-aarch64" ;;
     *) archive_dir="easytier-${target%-x64}-x86_64" ;;
 esac
+extract_zip "$stage/easytier.zip" "$stage/easytier"
 for file in "${files[@]}"; do
-    unzip -p "$stage/easytier.zip" "$archive_dir/$file" > "$stage/$file"
+    [[ -f "$stage/easytier/$archive_dir/$file" ]]
+    mv -- "$stage/easytier/$archive_dir/$file" "$stage/$file"
 done
 chmod 755 "$stage/$binary"
 
 if $with_host; then
     if [[ "$target" == windows-x64 && ! -f "$bin_dir/apollo/sunshine.exe" ]]; then
         download apollo "$stage/sunshine.zip"
-        unzip -q "$stage/sunshine.zip" -d "$stage/host"
+        extract_zip "$stage/sunshine.zip" "$stage/host"
         runtime="$stage/host"
         if [[ ! -f "$runtime/sunshine.exe" ]]; then
             entries=("$runtime"/*)
