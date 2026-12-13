@@ -13,7 +13,14 @@ pub(crate) fn verify_multi_protocol_rpcs() {
         call("set_apollo_host_enabled", r#"{"enabled":false}"#).unwrap()["apollo"]["running"],
         false
     );
-    assert_eq!(assembly["moonlight_available"], false);
+    assert_eq!(assembly["moonlight_available"], true);
+    assert_eq!(assembly["preferred_engine"], "auto");
+    assert_eq!(call("get_preferred_engine", "{}").unwrap()["engine"], "auto");
+    for engine in ["apollo_moonlight", "rustdesk", "auto"] {
+        assert_eq!(call("set_preferred_engine", &json!({"engine":engine}).to_string()).unwrap()["engine"], engine);
+        assert_eq!(call("get_assembly_status", "{}").unwrap()["preferred_engine"], engine);
+    }
+    assert!(call("set_preferred_engine", r#"{"engine":"unknown"}"#).is_err());
     assert!(call("get_assembly_status", r#"{"unexpected":true}"#).is_err());
 
     assert_eq!(call("get_transport_mode", "{}").unwrap()["mode"], "auto");

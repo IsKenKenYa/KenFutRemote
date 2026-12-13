@@ -1,0 +1,414 @@
+use std::{
+    io,
+    net::{Ipv4Addr, TcpStream},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use base::config::keys::{OPTION_CODEC_PREFERENCE, OPTION_CUSTOM_FPS};
+use hbb_common::{
+    config::LanPeers,
+    rendezvous_proto::ConnType,
+    tokio::{self, net, task::spawn_blocking},
+    tokio_util::sync::CancellationToken,
+};
+use kfr_moonlight::{
+    ClientIdentity, HostCertificate, MoonlightSession, SessionCallbacks, SessionSlot, StreamConfig,
+    VideoFrame,
+};
+use librustdesk::{InvokeUiSession, Session};
+
+use crate::{
+    assembly::{
+        Assembly,
+        apollo_host::{HTTP_PORT, HTTPS_PORT, PIN_REJECTED},
+        easytier::APOLLO_FORWARD_OFFSET,
+    },
+    multiproto::{
+        settings::StreamSettings,
+        ws_signal_client::{AssemblyCaps, SignalClient, process_client},
+    },
+    rpc::validate_peer,
+    session_ui::SessionUi,
+};
+
+mod input;
+use input::ActiveSession;
+
+pub(super) type SharedSession = Arc<Mutex<Option<ActiveSession>>>;
+const PIN_WAIT: Duration = Duration::from_secs(5);
+const PIN_RETRY_DELAY: Duration = Duration::from_millis(150);
+const LAN_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const FORWARD_READY_TIMEOUT: Duration = Duration::from_secs(3);
+const QUALITY_PERIOD: Duration = Duration::from_secs(1);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const CLIENT_NAME: &str = "KenFutRemote";
+const DEFAULT_DIMENSIONS: (i32, i32) = (1920, 1080);
+const DEFAULT_FPS: i32 = 60;
+const DEFAULT_BITRATE_MBPS: u32 = 20;
+
+#[derive(Default)]
+struct Frames {
+    dimensions: (i16, i16),
+    codec: i32,
+    bytes: usize,
+    count: usize,
+}
+
+struct Target {
+    address: Ipv4Addr,
+    route: &'static str,
+    forward_offset: u16,
+    identity: ClientIdentity,
+    cert_file: PathBuf,
+    needs_pairing: bool,
+}
+
+pub(super) async fn run(
+    session: &Session<SessionUi>,
+    id: &str,
+    assembly: Arc<Mutex<Assembly>>,
+    active: &SharedSession,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let signal = process_client().ok_or("Assembly signaling is unavailable")?;
+    validate_peer(id)?;
+    let caps = signal
+        .peer_caps()
+        .get(id)
+        .copied()
+        .filter(|caps| caps.apollo_ready)
+        .ok_or("Apollo is unavailable for this peer")?;
+    let slot = SessionSlot::acquire().map_err(|error| error.to_string())?;
+    let peer = id.to_owned();
+    let target = spawn_blocking(move || prepare(assembly, &peer, caps))
+        .await
+        .map_err(|_| "Could not prepare Apollo route")??;
+    let config = stream_config(session, caps)?;
+    let ui = &session.ui_handler;
+    let frames = Arc::new(Mutex::new(Frames::default()));
+    let session_id = session.lc.read().unwrap().session_id;
+    let callbacks = callbacks(ui, session_id, frames.clone());
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let launch = launch(&signal, id, &config, target, cancel).await?;
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let route = launch.1;
+    let stream = match MoonlightSession::start(slot, launch.0, callbacks, cancel.cancelled()).await
+    {
+        Ok(stream) => stream,
+        Err(kfr_moonlight::Error::Cancelled) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let started = Instant::now();
+    let mut interval = tokio::time::interval(QUALITY_PERIOD);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                stop(ActiveSession::new(stream, (0, 0))).await;
+                return Ok(());
+            }
+            _ = interval.tick() => {}
+        }
+        if stream.terminated() || started.elapsed() >= FIRST_FRAME_TIMEOUT {
+            stop(ActiveSession::new(stream, (0, 0))).await;
+            return Err("Moonlight did not receive video from the Apollo host".into());
+        }
+        let frame = frames.lock().unwrap();
+        if frame.count != 0 {
+            let size = frame.dimensions;
+            drop(frame);
+            *active.lock().unwrap() = Some(ActiveSession::new(stream, size));
+            ui.moonlight_started(
+                route,
+                size,
+                config.fps,
+                config.bitrate_kbps,
+                config.virtual_display,
+            );
+            ui.on_connected(ConnType::DEFAULT_CONN);
+            break;
+        }
+    }
+
+    let mut sampled = started;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = interval.tick() => {}
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(sampled).as_secs_f64();
+        sampled = now;
+        let (frames, bytes, codec, rtt) = {
+            let mut active = active.lock().unwrap();
+            let Some(active) = active.as_mut() else { break };
+            if active.stream.terminated() {
+                ui.connection_error("Apollo/Moonlight", "The Apollo host ended the stream");
+                break;
+            }
+            let mut video = frames.lock().unwrap();
+            active.dimensions = video.dimensions;
+            (
+                std::mem::take(&mut video.count),
+                std::mem::take(&mut video.bytes),
+                video.codec,
+                active.stream.estimated_rtt_ms(),
+            )
+        };
+        ui.moonlight_quality(
+            frames as f64 / elapsed,
+            bytes as f64 * 8.0 / elapsed / 1000.0,
+            codec,
+            rtt,
+        );
+    }
+    ui.begin_stop();
+    let ended = active.lock().unwrap().take();
+    if let Some(ended) = ended {
+        stop(ended).await;
+    }
+    Ok(())
+}
+
+async fn stop(mut active: ActiveSession) {
+    if !active.stream.terminated() && active.release().is_err() {
+        hbb_common::log::trace!("Moonlight input channel closed during disconnect");
+    }
+    if spawn_blocking(move || drop(active)).await.is_err() {
+        hbb_common::log::warn!("Moonlight shutdown task failed");
+    }
+}
+
+fn prepare(
+    assembly: Arc<Mutex<Assembly>>,
+    peer: &str,
+    caps: AssemblyCaps,
+) -> Result<Target, String> {
+    let (address, route, forward_offset, directory) = {
+        let lan = lan_address(peer).filter(|ip| {
+            TcpStream::connect_timeout(&(*ip, HTTP_PORT).into(), LAN_PROBE_TIMEOUT).is_ok()
+        });
+        let mut assembly = assembly.lock().unwrap();
+        let (address, route, forward_offset) = if let Some(address) = lan {
+            (address, "direct", 0)
+        } else if let Some(ip) = caps.mesh_ipv4.filter(valid_address) {
+            assembly
+                .forward_apollo(ip)
+                .map_err(|error| error.to_string())?;
+            (Ipv4Addr::LOCALHOST, "easytier", APOLLO_FORWARD_OFFSET)
+        } else {
+            return Err("Apollo has no LAN or EasyTier address".into());
+        };
+        (address, route, forward_offset, assembly.config_dir.clone())
+    };
+    let mut identity =
+        ClientIdentity::load_or_create(&directory).map_err(|error| error.to_string())?;
+    let cert_file = directory.join("moonlight").join(format!("host-{peer}.pem"));
+    let needs_pairing = match HostCertificate::load(&cert_file) {
+        Ok(certificate) => {
+            identity = identity.with_host_certificate(certificate);
+            false
+        }
+        Err(kfr_moonlight::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(Target {
+        address,
+        route,
+        forward_offset,
+        identity,
+        cert_file,
+        needs_pairing,
+    })
+}
+
+async fn launch(
+    signal: &SignalClient,
+    peer: &str,
+    config: &StreamConfig,
+    mut target: Target,
+    cancel: &CancellationToken,
+) -> Result<(kfr_moonlight::LaunchResult, &'static str), String> {
+    let host = target.address.to_string();
+    let http_port = HTTP_PORT + target.forward_offset;
+    let https_port = HTTPS_PORT + target.forward_offset;
+    if target.forward_offset != 0 {
+        let ready = async {
+            loop {
+                match net::TcpStream::connect((target.address, http_port)).await {
+                    Ok(_) => return Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                        tokio::time::sleep(PIN_RETRY_DELAY).await;
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => return Err("Moonlight connection cancelled".into()),
+            result = tokio::time::timeout(FORWARD_READY_TIMEOUT, ready) => result.map_err(|_| "EasyTier Apollo port forward did not start")??,
+        }
+    }
+    if target.needs_pairing {
+        let cert = kfr_moonlight::pair_with_host(
+            &host,
+            http_port,
+            https_port,
+            CLIENT_NAME,
+            &target.identity,
+            |pin| async move {
+                tokio::select! {
+                    _ = cancel.cancelled() => Err("Moonlight pairing cancelled".into()),
+                    result = submit_pin(signal, peer, pin) => result,
+                }
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let file = target.cert_file;
+        let cert = spawn_blocking(move || {
+            cert.save(&file)?;
+            Ok::<_, kfr_moonlight::Error>(cert)
+        })
+        .await
+        .map_err(|_| "Could not save Apollo host certificate")?
+        .map_err(|error| error.to_string())?;
+        target.identity = target.identity.with_host_certificate(cert);
+    }
+    let launch = tokio::select! {
+        _ = cancel.cancelled() => return Err("Moonlight connection cancelled".into()),
+        result = kfr_moonlight::launch_desktop(&host, https_port, &target.identity, config) => {
+            result.and_then(|launch| launch.with_forwarded_ports(target.forward_offset)).map_err(|error| error.to_string())?
+        }
+    };
+    Ok((launch, target.route))
+}
+
+async fn submit_pin(signal: &SignalClient, peer: &str, pin: String) -> Result<(), String> {
+    let deadline = Instant::now() + PIN_WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PIN_REJECTED.into());
+        }
+        match signal
+            .request_remote_apollo_pin(peer, &pin, CLIENT_NAME, remaining)
+            .await
+        {
+            // /pair 挂起等待 PIN。主机尚未收到 /pair 时提交没有副作用。
+            Err(error) if error == PIN_REJECTED => tokio::time::sleep(PIN_RETRY_DELAY).await,
+            result => return result,
+        }
+    }
+}
+
+fn stream_config(session: &Session<SessionUi>, caps: AssemblyCaps) -> Result<StreamConfig, String> {
+    let login = session.lc.read().unwrap();
+    let settings = StreamSettings::read(|key| login.get_option(key))?;
+    let fps = login
+        .get_option(OPTION_CUSTOM_FPS)
+        .parse::<i32>()
+        .ok()
+        .filter(|fps| *fps > 0)
+        .unwrap_or(DEFAULT_FPS);
+    let bitrate = match settings.bitrate.bitrate_mbps {
+        0 => DEFAULT_BITRATE_MBPS as i32,
+        value => value as i32,
+    };
+    let mut config = StreamConfig::new(
+        DEFAULT_DIMENSIONS.0,
+        DEFAULT_DIMENSIONS.1,
+        fps,
+        bitrate * 1000,
+    )
+    .map_err(|error| error.to_string())?;
+    config.chroma_444 = settings.bitrate.chroma_444;
+    config.virtual_display = caps.supports_virtual_display;
+    let codec = login.get_option(OPTION_CODEC_PREFERENCE);
+    if codec == "av1" {
+        return Err("The video callback supports H.264 and HEVC Moonlight streams".into());
+    }
+    config.hdr = caps.supports_hdr && codec != "h264";
+    let h264 = kfr_moonlight::H264 | kfr_moonlight::H264_444;
+    let h265 = kfr_moonlight::H265
+        | kfr_moonlight::H265_MAIN10
+        | kfr_moonlight::H265_444
+        | kfr_moonlight::H265_MAIN10_444;
+    config.video_format_mask = match codec.as_str() {
+        "h264" => h264,
+        "h265" => h265,
+        _ => h264 | h265,
+    };
+    Ok(config)
+}
+
+fn callbacks(ui: &SessionUi, session_id: u64, frames: Arc<Mutex<Frames>>) -> SessionCallbacks {
+    let video_ui = ui.clone();
+    let rumble_ui = ui.clone();
+    let present = ui.moonlight_presenter(session_id);
+    SessionCallbacks {
+        video: Box::new(move |frame: VideoFrame| {
+            if video_ui.ended() {
+                return true;
+            }
+            let (codec, width, height, bytes) = (
+                frame.codec,
+                frame.width as i16,
+                frame.height as i16,
+                frame.annex_b.len(),
+            );
+            match present(frame) {
+                Ok(true) => {
+                    let mut frames = frames.lock().unwrap();
+                    frames.codec = codec;
+                    frames.dimensions = (width, height);
+                    frames.bytes += bytes;
+                    frames.count += 1;
+                    true
+                }
+                Ok(false) => true,
+                Err(()) => false,
+            }
+        }),
+        rumble: Box::new(move |controller, low, high| {
+            rumble_ui.moonlight_rumble(controller, low, high)
+        }),
+    }
+}
+
+fn valid_address(ip: &Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
+}
+
+fn lan_address(peer: &str) -> Option<Ipv4Addr> {
+    let interfaces = if_addrs::get_if_addrs().ok()?;
+    let mut addresses = LanPeers::load()
+        .peers
+        .iter()
+        .filter(|entry| entry.id == peer)
+        .flat_map(|entry| entry.ip_mac.keys())
+        .filter_map(|key| key.parse::<Ipv4Addr>().ok())
+        .filter(valid_address)
+        .collect::<Vec<_>>();
+    addresses.sort_unstable();
+    addresses.into_iter().find(|peer_ip| {
+        interfaces.iter().any(|interface| match &interface.addr {
+            if_addrs::IfAddr::V4(interface) => {
+                valid_address(&interface.ip)
+                    && *peer_ip != interface.ip
+                    && (u32::from(*peer_ip) ^ u32::from(interface.ip))
+                        & u32::from(interface.netmask)
+                        == 0
+            }
+            _ => false,
+        })
+    })
+}

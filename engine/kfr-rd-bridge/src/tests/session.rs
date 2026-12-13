@@ -413,6 +413,12 @@ pub(super) fn verify_session(observed: &Mutex<Vec<Value>>) {
     });
     assert!(wait.recv_timeout(Duration::from_secs(6)).unwrap());
     let stats = take_json(kfr_rd_session_stats_json(handle));
+    assert_eq!(stats["engine"], "rustdesk");
+    assert_eq!(rpc("send_gamepad_event", json!({
+        "session_handle": handle, "controller_number": 0, "active_gamepad_mask": 1,
+        "button_flags": 0, "left_trigger": 0, "right_trigger": 0,
+        "left_stick_x": 0, "left_stick_y": 0, "right_stick_x": 0, "right_stick_y": 0,
+    }))["ok"], false);
     for key in ["fps", "rtt_ms", "width", "height", "bitrate_kbps"] {
         assert!(stats[key].is_number());
     }

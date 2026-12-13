@@ -2,7 +2,7 @@ use std::{fs, net::Ipv4Addr, path::Path, time::Duration};
 
 use hbb_common::tokio::net::TcpStream;
 use quick_xml::{Reader, events::Event, name::QName};
-use reqwest::{Certificate, Client, ClientBuilder, StatusCode, redirect::Policy};
+use reqwest::{Certificate, Client, ClientBuilder, RequestBuilder, Response, StatusCode, header, redirect::Policy};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -10,6 +10,7 @@ use super::{ADMIN_PORT, HTTP_PORT};
 
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const PIN_REJECTED: &str = "Apollo rejected the pairing PIN";
 
 pub async fn submit_local_pin(
     admin_port: u16,
@@ -42,6 +43,7 @@ pub(super) fn managed_client(cert: &Path) -> Result<ClientBuilder, String> {
 
 fn admin_client() -> ClientBuilder {
     Client::builder()
+        .use_rustls_tls()
         .no_proxy()
         .redirect(Policy::none())
         .timeout(ADMIN_TIMEOUT)
@@ -56,21 +58,25 @@ pub(super) async fn submit(
     client_name: &str,
 ) -> Result<(), String> {
     validate_pair(pin, client_name)?;
-    let response = client
+    let client = client
         .build()
-        .map_err(|_| "Could not create Apollo admin client")?
-        .post(format!("https://127.0.0.1:{admin_port}/api/pin"))
-        .basic_auth(basic_user, Some(basic_pass))
-        .json(&json!({"pin": pin, "name": client_name}))
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                "Apollo admin request timed out"
-            } else {
-                "Could not reach Apollo admin on localhost"
-            }
-        })?;
+        .map_err(|_| "Could not create Apollo admin client")?;
+    let base = format!("https://127.0.0.1:{admin_port}/api");
+    let submit_pin = || client.post(format!("{base}/pin")).json(&json!({"pin": pin, "name": client_name}));
+    let mut response = send(submit_pin().basic_auth(basic_user, Some(basic_pass))).await?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        let login = send(client.post(format!("{base}/login"))
+            .json(&json!({"username": basic_user, "password": basic_pass}))).await?;
+        if !login.status().is_success() {
+            return Err(format!("Apollo admin login returned HTTP {}", login.status().as_u16()));
+        }
+        let cookie = login.headers().get_all(header::SET_COOKIE).iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter_map(|value| value.split(';').next())
+            .find(|value| value.starts_with("auth=") && value.len() > "auth=".len())
+            .ok_or("Apollo admin login did not return an auth cookie")?;
+        response = send(submit_pin().header(header::COOKIE, cookie)).await?;
+    }
     if response.status() != StatusCode::OK {
         return Err(format!(
             "Apollo admin returned HTTP {}",
@@ -88,7 +94,17 @@ pub(super) async fn submit(
     result
         .status
         .then_some(())
-        .ok_or_else(|| "Apollo rejected the pairing PIN".into())
+        .ok_or_else(|| PIN_REJECTED.into())
+}
+
+async fn send(request: RequestBuilder) -> Result<Response, &'static str> {
+    request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            "Apollo admin request timed out"
+        } else {
+            "Could not reach Apollo admin on localhost"
+        }
+    })
 }
 
 pub(crate) fn validate_pair(pin: &str, client_name: &str) -> Result<(), String> {

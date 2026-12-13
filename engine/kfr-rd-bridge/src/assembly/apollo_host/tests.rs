@@ -1,7 +1,35 @@
 use super::*;
+use hbb_common::tokio;
 
 #[cfg(unix)]
 mod pairing;
+
+#[tokio::test]
+async fn apollo_cookie_login_submits_pin_over_https() {
+    use axum::{Json, Router, http::{HeaderMap, StatusCode}, routing::post};
+    use tokio::{net::TcpListener, task::JoinSet};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let admin = Router::new()
+        .route("/api/login", post(|Json(body): Json<serde_json::Value>| async move {
+            assert_eq!(body, json!({"username":"kfr-test", "password":"TEST_PASSWORD"}));
+            [("set-cookie", "auth=TEST_TOKEN; Secure; SameSite=Strict; Path=/")]
+        }))
+        .route("/api/pin", post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+            if headers.get("cookie").is_none_or(|cookie| cookie != "auth=TEST_TOKEN") {
+                return (StatusCode::UNAUTHORIZED, Json(json!({"status":false})));
+            }
+            assert_eq!(body, json!({"pin":"0123", "name":"Test client"}));
+            (StatusCode::OK, Json(json!({"status":true})))
+        }));
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        axum::serve(crate::tests::TlsListener::new(listener), admin).await.unwrap();
+    });
+    assert_eq!(submit_local_pin(port, "kfr-test", "TEST_PASSWORD", "0123", "Test client").await, Ok(()));
+    tasks.shutdown().await;
+}
 
 #[test]
 fn managed_install_keeps_credential_and_config_files_private() {

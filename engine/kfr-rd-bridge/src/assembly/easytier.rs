@@ -15,6 +15,7 @@ const BINARY: &str = if cfg!(windows) {
     "easytier-core"
 };
 const BINARY_ENV: &str = "KFR_EASYTIER_BIN";
+pub(crate) const APOLLO_FORWARD_OFFSET: u16 = 1000;
 const APOLLO_PORTS: [(Protocol, u16); 6] = [
     (Protocol::Tcp, 47984),
     (Protocol::Tcp, 47989),
@@ -49,7 +50,7 @@ impl PortForwardRule {
     pub fn apollo(remote_mesh_ip: Ipv4Addr) -> [Self; 6] {
         APOLLO_PORTS.map(|(protocol, port)| Self {
             protocol,
-            local_port: port,
+            local_port: port + APOLLO_FORWARD_OFFSET,
             remote_mesh_ip,
             remote_port: port,
         })
@@ -328,12 +329,12 @@ mod tests {
                 "48000",
                 "--peers=tcp://example.test:11010",
                 "--port-forward",
-                "tcp://127.0.0.1:47984/10.144.4.5:47984",
-                "tcp://127.0.0.1:47989/10.144.4.5:47989",
-                "tcp://127.0.0.1:48010/10.144.4.5:48010",
-                "udp://127.0.0.1:47998/10.144.4.5:47998",
-                "udp://127.0.0.1:47999/10.144.4.5:47999",
-                "udp://127.0.0.1:48000/10.144.4.5:48000",
+                "tcp://127.0.0.1:48984/10.144.4.5:47984",
+                "tcp://127.0.0.1:48989/10.144.4.5:47989",
+                "tcp://127.0.0.1:49010/10.144.4.5:48010",
+                "udp://127.0.0.1:48998/10.144.4.5:47998",
+                "udp://127.0.0.1:48999/10.144.4.5:47999",
+                "udp://127.0.0.1:49000/10.144.4.5:48000",
             ],
         );
         assert!(!format!("{args:?}").contains("TEST_TOKEN"));

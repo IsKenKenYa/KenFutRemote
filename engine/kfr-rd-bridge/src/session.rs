@@ -1,6 +1,5 @@
 use std::{
     net::SocketAddr,
-    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -9,19 +8,8 @@ use std::{
     time::Duration,
 };
 
-use base::{
-    config::{
-        keys::{
-            OPTION_CODEC_PREFERENCE, OPTION_CUSTOM_FPS, OPTION_KFR_CODEC_OVERRIDE,
-            OPTION_KFR_STREAM_PRESET,
-            OPTION_KFR_TRANSPORT_MODE,
-        },
-        stream_preset,
-    },
-    fs::JobType,
-};
+use base::fs::JobType;
 use hbb_common::{
-    config::{Config, PeerConfig},
     rendezvous_proto::ConnType,
     tokio::{self, sync::mpsc},
     tokio_util::sync::CancellationToken,
@@ -34,6 +22,7 @@ use serde_json::Value;
 
 use crate::{
     api::{self, SessionCredentialError},
+    assembly::PreferredEngine,
     config::{LIFECYCLE, STATE},
     ffi::{INVALID, UNAVAILABLE, VideoCallback, boundary},
     input::{BinaryInput, Input, KfrRdInputEvent},
@@ -44,9 +33,11 @@ use crate::{
 
 #[path = "session_commands.rs"]
 mod commands;
+mod moonlight;
+mod settings;
+pub(crate) use settings::{set_preferred_codec, set_stream_preset, update_stream_settings};
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
-const STREAM_UNAVAILABLE: &str = "Video session is unavailable";
 
 type Command = Result<(), i32>;
 
@@ -57,6 +48,7 @@ pub(crate) struct Connection {
     video: Mutex<Option<VideoEgressRegistration>>,
     commands: Mutex<()>,
     binary_input: Mutex<BinaryInput>,
+    moonlight: moonlight::SharedSession,
     pending_connect: CancellationToken,
 }
 
@@ -143,6 +135,10 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
     let pending_connect = CancellationToken::new();
     let stop_connect = pending_connect.clone();
     let runtime = bridge.runtime.handle().clone();
+    let moonlight = moonlight::SharedSession::default();
+    let moonlight_worker = moonlight.clone();
+    let assembly = bridge.assembly.clone();
+    let engine = PreferredEngine::get();
     crate::diagnostics::record_event(
         hbb_common::log::Level::Info,
         "kfr_rd_bridge::session",
@@ -157,9 +153,23 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
         .name(format!("kfr-rd-session-{handle}"))
         .spawn(move || {
             boundary((), || {
-                runtime.block_on(run_connection(
-                    active, id, password, sender, receiver, stop_connect,
-                ));
+                runtime.block_on(async {
+                    if matches!(mode, Mode::Control | Mode::ViewOnly) && engine != PreferredEngine::Rustdesk {
+                        match moonlight::run(&active, &id, assembly, &moonlight_worker, &stop_connect).await {
+                            Ok(()) => return,
+                            Err(error) if engine == PreferredEngine::ApolloMoonlight => {
+                                if !stop_connect.is_cancelled() {
+                                    ui.connection_error("Apollo/Moonlight", &error);
+                                }
+                                return;
+                            }
+                            Err(error) => hbb_common::log::trace!("Apollo/Moonlight unavailable: {error}"),
+                        }
+                    }
+                    if !stop_connect.is_cancelled() {
+                        run_connection(active, id, password, sender, receiver, stop_connect).await;
+                    }
+                });
             });
             ui.finished();
         })
@@ -173,6 +183,7 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
             video: Mutex::new(video),
             commands: Mutex::new(()),
             binary_input: Mutex::new(BinaryInput::default()),
+            moonlight,
             pending_connect,
         }),
     );
@@ -268,139 +279,7 @@ pub(crate) fn disconnect(handle: u64) {
     }
 }
 
-pub(crate) fn set_stream_preset(
-    preset: &str,
-    peer_id: Option<&str>,
-    session_handle: Option<u64>,
-) -> Result<i32, &'static str> {
-    let (fps, quality) = stream_preset(preset).ok_or("Unknown stream preset")?;
-    let session = video_session(peer_id, session_handle)?;
-    let fps_option = fps.to_string();
-    let options = [
-        (OPTION_KFR_STREAM_PRESET, preset),
-        (OPTION_CUSTOM_FPS, fps_option.as_str()),
-    ];
-    if let Some(peer_id) = peer_id {
-        PeerConfig::update_stream_options(peer_id, &options, Some(quality))
-            .map_err(|_| "Could not save peer stream preset")?;
-    } else {
-        Config::update_options(&options).map_err(|_| "Could not save stream preset")?;
-    }
-    if let Some(session) = session {
-        session
-            .command(|| {
-                let mut login = session.session.lc.write().map_err(|_| UNAVAILABLE)?;
-                let message = login
-                    .set_embedded_stream_profile(fps, quality)
-                    .ok_or(INVALID)?;
-                session.send_command(Data::Message(message))
-            })
-            .map_err(|_| STREAM_UNAVAILABLE)?;
-    }
-    Ok(fps)
-}
-
-pub(crate) fn set_preferred_codec(
-    codec: &str,
-    peer_id: Option<&str>,
-    session_handle: Option<u64>,
-) -> Result<(), &'static str> {
-    if !matches!(codec, "auto" | "h265" | "h264" | "av1") {
-        return Err("Unknown preferred codec");
-    }
-    let session = video_session(peer_id, session_handle)?;
-    let session_peer = session
-        .as_ref()
-        .map(|session| session.peer_id())
-        .transpose()?;
-    let options = [(OPTION_CODEC_PREFERENCE, codec)];
-    if let Some(peer_id) = peer_id.or(session_peer.as_deref()) {
-        let peer_options = [options[0], (OPTION_KFR_CODEC_OVERRIDE, "Y")];
-        PeerConfig::update_stream_options(peer_id, &peer_options, None)
-            .map_err(|_| "Could not save peer codec preference")?;
-    }
-    Config::update_options(&options).map_err(|_| "Could not save codec preference")?;
-    if let Some(session) = session {
-        session
-            .command(|| {
-                let message = session
-                    .session
-                    .lc
-                    .read()
-                    .map_err(|_| UNAVAILABLE)?
-                    .update_supported_decodings();
-                session.send_command(Data::Message(message))
-            })
-            .map_err(|_| STREAM_UNAVAILABLE)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn update_stream_settings(
-    peer_id: Option<&str>,
-    session_handle: Option<u64>,
-    options: &[(&str, &str)],
-    apply: impl FnOnce(&mut StreamSettings),
-) -> Result<(), &'static str> {
-    let session = video_session(peer_id, session_handle)?;
-    let session_peer = session.as_ref().map(|session| session.peer_id()).transpose()?;
-    if let Some(peer) = peer_id.or(session_peer.as_deref()) {
-        PeerConfig::update_stream_options(peer, options, None)
-            .map_err(|_| "Could not save peer stream settings")?;
-    } else {
-        let locked = hbb_common::config::OVERWRITE_SETTINGS.read().unwrap();
-        if options.iter().any(|(key, value)| locked.get(*key).is_some_and(|v| v != value)) {
-            return Err("Stream settings are locked");
-        }
-        drop(locked);
-        Config::update_options(options).map_err(|_| "Could not save stream settings")?;
-    }
-    if let Some(session) = session {
-        session.command(|| {
-            let profile = session.session.ui_handler.configure_stream(apply);
-            if options.iter().any(|(key, _)| *key == OPTION_KFR_TRANSPORT_MODE) {
-                session.send_command(Data::KfrVideoModeChanged)
-            } else {
-                let message = session.session.lc.write().map_err(|_| UNAVAILABLE)?
-                    .update_kfr_stream_bitrate(profile);
-                session.send_command(Data::Message(message))
-            }
-        }).map_err(|_| STREAM_UNAVAILABLE)?;
-    }
-    Ok(())
-}
-
-fn video_session(
-    peer_id: Option<&str>,
-    handle: Option<u64>,
-) -> Result<Option<Arc<Connection>>, &'static str> {
-    if let Some(peer_id) = peer_id {
-        validate_peer(peer_id)?;
-    }
-    let Some(handle) = handle else {
-        return Ok(None);
-    };
-    let session = get(handle).map_err(|_| STREAM_UNAVAILABLE)?;
-    if !session.session.ui_handler.connected() {
-        return Err(STREAM_UNAVAILABLE);
-    }
-    session
-        .command(|| session.require_video())
-        .map_err(|_| STREAM_UNAVAILABLE)?;
-    if let Some(peer_id) = peer_id {
-        if peer_id != session.peer_id()? {
-            return Err("Video session belongs to a different peer");
-        }
-    }
-    Ok(Some(session))
-}
-
 impl Connection {
-    fn peer_id(&self) -> Result<String, &'static str> {
-        let login = self.session.lc.read().map_err(|_| STREAM_UNAVAILABLE)?;
-        Ok(login.get_id().to_owned())
-    }
-
     pub(crate) fn stop(&self) {
         {
             let _commands = self.commands.lock().unwrap();
@@ -411,7 +290,7 @@ impl Connection {
                     hbb_common::log::trace!("Input channel closed during disconnect");
                 }
             }
-            if self.session.ui_handler.begin_stop() {
+            if self.session.ui_handler.begin_stop() || self.moonlight.lock().unwrap().is_some() {
                 self.pending_connect.cancel();
             }
             self.session.ui_handler.clear_video();
@@ -505,11 +384,14 @@ impl Connection {
     }
 
     pub(crate) fn send_input_events(&self, events: &[KfrRdInputEvent]) -> Command {
-        let mut input = self.binary_input.lock().unwrap();
         let keyboard = self.session.server_keyboard_enabled.read().unwrap();
         if self.mode != Mode::Control || !self.session.ui_handler.connected() || !*keyboard {
             return Err(UNAVAILABLE);
         }
+        if let Some(active) = self.moonlight.lock().unwrap().as_mut() {
+            return active.send_events(events);
+        }
+        let mut input = self.binary_input.lock().unwrap();
         let sender = self.session.sender.read().unwrap();
         input.send(events, &self.session, sender.as_ref().ok_or(UNAVAILABLE)?)
     }
@@ -519,62 +401,27 @@ impl Connection {
     }
 
     fn apply_input(&self, input: Input) -> Command {
+        if let Some(active) = self.moonlight.lock().unwrap().as_mut() {
+            self.require_control()?;
+            return active.send_json(input);
+        }
         self.command(|| {
             self.require_control()?;
             input.send(&self.session, &self.sender()?)
         })
     }
 
-    pub(crate) fn send_files(&self, paths: &str) -> Command {
-        if paths.len() > 64 * 1024 {
-            return Err(INVALID);
-        }
-        let paths: Vec<String> = serde_json::from_str(paths).map_err(|_| INVALID)?;
-        if paths.is_empty() || paths.len() > 64 {
-            return Err(INVALID);
-        }
-        self.command(|| {
-            self.require_files()?;
-            let directory = self.session.get_option("remote_dir".to_owned());
-            let separator = self.session.get_path_sep(true);
-            let jobs = paths
-                .into_iter()
-                .map(|path| {
-                    let source = Path::new(&path);
-                    if !source.is_absolute() || path.contains('\0') {
-                        return Err(INVALID);
-                    }
-                    let name = source
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .ok_or(INVALID)?;
-                    if name.contains(['/', '\\', ':']) {
-                        return Err(INVALID);
-                    }
-                    let dest = if directory.is_empty() {
-                        name.to_owned()
-                    } else {
-                        format!(
-                            "{}{separator}{name}",
-                            directory.trim_end_matches(['/', '\\'])
-                        )
-                    };
-                    Ok((path, dest))
-                })
-                .collect::<Result<Vec<_>, i32>>()?;
-            for (path, dest) in jobs {
-                self.send_transfer(path, dest, false, false)?;
-            }
-            Ok(())
-        })
-    }
-
     fn command<T>(&self, work: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
         let _commands = self.commands.lock().unwrap();
-        if self.session.ui_handler.ended() || self.sender()?.is_closed() {
+        if self.session.ui_handler.ended() || self.moonlight.lock().unwrap().is_some() || self.sender()?.is_closed() {
             return Err(UNAVAILABLE);
         }
         work()
+    }
+
+    pub(crate) fn send_gamepad(&self, event: kfr_moonlight::GamepadEvent) -> Command {
+        self.require_control()?;
+        self.moonlight.lock().unwrap().as_ref().ok_or(UNAVAILABLE)?.send_gamepad(event)
     }
 
     fn sender(&self) -> Result<mpsc::UnboundedSender<Data>, i32> {

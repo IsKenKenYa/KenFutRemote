@@ -13,6 +13,14 @@
       "platform": "android"
     },
     {
+      "name": "expat",
+      "platform": "windows"
+    },
+    {
+      "name": "openssl",
+      "platform": "windows"
+    },
+    {
       "name": "libjpeg-turbo",
       "host": true
     },

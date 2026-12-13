@@ -179,8 +179,12 @@ migrations/
 - `/api/v1/signal/ws` 在同账号设备间转发 `apollo_pair_request` 和 `apollo_pair_response`。`assembly_caps` 向同账号在线设备广播。使用 `assembly_caps_query` 和 `target_peer_id` 可查询在线连接上已发布的能力。转发消息的 `from_peer_id` 由服务端按连接身份填写。
 - `scripts/setup-super-assembly.sh` 将校验过的 EasyTier 发布版装入 `~/.cache/kfr-assembly/bin/`。`--check` 同时报告 EasyTier 和 Apollo/Sunshine 的可用情况。桥接优先使用 `KFR_EASYTIER_BIN` 或 `KFR_APOLLO_BIN`，其次检查可执行文件旁、macOS 应用资源目录和缓存目录。Apollo/Sunshine 还会检查 macOS 和 Windows 的标准安装位置。
 - 桌面进程连接或刷新已认证的信令时获取 Mesh 配置。找到 EasyTier 后自动启动，退出账号时停止。EasyTier 使用 `--no-tun` 和 `--secure-mode`。Mesh 入站只开放 Apollo 的 TCP 47984、47989、48010 和 UDP 47998、47999、48000，客户端通过本地回环端口转发。建立连接需要引导节点或已知的对端监听地址。
-- `set_apollo_host_enabled` 启停托管主机，接收 `enabled` 和可选的 Windows `virtual_display`。配置、配对记录、证书和管理凭据保存在 KenFutRemote 的用户配置目录内。Windows 使用 `%LOCALAPPDATA%\KenFutRemote`。配对经已认证的同账号信令转交 PIN，再向回环地址 `https://127.0.0.1:47990/api/pin` 提交。主机版本必须支持 Basic Auth 和仅含 `pin`、`name` 的请求。要求 Cookie、CSRF 令牌或 `pairing_id` 的版本需要相应的配对流程。
-- `get_assembly_status` 返回 EasyTier、Apollo 及最近 30 秒收到的 `peer_caps`。`peer_count` 统计 EasyTier 进程配置的引导节点。桥接退出时停止两个托管进程。
+- `set_apollo_host_enabled` 启停托管主机，接收 `enabled` 和可选的 Windows `virtual_display`。配置、配对记录、证书和管理凭据保存在 KenFutRemote 的用户配置目录内。配对通过已认证的同账号信令转交 PIN，再调用回环上的 `/api/pin`。Sunshine 使用 Basic Auth，Apollo 使用 `/api/login` 返回的 `auth` Cookie。
+- `get_assembly_status` 返回 EasyTier、Apollo、最近 30 秒的 `peer_caps`、`moonlight_available` 和 `preferred_engine`。`get_preferred_engine` 读取偏好，`set_preferred_engine` 接收 `engine` 并将 `auto`、`apollo_moonlight` 或 `rustdesk` 存入本地配置。`peer_count` 统计 EasyTier 进程配置的引导节点。桥接退出时停止两个托管进程。
+- 控制与观看会话读取对端缓存的 `apollo_ready`。Moonlight 优先使用 LAN 发现缓存中同一网段的对端地址，其次将 EasyTier `mesh_ipv4` 的 GameStream 端口转发至回环。客户端证书、RSA 私钥和配对后的主机证书保存在用户配置目录的 `moonlight/` 下。`auto` 在 Apollo 不可用或首帧建立失败时连接 RustDesk。`apollo_moonlight` 显示连接错误。文件、终端和端口转发继续使用 RustDesk。
+- Moonlight 每进程支持一个媒体会话。macOS 的视频回调接收 H.264 或 HEVC Annex-B 数据。Windows 使用已有解码器将 Annex-B 转为 D3D11 共享句柄，交给同一个播放入口。会话统计与画质事件包含 `engine`，控制会话通过二进制批量输入及 `send_gamepad_event` 传送操作。
+- EasyTier 客户端回环转发端口比 Apollo 主机端口高 1000，避免托管主机与客户端共用本机端口。
+- `kfr-moonlight` 编译 vendored Moonlight C、ENet 和 nanors。macOS 使用 SDK 的 Expat 与 Homebrew/OpenSSL，Linux 使用系统 OpenSSL 与 Expat 开发库，Windows vcpkg 安装 `openssl` 和 `expat`。
 
 ## 平台能力与路线
 

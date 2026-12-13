@@ -6,6 +6,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAX_FIRST_PARTY_LOC = 1500
 FIRST_PARTY_DIRS = [
     "crates/kfr-server/src",
+    "engine/kfr-moonlight/src",
     "engine/kfr-rd-bridge/src",
     "apps/macos/Sources",
     "apps/windows",

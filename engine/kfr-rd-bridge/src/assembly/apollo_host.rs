@@ -6,6 +6,7 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::Arc,
 };
 
 use hbb_common::{
@@ -21,7 +22,7 @@ use super::stop_child;
 mod http;
 
 pub use http::submit_local_pin;
-pub(crate) use http::{probe, validate_pair};
+pub(crate) use http::{PIN_REJECTED, probe, validate_pair};
 
 pub const HTTP_PORT: u16 = 47989;
 pub const HTTPS_PORT: u16 = HTTP_PORT - 5;
@@ -49,6 +50,7 @@ pub struct ApolloHostSidecar {
     running: Option<Running>,
     virtual_display: bool,
     last_error: Option<String>,
+    pin_submission: Arc<hbb_common::tokio::sync::Mutex<()>>,
 }
 
 struct ManagedInstall {
@@ -71,6 +73,7 @@ impl ApolloHostSidecar {
             running: None,
             virtual_display,
             last_error: None,
+            pin_submission: Arc::default(),
         }
     }
 
@@ -147,9 +150,12 @@ impl ApolloHostSidecar {
         let client = password.as_ref().map(|_| {
             http::managed_client(&app_data(&self.config_dir.join("apollo-host")).join("host.crt"))
         });
+        let pin_submission = self.pin_submission.clone();
         async move {
             let password = password.ok_or("Managed Apollo host is not running")?;
             let client = client.ok_or("Managed Apollo host is not running")??;
+            // Apollo 的新登录会使上次登录的 Cookie 失效。
+            let _submission = pin_submission.lock().await;
             http::submit(
                 client,
                 ADMIN_PORT,

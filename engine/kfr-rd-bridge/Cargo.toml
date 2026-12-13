@@ -14,6 +14,7 @@ name = "kfr-service"
 path = "src/service_main.rs"
 
 [dependencies]
+kfr-moonlight = { path = "../kfr-moonlight" }
 rustdesk = { path = "../rustdesk", features = ["kfr-embedded"] }
 hbb_common = { path = "../rustdesk/libs/hbb_common" }
 base = { path = "../rustdesk/libs/base" }

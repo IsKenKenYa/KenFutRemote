@@ -33,9 +33,13 @@ The unified `kfrs` server implements the rendezvous protobuf subset, TCP frame f
 | **crossdesk-server** | `https://github.com/kunkundi/crossdesk-server` | `0212530` | LGPL-3.0 | Reference for lightweight signaling registration and relay session coordination |
 | **MiniRTC** | `https://github.com/kunkundi/minirtc` | `eb20825` | LGPL-3.0 | Reference for transport metrics and cross-platform media pipeline modularity |
 | **EasyTier** | `https://github.com/EasyTier/EasyTier` | `v2.6.4` (`8428a89d2dabc94c97d370ec607c6ca142473626`) | LGPL-3.0 | Optional no-TUN sidecar, installed separately using the official release |
-| **Apollo** | `https://github.com/ClassicOldSong/Apollo` | `adc5c5a0bd80831ce495434bb16aee2cd4175fb8` | GPL-3.0 | Host protocol reference. Separately installed builds with Basic Auth on `/api/pin` can be managed as a sidecar |
+| **Apollo** | `https://github.com/ClassicOldSong/Apollo` | `adc5c5a0bd80831ce495434bb16aee2cd4175fb8` | GPL-3.0 | Optional host sidecar with `/api/login` and cookie-authenticated `/api/pin` |
 | **Sunshine** | `https://github.com/LizardByte/Sunshine` | `aa1510907ffddef57a7675cb51d6d2d24e1151a9` | GPL-3.0 | Optional separately installed GameStream host sidecar |
-| **moonlight-common-c** | `https://github.com/moonlight-stream/moonlight-common-c` | `ff760406382ab819c1d371e954ac6a3de4f9984a` | GPL-3.0 | Reference for GameStream client interoperability |
+| **moonlight-common-c** | `https://github.com/moonlight-stream/moonlight-common-c` | `ff760406382ab819c1d371e954ac6a3de4f9984a` | GPL-3.0 | Compiled GameStream pairing, RTSP, video and input. KenFutRemote adapts RTSP for local port forwarding and cancellation, exposes termination state, and suppresses startup mouse movement for view-only sessions. |
+| **ENet** | `https://github.com/cgutman/enet` | `dc2b340ad5014bdda041b331a118410569475e04` | MIT | Moonlight's vendored reliable UDP transport |
+| **nanors** | `https://github.com/sleepybishop/nanors` | `a9b1636f9c98dbfdd0daeaf6982ccd24d1c30f29` | MIT | Moonlight's vendored Reed–Solomon FEC |
+| **OpenSSL 3** | `https://github.com/openssl/openssl` | Platform OpenSSL development library | Apache-2.0 | GameStream cryptography and client identity |
+| **Expat** | `https://github.com/libexpat/libexpat` | Platform development library or Windows vcpkg manifest | MIT | GameStream pairing XML parser in moonlight-common-c |
 | **Osmium** | `https://github.com/OsmiumRemote/Osmium` | `9a80da0` | MIT | Reference for lean client ergonomics and foreground keyboard focus/hook handling |
 | **SwiftTerm** | `https://github.com/migueldeicaza/SwiftTerm` | `v1.11.2` (`b1262db5b6bea699a8260a8c66999436c508ca56`) | [MIT](https://github.com/migueldeicaza/SwiftTerm/blob/v1.11.2/LICENSE) | Native macOS VT100/xterm remote terminal emulation (`apps/macos/Sources/KenFutRemoteMac/Views/TerminalSessionView.swift`) |
 | **libopus** | `https://gitlab.xiph.org/xiph/opus` | vcpkg manifest or Homebrew bottle | BSD-3-Clause | RustDesk audio codec |

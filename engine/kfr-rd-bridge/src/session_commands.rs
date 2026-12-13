@@ -74,6 +74,50 @@ struct TerminalSize {
 }
 
 impl Connection {
+    pub(crate) fn send_files(&self, paths: &str) -> Command {
+        if paths.len() > 64 * 1024 {
+            return Err(INVALID);
+        }
+        let paths: Vec<String> = serde_json::from_str(paths).map_err(|_| INVALID)?;
+        if paths.is_empty() || paths.len() > 64 {
+            return Err(INVALID);
+        }
+        self.command(|| {
+            self.require_files()?;
+            let directory = self.session.get_option("remote_dir".to_owned());
+            let separator = self.session.get_path_sep(true);
+            let jobs = paths
+                .into_iter()
+                .map(|path| {
+                    let source = Path::new(&path);
+                    if !source.is_absolute() || path.contains('\0') {
+                        return Err(INVALID);
+                    }
+                    let name = source
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .ok_or(INVALID)?;
+                    if name.contains(['/', '\\', ':']) {
+                        return Err(INVALID);
+                    }
+                    let dest = if directory.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!(
+                            "{}{separator}{name}",
+                            directory.trim_end_matches(['/', '\\'])
+                        )
+                    };
+                    Ok((path, dest))
+                })
+                .collect::<Result<Vec<_>, i32>>()?;
+            for (path, dest) in jobs {
+                self.send_transfer(path, dest, false, false)?;
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn submit_2fa(&self, code: &str, trust_device: bool) -> Command {
         if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(INVALID);

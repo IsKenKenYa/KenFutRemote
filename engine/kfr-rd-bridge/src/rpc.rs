@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     api,
+    assembly::PreferredEngine,
     config::{self, RPC, STATE, ServerConfig},
     multiproto::{TransportMode, settings::parse_bitrate, usb_wired},
     service::{self, Action},
@@ -163,8 +164,30 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
                 "easytier": assembly.easytier.status(),
                 "apollo": assembly.apollo.status(),
                 "peer_caps": peer_caps,
-                "moonlight_available": false,
+                "moonlight_available": !kfr_moonlight::launch_url_query_parameters().is_empty(),
+                "preferred_engine": PreferredEngine::get(),
             }))
+        }
+        "get_preferred_engine" => {
+            parse::<EmptyRequest>(parameters)?;
+            Ok(json!({"engine": PreferredEngine::get()}))
+        }
+        "set_preferred_engine" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Preference { engine: PreferredEngine }
+            let Preference { engine } = parse(parameters)?;
+            engine.save()?;
+            Ok(json!({"ok": true, "engine": engine}))
+        }
+        "send_gamepad_event" => {
+            let mut parameters = parameters;
+            let handle = parameters.as_object_mut().and_then(|args| args.remove("session_handle"))
+                .and_then(|value| value.as_u64()).ok_or("Invalid session handle")?;
+            let event = parse::<kfr_moonlight::GamepadEvent>(parameters)?;
+            session::get(handle).map_err(|_| "Unknown session")?.send_gamepad(event)
+                .map_err(|_| "Gamepad input requires an active Apollo/Moonlight control session")?;
+            Ok(json!({"ok": true}))
         }
         "set_apollo_host_enabled" => {
             #[derive(Deserialize)]
