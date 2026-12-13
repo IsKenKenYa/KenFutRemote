@@ -159,6 +159,13 @@ public struct DeviceItem: Identifiable, Codable, Sendable, Equatable, Hashable {
 
     var isLocalPreview: Bool { id == "local-this-mac" }
 
+    /// 去除收藏星标前缀（仅当以 "★ " 开头时剥离，避免误截断正常设备名）。
+    var cleanDisplayTitle: String {
+        favorite == true && displayName.hasPrefix("★ ")
+            ? String(displayName.dropFirst(2))
+            : displayName
+    }
+
     var displayDeviceID: String? {
         guard !isLocalPreview else { return nil }
         let formatted = kfrFormatDeviceId(id)

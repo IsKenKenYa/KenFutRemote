@@ -172,7 +172,7 @@ struct DeviceDetailLabels {
         } else if hasActiveSession {
             status = "会话已打开"
         } else if device.isOnline {
-            status = isRegistered ? "在线" : "在线 · 加密"
+            status = isRegistered ? "加密就绪" : "直连 · 加密"
         } else {
             status = isRegistered ? "离线 · 已登记" : "离线"
         }

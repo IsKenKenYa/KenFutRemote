@@ -313,7 +313,7 @@ struct MainSidebarView: View {
                     rttMs: nil
                 )
 
-                Text(device.displayName)
+                Text(device.cleanDisplayTitle)
                     .font(CcType.title3)
                     .foregroundStyle(device.isOnline ? CcPalette.textPrimary : CcPalette.textSecondary)
                     .lineLimit(1)
@@ -526,11 +526,7 @@ private struct KfrSidebarDeviceRow: View {
 
     @State private var hovering = false
 
-    private var cleanName: String {
-        device.favorite == true
-            ? String(device.displayName.dropFirst(2))
-            : device.displayName
-    }
+    private var cleanName: String { device.cleanDisplayTitle }
 
     var body: some View {
         Button(action: action) {

@@ -50,7 +50,7 @@ struct DevicePresentationTests {
         let offline = device(name: "Studio Mac", online: false)
         let available = DeviceDetailLabels(online, isRegistered: true, hasActiveSession: false)
         #expect(available.endpoint == "104 397 098")
-        #expect(available.status == "在线")
+        #expect(available.status == "加密就绪")
         #expect(DeviceDetailLabels(offline, isRegistered: true, hasActiveSession: false).status == "离线 · 已登记")
         #expect(DeviceDetailLabels(offline, isRegistered: true, hasActiveSession: true).status == "会话已打开")
     }

@@ -147,11 +147,11 @@ private struct DeviceGridCard: View {
                             CcStatusDot(color: device.isOnline ? CcPalette.overlayLiveDot : CcPalette.textTertiary)
                             Text(labels.status)
                                 .font(CcType.caption)
-                                .foregroundStyle(.white)
+                                .foregroundStyle(.white.opacity(device.isOnline ? 1.0 : 0.72))
                         }
                         .padding(.horizontal, CcSpace.s2)
                         .frame(height: 20)
-                        .background(Color.black.opacity(0.55), in: Capsule())
+                        .background(Color.black.opacity(device.isOnline ? 0.55 : 0.28), in: Capsule())
                         Spacer()
                         if isFavorite {
                             Image(systemName: KfrIcon.favoriteFilled.rawValue)
@@ -220,8 +220,7 @@ struct DeviceGridLabels {
 
     init(_ device: DeviceItem) {
         let displayID = device.displayDeviceID
-        let name = device.displayName
-        let cleanName = device.favorite == true && name.hasPrefix("★ ") ? String(name.dropFirst(2)) : name
+        let cleanName = device.cleanDisplayTitle
         let trimmedName = kfrTrimDeviceLabel(cleanName)
         if trimmedName.isEmpty || trimmedName == device.id || trimmedName == displayID {
             title = displayID ?? "未命名设备"

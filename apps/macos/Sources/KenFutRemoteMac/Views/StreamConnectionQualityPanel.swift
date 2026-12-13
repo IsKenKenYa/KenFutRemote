@@ -54,7 +54,9 @@ struct StreamConnectionQualityPanel: View {
                 metric("分辨率", resolutionLabel)
                 metric("编码", rdStats.flatMap { $0.codec.isEmpty ? nil : $0.codec }
                        ?? (isLocalMacLoopback ? "\(pixelFormatLabel) · ScreenCaptureKit" : pixelFormatLabel))
-                metric("FEC 恢复率", Self.formatFecRecoveryRate(rdStats?.fecRecoveryRate, locale: locale))
+                if !isLocalMacLoopback {
+                    metric("FEC 恢复率", Self.formatFecRecoveryRate(rdStats?.fecRecoveryRate, locale: locale))
+                }
                 metric("目标码率", format(rdStats?.targetBitrateMbps ?? legacyBitrate, "%.1f Mbps"))
                 metric("实际码率", format(rdStats?.actualBitrateMbps ?? legacyBitrate, "%.1f Mbps"))
                 if !isLocalMacLoopback {
@@ -127,7 +129,7 @@ struct StreamConnectionQualityPanel: View {
             .disabled(transport == nil || isSaving)
             if let transportError { Text(transportError).font(.caption).foregroundStyle(.secondary) }
 
-            Picker("Sunshine 码率", selection: Binding(get: { bitrate?.bitrateMbps }, set: { value in
+            Picker("目标码率", selection: Binding(get: { bitrate?.bitrateMbps }, set: { value in
                 if let value { changeBitrate(value, handle: handle) }
             })) {
                 if let current = bitrate?.bitrateMbps {
