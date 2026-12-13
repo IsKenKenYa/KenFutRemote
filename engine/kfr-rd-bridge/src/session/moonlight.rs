@@ -23,7 +23,6 @@ use crate::{
     assembly::{
         Assembly,
         apollo_host::{HTTP_PORT, HTTPS_PORT, PIN_REJECTED},
-        easytier::APOLLO_FORWARD_OFFSET,
     },
     multiproto::{
         settings::StreamSettings,
@@ -200,10 +199,10 @@ fn prepare(
         let (address, route, forward_offset) = if let Some(address) = lan {
             (address, "direct", 0)
         } else if let Some(ip) = caps.mesh_ipv4.filter(valid_address) {
-            assembly
+            let offset = assembly
                 .forward_apollo(ip)
                 .map_err(|error| error.to_string())?;
-            (Ipv4Addr::LOCALHOST, "easytier", APOLLO_FORWARD_OFFSET)
+            (Ipv4Addr::LOCALHOST, "easytier", offset)
         } else {
             return Err("Apollo has no LAN or EasyTier address".into());
         };

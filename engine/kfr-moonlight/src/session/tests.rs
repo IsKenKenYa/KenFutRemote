@@ -22,7 +22,10 @@ async fn native_rtsp_failure_and_cancellation_release_session_slot() {
             let mut reader = BufReader::new(conn);
             let mut request = String::new();
             reader.read_line(&mut request).await.unwrap();
-            assert!(request.starts_with("OPTIONS "));
+            assert_eq!(
+                request,
+                format!("OPTIONS rtsp://127.0.0.1:{port}/stream:1 RTSP/1.0\r\n")
+            );
             if interrupt {
                 cancel.send(()).unwrap();
                 reader.read_to_end(&mut Vec::new()).await.unwrap();
@@ -30,8 +33,8 @@ async fn native_rtsp_failure_and_cancellation_release_session_slot() {
         };
         let launch = LaunchResult {
             app_id: 1,
-            session_url: Url::parse(&format!("rtsp://127.0.0.1:{}", port - 1000)).unwrap(),
-            host: "127.0.0.1".into(),
+            session_url: Url::parse(&format!("rtsp://192.0.2.1:{}/stream:1", port - 1000)).unwrap(),
+            host: "192.0.2.1".into(),
             forward_offset: 0,
             config: StreamConfig::new(1280, 720, 60, 10_000).unwrap(),
             server: quick_xml::de::from_str::<ServerInfo>("<root><appversion>7.1.431.0</appversion><ServerCodecModeSupport>1</ServerCodecModeSupport><PairStatus>1</PairStatus></root>").unwrap(),

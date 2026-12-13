@@ -218,18 +218,27 @@ static bool parseRtspPortNumberFromUrl(const char* rtspSessionUrl, uint16_t* por
         return false;
     }
 
-    // Pick the last colon in the string to match the port number
-    const char* portNumberStart = strrchr(rtspSessionUrl, ':');
+    // 只在 URL 的主机和端口部分查找，路径及查询参数中也可能有冒号。
+    const char* authority = strstr(rtspSessionUrl, "://");
+    if (authority == NULL) {
+        return false;
+    }
+    authority += 3;
+    const char* authorityEnd = authority + strcspn(authority, "/?#");
+    const char* portNumberStart = NULL;
+    for (const char* cursor = authority; cursor < authorityEnd; cursor++) {
+        if (*cursor == ':') {
+            portNumberStart = cursor + 1;
+        }
+    }
     if (portNumberStart == NULL) {
         return false;
     }
 
-    // Skip the colon
-    portNumberStart++;
-
     // Validate the port number
-    long int rawPort = strtol(portNumberStart, NULL, 10);
-    if (rawPort <= 0 || rawPort > 65535) {
+    char* portEnd;
+    long int rawPort = strtol(portNumberStart, &portEnd, 10);
+    if (portEnd != authorityEnd || rawPort <= 0 || rawPort > 65535) {
         return false;
     }
 
@@ -306,6 +315,11 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
 
     // Parse RTSP port number from RTSP session URL
     if (!parseRtspPortNumberFromUrl(serverInfo->rtspSessionUrl, &RtspPortNumber)) {
+        if (KfrGameStreamPortOffset != 0) {
+            Limelog("Invalid forwarded RTSP port\n");
+            err = -1;
+            goto Cleanup;
+        }
         // Use the well known port if parsing fails
         RtspPortNumber = 48010;
 

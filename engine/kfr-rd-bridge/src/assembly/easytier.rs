@@ -1,6 +1,6 @@
 use std::{
     env, fmt, fs, io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, TcpListener, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -9,13 +9,15 @@ use serde::{Deserialize, Serialize};
 
 use super::stop_child;
 
+#[cfg(all(test, unix))]
+mod forwarded_stream;
+
 const BINARY: &str = if cfg!(windows) {
     "easytier-core.exe"
 } else {
     "easytier-core"
 };
 const BINARY_ENV: &str = "KFR_EASYTIER_BIN";
-pub(crate) const APOLLO_FORWARD_OFFSET: u16 = 1000;
 const APOLLO_PORTS: [(Protocol, u16); 6] = [
     (Protocol::Tcp, 47984),
     (Protocol::Tcp, 47989),
@@ -47,14 +49,42 @@ pub struct PortForwardRule {
 }
 
 impl PortForwardRule {
-    pub fn apollo(remote_mesh_ip: Ipv4Addr) -> [Self; 6] {
+    pub fn apollo_with_offset(remote_mesh_ip: Ipv4Addr, offset: u16) -> [Self; 6] {
         APOLLO_PORTS.map(|(protocol, port)| Self {
             protocol,
-            local_port: port + APOLLO_FORWARD_OFFSET,
+            local_port: port + offset,
             remote_mesh_ip,
             remote_port: port,
         })
     }
+}
+
+pub fn allocate_apollo_forward_offset() -> io::Result<u16> {
+    'candidate: for offset in (10_000..=16_900).step_by(100) {
+        let mut tcp = Vec::with_capacity(3);
+        let mut udp = Vec::with_capacity(3);
+        for (protocol, port) in APOLLO_PORTS {
+            let address = (Ipv4Addr::LOCALHOST, port + offset);
+            let bound = match protocol {
+                Protocol::Tcp => TcpListener::bind(address).map(|socket| tcp.push(socket)),
+                Protocol::Udp => UdpSocket::bind(address).map(|socket| udp.push(socket)),
+            };
+            if let Err(error) = bound {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) {
+                    continue 'candidate;
+                }
+                return Err(error);
+            }
+        }
+        return Ok(offset);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "No free EasyTier Apollo port family",
+    ))
 }
 
 pub struct EasyTierArgs(Vec<String>);
@@ -303,7 +333,7 @@ mod tests {
     fn apollo_uses_loopback_forwarding_and_no_tun() {
         let args = build_args(
             &config(),
-            &PortForwardRule::apollo(Ipv4Addr::new(10, 144, 4, 5)),
+            &PortForwardRule::apollo_with_offset(Ipv4Addr::new(10, 144, 4, 5), 10_000),
         );
         assert_eq!(
             args.as_slice(),
@@ -329,12 +359,12 @@ mod tests {
                 "48000",
                 "--peers=tcp://example.test:11010",
                 "--port-forward",
-                "tcp://127.0.0.1:48984/10.144.4.5:47984",
-                "tcp://127.0.0.1:48989/10.144.4.5:47989",
-                "tcp://127.0.0.1:49010/10.144.4.5:48010",
-                "udp://127.0.0.1:48998/10.144.4.5:47998",
-                "udp://127.0.0.1:48999/10.144.4.5:47999",
-                "udp://127.0.0.1:49000/10.144.4.5:48000",
+                "tcp://127.0.0.1:57984/10.144.4.5:47984",
+                "tcp://127.0.0.1:57989/10.144.4.5:47989",
+                "tcp://127.0.0.1:58010/10.144.4.5:48010",
+                "udp://127.0.0.1:57998/10.144.4.5:47998",
+                "udp://127.0.0.1:57999/10.144.4.5:47999",
+                "udp://127.0.0.1:58000/10.144.4.5:48000",
             ],
         );
         assert!(!format!("{args:?}").contains("TEST_TOKEN"));

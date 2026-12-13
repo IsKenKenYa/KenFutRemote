@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use super::*;
 use crate::{
-    assembly::Assembly,
+    assembly::{APOLLO_TEST_PORTS, Assembly},
     multiproto::ws_signal_client::{SignalClient, SignalConfig},
     tests::TlsListener,
 };
@@ -38,6 +38,7 @@ const LISTENER_TEST: &str = "assembly::apollo_host::tests::pairing::managed_pin_
 
 #[tokio::test]
 async fn pairs_only_same_account_via_kfrs_and_local_https() {
+    let _ports = APOLLO_TEST_PORTS.lock().await;
     let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let exe = env::current_exe().unwrap();
     let script = root.path().join("sunshine");

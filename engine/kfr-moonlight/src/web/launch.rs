@@ -30,14 +30,22 @@ pub struct LaunchResult {
 impl LaunchResult {
     /// 本地端口转发在 RTSP 和协商的 UDP 端口上使用同一偏移量。
     pub fn with_forwarded_ports(mut self, offset: u16) -> Result<Self> {
+        if offset == 0 {
+            return Ok(self);
+        }
         let port = self
             .session_url
             .port()
+            .filter(|&port| port != 0)
             .and_then(|port| port.checked_add(offset))
             .ok_or(Error::Protocol("Invalid forwarded RTSP port"))?;
         self.session_url
+            .set_host(Some("127.0.0.1"))
+            .map_err(|_| Error::Protocol("Invalid forwarded RTSP endpoint"))?;
+        self.session_url
             .set_port(Some(port))
             .map_err(|_| Error::Protocol("Invalid forwarded RTSP endpoint"))?;
+        self.host = "127.0.0.1".into();
         self.forward_offset = offset;
         Ok(self)
     }
