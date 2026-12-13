@@ -196,9 +196,17 @@ async fn forward_tcp(listener: TcpListener, remote: SocketAddr) {
     loop {
         let (mut client, _) = listener.accept().await.unwrap();
         let mut server = TcpStream::connect(remote).await.unwrap();
-        io::copy_bidirectional(&mut client, &mut server)
-            .await
-            .unwrap();
+        match io::copy_bidirectional(&mut client, &mut server).await {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotConnected
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                ) => {}
+            Err(error) => panic!("TCP forwarder failed: {error}"),
+        }
     }
 }
 

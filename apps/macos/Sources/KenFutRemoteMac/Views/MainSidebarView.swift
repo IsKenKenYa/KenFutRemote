@@ -88,6 +88,7 @@ struct MainSidebarView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.leading, MainWindowGeometry.trafficLightSafeWidth)
                 .frame(height: MainWindowGeometry.headerHeight)
+                .zIndex(1)
                 .accessibilityHidden(true)
 
             if !store.incomingControllers.isEmpty {
@@ -151,6 +152,7 @@ struct MainSidebarView: View {
                 .padding(.horizontal, CcSpace.s2)
                 .padding(.bottom, CcSpace.s4)
             }
+            .disableTopScrollPocket()
 
             KfrSidebarActionRow(label: "本机预览", icon: .monitor, selected: false) {
                 let session = store.openLocalPreview()
@@ -635,5 +637,16 @@ private struct KfrSidebarActionRow: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .onHover { hovering = $0 }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func disableTopScrollPocket() -> some View {
+        if #available(macOS 26.0, *) {
+            scrollEdgeEffectHidden(true, for: .top)
+        } else {
+            self
+        }
     }
 }

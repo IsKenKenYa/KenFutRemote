@@ -304,7 +304,17 @@ async fn authenticated_signaling_opens_direct_and_relay_media() {
     assert_eq!(relay_stats["udp_video_frame_sequence_gaps"], 0);
     assert!(fault.relayed.load(Relaxed) > 0);
     assert!(timeout(Duration::from_millis(30), client_stream.next()).await.is_err());
-    let after = video_frames_sent();
+    let after = timeout(Duration::from_secs(1), async {
+        loop {
+            let current = video_frames_sent();
+            if current.udp_video_frames_sent - before.udp_video_frames_sent >= 25 {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
     let tcp_frames = after.tcp_video_frames_sent - before.tcp_video_frames_sent;
     assert_eq!(tcp_frames, 0);
     assert_eq!(after.udp_video_frames_sent - before.udp_video_frames_sent, 25);
