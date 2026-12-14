@@ -75,15 +75,25 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 .ctrl-banner .who button { margin-left: auto; height: 22px; padding: 0 8px; border-radius: 6px; border: 0; background: rgba(255, 255, 255, .92); color: #B42318; font: 600 11px var(--font-ui); }
 
 /* macOS 设置窗口 */
-.ms { width: 680px; border-radius: 16px; background: var(--mac-win); box-shadow: 0 30px 80px rgba(0, 0, 0, .35), 0 0 0 .5px rgba(0, 0, 0, .3); overflow: hidden; font-family: -apple-system, "SF Pro Text", "PingFang SC", sans-serif; }
-.ms .mt { position: relative; padding: 0 10px 10px; border-bottom: 1px solid var(--mac-row-line); background: var(--mac-glass); backdrop-filter: blur(24px); }
-.ms .mt .ttl { position: absolute; top: 12px; left: 0; right: 0; text-align: center; font-size: 13px; font-weight: 600; pointer-events: none; }
-.mtabs { display: flex; justify-content: center; gap: 2px; margin-top: 4px; }
-.mtab { width: 68px; height: 50px; border-radius: 10px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-size: 11px; color: var(--text-secondary); cursor: pointer; border: 0; background: transparent; font-family: inherit; }
-.mtab iconify-icon { font-size: 20px; }
-.mtab.on { color: var(--accent-text); background: rgba(255, 255, 255, .75); box-shadow: 0 1px 4px rgba(0, 0, 0, .1), inset 0 0 0 .5px rgba(255, 255, 255, .9); }
-[data-theme="dark"] .mtab.on { background: rgba(255, 255, 255, .12); box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .15); }
-.ms .mc { padding: 18px 20px 22px; max-height: 560px; overflow: auto; }
+.ms { width: 880px; height: 640px; display: grid; grid-template-columns: 216px 1fr; border-radius: 16px; background: var(--mac-win); box-shadow: 0 30px 80px rgba(0, 0, 0, .35), 0 0 0 .5px rgba(0, 0, 0, .3); overflow: hidden; font-family: -apple-system, "SF Pro Text", "PingFang SC", sans-serif; }
+.ms .mside { margin: 8px 0 8px 8px; border-radius: 12px; background: var(--mac-glass); backdrop-filter: blur(30px) saturate(1.8); border: 1px solid var(--mac-glass-border); padding: 0 8px; display: flex; flex-direction: column; }
+.msearch { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; margin: 2px 0 10px; border-radius: 8px; background: rgba(0, 0, 0, .06); color: var(--text-tertiary); }
+[data-theme="dark"] .msearch { background: rgba(255, 255, 255, .08); }
+.msearch input, .wsearch input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font: 13px var(--font-ui); color: var(--text-primary); }
+.mnav { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 6px; border: 0; border-radius: 7px; background: transparent; color: var(--text-primary); font: 13px -apple-system, "PingFang SC", sans-serif; cursor: pointer; text-align: left; }
+.mnav .tile { width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center; background: linear-gradient(180deg, #9EA3AD, #6E737D); color: #fff; font-size: 12px; }
+.mnav.on { background: var(--accent); color: #fff; }
+.ms .mmain { display: flex; flex-direction: column; min-width: 0; }
+.ms .mhead { height: 52px; flex-shrink: 0; display: flex; align-items: center; padding: 0 22px; font-size: 15px; font-weight: 600; }
+.ms .mc { flex: 1; overflow: auto; padding: 4px 22px 22px; }
+.wsearch { margin-left: auto; width: 280px; height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 10px; border-radius: 4px; border: 1px solid var(--win-card-border); border-bottom-color: var(--border-strong); background: var(--bg-elevated); color: var(--text-tertiary); font-size: 16px; }
+.wsearch input { font-size: 14px; }
+.hit { cursor: pointer; } .hit mark { background: color-mix(in srgb, var(--accent) 24%, transparent); color: inherit; border-radius: 2px; }
+.permchips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.permchips span { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 10px; font-size: 11px; background: var(--bg-selected); color: var(--accent-text); }
+.permchips span.off { background: var(--bg-subtle); color: var(--text-tertiary); text-decoration: line-through; }
+kbd.k { display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 6px; border-radius: 5px; border: 1px solid var(--border-strong); border-bottom-width: 2px; background: var(--bg-elevated); font: 12px var(--font-ui); color: var(--text-primary); margin-left: 3px; }
+.danger-txt { color: var(--danger) !important; }
 .mgt { font-size: 11px; font-weight: 600; color: var(--text-secondary); margin: 14px 10px 6px; }
 .mgt:first-child { margin-top: 0; }
 .mform { border-radius: 10px; background: var(--mac-form); border: .5px solid var(--mac-row-line); }
@@ -226,6 +236,103 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 .ftmid span { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; background: var(--bg-subtle); border: 1px solid var(--border-hairline); }
 .ftq { margin-top: 10px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border-hairline); background: var(--bg-elevated); display: flex; align-items: center; gap: 10px; font-size: 12px; }
 .bar { flex: 1; height: 4px; border-radius: 2px; background: var(--bg-subtle); overflow: hidden; } .bar i { display: block; height: 100%; width: 62%; background: var(--accent); }
+/* ===== 首次启动 ===== */
+.ob { width: 560px; border-radius: 16px; background: var(--mac-win); box-shadow: 0 30px 80px rgba(0, 0, 0, .35); padding: 0 28px 22px; font-family: -apple-system, "PingFang SC", sans-serif; }
+.ww-ob { width: 600px; border-radius: 8px; background: var(--win-mica); box-shadow: 0 30px 80px rgba(0, 0, 0, .35); padding: 24px 32px; font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+.ob h5 { margin: 10px 0 4px; font-size: 20px; }
+.pcard { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border-radius: 10px; background: var(--mac-form); border: .5px solid var(--mac-row-line); margin-top: 8px; font-size: 13px; }
+.ww-ob .pcard { border-radius: 6px; background: var(--win-card); border: 1px solid var(--win-card-border); font-size: 14px; }
+.pcard > iconify-icon { font-size: 24px; color: var(--accent-text); }
+.pcard .tx { flex: 1; } .pcard .d { font-size: 12px; color: var(--text-secondary); }
+.req { font-size: 10px; font-weight: 600; padding: 0 5px; border-radius: 4px; margin-left: 6px; background: var(--bg-subtle); color: var(--text-secondary); vertical-align: 1px; }
+.req.must { background: var(--danger-bg); color: var(--danger); }
+/* ===== 状态提示 ===== */
+.mbanner { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--mac-glass); backdrop-filter: blur(20px); border: 1px solid var(--mac-glass-border); box-shadow: 0 2px 10px rgba(0, 0, 0, .08); font-size: 13px; margin-bottom: 8px; }
+.mbanner > iconify-icon { font-size: 18px; }
+.mbanner .msg { flex: 1; color: var(--text-secondary); } .mbanner b { color: var(--text-primary); margin-right: 6px; }
+.infobar.warn { background: color-mix(in srgb, var(--warning) 12%, var(--win-card)); border-color: color-mix(in srgb, var(--warning) 28%, transparent); }
+.infobar.warn > iconify-icon { color: var(--warning); } .infobar.warn b, .infobar.err b { color: var(--text-primary); }
+.infobar.err { background: color-mix(in srgb, var(--danger) 10%, var(--win-card)); border-color: color-mix(in srgb, var(--danger) 26%, transparent); }
+.infobar.err > iconify-icon { color: var(--danger); }
+/* ===== 串流控制栏 ===== */
+.sv { position: relative; width: 100%; max-width: 1000px; height: 520px; border-radius: 12px; overflow: hidden; background: radial-gradient(120% 90% at 30% 20%, #3E5FA8 0%, #1E2C55 45%, #0B1022 100%); color: var(--overlay-text); }
+.sv .rw { position: absolute; left: 10%; top: 22%; width: 50%; height: 50%; border-radius: 10px; background: rgba(255, 255, 255, .9); }
+.og { background: var(--overlay-bg); border: 1px solid var(--overlay-border); backdrop-filter: blur(24px) saturate(1.6); box-shadow: 0 12px 32px rgba(0, 0, 0, .35); color: var(--overlay-text); }
+.cap2 { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 2px; padding: 5px; border-radius: 999px; white-space: nowrap; font-size: 12px; }
+.cap2 .b { height: 30px; min-width: 30px; padding: 0 9px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.cap2 .b:hover { background: var(--overlay-btn); }
+.cap2 .b.on { background: var(--accent); } .cap2 .b.end { background: #DC2626; padding: 0 12px; }
+.cap2 .b iconify-icon { font-size: 16px; }
+.cap2 .sep { width: 1px; height: 16px; background: rgba(255, 255, 255, .18); margin: 0 3px; }
+.cap2 .dot, .pillm .dot { width: 6px; height: 6px; border-radius: 50%; background: #4ADE80; }
+.cap2 .m { color: var(--overlay-muted); font-variant-numeric: tabular-nums; }
+.tipb { position: absolute; top: 60px; right: 80px; width: 280px; padding: 12px 14px; border-radius: 12px; font-size: 12px; }
+.tipb .acts { display: flex; gap: 8px; margin-top: 10px; justify-content: flex-end; }
+.ob-btn { height: 28px; padding: 0 12px; border-radius: 8px; border: 0; background: var(--overlay-btn); color: var(--overlay-text); font: 500 12px var(--font-ui); }
+.ob-btn.p { background: var(--accent); } .ob-btn.d { background: #DC2626; }
+.ntoast { position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 14px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+.ntoast > iconify-icon { color: #FBBF24; font-size: 16px; }
+.keys { position: absolute; left: 18px; top: 70px; width: 240px; padding: 12px 14px; border-radius: 12px; font-size: 12px; }
+.keys h6 { margin: 0 0 8px; font-size: 12px; }
+.keys div { display: flex; justify-content: space-between; padding: 3px 0; color: var(--overlay-muted); }
+.keys kbd { font: 11px var(--font-mono); color: var(--overlay-text); background: var(--overlay-btn); padding: 1px 6px; border-radius: 4px; }
+.states { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 16px; }
+.mini { position: relative; height: 150px; border-radius: 10px; overflow: hidden; background: radial-gradient(120% 90% at 30% 20%, #3E5FA8 0%, #1E2C55 45%, #0B1022 100%); }
+.pillm { position: absolute; display: flex; align-items: center; gap: 6px; padding: 0 10px; height: 24px; border-radius: 999px; font-size: 11px; white-space: nowrap; }
+.vbar { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 4px; padding: 5px; border-radius: 999px; }
+.vbar span { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-size: 13px; }
+.vbar span.end { background: #DC2626; }
+/* ===== 配对与信任 ===== */
+.ident { display: grid; grid-template-columns: repeat(5, 14px); gap: 2px; padding: 8px; border-radius: 10px; background: var(--bg-subtle); }
+.ident i { width: 14px; height: 14px; border-radius: 3px; }
+.scode { font: 600 20px var(--font-mono); letter-spacing: .06em; line-height: 1.5; }
+.qr { display: grid; grid-template-columns: repeat(25, 6px); width: max-content; padding: 10px; background: #fff; border-radius: 10px; margin: 0 auto; }
+.qr i { width: 6px; height: 6px; } .qr i.b { background: #111; }
+.reqlist .ri { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border-hairline); margin-bottom: 6px; font-size: 13px; text-align: left; }
+.ww-dlg .reqlist .ri { border-radius: 6px; }
+.reqlist .ri.sel { border-color: var(--accent); background: var(--bg-selected); }
+.reqlist .ri > iconify-icon { font-size: 18px; }
+.reqlist .ri small { display: block; font: 11px var(--font-mono); color: var(--text-secondary); }
+.reqlist .ri .t { margin-left: auto; font-size: 11px; color: var(--text-tertiary); }
+/* ===== 传输中心 ===== */
+.tc { width: 380px; }
+.tci { padding: 10px 12px; border-radius: 10px; border: .5px solid var(--mac-row-line); background: var(--mac-form); margin-top: 8px; font-size: 13px; }
+.flyout .tci { border-radius: 6px; background: var(--bg-subtle); border: 1px solid var(--win-card-border); }
+.tci .h { display: flex; align-items: center; gap: 10px; }
+.tci .st { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-size: 14px; color: #fff; background: var(--accent); flex-shrink: 0; }
+.tci .st.ok { background: var(--success); } .tci .st.err { background: var(--danger); } .tci .st.wait { background: var(--text-tertiary); }
+.tci .tx { flex: 1; min-width: 0; } .tci small { display: block; font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.tci .bar { margin-top: 8px; }
+.tchead { display: flex; align-items: center; font-weight: 600; font-size: 14px; }
+.tchead span { margin-left: auto; font-weight: 400; font-size: 12px; color: var(--accent-text); }
+/* ===== 菜单栏与托盘 ===== */
+.mbar { width: 640px; height: 26px; border-radius: 8px; display: flex; align-items: center; justify-content: flex-end; gap: 14px; padding: 0 12px; background: rgba(255, 255, 255, .4); backdrop-filter: blur(20px); font-size: 12px; color: #111; }
+.mbar .act { padding: 2px 6px; border-radius: 4px; background: rgba(0, 0, 0, .12); }
+.mmenu { width: 290px; margin: 6px 0 0 auto; padding: 6px; border-radius: 12px; background: var(--mac-glass); backdrop-filter: blur(30px) saturate(1.8); border: 1px solid var(--mac-glass-border); box-shadow: 0 18px 50px rgba(0, 0, 0, .3); font-size: 13px; font-family: -apple-system, "PingFang SC", sans-serif; }
+.mmenu .mi { display: flex; align-items: center; gap: 8px; height: 26px; padding: 0 8px; border-radius: 6px; }
+.mmenu .mi:hover { background: var(--accent); color: #fff; }
+.mmenu .mi kbd { margin-left: auto; font: 12px var(--font-ui); color: var(--text-tertiary); }
+.mmenu hr, .tmenu hr { border: 0; border-top: 1px solid var(--mac-row-line); margin: 4px 8px; }
+.mmenu .hd { padding: 6px 8px 8px; } .mmenu .hd small { display: block; font-size: 11px; color: var(--text-secondary); }
+.mmenu .live { display: flex; align-items: center; gap: 8px; margin: 2px 2px 6px; padding: 8px; border-radius: 8px; background: var(--bg-selected); font-size: 12px; }
+.tmenu { width: 250px; padding: 4px; border-radius: 8px; background: var(--bg-elevated); border: 1px solid var(--win-card-border); box-shadow: 0 16px 40px rgba(0, 0, 0, .28); font: 14px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif; margin-left: auto; }
+.tmenu .mi { display: flex; align-items: center; gap: 12px; height: 34px; padding: 0 12px; border-radius: 4px; }
+.tmenu .mi:hover { background: var(--win-sel); } .tmenu .mi iconify-icon { font-size: 16px; }
+.taskbar { width: 640px; height: 48px; margin-top: 10px; border-radius: 8px; display: flex; align-items: center; justify-content: flex-end; gap: 14px; padding: 0 14px; background: color-mix(in srgb, var(--bg-elevated) 82%, transparent); backdrop-filter: blur(20px); font-size: 12px; }
+.trayic { position: relative; font-size: 18px; display: inline-flex; } .trayic i { position: absolute; right: -2px; bottom: -1px; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--bg-elevated); }
+/* ===== 空状态 ===== */
+.empties { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 16px; }
+.empty { padding: 36px 20px; text-align: center; border-radius: 12px; background: var(--bg-elevated); border: 1px solid var(--border-hairline); }
+[data-os="win"] .empty { border-radius: 8px; }
+.empty > iconify-icon { font-size: 40px; color: var(--text-tertiary); }
+.empty b { display: block; margin: 10px 0 4px; font-size: 15px; }
+.empty p { margin: 0 0 14px; font-size: 12px; color: var(--text-secondary); }
+.ebtn { height: 30px; padding: 0 14px; border-radius: 7px; border: 1px solid var(--border-strong); background: var(--bg-elevated); color: var(--text-primary); font: 13px var(--font-ui); }
+.ebtn.p { background: var(--accent); color: #fff; border-color: transparent; }
+[data-os="win"] .ebtn { border-radius: 4px; font-size: 14px; height: 32px; }
+.spin { animation: spin 1s linear infinite; } @keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+@media (max-width: 900px) { .states, .empties { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -237,6 +344,8 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
     <a href="kfr-design-system.html">← 设计规范</a>
     <a href="#learn">参考与取舍</a><a href="#main">主窗口</a><a href="#settings">设置</a><a href="#assist">远程协助</a>
     <a href="#account">账户</a><a href="#request">连接请求</a><a href="#files">文件传输</a>
+    <a href="#onboarding">首次启动</a><a href="#status">状态提示</a><a href="#streambar">串流控制栏</a><a href="#trust">配对与信任</a>
+    <a href="#transfers">传输中心</a><a href="#tray">菜单栏与托盘</a><a href="#empty">空状态</a><a href="#dialogs">对话框</a><a href="#sources">参考来源</a><a href="#scope">开发范围</a>
   </nav>
   <span class="spacer"></span>
   <div class="seg" role="group" aria-label="平台">
@@ -273,7 +382,7 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
     <li>通知铃铛：当前没有通知来源，不放空入口</li>
   </ul></div>
 </div>
-<p class="small" style="margin-top:10px">下文中带 <span class="newtag">新增</span> 标记的设置项当前代码里还没有，其余设置项都与现有 <code>SettingsSheetView.swift</code> / <code>SettingsView.cs</code> 的功能对应。</p>
+<p class="small" style="margin-top:10px">本页所有设计都属于开发范围。带 <span class="newtag">待实现</span> 标记的项目当前代码里还没有，汇总见页尾「<a href="#scope">开发范围</a>」；其余项目与现有 <code>SettingsSheetView.swift</code> / <code>SettingsView.cs</code> 的功能对应。</p>
 
 <!-- ================= 主窗口 ================= -->
 <h2 id="main">主窗口 · 被控中状态</h2>
@@ -344,11 +453,13 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 
 <!-- ================= 设置 ================= -->
 <h2 id="settings">设置</h2>
-<p class="lead">设置分 7 页，两端内容相同。macOS 为独立设置窗口（<code>Settings</code> 场景，⌘, 打开），Windows 为主窗口内的页面（左下角「设置」进入）。点击页签切换内容。</p>
+<p class="lead">设置分 7 页，两端内容相同。macOS 为独立设置窗口（<code>Settings</code> 场景，⌘, 打开），采用与「系统设置」一致的玻璃侧栏 + 搜索；Windows 为主窗口内的页面（左下角「设置」进入），右上角搜索。点击页签切换内容，在搜索框输入「密码」「码率」等查看搜索结果。</p>
 <div class="desk" style="margin-top:16px">
   <div class="ms mac-only">
-    <div class="mt"><div class="lights" style="height:38px"><i></i><i></i><i></i></div><div class="ttl" id="mac-ttl">常规</div><div class="mtabs" id="mac-tabs"></div></div>
-    <div class="mc" id="mac-content"></div>
+    <aside class="mside"><div class="lights"><i></i><i></i><i></i></div>
+      <label class="msearch"><iconify-icon icon="lucide:search"></iconify-icon><input id="mac-q" placeholder="搜索" aria-label="搜索设置"></label>
+      <div id="mac-tabs"></div></aside>
+    <section class="mmain"><div class="mhead" id="mac-ttl">常规</div><div class="mc" id="mac-content"></div></section>
   </div>
   <div class="ww win-only" style="height:760px">
     <div class="wt"><img src="../../assets/branding/logo.svg" alt="">KenFutRemote
@@ -367,7 +478,7 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
         <div class="foot"><div class="wi sel"><iconify-icon icon="fluent:settings-24-regular"></iconify-icon>设置</div></div>
       </nav>
       <section class="wlayer" style="overflow:auto">
-        <div class="wh1">设置</div>
+        <div class="wh1">设置<label class="wsearch"><input id="win-q" placeholder="搜索设置" aria-label="搜索设置"><iconify-icon icon="fluent:search-24-regular"></iconify-icon></label></div>
         <div class="wtabs" id="win-tabs"></div>
         <div id="win-content"></div>
       </section>
@@ -376,7 +487,10 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 </div>
 <table style="margin-top:20px">
   <tr><th>规则</th><th>macOS</th><th>Windows</th></tr>
-  <tr><td>页签</td><td>窗口工具栏图标页签，选中项为玻璃底</td><td>SelectorBar，选中项下方 3px 强调色短横</td></tr>
+  <tr><td>页面切换</td><td>玻璃侧栏（<code>NavigationSplitView</code>），灰色圆角图标块，选中项为强调色</td><td>SelectorBar，选中项下方 3px 强调色短横</td></tr>
+  <tr><td>搜索</td><td>侧栏顶部 <code>.searchable(placement: .sidebar)</code>；结果列出「页面 › 分组」并高亮匹配文字</td><td>标题右侧 AutoSuggestBox；结果为可点击的 SettingsCard，描述写「页面 › 分组」</td></tr>
+  <tr><td>父子开关</td><td colspan="2">父开关关闭时子项变灰不可用（例如「启动时隐藏窗口」只在「开机自动启动」开启时可用）；Windows 用 SettingsExpander</td></tr>
+  <tr><td>风险项</td><td colspan="2">开启固定密码、关闭「本机确认」这类降低安全性的选项时，立即弹出一次说明</td></tr>
   <tr><td>分组</td><td>分组标题 + 圆角分组表单，行间 0.5px 分隔线</td><td>分组标题 + 独立 SettingsCard，卡片左侧 20px 图标</td></tr>
   <tr><td>开关</td><td>系统 Toggle（switch 样式），不加文字</td><td>ToggleSwitch，左侧显示「开 / 关」</td></tr>
   <tr><td>说明文字</td><td>11pt 次要色，写在标题下</td><td>12px 次要色，写在标题下；可带一个文字链接</td></tr>
@@ -425,7 +539,7 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
 </div>
 
 <!-- ================= 连接请求 ================= -->
-<h2 id="request">连接请求确认 <span class="newtag">新增</span></h2>
+<h2 id="request">连接请求确认 <span class="newtag">待实现</span></h2>
 <p class="lead">临时远程协助（未永久配对）时，被控端弹出确认框，用户可以勾选本次允许的权限。30 秒无操作自动拒绝。已永久配对的设备不弹框，直接连接。</p>
 <div class="desk" style="margin-top:16px">
   <div class="dlg mac-dlg mac-only">
@@ -475,6 +589,192 @@ code { font-family: var(--font-mono); font-size: 11.5px; background: var(--bg-su
     <section class="wlayer" style="border-left:0;border-radius:0;padding:16px 20px"><div id="ft-win" style="height:350px"></div></section>
   </div>
 </div>
+<!-- ================= 首次启动 ================= -->
+<h2 id="onboarding">首次启动与权限引导 <span class="newtag">待实现</span></h2>
+<p class="lead">首次启动时逐项说明被控所需的权限，每项写清用途与是否必需。授权完成的项目立即变为绿色勾选。只用作主控端的用户可以跳过，之后在「设置 › 安全」中补充。</p>
+<div class="desk" style="margin-top:16px">
+  <div class="ob mac-only">
+    <div class="lights" style="height:44px;padding-left:0"><i></i><i></i><i></i></div>
+    <img src="../../assets/branding/logo.svg" width="44" alt="">
+    <h5>授予被控所需权限</h5>
+    <div class="small">只作为主控端使用时可以跳过。</div>
+    <div class="pcard"><iconify-icon icon="lucide:monitor"></iconify-icon><div class="tx">屏幕录制<span class="req must">必需</span><div class="d">被控时采集本机画面</div></div><span class="okline"><iconify-icon icon="lucide:circle-check"></iconify-icon>已授权</span></div>
+    <div class="pcard"><iconify-icon icon="lucide:mouse-pointer-click"></iconify-icon><div class="tx">辅助功能<span class="req must">必需</span><div class="d">被控时接收对方的键盘与鼠标操作</div></div><button class="mbtn p">前往授权</button></div>
+    <div class="pcard"><iconify-icon icon="lucide:wifi"></iconify-icon><div class="tx">本地网络<span class="req">可选</span><div class="d">发现同一局域网的设备并直连；不授权仍可通过设备 ID 连接</div></div><button class="mbtn">允许</button></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:18px"><button class="mbtn" style="height:28px">跳过</button><button class="mbtn p" style="height:28px">继续</button></div>
+  </div>
+  <div class="ww-ob win-only">
+    <div style="display:flex;align-items:center;gap:10px"><img src="../../assets/branding/logo.svg" width="24" alt=""><span class="small">KenFutRemote</span></div>
+    <div style="font:600 24px 'Segoe UI Variable Display','Microsoft YaHei UI',sans-serif;margin-top:14px">完成被控设置</div>
+    <div class="small">只作为主控端使用时可以跳过。</div>
+    <div class="pcard"><iconify-icon icon="fluent:shield-checkmark-24-regular"></iconify-icon><div class="tx">允许通过防火墙<span class="req must">必需</span><div class="d">放行 UDP 52888，用于局域网直连与串流</div></div><button class="wbtn p">允许</button></div>
+    <div class="pcard"><iconify-icon icon="fluent:server-24-regular"></iconify-icon><div class="tx">安装后台服务 kfrd<span class="req">可选</span><div class="d">登录前和 UAC 提示时也能被控制；需要管理员授权</div></div><button class="wbtn">安装</button></div>
+    <div class="pcard"><iconify-icon icon="fluent:power-24-regular"></iconify-icon><div class="tx">开机自动启动<span class="req">可选</span></div><span class="wswl">开</span><span class="wsw on"></span></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:20px"><button class="wbtn p">继续</button><button class="wbtn">跳过</button></div>
+  </div>
+</div>
+
+<!-- ================= 状态提示 ================= -->
+<h2 id="status">系统状态提示</h2>
+<p class="lead">端口、防火墙、后台服务这类问题显示在主窗口内容区顶部，直接写出端口号和修复按钮。按「错误 › 警告 › 信息」排列；错误不能关闭，问题解决后自动消失。探测使用系统接口，不阻塞界面线程。</p>
+<div class="desk" style="margin-top:16px">
+  <div class="mac-only" style="width:680px">
+    <div class="mbanner"><iconify-icon icon="lucide:shield-x" style="color:var(--danger)"></iconify-icon><span class="msg"><b>防火墙阻止了 UDP 52888</b>其他设备无法直连此电脑</span><button class="mbtn p">打开防火墙设置</button></div>
+    <div class="mbanner"><iconify-icon icon="lucide:triangle-alert" style="color:var(--warning)"></iconify-icon><span class="msg"><b>UDP 52888 端口被占用</b>局域网直连不可用，仍可通过服务器中转连接</span><button class="mbtn">查看占用程序</button></div>
+    <div class="mbanner"><iconify-icon icon="lucide:info" style="color:var(--accent-text)"></iconify-icon><span class="msg"><b>后台服务已运行</b>端口 52888 由 kfrd 监听，本窗口通过本地连接协同</span><iconify-icon icon="lucide:x" style="color:var(--text-tertiary)"></iconify-icon></div>
+  </div>
+  <div class="win-only" style="width:720px">
+    <div class="infobar err"><iconify-icon icon="fluent:error-circle-24-filled"></iconify-icon><b>防火墙阻止了 UDP 52888</b><span class="msg">其他设备无法直连此电脑</span><button class="wbtn p">添加放行规则</button></div>
+    <div class="infobar warn"><iconify-icon icon="fluent:warning-24-filled"></iconify-icon><b>UDP 52888 端口被占用</b><span class="msg">局域网直连不可用，仍可通过服务器中转连接</span><button class="wbtn">查看占用程序</button><iconify-icon icon="fluent:dismiss-16-regular"></iconify-icon></div>
+    <div class="infobar"><iconify-icon icon="fluent:info-24-filled"></iconify-icon><b>后台服务已运行</b><span class="msg">端口 52888 由 kfrd 监听，本窗口通过本地连接协同</span><iconify-icon icon="fluent:dismiss-16-regular"></iconify-icon></div>
+  </div>
+</div>
+
+<!-- ================= 串流控制栏 ================= -->
+<h2 id="streambar">串流控制栏</h2>
+<p class="lead">串流叠层与系统外观无关，两端都用深色玻璃（macOS 为 Liquid Glass，Windows 为 Acrylic）。下图同时展示了断开确认、快捷键列表和网络变差时的提示，实际同一时间只会出现其中一个。</p>
+<div class="sv" style="margin-top:16px">
+  <div class="rw"></div>
+  <div class="cap2 og">
+    <span class="b"><span class="dot"></span>Office-PC</span><span class="b m">12 ms · 60 Hz · 18 Mbps</span><span class="sep"></span>
+    <span class="b" title="显示器"><iconify-icon icon="lucide:monitor"></iconify-icon>屏 1</span>
+    <span class="b" title="发送组合键"><iconify-icon icon="lucide:command"></iconify-icon></span>
+    <span class="b on" title="键盘鼠标控制"><iconify-icon icon="lucide:mouse-pointer-2"></iconify-icon></span>
+    <span class="b" title="隐私屏"><iconify-icon icon="lucide:eye-off"></iconify-icon></span>
+    <span class="b" title="画质"><iconify-icon icon="lucide:sliders-horizontal"></iconify-icon></span>
+    <span class="b" title="文件传输"><iconify-icon icon="lucide:folder-up"></iconify-icon></span>
+    <span class="b" title="快捷键"><iconify-icon icon="lucide:keyboard"></iconify-icon></span>
+    <span class="b" title="全屏"><iconify-icon icon="lucide:maximize-2"></iconify-icon></span>
+    <span class="sep"></span>
+    <span class="b end"><iconify-icon icon="lucide:unplug"></iconify-icon>断开</span>
+  </div>
+  <div class="tipb og"><b>断开与 Office-PC 的连接？</b><div style="color:var(--overlay-muted);margin-top:2px">正在进行的文件传输会中止。</div><div class="acts"><button class="ob-btn">取消</button><button class="ob-btn d">断开</button></div></div>
+  <div class="keys og"><h6>快捷键 · ⌃⌥⇧ / Ctrl+Alt+Shift</h6><div>释放键盘鼠标<kbd>Z</kbd></div><div>全屏 / 退出全屏<kbd>F</kbd></div><div>连接质量面板<kbd>S</kbd></div><div>切换鼠标模式<kbd>M</kbd></div><div>隐私屏<kbd>P</kbd></div><div>断开连接<kbd>Q</kbd></div></div>
+  <div class="ntoast og"><iconify-icon icon="lucide:triangle-alert"></iconify-icon>网络变慢 · 丢帧 8%，建议把码率降到 10 Mbps<button class="ob-btn p" style="border-radius:999px">降低码率</button><button class="ob-btn" style="border-radius:999px">忽略</button></div>
+</div>
+<div class="states">
+  <div><div class="mini"><span class="pillm og" style="top:10px;left:50%;transform:translateX(-50%)"><span class="dot"></span>Office-PC · 12 ms <iconify-icon icon="lucide:chevron-down"></iconify-icon></span></div><p class="small">展开：鼠标移到顶部或点击状态胶囊</p></div>
+  <div><div class="mini"><span class="pillm og" style="top:-8px;left:50%;transform:translateX(-50%);opacity:.75;height:22px"><span class="dot"></span>Office-PC</span></div><p class="small">空闲 3 秒后收起到顶部边缘，只露出一半</p></div>
+  <div><div class="mini"><div class="vbar og"><span><iconify-icon icon="lucide:monitor"></iconify-icon></span><span><iconify-icon icon="lucide:mouse-pointer-2"></iconify-icon></span><span><iconify-icon icon="lucide:folder-up"></iconify-icon></span><span><iconify-icon icon="lucide:ellipsis"></iconify-icon></span><span class="end"><iconify-icon icon="lucide:unplug"></iconify-icon></span></div></div><p class="small">拖动到左右边缘后变为竖排，位置按设备记住</p></div>
+</div>
+<table style="margin-top:16px">
+  <tr><th>按钮</th><th>行为</th></tr>
+  <tr><td>显示器</td><td>多显示器时切换或并排显示；只有一个显示器时隐藏</td></tr>
+  <tr><td>发送组合键</td><td>菜单：Ctrl+Alt+Del、锁定屏幕、任务管理器 / 强制退出；菜单打开时键盘焦点还给本机</td></tr>
+  <tr><td>键盘鼠标控制</td><td>关闭后变为仅观看，按钮取消强调色</td></tr>
+  <tr><td>隐私屏</td><td>被控端物理显示器黑屏并静音；对方没有授予该权限时按钮变灰并写明原因</td></tr>
+  <tr><td>画质</td><td>帧率、码率、分辨率、鼠标灵敏度；修改只作用于本次会话</td></tr>
+  <tr><td>断开</td><td>有文件传输或终端会话时二次确认；否则直接断开</td></tr>
+  <tr><td>网络提示</td><td>连续 5 秒丢帧超过阈值时出现；阈值与建议码率放在 <code>kfr-policy</code>；「忽略」后本次会话不再提示</td></tr>
+</table>
+
+<!-- ================= 配对与信任 ================= -->
+<h2 id="trust">配对与信任 <span class="newtag">待实现</span></h2>
+<p class="lead">三个场景：同时收到多个连接请求时先选设备再处理；首次永久配对时两端显示同一组安全码和图案，用户核对一致后确认；远程协助的「复制并分享」同时提供二维码，方便手机扫码连接。</p>
+<div class="desk" style="margin-top:16px;flex-wrap:wrap">
+  <div id="req-mac" class="dlg mac-dlg mac-only"></div>
+  <div id="req-win" class="dlg ww-dlg win-only"></div>
+  <div id="safety" class="panel" style="width:420px"></div>
+  <div id="qr-mac" class="pop mac-only"></div>
+  <div id="qr-win" class="flyout win-only"></div>
+</div>
+
+<!-- ================= 传输中心 ================= -->
+<h2 id="transfers">传输中心 <span class="newtag">待实现</span></h2>
+<p class="lead">工具栏按钮在有传输时显示环形进度，点击打开列表。进行中的任务显示速度、剩余时间和当前文件；完成项可打开所在文件夹；失败项写明原因并可重试。传输期间同步 Dock / 任务栏进度，并阻止系统休眠。</p>
+<div class="desk" style="margin-top:16px">
+  <div id="tc-mac" class="pop tc mac-only"></div>
+  <div id="tc-win" class="flyout tc win-only"></div>
+</div>
+
+<!-- ================= 菜单栏与托盘 ================= -->
+<h2 id="tray">菜单栏与托盘</h2>
+<p class="lead">菜单保持很少的项目。被控时图标右下角显示强调色圆点，出现错误时显示警告色圆点。「断开所有远控」只在被控时出现。</p>
+<div class="desk" style="margin-top:16px;flex-direction:column;align-items:center">
+  <div class="mac-only">
+    <div class="mbar"><iconify-icon icon="lucide:wifi"></iconify-icon><iconify-icon icon="lucide:battery-full"></iconify-icon><span class="act trayic"><img src="../../assets/branding/logo.svg" width="16" alt=""><i style="background:var(--accent)"></i></span><span>12月14日 周日 09:41</span></div>
+    <div class="mmenu">
+      <div class="hd"><b>KenFutRemote</b><small>本机 ID 318 905 264</small></div>
+      <div class="live"><iconify-icon icon="fa6-brands:windows"></iconify-icon><span style="flex:1">Office-PC 正在控制此电脑</span><button class="mbtn danger-txt" style="height:22px">断开</button></div>
+      <div class="mi"><iconify-icon icon="lucide:copy"></iconify-icon>复制本机 ID 与密码</div>
+      <hr>
+      <div class="mi"><iconify-icon icon="lucide:app-window"></iconify-icon>打开 KenFutRemote</div>
+      <div class="mi"><iconify-icon icon="lucide:settings"></iconify-icon>设置…<kbd>⌘,</kbd></div>
+      <hr>
+      <div class="mi"><iconify-icon icon="lucide:power"></iconify-icon>退出<kbd>⌘Q</kbd></div>
+    </div>
+  </div>
+  <div class="win-only">
+    <div class="tmenu">
+      <div class="mi"><iconify-icon icon="fluent:open-24-regular"></iconify-icon>打开 KenFutRemote</div>
+      <div class="mi"><iconify-icon icon="fluent:copy-24-regular"></iconify-icon>复制本机 ID 与密码</div>
+      <div class="mi danger-txt"><iconify-icon icon="fluent:plug-disconnected-24-regular"></iconify-icon>断开所有远控</div>
+      <hr>
+      <div class="mi"><iconify-icon icon="fluent:sign-out-24-regular"></iconify-icon>退出</div>
+    </div>
+    <div class="taskbar"><iconify-icon icon="fluent:chevron-up-16-regular"></iconify-icon><span class="trayic"><img src="../../assets/branding/logo.svg" width="18" alt=""><i style="background:var(--accent)"></i></span><iconify-icon icon="fluent:wifi-1-24-regular" style="font-size:16px"></iconify-icon><iconify-icon icon="fluent:speaker-2-24-regular" style="font-size:16px"></iconify-icon><span style="text-align:right;line-height:1.3">09:41<br>2026/12/14</span></div>
+  </div>
+</div>
+
+<!-- ================= 空状态 ================= -->
+<h2 id="empty">空状态</h2>
+<p class="lead">每种空状态都给出下一步操作，不显示只有文字的空白页。</p>
+<div class="empties">
+  <div class="empty"><iconify-icon icon="lucide:monitor-smartphone"></iconify-icon><b>还没有设备</b><p>登录账号后自动同步，或输入对方的设备 ID 连接</p><button class="ebtn p">登录</button> <button class="ebtn">输入设备 ID</button></div>
+  <div class="empty"><iconify-icon class="spin" icon="lucide:loader-circle"></iconify-icon><b>正在搜索局域网设备</b><p>对方需要运行 KenFutRemote 并在同一网络内</p><button class="ebtn">手动添加</button></div>
+  <div class="empty"><iconify-icon icon="lucide:search-x"></iconify-icon><b>没有匹配的设备</b><p>检查拼写，或按设备 ID、IP 地址搜索</p><button class="ebtn">清除搜索</button></div>
+</div>
+
+<!-- ================= 对话框 ================= -->
+<h2 id="dialogs">对话框规范</h2>
+<p class="lead">普通确认的主按钮为默认按钮（回车触发）；危险操作（撤销配对、覆盖文件、清除记录）使用红色按钮且不设默认按钮，Esc 等于取消。降低安全性的开关开启前先说明后果。</p>
+<div class="desk" style="margin-top:16px;flex-wrap:wrap">
+  <div id="dlg-mac" class="mac-only" style="display:flex;gap:24px;flex-wrap:wrap"></div>
+  <div id="dlg-win" class="win-only" style="display:flex;gap:24px;flex-wrap:wrap"></div>
+</div>
+
+<!-- ================= 参考来源 ================= -->
+<h2 id="sources">参考来源</h2>
+<p class="lead">只借鉴交互思路，没有复制任何代码、文案或素材。GPL / AGPL 项目只作方向参考。</p>
+<table style="margin-top:16px">
+  <tr><th>项目</th><th>许可证</th><th>借鉴的思路</th></tr>
+  <tr><td>RustDesk</td><td>AGPL-3.0</td><td>安全页集中放密码模式与接受方式；被控端按会话开关各项权限；控制栏可收起、可停靠</td></tr>
+  <tr><td>Moonlight（Qt / Android）</td><td>GPL-3.0</td><td>设置项写后果说明、「自动（推荐）」优先；串流快捷键；网络变差提示；触控模式</td></tr>
+  <tr><td>Sunshine / Apollo</td><td>GPL-3.0</td><td>先选请求再校验；一次性码 + 二维码；按客户端分组授权</td></tr>
+  <tr><td>CrossDesk</td><td>GPL-3.0</td><td>胶囊控制栏的按钮顺序、空闲收起、断开二次确认；被控小窗可断开单台或全部</td></tr>
+  <tr><td>Deskflow</td><td>GPL-2.0</td><td>把指纹画成图案方便人眼比对</td></tr>
+  <tr><td>Files</td><td>MIT / MPL-2.0</td><td>设置搜索结果写「页面 › 分组」；状态中心式传输列表；顶部 InfoBar 带修复按钮</td></tr>
+  <tr><td>WinUI 3 Gallery</td><td>MIT</td><td>SettingsCard / SettingsExpander 的间距与分组标题；ContentDialog 默认按钮规则</td></tr>
+  <tr><td>CodeEdit</td><td>MIT</td><td>macOS 设置窗口侧栏 + 搜索；grouped Form</td></tr>
+  <tr><td>Ice</td><td>GPL-3.0</td><td>权限引导卡片写用途、区分必需与可选</td></tr>
+  <tr><td>LocalSend</td><td>Apache-2.0</td><td>接收确认的信息层级；传输中同步任务栏进度并阻止休眠；托盘菜单只保留必要项</td></tr>
+</table>
+
+<!-- ================= 开发范围 ================= -->
+<h2 id="scope">开发范围</h2>
+<p class="lead">本规范中的全部内容都属于开发范围。「已有」表示代码里已有对应功能，需要按规范调整外观与文案。</p>
+<table style="margin-top:16px">
+  <tr><th>项目</th><th>状态</th><th>涉及位置</th></tr>
+  <tr><td>设计令牌统一（颜色、字号、间距、圆角、动效）</td><td>已有</td><td><code>CcTheme.swift</code> · <code>App.xaml</code></td></tr>
+  <tr><td>语义图标登记：macOS <code>KfrIcon</code></td><td>已有</td><td><code>apps/macos</code></td></tr>
+  <tr><td>语义图标登记：Windows <code>KfrGlyph</code> + 品牌 SVG</td><td>待实现</td><td><code>apps/windows</code> · <code>assets/icons/brands</code></td></tr>
+  <tr><td>设备卡片统一背景 + 标志，实时画面 / 模糊两种模式</td><td>待实现</td><td>设备卡片与详情页两端</td></tr>
+  <tr><td>被控中提示、逐个断开与断开全部</td><td>已有（Windows）/ 待实现（macOS）</td><td><code>MainWindow.xaml.cs</code> · <code>MainSidebarView.swift</code></td></tr>
+  <tr><td>设置 7 页、设置搜索、父子开关</td><td>已有（部分）</td><td><code>SettingsSheetView.swift</code> · <code>SettingsView.cs</code></td></tr>
+  <tr><td>设置中标记「待实现」的全部项目</td><td>待实现</td><td>两端设置 + <code>kfr-core</code> 配置持久化</td></tr>
+  <tr><td>已配对设备按设备授权</td><td>待实现</td><td><code>kfr-core</code> 的 <code>paired_clients</code> + 两端设置</td></tr>
+  <tr><td>连接请求确认、多请求选择</td><td>待实现</td><td>被控端两端 + <code>kfr-protocol</code></td></tr>
+  <tr><td>安全码与图案比对、二维码分享</td><td>待实现</td><td>配对流程 + 远程协助页</td></tr>
+  <tr><td>串流控制栏：收起、停靠、组合键、快捷键、断开确认、网络提示</td><td>已有（部分）</td><td><code>StreamFloatingCapsuleBar.swift</code> · <code>StreamFloatingCapsuleBar.cs</code></td></tr>
+  <tr><td>右侧连接质量面板</td><td>待实现</td><td>串流窗口两端</td></tr>
+  <tr><td>传输中心 + Dock / 任务栏进度 + 传输期间阻止休眠</td><td>待实现</td><td>文件传输两端</td></tr>
+  <tr><td>菜单栏 / 托盘菜单与状态圆点</td><td>已有</td><td><code>KenFutRemoteApp.swift</code>（MenuBarExtra）· <code>WindowsSystemTray.cs</code></td></tr>
+  <tr><td>首次启动权限引导</td><td>待实现</td><td>两端启动流程</td></tr>
+  <tr><td>系统状态提示（端口、防火墙、kfrd）</td><td>已有（Windows InfoBar）/ 待实现（macOS）</td><td>主窗口两端</td></tr>
+  <tr><td>空状态、对话框规范</td><td>待实现</td><td>两端</td></tr>
+  <tr><td>移动端 iOS / Android / 鸿蒙与平板、折叠屏</td><td>工程未建立</td><td><a href="kfr-design-mobile.html">移动端规范</a></td></tr>
+  <tr><td><code>DevicePlatform</code> 增加 <code>harmonyos</code></td><td>待实现</td><td><code>kfr-protocol</code> · 两端模型</td></tr>
+</table>
 </main>
 
 <script>
@@ -484,6 +784,8 @@ const S = [
   { id: "general", name: "常规", mi: "lucide:settings", wi: "fluent:settings-24-regular", groups: [
     { t: "启动", rows: [
       { n: "开机自动启动", d: "登录系统后在后台启动，可随时被已配对设备连接", c: ["t", 1], wi: "fluent:power-24-regular" },
+      { n: "启动时隐藏窗口", d: "只在「开机自动启动」开启时可用", c: ["t", 0], wi: "fluent:window-24-regular", nw: 1 },
+      { n: "关闭窗口后保留在后台", nmac: "关闭窗口后保留在菜单栏", nwin: "关闭窗口后保留在托盘", d: "继续接受已配对设备的连接", c: ["t", 1], wi: "fluent:pin-24-regular", nw: 1 },
       { n: "防止电脑休眠", d: "被控期间保持唤醒；电脑休眠后无法远程控制", c: ["t", 1], wi: "fluent:weather-moon-24-regular", nw: 1 },
     ]},
     { t: "外观", rows: [
@@ -499,15 +801,17 @@ const S = [
     { t: "访问权限", rows: [
       { n: "允许同账号设备控制本机", d: "已登录同一账号的设备可以直接连接", c: ["t", 1], wi: "fluent:people-checkmark-24-regular", nw: 1 },
       { n: "允许他人远程协助", d: "关闭后，只有已配对设备可以连接", c: ["t", 1], wi: "fluent:person-support-24-regular", nw: 1 },
+      { n: "连接接受方式", d: "密码验证通过后，是否还需要在本机点击允许", c: ["sel", "密码或本机确认"], wi: "fluent:checkbox-checked-24-regular", nw: 1 },
     ]},
     { t: "密码", rows: [
       { n: "密码验证方式", c: ["sel", "一次性密码或固定密码"], wi: "fluent:password-24-regular" },
       { n: "固定密码", d: "已设置 · 用于无人值守连接", c: ["btn", "修改…"], wi: "fluent:key-24-regular" },
       { n: "被协助时允许文件互传", d: "开启后可通过复制粘贴、拖动与对方双向传输文件", c: ["t", 0], wi: "fluent:document-arrow-up-24-regular", nw: 1 },
     ]},
-    { t: "已配对设备", rows: [
-      { n: "Office-PC", d: "Windows · 永久配对 · 上次连接 今天 14:02", c: ["btn", "撤销"], wi: "fa6-brands:windows", mi: "fa6-brands:windows" },
-      { n: "Pixel 9", d: "Android · 永久配对 · 上次连接 3 天前", c: ["btn", "撤销"], wi: "fa6-brands:android", mi: "fa6-brands:android" },
+    { t: "已配对设备（按设备授权）", rows: [
+      { n: "Office-PC", d: "Windows · 永久配对 · 上次连接 今天 14:02", c: ["perm", [["键鼠", 1], ["剪贴板", 1], ["文件", 1], ["终端", 1], ["端口映射", 0], ["声音", 1]]], wi: "fa6-brands:windows", mi: "fa6-brands:windows", nw: 1 },
+      { n: "Pixel 9", d: "Android · 永久配对 · 上次连接 3 天前", c: ["perm", [["键鼠", 1], ["剪贴板", 1], ["文件", 0], ["终端", 0], ["端口映射", 0], ["声音", 1]]], wi: "fa6-brands:android", mi: "fa6-brands:android", nw: 1 },
+      { n: "撤销全部配对", d: "所有设备需要重新验证密码才能连接", c: ["dbtn", "全部撤销…"], wi: "fluent:delete-24-regular", nw: 1 },
     ]},
     { t: "系统权限", os: "mac", rows: [
       { n: "屏幕录制", d: "被控时采集画面", c: ["ok", "已授权"] },
@@ -518,6 +822,8 @@ const S = [
     { t: "画面", rows: [
       { n: "采集分辨率", d: "降低分辨率可减少带宽占用", c: ["sel", "原始分辨率"], wi: "fluent:resize-24-regular" },
       { n: "目标帧率", c: ["seg", ["30", "60", "120"], 1], wi: "fluent:top-speed-24-regular" },
+      { n: "直连码率上限", c: ["sel", "自动（推荐）"], wi: "fluent:arrow-trending-24-regular", nw: 1 },
+      { n: "中转码率上限", d: "经服务器中转时使用，减少服务器流量", c: ["sel", "10 Mbps"], wi: "fluent:arrow-routing-24-regular", nw: 1 },
     ]},
     { t: "硬件", rows: [
       { n: "硬件编解码", d: "H.264 · H.265 可用", c: ["ok", "VideoToolbox"], wi: "fluent:developer-board-24-regular", winv: "D3D11 · Intel Arc" },
@@ -532,6 +838,14 @@ const S = [
     ]},
     { t: "快捷键", rows: [
       { n: "向远端透传系统快捷键", d: "例如 ⌘Tab / Alt+Tab、Win 键；关闭后由本机系统处理", c: ["t", 1], wi: "fluent:keyboard-shift-24-regular" },
+    ]},
+    { t: "串流快捷键", rows: [
+      { n: "释放键盘鼠标", c: ["keys", "Z"], wi: "fluent:keyboard-24-regular", nw: 1 },
+      { n: "全屏 / 退出全屏", c: ["keys", "F"], wi: "fluent:full-screen-maximize-24-regular", nw: 1 },
+      { n: "连接质量面板", c: ["keys", "S"], wi: "fluent:data-line-24-regular", nw: 1 },
+      { n: "切换鼠标模式", c: ["keys", "M"], wi: "fluent:cursor-24-regular", nw: 1 },
+      { n: "隐私屏", c: ["keys", "P"], wi: "fluent:eye-off-24-regular" },
+      { n: "断开连接", c: ["keys", "Q"], wi: "fluent:plug-disconnected-24-regular", nw: 1 },
     ]},
   ]},
   { id: "network", name: "网络", mi: "lucide:globe", wi: "fluent:globe-24-regular", groups: [
@@ -560,7 +874,11 @@ const S = [
   ]},
 ];
 
-const NEW = '<span class="newtag">新增</span>';
+const NEW = '<span class="newtag">待实现</span>';
+const KEYS = { mac: ["⌃", "⌥", "⇧"], win: ["Ctrl", "Alt", "Shift"] };
+const kbd = (k, win) => [...KEYS[win ? "win" : "mac"], k].map(x => `<kbd class="k">${x}</kbd>`).join("");
+const chips = (c) => c[0] === "perm" ? `<div class="permchips">${c[1].map(([n, on]) => `<span class="${on ? "" : "off"}">${n}</span>`).join("")}</div>` : "";
+const nm = (r, win) => (win ? r.nwin : r.nmac) || r.n;
 const macCtrl = (c) => ({
   t: () => `<span class="msw${c[1] ? " on" : ""}"></span>`,
   sel: () => `<span class="mpop">${c[1]}<iconify-icon icon="lucide:chevrons-up-down"></iconify-icon></span>`,
@@ -570,6 +888,9 @@ const macCtrl = (c) => ({
   field: () => `<input class="mfield" placeholder="${c[1]}">`,
   ok: () => `<span class="okline"><iconify-icon icon="lucide:circle-check"></iconify-icon>${c[1]}</span>`,
   warn: () => `<span class="warnline"><iconify-icon icon="lucide:triangle-alert"></iconify-icon>未授权</span><button class="mbtn">${c[1]}</button>`,
+  perm: () => `<button class="mbtn">编辑</button><button class="mbtn">撤销</button>`,
+  dbtn: () => `<button class="mbtn danger-txt">${c[1]}</button>`,
+  keys: () => `<span>${kbd(c[1], false)}</span>`,
 }[c[0]])();
 const winCtrl = (c, row) => ({
   t: () => `<span class="wswl">${c[1] ? "开" : "关"}</span><span class="wsw${c[1] ? " on" : ""}"></span>`,
@@ -580,22 +901,55 @@ const winCtrl = (c, row) => ({
   field: () => `<input class="wfield" placeholder="${c[1]}">`,
   ok: () => `<span class="okline"><iconify-icon icon="fluent:checkmark-circle-16-regular"></iconify-icon>${row.winv || c[1]}</span>`,
   warn: () => `<button class="wbtn">${c[1]}</button>`,
+  perm: () => `<button class="wbtn">编辑</button><button class="wbtn">撤销</button>`,
+  dbtn: () => `<button class="wbtn danger-txt">${c[1].replace("…", "")}</button>`,
+  keys: () => `<span>${kbd(c[1], true)}</span>`,
 }[c[0]])();
+
+let query = "";
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const mark = (s) => query ? s.replace(new RegExp(esc(query), "g"), m => `<mark>${m}</mark>`) : s;
+function hits() {
+  const out = [];
+  S.forEach(p => p.groups.forEach(g => g.rows.forEach(r => {
+    if ([r.n, r.nmac, r.nwin, r.d, g.t].filter(Boolean).join(" ").includes(query)) out.push({ p, g, r });
+  })));
+  return out;
+}
+function renderSearch() {
+  const list = hits();
+  const empty = `<p class="small" style="text-align:center;margin-top:48px">没有找到与「${query}」相关的设置</p>`;
+  const path = (h) => `${h.p.name} › ${h.g.t || h.p.name}`;
+  document.getElementById("mac-ttl").textContent = `搜索结果 · ${list.length} 项`;
+  document.getElementById("mac-content").innerHTML = list.length ? `<div class="mform">${list.filter(h => h.g.os !== "win").map(h =>
+    `<div class="r hit" data-go="${h.p.id}"><div class="tx">${mark(nm(h.r, false))}<div class="d">${path(h)}</div></div><iconify-icon icon="lucide:chevron-right" style="color:var(--text-tertiary)"></iconify-icon></div>`).join("")}</div>` : empty;
+  document.getElementById("win-content").innerHTML = list.length ? `<div class="wgt">搜索结果 · ${list.length} 项</div>${list.filter(h => h.g.os !== "mac").map(h =>
+    `<div class="scard hit" data-go="${h.p.id}"><iconify-icon icon="${h.r.wi || "fluent:settings-24-regular"}"></iconify-icon><div class="tx">${mark(nm(h.r, true))}<div class="d">${path(h)}</div></div><iconify-icon icon="fluent:chevron-right-16-regular" style="font-size:14px;width:auto"></iconify-icon></div>`).join("")}` : empty;
+  document.querySelectorAll("[data-go]").forEach(el => el.onclick = () => { tab = el.dataset.go; setQuery(""); });
+}
+function setQuery(q) {
+  query = q.trim();
+  document.getElementById("mac-q").value = q;
+  document.getElementById("win-q").value = q;
+  renderSettings();
+}
+["mac-q", "win-q"].forEach(id => document.getElementById(id).oninput = (e) => setQuery(e.target.value));
 
 let tab = "general";
 function renderSettings() {
   const page = S.find(p => p.id === tab);
-  document.getElementById("mac-tabs").innerHTML = S.map(p => `<button class="mtab${p.id === tab ? " on" : ""}" data-tab="${p.id}"><iconify-icon icon="${p.mi}"></iconify-icon>${p.name}</button>`).join("");
-  document.getElementById("win-tabs").innerHTML = S.map(p => `<button class="wtab${p.id === tab ? " on" : ""}" data-tab="${p.id}">${p.name}</button>`).join("");
+  document.getElementById("mac-tabs").innerHTML = S.map(p => `<button class="mnav${p.id === tab && !query ? " on" : ""}" data-tab="${p.id}"><span class="tile"><iconify-icon icon="${p.mi}"></iconify-icon></span>${p.name}</button>`).join("");
+  document.getElementById("win-tabs").innerHTML = S.map(p => `<button class="wtab${p.id === tab && !query ? " on" : ""}" data-tab="${p.id}">${p.name}</button>`).join("");
+  document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; setQuery(""); });
+  if (query) return renderSearch();
   document.getElementById("mac-ttl").textContent = page.name;
   document.getElementById("mac-content").innerHTML = page.groups.filter(g => g.os !== "win").map(g =>
     `${g.t ? `<div class="mgt">${g.t}</div>` : ""}<div class="mform">${g.rows.map(r =>
-      `<div class="r">${r.mi ? `<iconify-icon icon="${r.mi}" style="font-size:16px;color:var(--text-secondary)"></iconify-icon>` : ""}<div class="tx">${r.n}${r.nw ? NEW : ""}${r.d ? `<div class="d">${r.d}</div>` : ""}</div>${macCtrl(r.c)}</div>`
+      `<div class="r">${r.mi ? `<iconify-icon icon="${r.mi}" style="font-size:16px;color:var(--text-secondary)"></iconify-icon>` : ""}<div class="tx">${nm(r, false)}${r.nw ? NEW : ""}${r.d ? `<div class="d">${r.d}</div>` : ""}${chips(r.c)}</div>${macCtrl(r.c)}</div>`
     ).join("")}</div>`).join("");
   document.getElementById("win-content").innerHTML = page.groups.filter(g => g.os !== "mac").map(g =>
     `${g.t ? `<div class="wgt">${g.t}</div>` : ""}${g.rows.map(r =>
-      `<div class="scard"><iconify-icon icon="${r.wi}"></iconify-icon><div class="tx">${r.n}${r.nw ? NEW : ""}${r.d ? `<div class="d">${r.d.replace("~/Downloads", "C:\\Users\\example\\Downloads")}</div>` : ""}</div>${winCtrl(r.c, r)}</div>`).join("")}`).join("");
-  document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; renderSettings(); });
+      `<div class="scard"><iconify-icon icon="${r.wi}"></iconify-icon><div class="tx">${nm(r, true)}${r.nw ? NEW : ""}${r.d ? `<div class="d">${r.d.replace("~/Downloads", "C:\\Users\\example\\Downloads")}</div>` : ""}${chips(r.c)}</div>${winCtrl(r.c, r)}</div>`).join("")}`).join("");
 }
 renderSettings();
 
@@ -646,6 +1000,76 @@ const ft = (win) => {
 };
 document.getElementById("ft-mac").innerHTML = ft(false);
 document.getElementById("ft-win").innerHTML = ft(true);
+
+// ===== 配对与信任 =====
+const seeded = (seed) => () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+const identicon = () => {
+  const r = seeded(20261214), cols = ["#3563E9", "#FCA106"];
+  let cells = "";
+  for (let y = 0; y < 5; y++) { const row = [r(), r(), r()].map(v => v > .45); [...row, row[1], row[0]].forEach((on, x) => cells += `<i style="background:${on ? cols[(x + y) % 2] : "transparent"}"></i>`); }
+  return `<div class="ident">${cells}</div>`;
+};
+const qr = () => {
+  const r = seeded(318905264); let cells = "";
+  const finder = (x, y) => [[0, 0], [18, 0], [0, 18]].some(([fx, fy]) => { const dx = x - fx, dy = y - fy; if (dx < 0 || dy < 0 || dx > 6 || dy > 6) return null; return dx === 0 || dy === 0 || dx === 6 || dy === 6 || (dx > 1 && dx < 5 && dy > 1 && dy < 5); });
+  const inFinder = (x, y) => [[0, 0], [18, 0], [0, 18]].some(([fx, fy]) => x - fx >= 0 && x - fx <= 7 && y - fy >= 0 && y - fy <= 7);
+  for (let y = 0; y < 25; y++) for (let x = 0; x < 25; x++) cells += `<i class="${(inFinder(x, y) ? finder(x, y) : r() > .52) ? "b" : ""}"></i>`;
+  return `<div class="qr">${cells}</div>`;
+};
+const reqDlg = (win) => {
+  const I = (m, w) => `<iconify-icon icon="${win ? w : m}"></iconify-icon>`;
+  const B = (t, p) => win ? `<button class="wbtn${p ? " p" : ""}">${t}</button>` : `<button class="mbtn${p ? " p" : ""}" style="height:28px">${t}</button>`;
+  return `<div class="dc">
+    ${win ? `<div style="font:600 20px 'Segoe UI Variable Display','Microsoft YaHei UI',sans-serif">2 个设备请求控制此电脑</div>` : `<img src="../../assets/branding/logo.svg" width="40" alt=""><h5>2 个设备请求控制此电脑</h5>`}
+    <div class="small" style="margin:4px 0 12px">选择一个请求后处理，另一个保持等待</div>
+    <div class="reqlist">
+      <div class="ri sel">${I("fa6-brands:windows", "fa6-brands:windows")}<div>Office-PC<small>ID 482 117 905 · 192.168.1.36</small></div><span class="t">刚刚</span></div>
+      <div class="ri">${I("fa6-brands:android", "fa6-brands:android")}<div>Pixel 9<small>ID 207 553 618 · 中转</small></div><span class="t">12 秒前</span></div>
+    </div>
+  </div><div class="df">${win ? B("允许", 1) + B("拒绝（26）") : B("拒绝（26）") + B("允许", 1)}</div>`;
+};
+document.getElementById("req-mac").innerHTML = reqDlg(false);
+document.getElementById("req-win").innerHTML = reqDlg(true);
+document.getElementById("safety").innerHTML = `<h4><iconify-icon icon="lucide:shield-check" style="color:var(--success)"></iconify-icon>核对安全码</h4>
+  <p class="small" style="margin:0 0 14px">首次永久配对时，两台设备显示同一组数字和图案。两边一致时再点确认；不一致说明连接可能被劫持。</p>
+  <div style="display:flex;gap:18px;align-items:center">${identicon()}<div class="scode">4821 0937<br>5562 1408</div></div>
+  <p class="small" style="margin:12px 0 0">安全码由双方证书 SPKI 指纹派生；详细指纹默认折叠，可展开查看。</p>
+  <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px"><button class="ebtn">不一致</button><button class="ebtn p">一致，确认配对</button></div>`;
+const qrBox = (win) => `<div style="font-weight:600;font-size:14px;margin-bottom:10px">扫码连接本机</div>${qr()}
+  <div style="text-align:center;margin-top:10px;font:600 18px var(--font-mono)">318 905 264</div>
+  <div class="small" style="text-align:center">二维码包含设备 ID 与一次性密码 · 4:52 后失效</div>
+  <div style="display:flex;gap:8px;margin-top:12px">${win ? `<button class="wbtn" style="flex:1;justify-content:center"><iconify-icon icon="fluent:link-24-regular"></iconify-icon>复制链接</button><button class="wbtn" style="flex:1;justify-content:center"><iconify-icon icon="fluent:copy-24-regular"></iconify-icon>复制文字</button>` : `<button class="mbtn" style="flex:1;height:26px">复制链接</button><button class="mbtn" style="flex:1;height:26px">复制文字</button>`}</div>`;
+document.getElementById("qr-mac").innerHTML = qrBox(false);
+document.getElementById("qr-win").innerHTML = qrBox(true);
+
+// ===== 传输中心 =====
+const tc = (win) => {
+  const I = (m, w) => `<iconify-icon icon="${win ? w : m}"></iconify-icon>`;
+  const item = (st, ic, name, sub, extra = "") => `<div class="tci"><div class="h"><span class="st ${st}">${ic}</span><div class="tx">${name}<small>${sub}</small></div>${extra}</div></div>`;
+  return `<div class="tchead">传输<span>清除已完成</span></div>
+    <div class="tci"><div class="h"><span class="st">${I("lucide:arrow-up", "fluent:arrow-upload-24-regular")}</span><div class="tx">发送 3 个文件到 Office-PC<small>38 MB/s · 剩余约 12 秒 · design.sketch</small></div>${I("lucide:x", "fluent:dismiss-16-regular")}</div><div class="bar"><i></i></div></div>
+    ${item("wait", I("lucide:clock", "fluent:clock-24-regular"), "接收 drivers.zip", "等待中 · Office-PC")}
+    ${item("ok", I("lucide:check", "fluent:checkmark-24-regular"), "report-q4.pdf", "已发送 · 2.4 MB", win ? `<button class="wbtn" style="height:28px">打开文件夹</button>` : `<button class="mbtn">在访达中显示</button>`)}
+    ${item("err", I("lucide:triangle-alert", "fluent:warning-24-regular"), "setup.exe", "失败 · 远端磁盘空间不足", win ? `<button class="wbtn" style="height:28px">重试</button>` : `<button class="mbtn">重试</button>`)}`;
+};
+document.getElementById("tc-mac").innerHTML = tc(false);
+document.getElementById("tc-win").innerHTML = tc(true);
+
+// ===== 对话框 =====
+const dlgs = (win) => {
+  const box = (title, body, btns, icon) => win
+    ? `<div class="dlg ww-dlg"><div class="dc"><div style="font:600 20px 'Segoe UI Variable Display','Microsoft YaHei UI',sans-serif">${title}</div><p class="small" style="margin:8px 0 0">${body}</p></div><div class="df">${btns}</div></div>`
+    : `<div class="dlg mac-dlg"><div class="dc">${icon}<h5>${title}</h5><p class="small" style="margin:4px 0 0">${body}</p></div><div class="df">${btns}</div></div>`;
+  const B = (t, cls = "") => win ? `<button class="wbtn ${cls}">${t}</button>` : `<button class="mbtn ${cls}" style="height:28px">${t}</button>`;
+  const red = win ? `style="background:var(--danger);color:#fff;border-color:transparent"` : `style="height:28px;background:var(--danger);color:#fff;border-color:transparent"`;
+  const redBtn = (t) => win ? `<button class="wbtn" ${red}>${t}</button>` : `<button class="mbtn" ${red}>${t}</button>`;
+  const warnIcon = `<iconify-icon icon="lucide:triangle-alert" style="font-size:36px;color:var(--warning)"></iconify-icon>`;
+  const keyIcon = `<iconify-icon icon="lucide:key-round" style="font-size:36px;color:var(--accent-text)"></iconify-icon>`;
+  return box("撤销 Office-PC 的配对？", "撤销后该设备需要重新输入密码才能连接；正在进行的会话会立即断开。", win ? redBtn("撤销") + B("取消") : B("取消") + redBtn("撤销"), warnIcon)
+    + box("开启固定密码？", "知道设备 ID 和固定密码的人都可以随时连接此电脑。请设置足够长的密码，并只告诉信任的人。", win ? B("继续设置", "p") + B("取消") : B("取消") + B("继续设置", "p"), keyIcon);
+};
+document.getElementById("dlg-mac").innerHTML = dlgs(false);
+document.getElementById("dlg-win").innerHTML = dlgs(true);
 
 // ===== 平台与外观 =====
 const setGroup = (attr, val) => {
