@@ -436,9 +436,9 @@ internal sealed class NativeStreamHud : IDisposable
         GetClientRect(hwnd, out var rect);
         IntPtr bgBrush = CreateSolidBrush(0x00221B18); // BGR #181B22
         IntPtr borderPen = CreatePen(PS_SOLID, 1, 0x004B4038);
-        uint dotColor = !string.IsNullOrEmpty(_transientNotice) ? 0x00F6823B // blue accent
-            : _state.IsHealthy ? 0x005EC522 // green
-            : 0x000B9EF5; // amber
+        uint dotColor = !string.IsNullOrEmpty(_transientNotice) ? 0x00F6823Bu // blue accent
+            : _state.IsHealthy ? 0x005EC522u // green
+            : 0x000B9EF5u; // amber
         IntPtr dotBrush = CreateSolidBrush(dotColor);
         IntPtr dotPen = CreatePen(PS_SOLID, 1, dotColor);
         IntPtr font = CreateHudFont(dpi);
