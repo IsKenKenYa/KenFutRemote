@@ -45,6 +45,7 @@ struct DesignSystemAndIconsTests {
         #expect(window.styleMask.contains(.fullSizeContentView))
         #expect(window.titlebarAppearsTransparent)
         #expect(window.titleVisibility == .hidden)
+        #expect(window.toolbar == nil)
         #expect(!window.isMovableByWindowBackground)
 
         let headerHeight = MainWindowGeometry.headerHeight
@@ -56,7 +57,6 @@ struct DesignSystemAndIconsTests {
             let button = try #require(window.standardWindowButton(buttonType))
             let frame = button.convert(button.bounds, to: nil)
             #expect(safeArea.contains(frame))
-            #expect(abs(frame.midY - safeArea.midY) <= 4)
         }
 
         let frameView = try #require(contentView.superview)

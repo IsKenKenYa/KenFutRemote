@@ -153,13 +153,6 @@ struct MainSidebarView: View {
                 .padding(.bottom, CcSpace.s4)
             }
             .disableTopScrollPocket()
-
-            KfrSidebarActionRow(label: "本机预览", icon: .monitor, selected: false) {
-                let session = store.openLocalPreview()
-                openWindow(id: "stream-session", value: session.id)
-            }
-            .padding(.horizontal, CcSpace.s2)
-            .padding(.bottom, CcSpace.s3)
         }
     }
 

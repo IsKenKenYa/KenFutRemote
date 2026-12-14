@@ -83,6 +83,7 @@ struct KenFutRemoteApp: App {
                 .background(WindowChromeConfigurator(identifier: AppDelegate.mainWindowIdentifier))
                 .preferredColorScheme(preferredScheme)
         }
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1020, height: 660)
 
         Settings {
@@ -209,7 +210,9 @@ struct WindowChromeConfigurator: NSViewRepresentable {
         ChromeHostView(identifier: identifier, onAttach: onAttach)
     }
 
-    func updateNSView(_ nsView: ChromeHostView, context: Context) {}
+    func updateNSView(_ nsView: ChromeHostView, context: Context) {
+        nsView.applyWindowChrome()
+    }
 
     final class ChromeHostView: NSView {
         let windowIdentifier: NSUserInterfaceItemIdentifier?
@@ -238,10 +241,9 @@ struct WindowChromeConfigurator: NSViewRepresentable {
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
-            if windowIdentifier == AppDelegate.mainWindowIdentifier, window.toolbar == nil {
-                // 由 AppKit 将红黄绿按钮放在主窗口顶栏的中间。
-                window.toolbarStyle = .unified
-                window.toolbar = NSToolbar(identifier: "KenFutRemote.main.titlebar")
+            if windowIdentifier == AppDelegate.mainWindowIdentifier, window.toolbar != nil {
+                // 不挂载空 NSToolbar，避免 macOS 26/27 标题栏容器遮挡自定义 52pt 顶栏按钮。
+                window.toolbar = nil
             }
             window.isOpaque = true
             window.backgroundColor = .windowBackgroundColor
