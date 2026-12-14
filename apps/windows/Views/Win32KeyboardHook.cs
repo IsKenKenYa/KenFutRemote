@@ -282,6 +282,9 @@ internal sealed class Win32KeyboardHook : IDisposable
             if ((mapped & 0xFF00u) == 0xE000u) ext = true;
         }
         if (sc == 0) return 0;
+        // 右 Shift (0x36) 与 NumLock/Pause (0x45) 在 Set 1 中有独立扫描码，不带 0xE0 扩展前缀，
+        // 但 Windows WH_KEYBOARD_LL 与 XAML KeyStatus 可能为它们置位 extended 标志。
+        if (sc is 0x36u or 0x45u) ext = false;
         return (ushort)(sc | (ext ? 0xE000u : 0u));
     }
 

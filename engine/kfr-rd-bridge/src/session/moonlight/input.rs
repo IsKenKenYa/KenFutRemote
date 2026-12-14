@@ -4,7 +4,9 @@ use kfr_moonlight::{GamepadEvent, MoonlightSession};
 
 use crate::{
     ffi::{INVALID, UNAVAILABLE},
-    input::{ABS, BUTTON, Input, KEY, KfrRdInputEvent, REL, RELEASE, WHEEL},
+    input::{
+        ABS, BUTTON, Input, KEY, KfrRdInputEvent, REL, RELEASE, WHEEL, normalize_win_scancode,
+    },
 };
 
 const BUTTONS: [u8; 5] = [1, 3, 2, 4, 5];
@@ -120,6 +122,7 @@ impl ActiveSession {
     }
 
     fn key(&mut self, scancode: u32, pressed: bool, modifiers: u8) -> Result<(), i32> {
+        let scancode = normalize_win_scancode(scancode);
         let vk = rdev::win_keycode_from_key(rdev::win_key_from_scancode(scancode))
             .and_then(|code| u8::try_from(code).ok())
             .ok_or(INVALID)?;

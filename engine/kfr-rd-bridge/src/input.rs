@@ -365,10 +365,24 @@ fn send_key(
     Ok(())
 }
 
+pub(crate) fn normalize_win_scancode(scancode: u32) -> u32 {
+    match scancode {
+        0xe036 => 0x0036,
+        0xe045 => 0x0045,
+        _ => scancode,
+    }
+}
+
 fn key_event(platform: &str, scancode: u32, pressed: bool, modifiers: u8) -> Result<KeyEvent, i32> {
+    let scancode = normalize_win_scancode(scancode);
     let key = rdev::win_key_from_scancode(scancode);
     let code = match platform {
         "Windows" => Some(scancode),
+        "Mac OS" | "Linux" | "Android"
+            if matches!(key, rdev::Key::Unknown(_) | rdev::Key::RawKey(_)) =>
+        {
+            None
+        }
         "Mac OS" => rdev::macos_keycode_from_key(key).map(u32::from),
         "Linux" => rdev::linux_keycode_from_key(key),
         "Android" => rdev::android_keycode_from_key(key),

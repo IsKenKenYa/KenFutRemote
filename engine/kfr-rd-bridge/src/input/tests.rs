@@ -216,3 +216,21 @@ fn clipboard_keeps_utf8_and_allows_clearing() {
         assert!(!message.clipboard().compress);
     }
 }
+
+#[test]
+fn macos_right_modifiers_and_extended_rshift_map_to_valid_keycodes() {
+    let cases = [
+        (0x0036, 0x3c, "right shift"),
+        (0xe036, 0x3c, "extended right shift"),
+        (0xe01d, 0x3e, "right control"),
+        (0xe038, 0x3d, "right option"),
+        (0xe05c, 0x36, "right command"),
+    ];
+    for (scancode, expected_macos, label) in cases {
+        let event = key_event("Mac OS", scancode, true, 0x01).expect(label);
+        assert_eq!(event.chr(), expected_macos, "{label}");
+        assert!(event.down, "{label}");
+        assert_eq!(event.modifiers, [ControlKey::Shift.into()], "{label}");
+    }
+    assert_eq!(key_event("Mac OS", 0xe0ff, true, 0), Err(INVALID));
+}
