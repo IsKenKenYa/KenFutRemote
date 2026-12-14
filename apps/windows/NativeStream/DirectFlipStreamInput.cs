@@ -1,6 +1,10 @@
+// KenFutRemote Windows Native Shell (AGPL-3.0-only)
+// Pure Win32 pointer, keyboard, and IME input router for DirectFlipStreamWindow.
+
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using KenFutRemote.WinUI.Models;
 using KenFutRemote.WinUI.Views;
 
@@ -23,16 +27,75 @@ internal sealed class DirectFlipStreamInput(
     private const uint WmXButtonDown = 0x020B;
     private const uint WmXButtonUp = 0x020C;
     private const uint WmMouseHWheel = 0x020E;
+    private const uint WmChar = 0x0102;
+    private const uint WmImeStartComposition = 0x010D;
+    private const uint WmImeEndComposition = 0x010E;
+    private const uint WmImeComposition = 0x010F;
+    private const uint GcsResultStr = 0x0800;
+
     private readonly StreamPressedKeys _keys = new();
     private int _heldButtons;
     private bool _releasingCapture;
+    private bool _imeComposing;
+    private char _highSurrogate;
+
+    public bool RelativeMouseLocked { get; set; }
+    public bool IsImeComposing => _imeComposing;
+
+    public void SendScancode(ushort scancode, bool down) =>
+        _keys.Send(sink, readMapping(), targetPlatform, scancode, down);
 
     public void SendKey(uint virtualKey, IntPtr lParam, bool down)
     {
+        if (virtualKey == Win32KeyboardHook.VkProcessKey || _imeComposing) return;
         uint flags = unchecked((uint)lParam.ToInt64());
-        ushort scancode = Win32KeyboardHook.ResolveSet1Scancode(virtualKey, (flags >> 16) & 0xFF,
-            (flags & (1u << 24)) != 0);
-        _keys.Send(sink, readMapping(), targetPlatform, scancode, down);
+        ushort scancode = Win32KeyboardHook.ResolveSet1Scancode(
+            virtualKey, (flags >> 16) & 0xFF, (flags & (1u << 24)) != 0);
+        SendScancode(scancode, down);
+    }
+
+    public bool HandleImeOrChar(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, bool hookCapturing)
+    {
+        switch (message)
+        {
+            case WmImeStartComposition:
+                _imeComposing = true;
+                ReleaseKeys();
+                return false;
+
+            case WmImeEndComposition:
+                _imeComposing = false;
+                return false;
+
+            case WmImeComposition:
+                if (!hookCapturing && (lParam.ToInt64() & GcsResultStr) != 0)
+                {
+                    string text = ReadImeResultString(hwnd);
+                    if (text.Length > 0) sink.SendText(text);
+                }
+                return false;
+
+            case WmChar:
+                if (hookCapturing || _imeComposing) return false;
+                char ch = unchecked((char)wParam.ToInt64());
+                if (char.IsHighSurrogate(ch))
+                {
+                    _highSurrogate = ch;
+                    return true;
+                }
+                char high = _highSurrogate;
+                _highSurrogate = '\0';
+                if (char.IsControl(ch) || ch < 0x80) return false;
+                if (char.IsLowSurrogate(ch))
+                {
+                    if (high != '\0') sink.SendText(new string([high, ch]));
+                }
+                else sink.SendText(ch.ToString());
+                return true;
+
+            default:
+                return false;
+        }
     }
 
     public bool HandleMouse(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam)
@@ -56,7 +119,8 @@ internal sealed class DirectFlipStreamInput(
         long coordinates = lParam.ToInt64();
         var point = new Point { X = unchecked((short)coordinates), Y = unchecked((short)(coordinates >> 16)) };
         if (wheel && !ScreenToClient(hwnd, ref point)) return true;
-        bool mapped = TrySendPosition(hwnd, point);
+
+        bool mapped = RelativeMouseLocked || TrySendPosition(hwnd, point);
         if (wheel)
         {
             if (mapped)
@@ -75,7 +139,6 @@ internal sealed class DirectFlipStreamInput(
         {
             if (_heldButtons == 0)
             {
-                // SetCapture 返回上一个捕获窗口。用 GetCapture 确认这次捕获成功。
                 SetCapture(hwnd);
                 if (GetCapture() != hwnd) return true;
             }
@@ -91,9 +154,13 @@ internal sealed class DirectFlipStreamInput(
         return true;
     }
 
+    public void ReleaseKeys() => _keys.Release(sink);
+
     public void ReleaseAll(IntPtr hwnd)
     {
         _keys.Clear();
+        _imeComposing = false;
+        _highSurrogate = '\0';
         for (int button = 0; button < 5; button++)
             if ((_heldButtons & (1 << button)) != 0) sink.SendMouseButton(button, false);
         _heldButtons = 0;
@@ -124,10 +191,31 @@ internal sealed class DirectFlipStreamInput(
     {
         if (!GetClientRect(hwnd, out var rect)) return false;
         var (width, height) = readVideoSize();
-        if (!StreamInputRouter.TryMapPointer(point.X, point.Y, rect.Right - rect.Left, rect.Bottom - rect.Top,
+        if (!StreamPointerGeometry.TryMapPointer(point.X, point.Y, rect.Right - rect.Left, rect.Bottom - rect.Top,
                 width, height, _heldButtons != 0, out double x, out double y)) return false;
+        if (_heldButtons != 0)
+        {
+            const double dragMargin = 0.004;
+            x = Math.Clamp(x, dragMargin, 1 - dragMargin);
+            y = Math.Clamp(y, dragMargin, 1 - dragMargin);
+        }
         sink.SendMouseAbs(x, y);
         return true;
+    }
+
+    private static string ReadImeResultString(IntPtr hwnd)
+    {
+        IntPtr himc = ImmGetContext(hwnd);
+        if (himc == IntPtr.Zero) return "";
+        try
+        {
+            int bytes = ImmGetCompositionStringW(himc, GcsResultStr, null, 0);
+            if (bytes <= 0) return "";
+            byte[] buffer = new byte[bytes];
+            int read = ImmGetCompositionStringW(himc, GcsResultStr, buffer, (uint)buffer.Length);
+            return read > 0 ? Encoding.Unicode.GetString(buffer, 0, read) : "";
+        }
+        finally { ImmReleaseContext(hwnd, himc); }
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -150,4 +238,13 @@ internal sealed class DirectFlipStreamInput(
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool ReleaseCapture();
+
+    [DllImport("imm32.dll")]
+    private static extern IntPtr ImmGetContext(IntPtr hwnd);
+
+    [DllImport("imm32.dll")]
+    private static extern bool ImmReleaseContext(IntPtr hwnd, IntPtr himc);
+
+    [DllImport("imm32.dll", CharSet = CharSet.Unicode)]
+    private static extern int ImmGetCompositionStringW(IntPtr himc, uint index, byte[]? buffer, uint bufferLen);
 }

@@ -3,227 +3,89 @@
     x:Class="KenFutRemote.WinUI.Views.StreamSessionWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:local="using:KenFutRemote.WinUI.Views"
-    Title="远控画面">
+    Title="远程工具">
 
-    <Grid Background="{ThemeResource KfrCanvasBrush}" PreviewKeyDown="OnRootPreviewKeyDown" PreviewKeyUp="OnRootPreviewKeyUp">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-        </Grid.RowDefinitions>
-        <Grid x:Name="WindowedTopBarHost" Grid.Row="0" RequestedTheme="Dark" />
-        <local:StreamVideoInputGrid
-            x:Name="VideoInputSurface"
-            Grid.Row="1"
-            Background="#0A0D12"
-            IsTabStop="True"
-            AllowDrop="True"
-            CharacterReceived="OnVideoCharacterReceived"
-            LostFocus="OnVideoLostFocus"
-            PointerEntered="OnVideoPointerEntered"
-            PointerExited="OnVideoPointerExited"
-            PointerMoved="OnVideoPointerMoved"
-            PointerPressed="OnVideoPointerPressed"
-            PointerReleased="OnVideoPointerReleased"
-            PointerCaptureLost="OnVideoPointerCaptureLost"
-            PointerWheelChanged="OnVideoPointerWheelChanged">
-            <SwapChainPanel
-                x:Name="StreamSwapChainPanel"
-                HorizontalAlignment="Stretch"
-                VerticalAlignment="Stretch"
-                SizeChanged="OnSwapChainPanelSizeChanged"
-                CompositionScaleChanged="OnSwapChainPanelScaleChanged" />
-
-            <TextBox
-                x:Name="ImeInput"
-                AutomationProperties.Name="远程文字输入"
-                Width="20"
-                HorizontalAlignment="Center"
-                VerticalAlignment="Center"
-                Opacity="0"
-                IsHitTestVisible="False"
-                IsTabStop="False"
-                IsSpellCheckEnabled="False"
-                IsTextPredictionEnabled="False"
-                TextChanged="OnImeTextChanged"
-                TextCompositionStarted="OnImeCompositionStarted"
-                TextCompositionEnded="OnImeCompositionEnded" />
-
-            <!-- Collapsible 6-Stage Telemetry OSD (OFF by default, non-hit-testable) -->
-            <Border
-                x:Name="TelemetryOsdPanel"
-                Visibility="Collapsed"
-                IsHitTestVisible="False"
-                HorizontalAlignment="Left"
-                VerticalAlignment="Top"
-                Margin="14,56,14,14"
-                CornerRadius="10"
-                Background="{StaticResource KfrOverlayBgBrush}"
-                BorderBrush="{StaticResource KfrOverlayBorderBrush}"
-                BorderThickness="1"
-                Padding="12,10">
-                <StackPanel Spacing="4">
-                    <TextBlock
-                        Text="KenFutRemote 性能归因 OSD"
-                        FontSize="12"
-                        FontWeight="Bold"
-                        Foreground="{StaticResource KfrOverlayTextBrush}" />
-                    <TextBlock
-                        x:Name="OsdFpsLine"
-                        FontSize="11.5"
-                        FontFamily="Cascadia Mono, Consolas"
-                        Typography.NumeralAlignment="Tabular"
-                        Foreground="{StaticResource KfrOverlayLiveBrush}" />
-                    <TextBlock
-                        x:Name="OsdTimingLine"
-                        FontSize="11.5"
-                        FontFamily="Cascadia Mono, Consolas"
-                        Typography.NumeralAlignment="Tabular"
-                        Foreground="{StaticResource KfrOverlayTextBrush}" />
-                    <TextBlock
-                        x:Name="OsdBottleneckLine"
-                        FontSize="11.5"
-                        FontFamily="Cascadia Mono, Consolas"
-                        Typography.NumeralAlignment="Tabular"
-                        Foreground="{StaticResource KfrOverlayMutedBrush}" />
-                </StackPanel>
-            </Border>
-
-        </local:StreamVideoInputGrid>
+    <Grid Background="{ThemeResource KfrCanvasBrush}">
+        <Grid x:Name="ToolSessionHost" Margin="16" />
 
         <Border
-            x:Name="DirectFlipActiveOverlay"
-            Grid.Row="1"
-            Visibility="Collapsed"
-            Background="{ThemeResource KfrCanvasBrush}">
-            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12">
-                <TextBlock
-                    Text="独立低延迟窗口运行中"
-                    FontSize="17"
-                    FontWeight="SemiBold"
-                    HorizontalAlignment="Center" />
-                <Button
-                    Content="点击切回主窗口"
-                    HorizontalAlignment="Center"
-                    Click="OnReturnFromDirectFlipClick" />
-            </StackPanel>
-        </Border>
-
-        <Grid x:Name="ToolSessionHost" Grid.Row="1" Margin="16" />
-        <Grid x:Name="ConnectionQualityHost" Grid.Row="1" RequestedTheme="Dark" HorizontalAlignment="Right" VerticalAlignment="Center" />
-
-            <!-- Actionable Error Overlay (hidden unless capture fails) -->
-            <Border
-                x:Name="ErrorOverlay"
-                Grid.Row="1"
-                Visibility="Collapsed"
-                HorizontalAlignment="Center"
-                VerticalAlignment="Center"
-                MaxWidth="560"
-                CornerRadius="16"
-                Background="{ThemeResource KfrCardBrush}"
-                BorderBrush="{ThemeResource KfrBorderBrush}"
-                BorderThickness="1"
-                Padding="28">
-                <StackPanel Spacing="12" HorizontalAlignment="Center">
-                    <FontIcon
-                        Glyph="&#xE7BA;"
-                        FontSize="36"
-                        Foreground="{ThemeResource KfrWarningBrush}"
-                        HorizontalAlignment="Center" />
-                    <TextBlock
-                        Text="无法启动画面采集或远端连接"
-                        FontSize="17"
-                        FontWeight="SemiBold"
-                        Foreground="{ThemeResource KfrTextBrush}"
-                        HorizontalAlignment="Center" />
-                    <Border
-                        x:Name="ErrorCodeBadge"
-                        Visibility="Collapsed"
-                        HorizontalAlignment="Center"
-                        CornerRadius="10"
-                        Background="{ThemeResource KfrHoverBrush}"
-                        Padding="10,3">
-                        <TextBlock
-                            x:Name="ErrorCodeText"
-                            FontSize="11.5"
-                            FontFamily="Cascadia Mono, Consolas"
-                            Foreground="{ThemeResource KfrMutedBrush}" />
-                    </Border>
-                    <TextBlock
-                        x:Name="ErrorDetailText"
-                        FontSize="13"
-                        Foreground="{ThemeResource KfrMutedBrush}"
-                        TextWrapping="Wrap"
-                        TextAlignment="Center" />
-                    <Border
-                        x:Name="ErrorVerboseBox"
-                        Visibility="Collapsed"
-                        MaxHeight="170"
-                        CornerRadius="8"
-                        Background="{ThemeResource KfrHoverBrush}"
-                        BorderBrush="{ThemeResource KfrBorderBrush}"
-                        BorderThickness="1"
-                        Padding="10">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto">
-                            <TextBlock
-                                x:Name="ErrorVerboseText"
-                                FontSize="11"
-                                FontFamily="Cascadia Mono, Consolas"
-                                Foreground="{ThemeResource KfrMutedBrush}"
-                                IsTextSelectionEnabled="True"
-                                TextWrapping="Wrap" />
-                        </ScrollViewer>
-                    </Border>
-                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
-                        <Button
-                            x:Name="CopyDiagnosticButton"
-                            Content="复制诊断信息"
-                            Visibility="Collapsed"
-                            IsTabStop="False"
-                            AllowFocusOnInteraction="False"
-                            Click="OnCopyDiagnosticClick"
-                            CornerRadius="8"
-                            Padding="14,8" />
-                        <Button
-                            Content="重试连接"
-                            IsTabStop="False"
-                            AllowFocusOnInteraction="False"
-                            Click="OnRetryCaptureClick"
-                            Background="{ThemeResource KfrAccentBrush}"
-                            Foreground="{ThemeResource KfrOnAccentBrush}"
-                            CornerRadius="8"
-                            Padding="18,8" />
-                    </StackPanel>
-                </StackPanel>
-            </Border>
-        <Grid
-            x:Name="FloatingCapsuleHost"
-            Grid.Row="1"
-            RequestedTheme="Dark"
-            VerticalAlignment="Top"
-            Margin="12,10,12,0" />
-        <InfoBar
-            x:Name="StreamWarningBar"
-            Grid.Row="1"
-            RequestedTheme="Dark"
-            Severity="Warning"
-            IsOpen="False"
-            IsClosable="True"
-            IsTabStop="False"
+            x:Name="ErrorOverlay"
             Visibility="Collapsed"
             HorizontalAlignment="Center"
-            VerticalAlignment="Top"
-            MaxWidth="640"
-            Margin="16,54,16,0"
-            Closed="OnStreamWarningBarClosed" />
-        <Grid
-            x:Name="TransferProgressHost"
-            Grid.Row="1"
-            HorizontalAlignment="Right"
-            VerticalAlignment="Bottom"
-            IsHitTestVisible="False"
-            Visibility="Collapsed"
-            Margin="16" />
+            VerticalAlignment="Center"
+            MaxWidth="560"
+            CornerRadius="16"
+            Background="{ThemeResource KfrCardBrush}"
+            BorderBrush="{ThemeResource KfrBorderBrush}"
+            BorderThickness="1"
+            Padding="28">
+            <StackPanel Spacing="12" HorizontalAlignment="Center">
+                <FontIcon
+                    Glyph="&#xE7BA;"
+                    FontSize="36"
+                    Foreground="{ThemeResource KfrWarningBrush}"
+                    HorizontalAlignment="Center" />
+                <TextBlock
+                    Text="无法建立远端工具会话"
+                    FontSize="17"
+                    FontWeight="SemiBold"
+                    Foreground="{ThemeResource KfrTextBrush}"
+                    HorizontalAlignment="Center" />
+                <Border
+                    x:Name="ErrorCodeBadge"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Center"
+                    CornerRadius="10"
+                    Background="{ThemeResource KfrHoverBrush}"
+                    Padding="10,3">
+                    <TextBlock
+                        x:Name="ErrorCodeText"
+                        FontSize="11.5"
+                        FontFamily="Cascadia Mono, Consolas"
+                        Foreground="{ThemeResource KfrMutedBrush}" />
+                </Border>
+                <TextBlock
+                    x:Name="ErrorDetailText"
+                    FontSize="13"
+                    Foreground="{ThemeResource KfrMutedBrush}"
+                    TextWrapping="Wrap"
+                    TextAlignment="Center" />
+                <Border
+                    x:Name="ErrorVerboseBox"
+                    Visibility="Collapsed"
+                    MaxHeight="170"
+                    CornerRadius="8"
+                    Background="{ThemeResource KfrHoverBrush}"
+                    BorderBrush="{ThemeResource KfrBorderBrush}"
+                    BorderThickness="1"
+                    Padding="10">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                        <TextBlock
+                            x:Name="ErrorVerboseText"
+                            FontSize="11"
+                            FontFamily="Cascadia Mono, Consolas"
+                            Foreground="{ThemeResource KfrMutedBrush}"
+                            IsTextSelectionEnabled="True"
+                            TextWrapping="Wrap" />
+                    </ScrollViewer>
+                </Border>
+                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+                    <Button
+                        x:Name="CopyDiagnosticButton"
+                        Content="复制诊断信息"
+                        Visibility="Collapsed"
+                        Click="OnCopyDiagnosticClick"
+                        CornerRadius="8"
+                        Padding="14,8" />
+                    <Button
+                        Content="重试连接"
+                        Click="OnRetryClick"
+                        Background="{ThemeResource KfrAccentBrush}"
+                        Foreground="{ThemeResource KfrOnAccentBrush}"
+                        CornerRadius="8"
+                        Padding="18,8" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
     </Grid>
 </Window>

@@ -1,0 +1,955 @@
+// KenFutRemote Windows Native Shell (AGPL-3.0-only)
+// Coordinates RustDesk / Moonlight / LocalPreview sessions between WinUI 3 main shell
+// (auth/error dialogs, clipboard, tool launchers) and the pure Win32 DirectFlipStreamWindow.
+
+using System.Runtime.InteropServices;
+using KenFutRemote.WinUI.Bridge;
+using KenFutRemote.WinUI.Diagnostics;
+using KenFutRemote.WinUI.Models;
+using KenFutRemote.WinUI.Views;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+
+namespace KenFutRemote.WinUI.NativeStream;
+
+internal sealed class RemoteStreamSessionController : ISessionHandle
+{
+    private const uint MB_YESNO = 0x00000004;
+    private const uint MB_ICONQUESTION = 0x00000020;
+    private const int IDYES = 6;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int MessageBoxW(IntPtr hwnd, string text, string caption, uint type);
+
+    private readonly ActiveStreamSession _session;
+    private readonly AppShellController _shell;
+    private readonly WindowsDiagnosticsManager _diagnostics;
+    private readonly DispatcherQueue _dispatcher;
+    private readonly Func<XamlRoot?> _getDialogXamlRoot;
+    private readonly Action _activateMainWindow;
+    private readonly Action<ISessionHandle> _onClosed;
+    private readonly Action<DeviceItem, KfrRdSessionMode> _openTool;
+    private readonly DispatcherTimer _statsTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+    private readonly SemaphoreSlim _presetChange = new(1);
+    private readonly RemoteHardwareCursorCache _cursorMetadataCache = new();
+
+    private KfrRdTarget? _target;
+    private DirectFlipStreamWindow? _window;
+    private RustDeskStreamFrames? _frames;
+    private RustDeskInput? _input;
+    private RemoteClipboardSync? _clipboard;
+    private FileTransferBatch? _dropBatch;
+    private ContentDialog? _activeDialog;
+    private KfrRdEvent? _pendingChallenge;
+
+    private ulong _rdSession;
+    private int _renderGeneration = 1;
+    private int _mediaAttempt;
+    private int _displayRefreshHz;
+    private string _activePreset;
+    private int _activeTargetFps;
+    private int _activeBitrateMbps;
+    private string _activeTransportMode = "auto";
+    private string _liveRouteTag = "";
+    private string? _liveTransportTier;
+    private string? _engineLabel;
+    private string _telemetryLine = "";
+    private string? _qualityLine;
+    private KfrRdDisplay[] _displays = [];
+    private uint _activeDisplayIndex;
+    private RemoteCursorState _remoteCursor = new();
+    private bool _mediaReady;
+    private bool _reconnecting;
+    private bool _remoteAllowsInput;
+    private bool _isViewOnly;
+    private bool _privacyEnabled;
+    private bool _audioMuted;
+    private bool _clipboardSyncEnabled = true;
+    private bool _relativeMouseLocked;
+    private bool _isFullscreen;
+    private bool _capturePaused;
+    private bool _pollingStats;
+    private bool _dropUploading;
+    private bool _starting;
+    private bool _disconnectNotified;
+    private long? _lastPerfSampleMs;
+    private Task _startTask = Task.CompletedTask;
+    private Task _cleanupTask = Task.CompletedTask;
+    private Task? _closing;
+
+    private bool IsLocalPreview => _session.Device.Id == AppShellController.LocalSelfId;
+    private bool MayControl => !IsLocalPreview && _target?.Mode != KfrRdSessionMode.ViewOnly;
+    private bool AllowRemoteInput => _mediaReady && !_reconnecting && _remoteAllowsInput && !_isViewOnly;
+    private string? RpcPeerId => _target?.PeerId is { Length: > 0 } id && !id.Contains(':') ? id : null;
+
+    internal RemoteStreamSessionController(
+        ActiveStreamSession session,
+        AppShellController shell,
+        DispatcherQueue dispatcher,
+        Func<XamlRoot?> getDialogXamlRoot,
+        Action activateMainWindow,
+        Action<ISessionHandle> onClosed,
+        Action<DeviceItem, KfrRdSessionMode> openTool)
+    {
+        _session = session;
+        _shell = shell;
+        _diagnostics = shell.Diagnostics;
+        _dispatcher = dispatcher;
+        _getDialogXamlRoot = getDialogXamlRoot;
+        _activateMainWindow = activateMainWindow;
+        _onClosed = onClosed;
+        _openTool = openTool;
+        _target = session.RdTarget;
+        _isViewOnly = _target?.Mode == KfrRdSessionMode.ViewOnly;
+        _displayRefreshHz = Math.Max(60, shell.GpuReport.PrimaryDisplay.RefreshHz);
+        _activePreset = shell.StreamPreset;
+        _activeTargetFps = shell.TargetFps <= 0 || _activePreset == "auto"
+            ? AppShellController.PresetTargetFps("auto", _displayRefreshHz)
+            : shell.TargetFps;
+
+        _statsTimer.Tick += OnStatsTimerTick;
+        _shell.KeyboardMappingChanged += OnKeyboardMappingChanged;
+        if (!IsLocalPreview) _shell.RustDesk.EventReceived += OnRustDeskEvent;
+        Start();
+    }
+
+    public void Activate() => _window?.ActivateWindow();
+
+    public Task RequestCloseAsync() => _closing ??= CloseAsync();
+
+    private void Start()
+    {
+        if (_starting || _disconnectNotified) return;
+        _starting = true;
+        _startTask = StartAsync();
+    }
+
+    private async Task StartAsync()
+    {
+        string? startupError = null;
+        try
+        {
+            if (IsLocalPreview)
+            {
+                LaunchWin32Window(frames: null, input: null);
+                if (_window is { } localWin)
+                {
+                    await localWin.SurfaceReady;
+                    if (localWin.FailureMessage is { } fail && !_disconnectNotified)
+                        startupError = fail;
+                }
+                return;
+            }
+
+            if (_target is not { } target) return;
+            startupError = await StartRemoteAsync(target);
+        }
+        catch (Exception ex)
+        {
+            if (!_disconnectNotified)
+            {
+                _diagnostics.Log("ERROR", "connection", $"connect_failed type={ex.GetType().Name}");
+                startupError = ex.Message;
+            }
+        }
+        finally { _starting = false; }
+
+        if (startupError is not null && !_disconnectNotified)
+            _dispatcher.TryEnqueue(() => _ = ShowErrorDialogAsync(startupError));
+    }
+
+    private async Task<string?> StartRemoteAsync(KfrRdTarget target)
+    {
+        int attempt = ++_mediaAttempt;
+        StopRemoteSession();
+        await _cleanupTask;
+        if (_window is { } previousWindow)
+        {
+            _window = null;
+            previousWindow.Close();
+            await previousWindow.Completion;
+        }
+        if (_disconnectNotified) return null;
+
+        _remoteAllowsInput = true;
+        _isViewOnly = target.Mode == KfrRdSessionMode.ViewOnly;
+        _liveTransportTier = null;
+        _liveRouteTag = "";
+        _engineLabel = null;
+        _telemetryLine = "";
+        _qualityLine = null;
+
+        var frames = new RustDeskStreamFrames(error => _dispatcher.TryEnqueue(() =>
+        {
+            if (!_disconnectNotified && attempt == _mediaAttempt)
+                _window?.ShowNotice($"画面更新异常：{error.Message}");
+        }));
+
+        LaunchWin32Window(frames, input: null);
+        if (_window is { } win)
+        {
+            if (!await win.SurfaceReady)
+            {
+                frames.Dispose();
+                return win.FailureMessage ?? "无法初始化原生远控窗口。";
+            }
+            int? refreshHz = await Task.Run(() => IntelGpuDiagnostics.ReadWindowRefreshHz(win.NativeHwnd));
+            if (refreshHz is > 1) _displayRefreshHz = refreshHz.Value;
+            if (_activePreset == "auto" || _shell.TargetFps <= 0)
+                _activeTargetFps = AppShellController.PresetTargetFps("auto", _displayRefreshHz);
+        }
+        if (_disconnectNotified) { frames.Dispose(); return null; }
+
+        var bridge = _shell.RustDesk;
+        ulong handle = 0;
+        int firstFrameGeneration = 0;
+        int frameError = 0;
+        try
+        {
+            handle = await Task.Run(() => bridge.Connect(target, (data, width, height, luid) =>
+            {
+                int generation = Volatile.Read(ref _renderGeneration);
+                if (!frames.Present(data, width, height, luid)) return;
+                bool recovered = Interlocked.Exchange(ref frameError, 0) != 0;
+                if (_reconnecting || generation != Volatile.Read(ref _renderGeneration)) return;
+                if (Interlocked.Exchange(ref firstFrameGeneration, generation) == generation && !recovered) return;
+                _dispatcher.TryEnqueue(() =>
+                {
+                    if (_disconnectNotified || attempt != _mediaAttempt || _reconnecting ||
+                        generation != Volatile.Read(ref _renderGeneration)) return;
+                    _mediaReady = true;
+                    PushInputAvailability();
+                    PushHudState("远端画面已连接", isHealthy: true, wake: true);
+                });
+            }, error =>
+            {
+                int generation = Volatile.Read(ref _renderGeneration);
+                if (_reconnecting || Interlocked.Exchange(ref frameError, 1) != 0) return;
+                _dispatcher.TryEnqueue(() =>
+                {
+                    if (_disconnectNotified || attempt != _mediaAttempt || _reconnecting ||
+                        generation != Volatile.Read(ref _renderGeneration)) return;
+                    _mediaReady = false;
+                    PushInputAvailability();
+                    _diagnostics.Log("ERROR", "connection", $"frame_error type={error.GetType().Name}");
+                    _ = ShowErrorDialogAsync(error.Message);
+                });
+            }));
+            if (_disconnectNotified) return null;
+
+            _frames = frames;
+            _rdSession = handle;
+            _input = new RustDeskInput(bridge, handle, message => _dispatcher.TryEnqueue(() =>
+            {
+                if (_rdSession == handle) _window?.ShowNotice(message);
+            }));
+            _window?.SetRemoteInput(_input);
+
+            try
+            {
+                _clipboard = new RemoteClipboardSync(_dispatcher, bridge, handle, msg => _window?.ShowNotice(msg));
+                UpdateClipboardSync();
+            }
+            catch (COMException)
+            {
+                _window?.ShowNotice("无法监听系统剪贴板");
+            }
+
+            _statsTimer.Start();
+            PushHudState("正在连接远端设备…", isHealthy: false, wake: true);
+            return null;
+        }
+        finally
+        {
+            if (!ReferenceEquals(_frames, frames))
+            {
+                if (handle != 0) await Task.Run(() => bridge.Disconnect(handle));
+                await Task.Run(frames.Dispose);
+            }
+        }
+    }
+
+    private void LaunchWin32Window(RustDeskStreamFrames? frames, IStreamInputSink? input)
+    {
+        if (_window is not null) return;
+        var window = new DirectFlipStreamWindow();
+        _window = window;
+        window.Closed += () => _dispatcher.TryEnqueue(() =>
+        {
+            if (!ReferenceEquals(_window, window)) return;
+            _window = null;
+            if (!_disconnectNotified) _ = RequestCloseAsync();
+        });
+
+        var actions = new NativeHudActions(
+            SelectDisplay: index => _dispatcher.TryEnqueue(() => SendDisplaySwitch(index)),
+            SelectPreset: preset => _dispatcher.TryEnqueue(() => SelectPreset(preset)),
+            SelectBitrate: mbps => _dispatcher.TryEnqueue(() => SelectBitrate(mbps)),
+            SelectTransport: mode => _dispatcher.TryEnqueue(() => SelectTransport(mode)),
+            TogglePrivacy: () => _dispatcher.TryEnqueue(TogglePrivacy),
+            ToggleMute: () => _dispatcher.TryEnqueue(ToggleMute),
+            ToggleClipboard: () => _dispatcher.TryEnqueue(ToggleClipboard),
+            ToggleRelativeMouse: () => _window?.ToggleRelativeMouse(),
+            ToggleViewOnly: () => _dispatcher.TryEnqueue(ToggleViewOnly),
+            ToggleFullscreen: () => _window?.ToggleFullscreen(),
+            SendKeyChord: chord => _dispatcher.TryEnqueue(() => SendSystemKeyChord(chord)),
+            UpdateMapping: mapping => _dispatcher.TryEnqueue(() => _shell.SetKeyboardMapping(mapping)),
+            OpenFileTransfer: () => _dispatcher.TryEnqueue(() => _openTool(_session.Device, KfrRdSessionMode.FileTransfer)),
+            OpenTerminal: () => _dispatcher.TryEnqueue(() => _openTool(_session.Device, KfrRdSessionMode.Terminal)),
+            Disconnect: () => _dispatcher.TryEnqueue(() => _ = RequestCloseAsync()),
+            MenuOpenChanged: _ => { });
+
+        window.Launch(
+            BuildHudState(IsLocalPreview ? "本机预览运行中" : "正在连接远端设备…", isHealthy: IsLocalPreview),
+            _activeTargetFps,
+            _shell.GpuReport.AllowTearingDirectFlipReady,
+            excludeFromCapture: IsLocalPreview,
+            _diagnostics,
+            frames,
+            input,
+            () => _shell.KeyboardMapping,
+            _session.Device.Platform,
+            actions,
+            paths => _dispatcher.TryEnqueue(() => _ = UploadDroppedFilesAsync(paths)),
+            fs => _dispatcher.TryEnqueue(() => { _isFullscreen = fs; PushHudState(); }),
+            rel => _dispatcher.TryEnqueue(() => { _relativeMouseLocked = rel; PushHudState(); }),
+            paused => _dispatcher.TryEnqueue(() => { _capturePaused = paused; PushHudState(wake: true); }));
+    }
+
+    private void OnRustDeskEvent(KfrRdEvent message)
+    {
+        if (message.Handle is not { } handle) return;
+        ulong current = Volatile.Read(ref _rdSession);
+        if (current != 0 && current != handle) return;
+
+        _dispatcher.TryEnqueue(async () =>
+        {
+            if (_rdSession == 0 && _starting) await _startTask;
+            if (_disconnectNotified || handle != _rdSession) return;
+            switch (message.Type)
+            {
+                case "session_2fa_required":
+                case "session_password_required":
+                case "session_state" when message.State is "auth_required" or "two_factor_required":
+                    _remoteAllowsInput = false;
+                    PushInputAvailability();
+                    if (_activeDialog is not null) _pendingChallenge = message;
+                    else await PromptForAuthenticationAsync(message);
+                    break;
+
+                case "session_state" when message.State == "reconnecting":
+                    _dropBatch?.ConnectionLost();
+                    _reconnecting = true;
+                    _mediaReady = false;
+                    PushInputAvailability();
+                    string retryText = message.Attempt is { } attempt && message.MaxAttempts is { } max
+                        ? $"正在重新连接（{attempt}/{max}）…"
+                        : "正在重新连接…";
+                    PushHudState(retryText, isHealthy: false, wake: true);
+                    break;
+
+                case "session_state" when message.State == "connected":
+                    if (_reconnecting) Interlocked.Increment(ref _renderGeneration);
+                    _reconnecting = false;
+                    _remoteAllowsInput = true;
+                    PushInputAvailability();
+                    PushHudState(_mediaReady ? "远端画面已连接" : "已连接，等待画面…", isHealthy: _mediaReady);
+                    _statsTimer.Start();
+                    await SyncInitialProfileAsync(handle);
+                    break;
+
+                case "session_state" when message.State is "closed" or "disconnected" or "error" or "failed":
+                    _dropBatch?.ConnectionLost();
+                    _mediaAttempt++;
+                    _mediaReady = false;
+                    _reconnecting = false;
+                    _remoteAllowsInput = false;
+                    PushInputAvailability();
+                    if (_activeDialog is { Tag: true } twoFaDialog)
+                    {
+                        _pendingChallenge = null;
+                        _activeDialog = null;
+                        twoFaDialog.Hide();
+                    }
+                    if (_activeDialog is not null && message.State == "error" &&
+                        string.IsNullOrWhiteSpace(message.ErrorMessage) && string.IsNullOrWhiteSpace(message.ErrorCode))
+                        break;
+                    PushHudState("连接已断开", isHealthy: false, wake: true);
+                    await ShowErrorDialogAsync(
+                        message.ErrorMessage ?? message.Error ?? "远端会话已断开，请检查对方设备状态后重试。",
+                        message.ErrorCode,
+                        message.ErrorDetail,
+                        message.DiagnosticReport);
+                    break;
+
+                case "route_changed" when message.RouteTag is { } route:
+                    _liveRouteTag = route;
+                    if (!string.IsNullOrWhiteSpace(message.TransportTier)) _liveTransportTier = message.TransportTier;
+                    _engineLabel = KfrRdPreferredEngine.SessionLabel(message.Engine, message.EngineFallbackReason);
+                    PushHudState();
+                    break;
+
+                case "quality":
+                    if (!string.IsNullOrWhiteSpace(message.RouteTag)) _liveRouteTag = message.RouteTag;
+                    if (!string.IsNullOrWhiteSpace(message.TransportTier)) _liveTransportTier = message.TransportTier;
+                    _engineLabel = KfrRdPreferredEngine.SessionLabel(message.Engine, message.EngineFallbackReason);
+                    PushHudState();
+                    break;
+
+                case "displays" when message.Displays is { } displays && message.ActiveIndex is { } active:
+                    _displays = displays;
+                    _activeDisplayIndex = active;
+                    PushHudState();
+                    break;
+
+                case "cursor_visibility" when message.Visible is { } visible:
+                    UpdateRemoteCursor(_remoteCursor with { Visible = visible });
+                    break;
+
+                case "cursor":
+                    var cursor = _remoteCursor with { Visible = message.Visible ?? _remoteCursor.Visible };
+                    if (message.Cursor is { } shape)
+                        cursor = long.TryParse(shape, out long id)
+                            ? cursor with { Bitmap = _cursorMetadataCache.FindBitmap(id) ?? cursor.Bitmap }
+                            : cursor with { Shape = shape, Bitmap = null };
+                    UpdateRemoteCursor(cursor);
+                    break;
+
+                case "cursor_shape" when message.CursorId is { } cursorId &&
+                    message.CursorWidth is { } cw && message.CursorHeight is { } ch &&
+                    message.ColorsBase64 is { } b64:
+                    var bitmap = _cursorMetadataCache.FindBitmap(cursorId) ?? RemoteHardwareCursorCache.Decode(
+                        cursorId, cw, ch, message.CursorHotX ?? 0, message.CursorHotY ?? 0, b64);
+                    if (bitmap is not null)
+                    {
+                        _cursorMetadataCache.GetOrCreate(bitmap, 96);
+                        UpdateRemoteCursor(_remoteCursor with { Bitmap = bitmap });
+                    }
+                    break;
+
+                case "clipboard" when message.Text is { } text:
+                    if (_clipboard is { } clip) await clip.ApplyRemoteTextAsync(text);
+                    break;
+
+                case "fs_job_progress":
+                case "fs_override_confirm":
+                    _dropBatch?.ApplyEvent(message);
+                    break;
+            }
+        });
+    }
+
+    private void UpdateRemoteCursor(RemoteCursorState cursor)
+    {
+        if (_remoteCursor == cursor) return;
+        _remoteCursor = cursor;
+        _window?.SetRemoteCursor(cursor);
+    }
+
+    private async void OnStatsTimerTick(object? sender, object e)
+    {
+        ulong handle = _rdSession;
+        if (handle == 0 || _pollingStats || !_mediaReady || _reconnecting) return;
+        _pollingStats = true;
+        try
+        {
+            var stats = await Task.Run(() => _shell.RustDesk.GetStats(handle));
+            if (_rdSession != handle || !_mediaReady || _reconnecting) return;
+            if (!string.IsNullOrWhiteSpace(stats.RouteTag)) _liveRouteTag = stats.RouteTag;
+            if (!string.IsNullOrWhiteSpace(stats.TransportTier)) _liveTransportTier = stats.TransportTier;
+            _engineLabel = stats.EngineLabel ?? _engineLabel;
+            string bitrate = StreamFormatting.FormatBitrate(stats);
+            _telemetryLine = $"{stats.Fps:F0} FPS · {stats.RttMs:F0} ms · {bitrate}";
+            string fec = stats.FecRecoveryRate is { } rate ? $" · FEC {rate * 100:F0}%" : "";
+            string ceiling = stats.EffectiveCeilingMbps is > 0 ? $"（上限 {stats.EffectiveCeilingMbps} Mbps）" : "";
+            _qualityLine = $"{stats.Codec} · {stats.Width}×{stats.Height} · {bitrate}{ceiling}{fec}";
+            PushHudState();
+
+            long now = Environment.TickCount64;
+            if (_lastPerfSampleMs is not { } prev || now - prev >= 1000)
+            {
+                _lastPerfSampleMs = now;
+                _ = Task.Run(() => _diagnostics.RecordPerfSample(stats.Fps, 0, 0, 0,
+                    (int)stats.Width, (int)stats.Height, stats.Codec, "remote",
+                    rttMs: stats.RttMs, bitrateKbps: stats.BitrateKbps));
+            }
+        }
+        catch (KfrRdBridgeException)
+        {
+            _statsTimer.Stop();
+        }
+        finally { _pollingStats = false; }
+    }
+
+    private async Task SyncInitialProfileAsync(ulong handle)
+    {
+        try
+        {
+            await ApplyPresetAsync(handle, _activePreset, _activeTargetFps);
+            if (_rdSession != handle || _disconnectNotified) return;
+            await _shell.RustDesk.SetPreferredCodecAsync(_shell.PreferredCodec, RpcPeerId, handle);
+            var bitrate = await _shell.RustDesk.GetStreamBitrateAsync();
+            var transport = await _shell.RustDesk.GetTransportModeAsync();
+            if (_rdSession == handle && !_disconnectNotified)
+            {
+                _activeBitrateMbps = bitrate.BitrateMbps;
+                _activeTransportMode = transport.Mode;
+                PushHudState();
+            }
+        }
+        catch (KfrRdBridgeException error)
+        {
+            if (_rdSession == handle && !_disconnectNotified) _window?.ShowNotice(error.Message);
+        }
+    }
+
+    private async Task ApplyPresetAsync(ulong handle, string preset, int targetFps)
+    {
+        await _presetChange.WaitAsync();
+        try
+        {
+            if (_rdSession != handle || _disconnectNotified || _activePreset != preset) return;
+            string effective = AppShellController.ResolveEffectivePreset(preset, _displayRefreshHz);
+            var result = await _shell.RustDesk.SetStreamPresetAsync(effective, RpcPeerId, handle);
+            if (_rdSession != handle || _disconnectNotified || _activePreset != preset) return;
+            if (!result.Ok) throw new KfrRdBridgeException("串流预设未设置。");
+            if (result.TargetFps != targetFps)
+                await Task.Run(() => _shell.RustDesk.SetFps(handle, (uint)targetFps));
+        }
+        finally { _presetChange.Release(); }
+    }
+
+    private async void SendDisplaySwitch(uint displayIndex)
+    {
+        ulong handle = _rdSession;
+        if (handle == 0 || !_mediaReady) return;
+        try
+        {
+            await Task.Run(() => _shell.RustDesk.SwitchDisplay(handle, displayIndex));
+            _activeDisplayIndex = displayIndex;
+            PushHudState();
+        }
+        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+    }
+
+    private async void SelectPreset(string preset)
+    {
+        int fps = AppShellController.PresetTargetFps(preset, _displayRefreshHz);
+        _activePreset = preset;
+        _activeTargetFps = fps;
+        _shell.SetStreamPreference(preset, fps);
+        PushHudState();
+        ulong handle = _rdSession;
+        if (handle == 0 || !_mediaReady) return;
+        try { await ApplyPresetAsync(handle, preset, fps); }
+        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+    }
+
+    private async void SelectBitrate(int mbps)
+    {
+        ulong handle = _rdSession;
+        if (handle == 0 || !_mediaReady) return;
+        try
+        {
+            var cur = await _shell.RustDesk.GetStreamBitrateAsync();
+            var res = await _shell.RustDesk.SetStreamBitrateAsync(mbps, cur.Chroma444, RpcPeerId, handle);
+            if (res.Ok) { _activeBitrateMbps = res.BitrateMbps; PushHudState(); }
+        }
+        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+    }
+
+    private async void SelectTransport(string mode)
+    {
+        ulong handle = _rdSession;
+        if (handle == 0 || !_mediaReady) return;
+        try
+        {
+            var res = await _shell.RustDesk.SetTransportModeAsync(mode, RpcPeerId, handle);
+            if (res.Ok) { _activeTransportMode = res.Mode; PushHudState(); }
+        }
+        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+    }
+
+    private async void TogglePrivacy()
+    {
+        ulong handle = _rdSession;
+        if (handle == 0 || !_mediaReady) return;
+        bool next = !_privacyEnabled;
+        try
+        {
+            await Task.Run(() => _shell.RustDesk.SetPrivacyMode(handle, next));
+            _privacyEnabled = next;
+            PushHudState();
+        }
+        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+    }
+
+    private async void ToggleMute()
+    {
+        ulong handle = _rdSession;
+        if (handle == 0 || !_mediaReady) return;
+        bool next = !_audioMuted;
+        try
+        {
+            await Task.Run(() => _shell.RustDesk.SetAudioMute(handle, next));
+            _audioMuted = next;
+            PushHudState();
+        }
+        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+    }
+
+    private void ToggleClipboard()
+    {
+        _clipboardSyncEnabled = !_clipboardSyncEnabled;
+        UpdateClipboardSync();
+        PushHudState();
+    }
+
+    internal void SetViewOnly(bool viewOnly)
+    {
+        if (!MayControl || _isViewOnly == viewOnly) return;
+        _isViewOnly = viewOnly;
+        _window?.SetViewOnly(_isViewOnly);
+        PushInputAvailability();
+        PushHudState(wake: true);
+    }
+
+    private void ToggleViewOnly() => SetViewOnly(!_isViewOnly);
+
+    private void SendSystemKeyChord(StreamKeyChord chord)
+    {
+        if (!AllowRemoteInput || _input is not { } input) return;
+        switch (chord)
+        {
+            case StreamKeyChord.Sas:
+                ulong handle = _rdSession;
+                if (handle != 0) _ = Task.Run(() => _shell.RustDesk.SendSas(handle));
+                break;
+            case StreamKeyChord.WinOrCmd:
+                input.SendKey(0xE05B, true, 0x08);
+                input.SendKey(0xE05B, false, 0x00);
+                break;
+            case StreamKeyChord.AltTab:
+                input.SendKey(0x0038, true, 0x04);
+                input.SendKey(0x000F, true, 0x04);
+                input.SendKey(0x000F, false, 0x04);
+                input.SendKey(0x0038, false, 0x00);
+                break;
+            case StreamKeyChord.LockScreen:
+                if (_session.Device.Platform == DevicePlatform.Macos)
+                {
+                    input.SendKey(0x001D, true, 0x02);
+                    input.SendKey(0xE05B, true, 0x0A);
+                    input.SendKey(0x0010, true, 0x0A);
+                    input.SendKey(0x0010, false, 0x0A);
+                    input.SendKey(0xE05B, false, 0x02);
+                    input.SendKey(0x001D, false, 0x00);
+                }
+                else
+                {
+                    input.SendKey(0xE05B, true, 0x08);
+                    input.SendKey(0x0026, true, 0x08);
+                    input.SendKey(0x0026, false, 0x08);
+                    input.SendKey(0xE05B, false, 0x00);
+                }
+                break;
+        }
+    }
+
+    private async Task UploadDroppedFilesAsync(string[] paths)
+    {
+        if (_dropUploading || _rdSession == 0 || !AllowRemoteInput) return;
+        ulong handle = _rdSession;
+        var items = paths
+            .Where(p => !string.IsNullOrWhiteSpace(p) && (File.Exists(p) || Directory.Exists(p)))
+            .Select(p =>
+            {
+                string name = Path.GetFileName(p.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                return new FileTransferBatch.Item(name, p, name);
+            })
+            .Where(item => !string.IsNullOrWhiteSpace(item.Name))
+            .ToArray();
+        if (items.Length == 0) return;
+
+        _dropUploading = true;
+        _window?.ShowNotice($"正在发送 {items.Length} 项文件…");
+        var batch = _dropBatch = new FileTransferBatch(_shell.RustDesk, handle, () => { });
+        string currentLabel = "";
+        batch.JobEvent += ev =>
+        {
+            if (ev.Type == "fs_override_confirm" && ev.JobId is { } job && ev.FileNumber is { } num)
+            {
+                string label = currentLabel;
+                IntPtr ownerHwnd = _window?.NativeHwnd ?? IntPtr.Zero;
+                _ = Task.Run(async () =>
+                {
+                    bool overwrite = MessageBoxW(ownerHwnd,
+                        $"远端已存在同名文件（{label}），是否覆盖？",
+                        "文件传输冲突", MB_YESNO | MB_ICONQUESTION) == IDYES;
+                    try { await batch.ConfirmOverwriteAsync(job, num, overwrite, upload: true); }
+                    catch (KfrRdBridgeException error)
+                    {
+                        _dispatcher.TryEnqueue(() => _window?.ShowNotice(error.Message));
+                    }
+                });
+                return;
+            }
+            if (ev.TotalSize is > 0)
+            {
+                double pct = Math.Clamp((ev.FinishedSize ?? 0) * 100.0 / ev.TotalSize.Value, 0, 100);
+                _window?.ShowNotice($"{currentLabel} · {pct:0}%");
+            }
+        };
+        try
+        {
+            await batch.RunAsync(items, upload: true, (item, index) =>
+            {
+                currentLabel = $"{index + 1}/{items.Length} {item.Name}";
+                _window?.ShowNotice($"发送中：{currentLabel}");
+            });
+            _window?.ShowNotice($"已发送 {items.Length} 项到远端");
+        }
+        catch (Exception ex) { _window?.ShowNotice($"文件发送失败：{ex.Message}"); }
+        finally
+        {
+            _dropUploading = false;
+            _dropBatch = null;
+        }
+    }
+
+    private async Task PromptForAuthenticationAsync(KfrRdEvent challenge)
+    {
+        if (_getDialogXamlRoot() is not { } xamlRoot) { await RequestCloseAsync(); return; }
+        _activateMainWindow();
+        bool twoFactor = challenge.Type == "session_2fa_required" || challenge.State == "two_factor_required";
+        var secret = new PasswordBox
+        {
+            Header = twoFactor ? "6 位数字验证码" : "设备密码",
+            MaxLength = twoFactor ? 6 : 1024,
+        };
+        var trust = new CheckBox { Content = "信任此设备" };
+        var body = new StackPanel { Spacing = 8 };
+        if (!string.IsNullOrWhiteSpace(challenge.Prompt)) body.Children.Add(UiFactory.Caption(challenge.Prompt));
+        else if (challenge.IsRetry == true) body.Children.Add(UiFactory.Caption("密码验证失败，请重新输入。"));
+        body.Children.Add(secret);
+        if (twoFactor && challenge.CanRemember != false) body.Children.Add(trust);
+        var feedback = UiFactory.Caption("");
+        body.Children.Add(feedback);
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            Title = $"{_session.Device.DisplayName} · {(twoFactor ? "双重验证" : "输入远端密码")}",
+            Content = body,
+            PrimaryButtonText = "提交",
+            CloseButtonText = "取消",
+            IsPrimaryButtonEnabled = false,
+            Tag = twoFactor,
+        };
+        secret.PasswordChanged += (_, _) => dialog.IsPrimaryButtonEnabled = twoFactor
+            ? secret.Password.Length == 6 && secret.Password.All(char.IsAsciiDigit)
+            : secret.Password.Length > 0;
+        ulong handle = _rdSession;
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            if (!twoFactor) return;
+            var deferral = args.GetDeferral();
+            string code = secret.Password;
+            bool trusted = trust.IsChecked == true;
+            try { await Task.Run(() => _shell.RustDesk.SubmitTwoFactor(handle, code, trusted)); }
+            catch (KfrRdBridgeException error) { args.Cancel = true; feedback.Text = error.Message; }
+            finally { deferral.Complete(); }
+        };
+
+        _activeDialog = dialog;
+        ContentDialogResult result;
+        bool stillCurrent;
+        try
+        {
+            result = await dialog.ShowAsync();
+            stillCurrent = ReferenceEquals(_activeDialog, dialog);
+        }
+        catch (COMException error)
+        {
+            System.Diagnostics.Trace.TraceWarning($"无法弹出验证对话框：{error.Message}");
+            secret.Password = "";
+            return;
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeDialog, dialog)) _activeDialog = null;
+        }
+        if (!stillCurrent || _disconnectNotified || handle != _rdSession) { secret.Password = ""; return; }
+        if (result != ContentDialogResult.Primary) { secret.Password = ""; await RequestCloseAsync(); return; }
+        if (!twoFactor && _target is { } target)
+        {
+            _target = target with { Password = secret.Password };
+            _pendingChallenge = null;
+            Start();
+        }
+        else if (_pendingChallenge is { } pending)
+        {
+            _pendingChallenge = null;
+            await PromptForAuthenticationAsync(pending);
+        }
+        else
+        {
+            _remoteAllowsInput = true;
+            PushInputAvailability();
+            _window?.ActivateWindow();
+        }
+        secret.Password = "";
+    }
+
+    private async Task ShowErrorDialogAsync(
+        string message, string? errorCode = null, string? errorDetail = null, string? diagnosticReport = null)
+    {
+        if (_disconnectNotified || _activeDialog is not null || _getDialogXamlRoot() is not { } xamlRoot) return;
+        _activateMainWindow();
+        string? payload = !string.IsNullOrWhiteSpace(diagnosticReport)
+            ? diagnosticReport
+            : (!string.IsNullOrWhiteSpace(errorDetail)
+                ? $"Error Code: {errorCode ?? "KFR-CONN-1000"}\nSummary: {message}\nDetail: {errorDetail}"
+                : null);
+
+        var body = new StackPanel { Spacing = 8 };
+        if (!string.IsNullOrWhiteSpace(errorCode)) body.Children.Add(UiFactory.Caption($"错误码：{errorCode}"));
+        body.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
+        if (!string.IsNullOrWhiteSpace(payload))
+        {
+            var copyBtn = UiFactory.SecondaryButton("复制诊断信息", (_, _) =>
+            {
+                try
+                {
+                    var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+                    pkg.SetText(payload);
+                    Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+                }
+                catch (COMException error)
+                {
+                    System.Diagnostics.Trace.TraceWarning($"无法复制诊断信息：{error.Message}");
+                }
+            });
+            body.Children.Add(copyBtn);
+        }
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            Title = $"{_session.Device.DisplayName} · 连接中断",
+            Content = body,
+            PrimaryButtonText = "重试连接",
+            CloseButtonText = "关闭",
+        };
+        _activeDialog = dialog;
+        ContentDialogResult res;
+        try { res = await dialog.ShowAsync(); }
+        catch (COMException error)
+        {
+            System.Diagnostics.Trace.TraceWarning($"无法弹出连接错误对话框：{error.Message}");
+            return;
+        }
+        finally { if (ReferenceEquals(_activeDialog, dialog)) _activeDialog = null; }
+        if (_disconnectNotified) return;
+        if (res == ContentDialogResult.Primary) Start();
+        else await RequestCloseAsync();
+    }
+
+    private void OnKeyboardMappingChanged(KeyboardMapping mapping)
+    {
+        _window?.SetKeyboardMapping(mapping);
+        PushHudState();
+    }
+
+    private void PushInputAvailability()
+    {
+        _window?.SetRemoteInputEnabled(AllowRemoteInput);
+        UpdateClipboardSync();
+    }
+
+    private void UpdateClipboardSync() =>
+        _clipboard?.SetEnabled(AllowRemoteInput && _clipboardSyncEnabled);
+
+    private void PushHudState(string? status = null, bool? isHealthy = null, bool wake = false) =>
+        _window?.UpdateHud(BuildHudState(status, isHealthy), wake);
+
+    private NativeHudState BuildHudState(string? status = null, bool? isHealthy = null) => new(
+        DeviceName: _session.Device.DisplayName,
+        StatusText: status ?? (_mediaReady ? "远端画面已连接" : "正在连接远端设备…"),
+        IsHealthy: isHealthy ?? (_mediaReady || IsLocalPreview),
+        RouteLabel: IsLocalPreview ? "本机预览" : StreamFormatting.TransportLabel(_liveTransportTier ?? _liveRouteTag),
+        EngineLabel: _engineLabel,
+        TelemetryLine: _telemetryLine,
+        QualityLine: _qualityLine,
+        Displays: _displays,
+        ActiveDisplayIndex: _activeDisplayIndex,
+        ActivePreset: _activePreset,
+        TargetFps: _activeTargetFps,
+        BitrateMbps: _activeBitrateMbps,
+        TransportMode: _activeTransportMode,
+        IsLocalPreview: IsLocalPreview,
+        MayControl: MayControl,
+        IsViewOnly: _isViewOnly,
+        PrivacyActive: _privacyEnabled,
+        Muted: _audioMuted,
+        ClipboardSync: _clipboardSyncEnabled,
+        RelativeMouseLocked: _relativeMouseLocked,
+        IsFullscreen: _isFullscreen,
+        CapturePaused: _capturePaused,
+        KeyboardMapping: _shell.KeyboardMapping);
+
+    private void StopRemoteSession()
+    {
+        _statsTimer.Stop();
+        _mediaReady = false;
+        _reconnecting = false;
+        _lastPerfSampleMs = null;
+        _clipboard?.Dispose();
+        _clipboard = null;
+        _dropBatch?.ConnectionLost();
+        _dropBatch = null;
+        ulong handle = _rdSession;
+        if (handle == 0) return;
+        var input = _input;
+        var frames = _frames;
+        input?.DiscardPendingActions();
+        _window?.SetRemoteInput(null);
+        _window?.SetRemoteInputEnabled(false);
+        _rdSession = 0;
+        _input = null;
+        _frames = null;
+        _cleanupTask = Task.Run(async () =>
+        {
+            _diagnostics.Log("INFO", "connection", "disconnect_requested");
+            try
+            {
+                if (input is not null) await input.StopAsync();
+            }
+            finally
+            {
+                try { _shell.RustDesk.Disconnect(handle); }
+                finally { frames?.Dispose(); }
+            }
+        });
+    }
+
+    private async Task CloseAsync()
+    {
+        if (_disconnectNotified) return;
+        _disconnectNotified = true;
+        _statsTimer.Stop();
+        _shell.KeyboardMappingChanged -= OnKeyboardMappingChanged;
+        if (!IsLocalPreview) _shell.RustDesk.EventReceived -= OnRustDeskEvent;
+        _activeDialog?.Hide();
+
+        var win = _window;
+        _window = null;
+        win?.Close();
+        StopRemoteSession();
+        try { await Task.WhenAll(_startTask, _cleanupTask, win?.Completion ?? Task.CompletedTask); }
+        catch (Exception ex) { System.Diagnostics.Trace.TraceError(ex.Message); }
+        _cursorMetadataCache.Dispose();
+        _onClosed(this);
+    }
+}

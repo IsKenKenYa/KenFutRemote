@@ -1,8 +1,10 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// Launches an independent pure Win32 HWND outside WinUI 3 XAML composition so the
-// native D3D11 FLIP_DISCARD renderer preserves DirectFlip / Independent Flip.
+// Single native Win32 HWND remote-control window hosting D3D11 FLIP_DISCARD + DirectFlip,
+// native hardware cursor (WM_SETCURSOR), WH_KEYBOARD_LL, WM_INPUT relative mouse,
+// IME composition, Explorer drag-drop (WM_DROPFILES), and minimal auto-hiding Win32 HUD.
 
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using KenFutRemote.WinUI.Diagnostics;
@@ -18,24 +20,37 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const uint WS_VISIBLE = 0x10000000;
     private const uint WS_POPUP = 0x80000000;
     private const int SW_SHOW = 5;
-    private const uint WM_SIZE = 0x0005;
-    private const uint WM_CLOSE = 0x0010;
-    private const uint WM_KILLFOCUS = 0x0008;
-    private const uint WM_CAPTURECHANGED = 0x0215;
-    private const uint WM_SETCURSOR = 0x0020;
-    private const uint WM_DPICHANGED = 0x02E0;
-    private const int HTCLIENT = 1;
-    private const uint WM_SURFACE_STOPPED = 0x8001;
-    private const uint WM_SET_REMOTE_CURSOR = 0x8002;
-    private const uint WM_RELEASE_REMOTE_INPUT = 0x8003;
+    private const int SW_RESTORE = 9;
     private const uint WM_DESTROY = 0x0002;
+    private const uint WM_MOVE = 0x0003;
+    private const uint WM_SIZE = 0x0005;
+    private const uint WM_ACTIVATE = 0x0006;
+    private const uint WM_SETFOCUS = 0x0007;
+    private const uint WM_KILLFOCUS = 0x0008;
+    private const uint WM_PAINT = 0x000F;
+    private const uint WM_CLOSE = 0x0010;
+    private const uint WM_ERASEBKGND = 0x0014;
+    private const uint WM_SETCURSOR = 0x0020;
     private const uint WM_KEYDOWN = 0x0100;
     private const uint WM_KEYUP = 0x0101;
+    private const uint WM_CHAR = 0x0102;
     private const uint WM_SYSKEYDOWN = 0x0104;
     private const uint WM_SYSKEYUP = 0x0105;
+    private const uint WM_IME_STARTCOMPOSITION = 0x010D;
+    private const uint WM_IME_ENDCOMPOSITION = 0x010E;
+    private const uint WM_IME_COMPOSITION = 0x010F;
+    private const uint WM_MOUSEMOVE = 0x0200;
+    private const uint WM_CAPTURECHANGED = 0x0215;
+    private const uint WM_DROPFILES = 0x0233;
+    private const uint WM_DPICHANGED = 0x02E0;
+    private const int HTCLIENT = 1;
+    private const int WA_INACTIVE = 0;
     private const int VK_ESCAPE = 0x1B;
     private const int VK_F11 = 0x7A;
+    private const int VK_M = 0x4D;
+    private const int VK_H = 0x48;
     private const int VK_O = 0x4F;
+    private const int VK_SHIFT = 0x10;
     private const int GWL_STYLE = -16;
     private const uint SWP_NOMOVE = 0x0002;
     private const uint SWP_NOZORDER = 0x0004;
@@ -50,146 +65,26 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const uint LR_DEFAULTSIZE = 0x0040;
     private const int DefaultWidth = 1280, DefaultHeight = 760;
     private const uint DefaultDpi = 96;
+    private const int TRANSPARENT = 1;
+    private const uint DT_SINGLELINE = 0x0020;
+    private const uint DT_VCENTER = 0x0004;
+    private const uint DT_CENTER = 0x0001;
+
+    private const uint WM_SURFACE_STOPPED = 0x8001;
+    private const uint WM_SET_REMOTE_CURSOR = 0x8002;
+    private const uint WM_RELEASE_REMOTE_INPUT = 0x8003;
+    private const uint WM_UPDATE_HUD = 0x8004;
+    private const uint WM_SHOW_NOTICE = 0x8005;
+    private const uint WM_TOGGLE_FULLSCREEN = 0x8006;
+    private const uint WM_TOGGLE_RELATIVE_MOUSE = 0x8007;
+    private const uint WM_ACTIVATE_WINDOW = 0x8008;
+    private const uint WM_UPDATE_MAPPING = 0x8009;
+    private const uint WM_OPEN_HUD_MENU = 0x800A;
 
     private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct WNDCLASSEXW
-    {
-        public uint cbSize;
-        public uint style;
-        public IntPtr lpfnWndProc;
-        public int cbClsExtra;
-        public int cbWndExtra;
-        public IntPtr hInstance;
-        public IntPtr hIcon;
-        public IntPtr hCursor;
-        public IntPtr hbrBackground;
-        public string? lpszMenuName;
-        public string lpszClassName;
-        public IntPtr hIconSm;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MSG
-    {
-        public IntPtr hwnd;
-        public uint message;
-        public IntPtr wParam;
-        public IntPtr lParam;
-        public uint time;
-        public int ptX;
-        public int ptY;
-        public uint lPrivate;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RECT
-    {
-        public int Left, Top, Right, Bottom;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT { public int X, Y; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MONITORINFO
-    {
-        public uint cbSize;
-        public RECT rcMonitor;
-        public RECT rcWork;
-        public uint dwFlags;
-    }
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern ushort RegisterClassExW(in WNDCLASSEXW lpwcx);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr CreateWindowExW(
-        uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
-        int x, int y, int nWidth, int nHeight,
-        IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
-
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool SetWindowTextW(IntPtr hWnd, string lpString);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
-
-    [DllImport("user32.dll")]
-    private static extern uint GetDpiForSystem();
-
-    [DllImport("user32.dll")]
-    private static extern uint GetDpiForWindow(IntPtr hwnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetCursorPos(out POINT point);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr WindowFromPoint(POINT point);
-
-    [DllImport("user32.dll")]
-    private static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-    [DllImport("user32.dll")]
-    private static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
-
-    [DllImport("user32.dll")]
-    private static extern bool TranslateMessage(in MSG lpMsg);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr DispatchMessageW(in MSG lpMsg);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern void PostQuitMessage(int nExitCode);
-
-    [DllImport("user32.dll")]
-    private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern bool DestroyWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr LoadCursorW(IntPtr hInstance, IntPtr lpCursorName);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SetCursor(IntPtr hCursor);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr LoadImageW(IntPtr hInst, string name, uint type, int cx, int cy, uint fuLoad);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr GetModuleHandleW(string? lpModuleName);
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
-
     private static bool _classRegistered;
-    private static readonly object _classLock = new();
+    private static readonly object ClassLock = new();
     private static readonly ConcurrentDictionary<IntPtr, DirectFlipStreamWindow> Windows = new();
     private static readonly WndProcDelegate WindowProc = DispatchWindowMessage;
     private const string ClassName = "KenFutRemoteDirectFlipHwnd";
@@ -199,10 +94,25 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private RustDeskStreamFrames? _rustDeskFrames;
     private D3D11VideoSurface? _remoteSurface;
     private DirectFlipStreamInput? _remoteInput;
+    private Win32KeyboardHook? _keyboardHook;
+    private readonly Win32RelativeMouseLock _relativeMouseLock = new();
+    private NativeStreamHud? _hud;
+    private NativeHudActions? _hudActions;
+    private NativeHudState _hudState = new("远端设备");
+    private Action<string[]>? _onFilesDropped;
+    private Action<bool>? _onFullscreenChanged;
+    private Action<bool>? _onRelativeMouseChanged;
+    private Action<bool>? _onCapturePausedChanged;
+    private Func<KeyboardMapping>? _readMapping;
+    private DevicePlatform _targetPlatform;
+    private string? _pendingNotice;
     private volatile bool _remoteInputEnabled;
+    private volatile bool _mayControl;
+    private volatile bool _isViewOnly;
     private bool _stoppingSurface;
     private volatile bool _closeRequested;
     private bool _isFullscreen;
+    private bool _isFocused;
     private volatile bool _showDetailedTelemetryInTitle;
     private RECT _windowedRect;
     private RemoteCursorState _remoteCursor = new();
@@ -210,9 +120,11 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private IntPtr _windowCursor;
     private IntPtr _nativeHwnd;
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public IntPtr NativeHwnd => Volatile.Read(ref _nativeHwnd);
     internal Task Completion => _completion.Task;
+    internal Task<bool> SurfaceReady => _ready.Task;
     internal string? FailureMessage { get; private set; }
     public event Action? Closed;
 
@@ -220,34 +132,113 @@ public sealed class DirectFlipStreamWindow : IDisposable
     {
         _remoteInputEnabled = enabled;
         IntPtr hwnd = NativeHwnd;
-        if (!enabled && hwnd != IntPtr.Zero && !PostMessageW(hwnd, WM_RELEASE_REMOTE_INPUT, IntPtr.Zero, IntPtr.Zero))
-            Trace.TraceWarning("独立显示窗口未收到释放输入通知。");
+        if (hwnd != IntPtr.Zero && !_closeRequested)
+            PostMessageW(hwnd, WM_RELEASE_REMOTE_INPUT, enabled ? (IntPtr)1 : IntPtr.Zero, IntPtr.Zero);
+    }
+
+    internal void SetViewOnly(bool viewOnly)
+    {
+        _isViewOnly = viewOnly;
+        SetRemoteInputEnabled(_remoteInputEnabled);
+    }
+
+    internal void SetKeyboardMapping(KeyboardMapping mapping)
+    {
+        IntPtr hwnd = NativeHwnd;
+        if (hwnd != IntPtr.Zero && !_closeRequested)
+            PostMessageW(hwnd, WM_UPDATE_MAPPING, mapping.PassSystemShortcuts ? (IntPtr)1 : IntPtr.Zero, IntPtr.Zero);
     }
 
     internal void SetRemoteCursor(RemoteCursorState cursor)
     {
         Volatile.Write(ref _remoteCursor, cursor);
         IntPtr hwnd = NativeHwnd;
-        if (hwnd != IntPtr.Zero && !_closeRequested &&
-            !PostMessageW(hwnd, WM_SET_REMOTE_CURSOR, IntPtr.Zero, IntPtr.Zero))
-            Trace.TraceWarning("独立显示窗口未收到光标变更通知。");
+        if (hwnd != IntPtr.Zero && !_closeRequested)
+            PostMessageW(hwnd, WM_SET_REMOTE_CURSOR, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    internal void UpdateHud(NativeHudState state, bool wake = false)
+    {
+        Volatile.Write(ref _hudState, state);
+        IntPtr hwnd = NativeHwnd;
+        if (hwnd != IntPtr.Zero && !_closeRequested)
+            PostMessageW(hwnd, WM_UPDATE_HUD, wake ? (IntPtr)1 : IntPtr.Zero, IntPtr.Zero);
+    }
+
+    internal void ShowNotice(string text)
+    {
+        Volatile.Write(ref _pendingNotice, text);
+        IntPtr hwnd = NativeHwnd;
+        if (hwnd != IntPtr.Zero && !_closeRequested)
+            PostMessageW(hwnd, WM_SHOW_NOTICE, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    internal void ToggleFullscreen()
+    {
+        IntPtr hwnd = NativeHwnd;
+        if (hwnd != IntPtr.Zero && !_closeRequested)
+            PostMessageW(hwnd, WM_TOGGLE_FULLSCREEN, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    internal void ToggleRelativeMouse()
+    {
+        IntPtr hwnd = NativeHwnd;
+        if (hwnd != IntPtr.Zero && !_closeRequested)
+            PostMessageW(hwnd, WM_TOGGLE_RELATIVE_MOUSE, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    internal void ActivateWindow()
+    {
+        IntPtr hwnd = NativeHwnd;
+        if (hwnd != IntPtr.Zero && !_closeRequested)
+            PostMessageW(hwnd, WM_ACTIVATE_WINDOW, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    internal void SetRemoteInput(IStreamInputSink? sink)
+    {
+        Volatile.Write(ref _rawInputSink, sink);
+        DirectFlipStreamInput? router = sink is not null && _readMapping is { } readMapping
+            ? new DirectFlipStreamInput(sink, () => _remoteSurface?.PresentedVideoSize ?? default, readMapping, _targetPlatform)
+            : null;
+        Volatile.Write(ref _remoteInput, router);
     }
 
     internal void Launch(
-        string deviceName, int targetFps, bool allowTearing, bool excludeFromCapture,
-        WindowsDiagnosticsManager diagnostics, RustDeskStreamFrames? rustDeskFrames,
-        IStreamInputSink? input, Func<KeyboardMapping> readMapping, DevicePlatform targetPlatform)
+        NativeHudState initialHud,
+        int targetFps,
+        bool allowTearing,
+        bool excludeFromCapture,
+        WindowsDiagnosticsManager diagnostics,
+        RustDeskStreamFrames? rustDeskFrames,
+        IStreamInputSink? input,
+        Func<KeyboardMapping> readMapping,
+        DevicePlatform targetPlatform,
+        NativeHudActions hudActions,
+        Action<string[]> onFilesDropped,
+        Action<bool> onFullscreenChanged,
+        Action<bool> onRelativeMouseChanged,
+        Action<bool> onCapturePausedChanged)
     {
         if (_windowThread is not null) return;
+        _hudState = initialHud;
+        _hudActions = hudActions;
+        _onFilesDropped = onFilesDropped;
+        _onFullscreenChanged = onFullscreenChanged;
+        _onRelativeMouseChanged = onRelativeMouseChanged;
+        _onCapturePausedChanged = onCapturePausedChanged;
+        _readMapping = readMapping;
+        _targetPlatform = targetPlatform;
+        _mayControl = initialHud.MayControl;
+        _isViewOnly = initialHud.IsViewOnly;
         _rustDeskFrames = rustDeskFrames;
-        if (rustDeskFrames is not null && input is not null)
-            _remoteInput = new DirectFlipStreamInput(input, () => _remoteSurface?.PresentedVideoSize ?? default,
-                readMapping, targetPlatform);
+        if (rustDeskFrames is not null && input is not null) SetRemoteInput(input);
+
         _windowThread = new Thread(() =>
         {
-            try { WindowThreadMain(deviceName, targetFps, allowTearing, excludeFromCapture, diagnostics); }
+            try { WindowThreadMain(initialHud.DeviceName, targetFps, allowTearing, excludeFromCapture, diagnostics); }
             finally
             {
+                _ready.TrySetResult(false);
                 _cursorCache.Dispose();
                 _completion.TrySetResult();
                 Closed?.Invoke();
@@ -261,37 +252,25 @@ public sealed class DirectFlipStreamWindow : IDisposable
         _windowThread.Start();
     }
 
-
     public void Close()
     {
         _closeRequested = true;
-        var hwnd = NativeHwnd;
-        if (hwnd != IntPtr.Zero)
-        {
-            if (!PostMessageW(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
-                Trace.TraceWarning("无法关闭独立显示窗口。");
-        }
+        IntPtr hwnd = NativeHwnd;
+        if (hwnd != IntPtr.Zero) PostMessageW(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
     }
 
-    public void Dispose()
-    {
-        Close();
-    }
+    public void Dispose() => Close();
 
     private void WindowThreadMain(
-        string deviceName,
-        int targetFps,
-        bool allowTearing,
-        bool excludeFromCapture,
-        WindowsDiagnosticsManager diagnostics)
+        string deviceName, int targetFps, bool allowTearing, bool excludeFromCapture, WindowsDiagnosticsManager diagnostics)
     {
         IntPtr hInstance = GetModuleHandleW(null);
-        lock (_classLock)
+        lock (ClassLock)
         {
             if (!_classRegistered)
             {
-                string icoPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
-                IntPtr hIcon = System.IO.File.Exists(icoPath)
+                string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
+                IntPtr hIcon = File.Exists(icoPath)
                     ? LoadImageW(IntPtr.Zero, icoPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
                     : IntPtr.Zero;
                 var wc = new WNDCLASSEXW
@@ -306,53 +285,50 @@ public sealed class DirectFlipStreamWindow : IDisposable
                 };
                 _classRegistered = RegisterClassExW(in wc) != 0;
                 if (!_classRegistered)
-                    Trace.TraceError($"无法注册独立显示窗口（Win32 {Marshal.GetLastWin32Error()}）。");
+                    Trace.TraceError($"无法注册原生远控窗口（Win32 {Marshal.GetLastWin32Error()}）。");
             }
         }
         if (!_classRegistered)
         {
-            FailureMessage = "无法注册独立低延迟窗口，请重新打开应用后重试。";
+            FailureMessage = "无法注册原生远控窗口，请重新打开应用后重试。";
+            _ready.TrySetResult(false);
             return;
         }
 
         string baseTitle = _rustDeskFrames is null
-            ? $"{deviceName} · 独立低延迟窗口 [O 性能信息 · F11 全屏 · Esc 退出]"
-            : $"{deviceName} · 独立低延迟窗口 [F11 全屏 · 关闭窗口返回主控]";
+            ? $"{deviceName} · 本机预览 [O 性能信息 · F11 全屏 · Esc 退出]"
+            : $"{deviceName} · 远控画面";
         uint systemDpi = GetDpiForSystem();
         IntPtr hwnd = CreateWindowExW(
-            0,
-            ClassName,
-            baseTitle,
-            WS_OVERLAPPEDWINDOW,
+            0, ClassName, baseTitle, WS_OVERLAPPEDWINDOW,
             120, 80, ScaleWindowSize(DefaultWidth, systemDpi), ScaleWindowSize(DefaultHeight, systemDpi),
             IntPtr.Zero, IntPtr.Zero, hInstance, IntPtr.Zero);
 
         if (hwnd == IntPtr.Zero)
         {
-            Trace.TraceError($"无法创建独立显示窗口（Win32 {Marshal.GetLastWin32Error()}）。");
-            FailureMessage = "无法创建独立低延迟窗口，请重新打开应用后重试。";
+            Trace.TraceError($"无法创建原生远控窗口（Win32 {Marshal.GetLastWin32Error()}）。");
+            FailureMessage = "无法创建原生远控窗口，请重新打开应用后重试。";
+            _ready.TrySetResult(false);
             return;
         }
 
         Windows[hwnd] = this;
         Volatile.Write(ref _nativeHwnd, hwnd);
         uint windowDpi = GetDpiForWindow(hwnd);
-        if (windowDpi != 0 && windowDpi != systemDpi &&
-            !SetWindowPos(hwnd, IntPtr.Zero, 0, 0, ScaleWindowSize(DefaultWidth, windowDpi),
-                ScaleWindowSize(DefaultHeight, windowDpi), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
-            Trace.TraceWarning($"无法按显示器 DPI 调整独立显示窗口（Win32 {Marshal.GetLastWin32Error()}）。");
+        if (windowDpi != 0 && windowDpi != systemDpi)
+        {
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0,
+                ScaleWindowSize(DefaultWidth, windowDpi), ScaleWindowSize(DefaultHeight, windowDpi),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         UpdateWindowCursor(hwnd, windowDpi);
 
         int dark = 1;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
-
-        if (excludeFromCapture)
-        {
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        }
+        if (excludeFromCapture) SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        if (_rustDeskFrames is not null) DragAcceptFiles(hwnd, true);
 
         GetClientRect(hwnd, out var clientRect);
-
         uint width = (uint)Math.Max(64, clientRect.Right - clientRect.Left);
         uint height = (uint)Math.Max(64, clientRect.Bottom - clientRect.Top);
         if (_rustDeskFrames is { } frames)
@@ -361,22 +337,64 @@ public sealed class DirectFlipStreamWindow : IDisposable
             try
             {
                 surface.InitializeForHwnd(hwnd, width, height, allowTearing, bindPrimaryOutput: false, videoSupport: true);
-                if (!frames.AttachDirectFlipSurface(surface))
-                    throw new InvalidOperationException("远端会话已断开。");
+                if (!frames.AttachSurface(surface)) throw new InvalidOperationException("远端会话已关闭。");
                 _remoteSurface = surface;
             }
             catch (Exception ex)
             {
                 surface.Dispose();
-                FailureMessage = $"无法启动独立低延迟窗口：{ex.Message}";
+                FailureMessage = $"无法初始化 D3D11 远控窗口：{ex.Message}";
             }
         }
         else
         {
             StartLocalPreview(hwnd, width, height, deviceName, targetFps, allowTearing, diagnostics);
         }
+
+        if (_rustDeskFrames is not null && _mayControl && FailureMessage is null)
+        {
+            var hook = new Win32KeyboardHook(
+                hwnd,
+                (sc, down) =>
+                {
+                    if (AllowActiveRemoteInput && _remoteInput is { } input)
+                        input.SendScancode(sc, down);
+                },
+                () => _remoteInput?.ReleaseKeys(),
+                onToggleRelativeMouse: () => ToggleRelativeMouseOnThread(hwnd),
+                onToggleFullscreen: () => PostMessageW(hwnd, WM_TOGGLE_FULLSCREEN, IntPtr.Zero, IntPtr.Zero),
+                onOpenHudMenu: () => PostMessageW(hwnd, WM_OPEN_HUD_MENU, IntPtr.Zero, IntPtr.Zero))
+            {
+                IsViewOnly = _isViewOnly,
+                CaptureSystemShortcuts = _readMapping?.Invoke().PassSystemShortcuts ?? true,
+            };
+            hook.CapturePausedChanged += paused =>
+            {
+                if (paused) UnlockRelativeMouseOnThread();
+                _onCapturePausedChanged?.Invoke(paused);
+            };
+            try
+            {
+                hook.Install();
+                _keyboardHook = hook;
+            }
+            catch (Win32Exception error)
+            {
+                Trace.TraceWarning(error.Message);
+                hook.Dispose();
+            }
+        }
+
+        if (_hudActions is { } actions && FailureMessage is null)
+            _hud = new NativeStreamHud(hwnd, Volatile.Read(ref _hudState), WrapHudActions(hwnd, actions));
+
+        _ready.TrySetResult(FailureMessage is null);
         if (_closeRequested || FailureMessage is not null) Close();
-        else ShowWindow(hwnd, SW_SHOW);
+        else
+        {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+        }
 
         int messageResult;
         while ((messageResult = GetMessageW(out MSG msg, IntPtr.Zero, 0, 0)) > 0)
@@ -387,12 +405,44 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
         if (messageResult < 0)
         {
-            Trace.TraceError("独立显示窗口无法读取窗口消息。");
+            Trace.TraceError("原生远控窗口无法读取消息循环。");
             DestroyWindow(hwnd);
             StopSurface();
         }
+        _keyboardHook?.Dispose();
+        _keyboardHook = null;
+        UnlockRelativeMouseOnThread();
+        _hud?.Dispose();
+        _hud = null;
         Windows.TryRemove(hwnd, out _);
         Volatile.Write(ref _nativeHwnd, IntPtr.Zero);
+    }
+
+    private NativeHudActions WrapHudActions(IntPtr hwnd, NativeHudActions actions) => actions with
+    {
+        MenuOpenChanged = open =>
+        {
+            if (open)
+            {
+                UnlockRelativeMouseOnThread();
+                _remoteInput?.ReleaseAll(hwnd);
+            }
+            SyncKeyboardHookState();
+            actions.MenuOpenChanged(open);
+        },
+    };
+
+    private bool CanHookKeyboard =>
+        !_closeRequested && _remoteInputEnabled && !_isViewOnly && _isFocused && _hud?.IsMenuOpen != true;
+
+    private bool AllowActiveRemoteInput =>
+        CanHookKeyboard && _keyboardHook?.CapturePaused != true;
+
+    private void SyncKeyboardHookState()
+    {
+        if (_keyboardHook is not { } hook) return;
+        hook.IsViewOnly = _isViewOnly;
+        hook.InputActive = CanHookKeyboard;
     }
 
     private void StartLocalPreview(IntPtr hwnd, uint width, uint height, string deviceName, int targetFps, bool allowTearing,
@@ -401,31 +451,19 @@ public sealed class DirectFlipStreamWindow : IDisposable
         _loopback = new LocalSurfacePreview();
         _loopback.TelemetryUpdated += t =>
         {
-            string jank = StreamSessionWindow.ClassifyLoopbackJank(t);
+            string jank = StreamFormatting.ClassifyLoopbackJank(t);
             diagnostics.RecordPerfSample(t.RenderFps, t.CaptureFps, t.RenderMs, t.CaptureMs, t.CaptureWidth, t.CaptureHeight, t.PixelFormat, jank);
             if (NativeHwnd != IntPtr.Zero)
             {
                 string title = _showDetailedTelemetryInTitle
-                    ? $"{deviceName} · {t.RenderFps:F0} FPS (采集 {t.CaptureFps:F0}) · Ren {t.RenderMs:F2}ms / Cap {t.CaptureMs:F2}ms · Drop {t.DroppedFrames} · Cause={jank} · {t.PresentPath}"
-                    : $"{deviceName} · {t.RenderFps:F0} FPS · {t.CaptureWidth}×{t.CaptureHeight} · {t.PresentPath} · {t.GpuName}  [O 窗口标题归因 · F11 全屏 · Esc 退出]";
+                    ? $"{deviceName} · {t.RenderFps:F0} FPS (采集 {t.CaptureFps:F0}) · Ren {t.RenderMs:F2}ms / Cap {t.CaptureMs:F2}ms · Drop {t.DroppedFrames} · {t.PresentPath}"
+                    : $"{deviceName} · {t.RenderFps:F0} FPS · {t.CaptureWidth}×{t.CaptureHeight} · {t.PresentPath}  [O 详情 · F11 全屏 · Esc 退出]";
                 SetWindowTextW(NativeHwnd, title);
             }
         };
-
-        try
-        {
-            _loopback.StartForHwnd(
-                hwnd,
-                width,
-                height,
-                targetFps,
-                allowTearing);
-        }
-        catch (Exception ex)
-        {
-            FailureMessage = $"无法启动独立低延迟窗口：{ex.Message}";
-        }
-
+        _loopback.ErrorOccurred += err => ShowNotice($"本机预览异常：{err}");
+        try { _loopback.StartForHwnd(hwnd, width, height, targetFps, allowTearing); }
+        catch (Exception ex) { FailureMessage = $"无法启动本机预览：{ex.Message}"; }
     }
 
     private static IntPtr DispatchWindowMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam) =>
@@ -440,6 +478,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
         uint width = (uint)(rect.Right - rect.Left), height = (uint)(rect.Bottom - rect.Top);
         _remoteSurface?.RequestResize(width, height);
         _loopback?.RequestResize(width, height);
+        UpdateRelativeMouseClipOnThread(hwnd);
     }
 
     private void UpdateWindowCursor(IntPtr hwnd, uint dpi)
@@ -453,7 +492,8 @@ public sealed class DirectFlipStreamWindow : IDisposable
             if (handle == IntPtr.Zero) handle = RemoteHardwareCursorCache.GetSystemCursor(cursor.Shape);
         }
         _windowCursor = handle;
-        if (GetCursorPos(out var point) && WindowFromPoint(point) == hwnd &&
+        if (!_relativeMouseLock.IsLocked &&
+            GetCursorPos(out var point) && WindowFromPoint(point) == hwnd &&
             ScreenToClient(hwnd, ref point) && GetClientRect(hwnd, out var client) &&
             point.X >= client.Left && point.X < client.Right && point.Y >= client.Top && point.Y < client.Bottom)
             SetCursor(handle);
@@ -463,18 +503,61 @@ public sealed class DirectFlipStreamWindow : IDisposable
     {
         switch (msg)
         {
+            case WM_MOVE:
+                _hud?.OnOwnerBoundsChanged();
+                UpdateRelativeMouseClipOnThread(hWnd);
+                return IntPtr.Zero;
+
             case WM_SIZE:
                 RequestSurfaceResize(hWnd);
+                _hud?.OnOwnerBoundsChanged();
                 return IntPtr.Zero;
 
             case WM_DPICHANGED:
                 var suggested = Marshal.PtrToStructure<RECT>(lParam);
-                if (!SetWindowPos(hWnd, IntPtr.Zero, suggested.Left, suggested.Top,
-                        suggested.Right - suggested.Left, suggested.Bottom - suggested.Top, SWP_NOZORDER | SWP_NOACTIVATE))
-                    Trace.TraceWarning($"无法应用独立显示窗口的新 DPI（Win32 {Marshal.GetLastWin32Error()}）。");
+                SetWindowPos(hWnd, IntPtr.Zero, suggested.Left, suggested.Top,
+                    suggested.Right - suggested.Left, suggested.Bottom - suggested.Top, SWP_NOZORDER | SWP_NOACTIVATE);
                 RequestSurfaceResize(hWnd);
                 UpdateWindowCursor(hWnd, (uint)(wParam.ToInt64() & 0xFFFF));
+                _hud?.OnOwnerBoundsChanged();
                 return IntPtr.Zero;
+
+            case WM_ACTIVATE:
+                if ((wParam.ToInt64() & 0xFFFF) == WA_INACTIVE)
+                {
+                    UnlockRelativeMouseOnThread();
+                    _remoteInput?.ReleaseAll(hWnd);
+                    _hud?.OnOwnerDeactivated();
+                }
+                break;
+
+            case WM_SETFOCUS:
+                _isFocused = true;
+                SyncKeyboardHookState();
+                return IntPtr.Zero;
+
+            case WM_KILLFOCUS:
+                _isFocused = false;
+                UnlockRelativeMouseOnThread();
+                _remoteInput?.ReleaseAll(hWnd);
+                SyncKeyboardHookState();
+                return IntPtr.Zero;
+
+            case WM_ERASEBKGND:
+                return (IntPtr)1;
+
+            case WM_PAINT:
+                PaintWaitingCanvas(hWnd);
+                return IntPtr.Zero;
+
+            case Win32KeyboardHook.WmHotKey:
+                if (_keyboardHook?.HandleHotKeyMessage(wParam) == true) return IntPtr.Zero;
+                break;
+
+            case Win32RelativeMouseLock.WmInput:
+                if (_relativeMouseLock.IsLocked && AllowActiveRemoteInput && _remoteInput is not null)
+                    ForwardRelativeMouseOnThread(lParam);
+                break;
 
             case WM_KEYDOWN:
             case WM_KEYUP:
@@ -483,9 +566,13 @@ public sealed class DirectFlipStreamWindow : IDisposable
                 if (HandleKey(hWnd, msg, wParam, lParam)) return IntPtr.Zero;
                 break;
 
-            case WM_KILLFOCUS:
-            case WM_RELEASE_REMOTE_INPUT:
-                _remoteInput?.ReleaseAll(hWnd);
+            case WM_IME_STARTCOMPOSITION:
+            case WM_IME_ENDCOMPOSITION:
+            case WM_IME_COMPOSITION:
+            case WM_CHAR:
+                if (AllowActiveRemoteInput && _remoteInput is { } imeInput &&
+                    imeInput.HandleImeOrChar(hWnd, msg, wParam, lParam, _keyboardHook?.IsCapturing == true))
+                    return IntPtr.Zero;
                 break;
 
             case WM_CAPTURECHANGED:
@@ -495,28 +582,82 @@ public sealed class DirectFlipStreamWindow : IDisposable
             case WM_SETCURSOR:
                 if (_rustDeskFrames is not null && (lParam.ToInt64() & 0xFFFF) == HTCLIENT)
                 {
-                    SetCursor(_windowCursor);
+                    SetCursor(_relativeMouseLock.IsLocked ? IntPtr.Zero : _windowCursor);
                     return (IntPtr)1;
                 }
                 break;
+
+            case WM_DROPFILES:
+                HandleDropFiles(wParam);
+                return IntPtr.Zero;
 
             case WM_SET_REMOTE_CURSOR:
                 UpdateWindowCursor(hWnd, GetDpiForWindow(hWnd));
                 return IntPtr.Zero;
 
+            case WM_RELEASE_REMOTE_INPUT:
+                bool enabled = wParam != IntPtr.Zero;
+                if (!enabled || _isViewOnly)
+                {
+                    UnlockRelativeMouseOnThread();
+                    _remoteInput?.ReleaseAll(hWnd);
+                }
+                SyncKeyboardHookState();
+                return IntPtr.Zero;
+
+            case WM_UPDATE_MAPPING:
+                if (_keyboardHook is { } kh) kh.CaptureSystemShortcuts = wParam != IntPtr.Zero;
+                SyncKeyboardHookState();
+                return IntPtr.Zero;
+
+            case WM_UPDATE_HUD:
+                var nextHud = Volatile.Read(ref _hudState);
+                _hud?.UpdateState(nextHud, wake: wParam != IntPtr.Zero);
+                if (_rustDeskFrames is not null)
+                {
+                    string title = nextHud.IsHealthy && !string.IsNullOrWhiteSpace(nextHud.TelemetryLine)
+                        ? $"{nextHud.DeviceName} · {nextHud.TelemetryLine} · {nextHud.RouteLabel}"
+                        : $"{nextHud.DeviceName} · {nextHud.StatusText}";
+                    SetWindowTextW(hWnd, title);
+                }
+                if (_remoteSurface?.PresentedVideoSize.Width == 0) InvalidateRect(hWnd, IntPtr.Zero, false);
+                return IntPtr.Zero;
+
+            case WM_SHOW_NOTICE:
+                if (Volatile.Read(ref _pendingNotice) is { Length: > 0 } notice) _hud?.ShowNotice(notice);
+                return IntPtr.Zero;
+
+            case WM_TOGGLE_FULLSCREEN:
+                ToggleBorderlessFullscreen(hWnd);
+                return IntPtr.Zero;
+
+            case WM_TOGGLE_RELATIVE_MOUSE:
+                ToggleRelativeMouseOnThread(hWnd);
+                return IntPtr.Zero;
+
+            case WM_OPEN_HUD_MENU:
+                _hud?.ShowPopupMenu();
+                return IntPtr.Zero;
+
+            case WM_ACTIVATE_WINDOW:
+                ShowWindow(hWnd, SW_RESTORE);
+                SetForegroundWindow(hWnd);
+                return IntPtr.Zero;
+
             case WM_CLOSE:
                 _closeRequested = true;
+                UnlockRelativeMouseOnThread();
                 _remoteInput?.ReleaseAll(hWnd);
+                _hud?.Dispose();
+                _hud = null;
                 if (!_stoppingSurface)
                 {
                     _stoppingSurface = true;
-                    // Present 可能等待窗口线程处理消息，退出时也要继续处理消息。
                     _ = Task.Run(() =>
                     {
                         try { StopSurface(); }
                         catch (Exception ex) { Trace.TraceError(ex.Message); }
-                        if (!PostMessageW(hWnd, WM_SURFACE_STOPPED, IntPtr.Zero, IntPtr.Zero))
-                            Trace.TraceError("独立显示窗口未收到退出通知。");
+                        PostMessageW(hWnd, WM_SURFACE_STOPPED, IntPtr.Zero, IntPtr.Zero);
                     });
                 }
                 return IntPtr.Zero;
@@ -530,17 +671,144 @@ public sealed class DirectFlipStreamWindow : IDisposable
                 return IntPtr.Zero;
         }
 
-        if (!_closeRequested && _remoteInputEnabled && _remoteSurface is not null &&
+        if (msg == WM_MOUSEMOVE && !_relativeMouseLock.IsLocked)
+        {
+            int clientY = unchecked((short)(lParam.ToInt64() >> 16));
+            _hud?.OnOwnerPointerMoved(clientY, GetDpiForWindow(hWnd));
+        }
+
+        if (AllowActiveRemoteInput && _remoteSurface is not null &&
             _remoteInput?.HandleMouse(hWnd, msg, wParam, lParam) == true)
             return DirectFlipStreamInput.IsXButtonMessage(msg) ? (IntPtr)1 : IntPtr.Zero;
+
         return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
+
+    private void PaintWaitingCanvas(IntPtr hwnd)
+    {
+        IntPtr hdc = BeginPaint(hwnd, out var ps);
+        if (hdc == IntPtr.Zero) return;
+        try
+        {
+            if (_loopback is not null || (_remoteSurface?.PresentedVideoSize.Width ?? 0) != 0) return;
+            GetClientRect(hwnd, out var rect);
+            IntPtr brush = CreateSolidBrush(0x00120D0A); // BGR #0A0D12
+            uint dpi = GetDpiForWindow(hwnd);
+            IntPtr font = CreateFontW(-ScaleWindowSize(15, dpi), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI");
+            IntPtr oldFont = font != IntPtr.Zero ? SelectObject(hdc, font) : IntPtr.Zero;
+            try
+            {
+                FillRect(hdc, ref rect, brush);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, 0x00D8D0C8);
+                string text = Volatile.Read(ref _hudState).StatusText;
+                DrawTextW(hdc, text, text.Length, ref rect, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            }
+            finally
+            {
+                if (oldFont != IntPtr.Zero) SelectObject(hdc, oldFont);
+                if (font != IntPtr.Zero) DeleteObject(font);
+                if (brush != IntPtr.Zero) DeleteObject(brush);
+            }
+        }
+        finally { EndPaint(hwnd, in ps); }
+    }
+
+    private void HandleDropFiles(IntPtr hDrop)
+    {
+        try
+        {
+            uint count = DragQueryFileW(hDrop, 0xFFFFFFFF, null, 0);
+            if (count == 0) return;
+            var paths = new List<string>((int)count);
+            for (uint i = 0; i < count; i++)
+            {
+                uint length = DragQueryFileW(hDrop, i, null, 0);
+                if (length == 0) continue;
+                char[] buffer = new char[length + 1];
+                if (DragQueryFileW(hDrop, i, buffer, (uint)buffer.Length) > 0)
+                    paths.Add(new string(buffer, 0, (int)length));
+            }
+            if (paths.Count > 0) _onFilesDropped?.Invoke(paths.ToArray());
+        }
+        finally { DragFinish(hDrop); }
+    }
+
+    private void ToggleRelativeMouseOnThread(IntPtr hwnd)
+    {
+        if (_relativeMouseLock.NeedsRelease)
+        {
+            UnlockRelativeMouseOnThread();
+            return;
+        }
+        if (!AllowActiveRemoteInput || !Win32RelativeMouseLock.IsForegroundWindow(hwnd)) return;
+        if (!GetClientRect(hwnd, out var client)) return;
+        var (vw, vh) = _remoteSurface?.PresentedVideoSize ?? default;
+        if (!StreamPointerGeometry.TryGetVideoClientRect(client.Right - client.Left, client.Bottom - client.Top, vw, vh, out var clip))
+            return;
+        try
+        {
+            _relativeMouseLock.Lock(hwnd, clip);
+            if (_remoteInput is not null) _remoteInput.RelativeMouseLocked = _relativeMouseLock.IsLocked;
+            if (_relativeMouseLock.IsLocked) _hud?.SetSuppressed(true);
+            _onRelativeMouseChanged?.Invoke(_relativeMouseLock.IsLocked);
+        }
+        catch (Win32Exception error)
+        {
+            Trace.TraceWarning(error.Message);
+            _hud?.ShowNotice($"无法锁定相对鼠标（{error.NativeErrorCode}）");
+        }
+    }
+
+    private void UnlockRelativeMouseOnThread()
+    {
+        if (!_relativeMouseLock.NeedsRelease) return;
+        try { _relativeMouseLock.Unlock(); }
+        catch (Win32Exception error) { Trace.TraceWarning(error.Message); }
+        if (_remoteInput is not null) _remoteInput.RelativeMouseLocked = false;
+        _hud?.SetSuppressed(false);
+        _onRelativeMouseChanged?.Invoke(false);
+    }
+
+    private void UpdateRelativeMouseClipOnThread(IntPtr hwnd)
+    {
+        if (!_relativeMouseLock.IsLocked) return;
+        if (!GetClientRect(hwnd, out var client)) { UnlockRelativeMouseOnThread(); return; }
+        var (vw, vh) = _remoteSurface?.PresentedVideoSize ?? default;
+        if (!StreamPointerGeometry.TryGetVideoClientRect(client.Right - client.Left, client.Bottom - client.Top, vw, vh, out var clip))
+        {
+            UnlockRelativeMouseOnThread();
+            return;
+        }
+        try { _relativeMouseLock.UpdateClip(hwnd, clip); }
+        catch (Win32Exception error)
+        {
+            Trace.TraceWarning(error.Message);
+            UnlockRelativeMouseOnThread();
+        }
+    }
+
+    private void ForwardRelativeMouseOnThread(IntPtr rawInput)
+    {
+        if (_remoteInput is null) return;
+        if (GetRawInputSink() is not { } sink) return;
+        try { _relativeMouseLock.Forward(rawInput, sink); }
+        catch (Win32Exception error)
+        {
+            Trace.TraceWarning(error.Message);
+            UnlockRelativeMouseOnThread();
+        }
+    }
+
+    private IStreamInputSink? _rawInputSink;
+    internal void SetRawInputSink(IStreamInputSink? sink) => Volatile.Write(ref _rawInputSink, sink);
+    private IStreamInputSink? GetRawInputSink() => Volatile.Read(ref _rawInputSink);
 
     private void StopSurface()
     {
         if (Interlocked.Exchange(ref _remoteSurface, null) is { } surface)
         {
-            _rustDeskFrames?.DetachDirectFlipSurface(surface);
+            _rustDeskFrames?.DetachSurface(surface);
             surface.Dispose();
         }
         Interlocked.Exchange(ref _loopback, null)?.Dispose();
@@ -552,13 +820,23 @@ public sealed class DirectFlipStreamWindow : IDisposable
         bool down = message is WM_KEYDOWN or WM_SYSKEYDOWN;
         bool firstDown = down && (lParam.ToInt64() & (1L << 30)) == 0;
         bool local = _rustDeskFrames is null;
+
         if (key == VK_F11)
         {
             if (firstDown) ToggleBorderlessFullscreen(hwnd);
             return true;
         }
-        if ((local && key == VK_ESCAPE) ||
-            (!local && Win32KeyboardHook.IsPauseKey(key) && Win32KeyboardHook.IsCtrlAltDown()))
+        if (key == VK_H && firstDown && Win32KeyboardHook.IsCtrlAltDown() && GetKeyState(VK_SHIFT) < 0)
+        {
+            _hud?.ShowPopupMenu();
+            return true;
+        }
+        if (!local && key == VK_M && firstDown && Win32KeyboardHook.IsCtrlAltDown())
+        {
+            ToggleRelativeMouseOnThread(hwnd);
+            return true;
+        }
+        if (local && key == VK_ESCAPE)
         {
             if (firstDown) Close();
             return true;
@@ -568,7 +846,8 @@ public sealed class DirectFlipStreamWindow : IDisposable
             if (firstDown) _showDetailedTelemetryInTitle = !_showDetailedTelemetryInTitle;
             return true;
         }
-        if (!_closeRequested && _remoteInputEnabled && _remoteSurface is { } surface && _remoteInput is { } input)
+        if (_keyboardHook?.IsCapturing == true) return false;
+        if (AllowActiveRemoteInput && _remoteSurface is { } surface && _remoteInput is { } input)
         {
             if (!down || surface.PresentedVideoSize.Width != 0) input.SendKey(key, lParam, down);
             return true;
@@ -585,29 +864,121 @@ public sealed class DirectFlipStreamWindow : IDisposable
             if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), ref mi))
             {
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (IntPtr)unchecked((int)(WS_POPUP | WS_VISIBLE)));
-                SetWindowPos(
-                    hwnd,
-                    IntPtr.Zero,
-                    mi.rcMonitor.Left,
-                    mi.rcMonitor.Top,
-                    mi.rcMonitor.Right - mi.rcMonitor.Left,
-                    mi.rcMonitor.Bottom - mi.rcMonitor.Top,
+                SetWindowPos(hwnd, IntPtr.Zero, mi.rcMonitor.Left, mi.rcMonitor.Top,
+                    mi.rcMonitor.Right - mi.rcMonitor.Left, mi.rcMonitor.Bottom - mi.rcMonitor.Top,
                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
                 _isFullscreen = true;
+                _onFullscreenChanged?.Invoke(true);
+                _hud?.OnOwnerBoundsChanged();
             }
         }
         else
         {
             SetWindowLongPtrW(hwnd, GWL_STYLE, (IntPtr)(WS_OVERLAPPEDWINDOW | WS_VISIBLE));
-            SetWindowPos(
-                hwnd,
-                IntPtr.Zero,
-                _windowedRect.Left,
-                _windowedRect.Top,
+            SetWindowPos(hwnd, IntPtr.Zero, _windowedRect.Left, _windowedRect.Top,
                 Math.Max(640, _windowedRect.Right - _windowedRect.Left),
                 Math.Max(360, _windowedRect.Bottom - _windowedRect.Top),
                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             _isFullscreen = false;
+            _onFullscreenChanged?.Invoke(false);
+            _hud?.OnOwnerBoundsChanged();
         }
     }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WNDCLASSEXW
+    {
+        public uint cbSize, style;
+        public IntPtr lpfnWndProc;
+        public int cbClsExtra, cbWndExtra;
+        public IntPtr hInstance, hIcon, hCursor, hbrBackground;
+        public string? lpszMenuName;
+        public string lpszClassName;
+        public IntPtr hIconSm;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam, lParam;
+        public uint time;
+        public int ptX, ptY;
+        public uint lPrivate;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public uint cbSize;
+        public RECT rcMonitor, rcWork;
+        public uint dwFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct PAINTSTRUCT
+    {
+        public IntPtr hdc;
+        public int fErase;
+        public RECT rcPaint;
+        public int fRestore, fIncUpdate;
+        public fixed byte rgbReserved[32];
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ushort RegisterClassExW(in WNDCLASSEXW lpwcx);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWindowExW(uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
+        int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool SetWindowTextW(IntPtr hWnd, string lpString);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] private static extern uint GetDpiForSystem();
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] private static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+    [DllImport("user32.dll")] private static extern bool TranslateMessage(in MSG lpMsg);
+    [DllImport("user32.dll")] private static extern IntPtr DispatchMessageW(in MSG lpMsg);
+    [DllImport("user32.dll")] private static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern void PostQuitMessage(int nExitCode);
+    [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern IntPtr LoadCursorW(IntPtr hInstance, IntPtr lpCursorName);
+    [DllImport("user32.dll")] private static extern IntPtr SetCursor(IntPtr hCursor);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadImageW(IntPtr hInst, string name, uint type, int cx, int cy, uint fuLoad);
+    [DllImport("user32.dll")] private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+    [DllImport("user32.dll")] private static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+    [DllImport("user32.dll")] private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
+    [DllImport("user32.dll")] private static extern short GetKeyState(int vk);
+    [DllImport("user32.dll")] private static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
+    [DllImport("user32.dll")] private static extern IntPtr BeginPaint(IntPtr hwnd, out PAINTSTRUCT ps);
+    [DllImport("user32.dll")] private static extern bool EndPaint(IntPtr hwnd, in PAINTSTRUCT ps);
+    [DllImport("user32.dll")] private static extern int FillRect(IntPtr hdc, ref RECT rect, IntPtr brush);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int DrawTextW(IntPtr hdc, string text, int count, ref RECT rect, uint format);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandleW(string? lpModuleName);
+    [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    [DllImport("shell32.dll")] private static extern void DragAcceptFiles(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool accept);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] private static extern uint DragQueryFileW(IntPtr hDrop, uint iFile, [Out] char[]? lpszFile, uint cch);
+    [DllImport("shell32.dll")] private static extern void DragFinish(IntPtr hDrop);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateSolidBrush(uint color);
+    [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] private static extern int SetBkMode(IntPtr hdc, int mode);
+    [DllImport("gdi32.dll")] private static extern uint SetTextColor(IntPtr hdc, uint color);
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr CreateFontW(int h, int w, int esc, int ori, int weight, uint italic, uint under, uint strike, uint cs, uint outP, uint clipP, uint qual, uint pitch, string face);
 }

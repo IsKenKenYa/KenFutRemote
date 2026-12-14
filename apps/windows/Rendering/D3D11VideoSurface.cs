@@ -4,8 +4,6 @@
 
 using System.Runtime.InteropServices;
 using System.Text;
-using Microsoft.UI.Dispatching;
-using Microsoft.UI.Xaml.Controls;
 
 namespace KenFutRemote.WinUI.Rendering;
 
@@ -17,7 +15,6 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     internal static readonly Guid IID_ID3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
     private static readonly Guid IID_IDXGIResource = new("035f3ab4-482e-4e50-b41f-8a7f8bd8960b");
     private static readonly Guid IID_IDXGIKeyedMutex = new("9d8e1289-d7b3-465f-8126-250e349af85d");
-    private static readonly Guid IID_ISwapChainPanelNative = new("63aad0b8-7c24-40ff-85a8-640d944cc325");
     private static readonly Guid IID_IDXGIDevice = new("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
     private static readonly Guid IID_IDXGIAdapter1 = new("29038f61-3839-4626-91fd-086879011a05");
     private const int DXGI_ERROR_NOT_FOUND = unchecked((int)0x887A0002);
@@ -77,7 +74,6 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
     [StructLayout(LayoutKind.Sequential)] internal struct DXGI_SAMPLE_DESC { public uint Count, Quality; }
     [StructLayout(LayoutKind.Sequential)] private struct DXGI_SWAP_CHAIN_DESC1 { public uint Width, Height, Format; public int Stereo; public DXGI_SAMPLE_DESC SampleDesc; public uint BufferUsage, BufferCount, Scaling, SwapEffect, AlphaMode, Flags; }
-    [StructLayout(LayoutKind.Sequential)] private struct DXGI_MATRIX_3X2_F { public float _11, _12, _21, _22, _31, _32; }
     [StructLayout(LayoutKind.Sequential)] internal struct D3D11_TEXTURE2D_DESC { public uint Width, Height, MipLevels, ArraySize, Format; public DXGI_SAMPLE_DESC SampleDesc; public uint Usage, BindFlags, CPUAccessFlags, MiscFlags; }
     [StructLayout(LayoutKind.Sequential)] private struct D3D11_SAMPLER_DESC { public uint Filter, AddressU, AddressV, AddressW; public float MipLODBias; public uint MaxAnisotropy, ComparisonFunc; public fixed float BorderColor[4]; public float MinLOD, MaxLOD; }
     [StructLayout(LayoutKind.Sequential)] private struct D3D11_BUFFER_DESC { public uint ByteWidth, Usage, BindFlags, CPUAccessFlags, MiscFlags, StructureByteStride; }
@@ -107,8 +103,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     private IntPtr _vs, _ps, _sampler, _cb;
     private uint _swapFlags;
     private uint _desiredW = 1280, _desiredH = 720;
-    private float _scaleX = 1.0f, _scaleY = 1.0f;
-    private sealed record ResizeRequest(uint Width, uint Height, float ScaleX, float ScaleY);
+    private sealed record ResizeRequest(uint Width, uint Height);
     private ResizeRequest? _resizeRequest;
     private readonly object _renderLock = new();
     private readonly object _presentLifecycle = new();
@@ -118,8 +113,6 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     private int _resizeErrorReported;
     private Action<Exception>? _onResizeError;
     private IntPtr _hwnd;
-    private SwapChainPanel? _panel;
-    private DispatcherQueue? _panelDispatcher;
     private readonly object _frameLock = new();
     private readonly SharedFrame?[] _frames = new SharedFrame?[2];
     private SharedFrame? _latestFrame;
@@ -218,61 +211,6 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         return false;
     }
 
-    internal void InitializeForComposition(
-        uint width,
-        uint height,
-        float scaleX,
-        float scaleY,
-        bool bindPrimaryOutput,
-        bool videoSupport = true)
-    {
-        IsHwndMode = false;
-        AllowTearing = false;
-        _desiredW = Math.Max(64u, width);
-        _desiredH = Math.Max(64u, height);
-        _scaleX = scaleX > 0 ? scaleX : 1.0f;
-        _scaleY = scaleY > 0 ? scaleY : 1.0f;
-
-        try
-        {
-            InitDevice(bindPrimaryOutput, videoSupport);
-            if (videoSupport) _initialAdapterLuid = GetAdapterLuid();
-            _swapFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-            CreateSwapChain();
-            CreatePipeline();
-        }
-        catch
-        {
-            Dispose();
-            throw;
-        }
-    }
-
-    internal void AttachToPanel(SwapChainPanel panel)
-    {
-        SetPanelSwapChain(panel, _swapChain1);
-        _panel = panel;
-        _panelDispatcher = panel.DispatcherQueue;
-    }
-
-    private static void SetPanelSwapChain(SwapChainPanel panel, IntPtr swapChain)
-    {
-        IntPtr panelUnk = WinRT.MarshalInspectable<SwapChainPanel>.FromManaged(panel);
-        try
-        {
-            if (Marshal.QueryInterface(panelUnk, in IID_ISwapChainPanelNative, out IntPtr nativePanel) < 0 || nativePanel == IntPtr.Zero)
-                throw new InvalidOperationException("QueryInterface(ISwapChainPanelNative) failed");
-            try
-            {
-                var vtable = VTable(nativePanel);
-                int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)vtable[3])(nativePanel, swapChain);
-                if (hr < 0) Marshal.ThrowExceptionForHR(hr);
-            }
-            finally { Marshal.Release(nativePanel); }
-        }
-        finally { Marshal.Release(panelUnk); }
-    }
-
     public void InitializeForHwnd(IntPtr hwnd, uint width, uint height, bool allowTearing, bool bindPrimaryOutput,
         bool videoSupport = false)
     {
@@ -301,12 +239,10 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
     internal void EnableIdleRedraw(Action<Exception> onError) => _onResizeError = onError;
 
-    public void RequestResize(uint width, uint height, float scaleX = 1.0f, float scaleY = 1.0f)
+    public void RequestResize(uint width, uint height)
     {
         if (_disposed) return;
-        Volatile.Write(ref _resizeRequest, new ResizeRequest(
-            Math.Max(64u, width), Math.Max(64u, height),
-            scaleX > 0 ? scaleX : 1.0f, scaleY > 0 ? scaleY : 1.0f));
+        Volatile.Write(ref _resizeRequest, new ResizeRequest(Math.Max(64u, width), Math.Max(64u, height)));
         SignalPresent(startIfNeeded: false);
     }
 
@@ -414,14 +350,8 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         if (Interlocked.Exchange(ref _resizeRequest, null) is not { } requested) return false;
         _desiredW = requested.Width;
         _desiredH = requested.Height;
-        _scaleX = requested.ScaleX;
-        _scaleY = requested.ScaleY;
         if (_swapChain1 == IntPtr.Zero) return false;
-        if (_desiredW == SwapWidth && _desiredH == SwapHeight)
-        {
-            ApplyScaleTransform(_scaleX, _scaleY);
-            return true;
-        }
+        if (_desiredW == SwapWidth && _desiredH == SwapHeight) return true;
 
         var ctxVtbl = VTable(Context);
         ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, IntPtr, void>)ctxVtbl[33])(Context, 0, null, IntPtr.Zero);
@@ -438,7 +368,6 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         SwapWidth = _desiredW;
         SwapHeight = _desiredH;
         CreateBackBufferRtv();
-        ApplyScaleTransform(_scaleX, _scaleY);
         return true;
     }
 
@@ -657,25 +586,6 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
             InitDevice(bindPrimaryOutput: false, videoSupport: true, adapterLuid: luid);
             CreateSwapChain();
             CreatePipeline();
-            if (_panel is { } panel && _panelDispatcher is { } dispatcher)
-            {
-                IntPtr swapChain = _swapChain1;
-                Marshal.AddRef(swapChain);
-                if (!dispatcher.TryEnqueue(() =>
-                {
-                    try
-                    {
-                        if (!_disposed && Volatile.Read(ref _swapChain1) == swapChain)
-                            SetPanelSwapChain(panel, swapChain);
-                    }
-                    catch (Exception error) { ReportPresentError(error); }
-                    finally { Marshal.Release(swapChain); }
-                }))
-                {
-                    Marshal.Release(swapChain);
-                    throw new InvalidOperationException("显示窗口已关闭。");
-                }
-            }
             _failedAdapterLuid = 0;
             _adapterError = null;
         }
@@ -842,19 +752,14 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         var desc = MakeSwapDesc(_desiredW, _desiredH, _swapFlags);
         var fVtbl = VTable(Factory2);
         IntPtr swapChain = IntPtr.Zero;
-        int result = IsHwndMode
-            ? ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr, IntPtr*, int>)fVtbl[15])(
-                Factory2, Device, _hwnd, &desc, IntPtr.Zero, IntPtr.Zero, &swapChain)
-            : ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr*, int>)fVtbl[24])(
-                Factory2, Device, &desc, IntPtr.Zero, &swapChain);
+        int result = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr, IntPtr*, int>)fVtbl[15])(
+            Factory2, Device, _hwnd, &desc, IntPtr.Zero, IntPtr.Zero, &swapChain);
         if (result < 0 || swapChain == IntPtr.Zero)
             throw new InvalidOperationException($"无法创建串流交换链（0x{result:X8}）。");
         _swapChain1 = swapChain;
-        if (IsHwndMode)
-            Marshal.ThrowExceptionForHR(
-                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, int>)fVtbl[8])(Factory2, _hwnd, DXGI_MWA_NO_ALT_ENTER));
+        Marshal.ThrowExceptionForHR(
+            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, int>)fVtbl[8])(Factory2, _hwnd, DXGI_MWA_NO_ALT_ENTER));
         InitSwapChain2(_desiredW, _desiredH);
-        ApplyScaleTransform(_scaleX, _scaleY);
     }
 
     private static DXGI_SWAP_CHAIN_DESC1 MakeSwapDesc(uint w, uint h, uint flags) => new()
@@ -876,15 +781,6 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         SwapWidth = w;
         SwapHeight = h;
         CreateBackBufferRtv();
-    }
-
-    private void ApplyScaleTransform(float sx, float sy)
-    {
-        if (IsHwndMode || _swapChain2 == IntPtr.Zero) return;
-        var m = new DXGI_MATRIX_3X2_F { _11 = 1.0f / Math.Max(0.1f, sx), _22 = 1.0f / Math.Max(0.1f, sy) };
-        var sc2Vtbl = VTable(_swapChain2);
-        Marshal.ThrowExceptionForHR(
-            ((delegate* unmanaged[Stdcall]<IntPtr, DXGI_MATRIX_3X2_F*, int>)sc2Vtbl[34])(_swapChain2, &m));
     }
 
     private void CreateBackBufferRtv()

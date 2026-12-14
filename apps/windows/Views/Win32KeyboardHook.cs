@@ -29,10 +29,13 @@ internal sealed class Win32KeyboardHook : IDisposable
     private const int VkCapital = 0x14;
     private const int VkControl = 0x11;
     private const int VkMenu = 0x12;
+    private const uint VkLShift = 0xA0;
+    private const uint VkRShift = 0xA1;
     private const uint VkLControl = 0xA2;
     private const uint VkRControl = 0xA3;
     private const uint VkLMenu = 0xA4;
     private const uint VkRMenu = 0xA5;
+    private const uint VkF11 = 0x7A;
     private const uint DoubleTapMilliseconds = 400;
     internal const uint WmHotKey = 0x0312;
     private const int EscapeHotKeyId = 0x4B46;
@@ -86,6 +89,8 @@ internal sealed class Win32KeyboardHook : IDisposable
     private readonly Action<ushort, bool> _onKeyEvent;
     private readonly Action _onReleaseKeys;
     private readonly Action? _onToggleRelativeMouse;
+    private readonly Action? _onToggleFullscreen;
+    private readonly Action? _onOpenHudMenu;
     private readonly Action<bool>? _onSyncCapsLock;
     private readonly LowLevelKeyboardProc _proc;
     private readonly HashSet<uint> _physicalKeys = [];
@@ -142,13 +147,17 @@ internal sealed class Win32KeyboardHook : IDisposable
         Action<ushort, bool> onKeyEvent,
         Action onReleaseKeys,
         Action<bool>? onSyncCapsLock = null,
-        Action? onToggleRelativeMouse = null)
+        Action? onToggleRelativeMouse = null,
+        Action? onToggleFullscreen = null,
+        Action? onOpenHudMenu = null)
     {
         _targetHwnd = targetHwnd;
         _onKeyEvent = onKeyEvent;
         _onReleaseKeys = onReleaseKeys;
         _onSyncCapsLock = onSyncCapsLock;
         _onToggleRelativeMouse = onToggleRelativeMouse;
+        _onToggleFullscreen = onToggleFullscreen;
+        _onOpenHudMenu = onOpenHudMenu;
         _proc = HookCallback;
     }
 
@@ -240,6 +249,19 @@ internal sealed class Win32KeyboardHook : IDisposable
         bool ctrlAlt =
             (_physicalKeys.Contains(VkLControl) || _physicalKeys.Contains(VkRControl)) &&
             (_physicalKeys.Contains(VkLMenu) || _physicalKeys.Contains(VkRMenu));
+        bool shift = _physicalKeys.Contains(VkLShift) || _physicalKeys.Contains(VkRShift);
+        if (firstDown && key == VkF11 && _onToggleFullscreen is { } toggleFs)
+        {
+            _toggleKey = key;
+            toggleFs();
+            return true;
+        }
+        if (firstDown && key == 'H' && ctrlAlt && shift && _onOpenHudMenu is { } openHud)
+        {
+            _toggleKey = key;
+            openHud();
+            return true;
+        }
         if (firstDown && key == 'M' && ctrlAlt && _onToggleRelativeMouse is { } toggle)
         {
             _toggleKey = key;

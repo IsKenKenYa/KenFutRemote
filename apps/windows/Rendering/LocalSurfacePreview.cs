@@ -39,21 +39,12 @@ public sealed unsafe class LocalSurfacePreview : IDisposable
     public string GpuName => _surface?.GpuName ?? "Unknown GPU";
     public int CaptureWidth => _surface?.OutputWidth ?? 0;
     public int CaptureHeight => _surface?.OutputHeight ?? 0;
-    public string PresentPath => _surface is { IsHwndMode: true }
-        ? (_surface.AllowTearing ? "DirectFlip HWND (FLIP_DISCARD + Tearing)" : "DirectFlip HWND (FLIP_DISCARD)")
-        : "Zero-Copy D3D11 (FLIP_DISCARD)";
+    public string PresentPath => _surface is { AllowTearing: true }
+        ? "DirectFlip HWND (FLIP_DISCARD + Tearing)"
+        : "DirectFlip HWND (FLIP_DISCARD)";
 
     public event Action<LoopbackTelemetry>? TelemetryUpdated;
     public event Action<string>? ErrorOccurred;
-
-    internal void StartForComposition(D3D11VideoSurface surface, int targetFps)
-    {
-        Stop();
-        _targetFps = Math.Clamp(targetFps, 30, 240);
-        _surface = surface;
-        EnsureDuplication();
-        StartThread();
-    }
 
     public void StartForHwnd(IntPtr hwnd, uint w, uint h, int targetFps, bool allowTearing)
     {
@@ -66,8 +57,8 @@ public sealed unsafe class LocalSurfacePreview : IDisposable
         StartThread();
     }
 
-    public void RequestResize(uint w, uint h, float sx = 1.0f, float sy = 1.0f) =>
-        Volatile.Read(ref _surface)?.RequestResize(w, h, sx, sy);
+    public void RequestResize(uint w, uint h) =>
+        Volatile.Read(ref _surface)?.RequestResize(w, h);
 
     public void Stop()
     {

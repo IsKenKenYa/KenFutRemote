@@ -1,80 +1,58 @@
+// KenFutRemote Windows Native Shell (AGPL-3.0-only)
+// Thread-safe single-surface frame sink feeding the native Win32 D3D11VideoSurface.
+
 using KenFutRemote.WinUI.Rendering;
 
 namespace KenFutRemote.WinUI.NativeStream;
 
-internal sealed class RustDeskStreamFrames : IDisposable
+internal sealed class RustDeskStreamFrames(Action<Exception> onSurfaceError) : IDisposable
 {
-    private readonly D3D11VideoSurface _panel;
-    private readonly Action<Exception> _onResizeError;
     private readonly object _present = new();
-    private D3D11VideoSurface? _directFlip;
-    private bool _panelErrorReported;
-    private bool _directFlipErrorReported;
+    private D3D11VideoSurface? _surface;
+    private bool _errorReported;
     private bool _disposed;
-
-    public RustDeskStreamFrames(D3D11VideoSurface panel, Action<Exception> onResizeError)
-    {
-        _panel = panel;
-        _onResizeError = onResizeError;
-        _panel.EnableIdleRedraw(onResizeError);
-    }
 
     public bool Present(IntPtr handle, uint width, uint height, ulong adapterLuid)
     {
-        Exception? panelError;
-        Exception? flipError = null;
-        bool accepted;
+        Exception? failure = null;
+        bool accepted = false;
         lock (_present)
         {
-            if (_disposed) return false;
-            accepted = PresentTo(_panel, ref _panelErrorReported, out panelError);
-            if (_directFlip is { } directFlip)
-                accepted |= PresentTo(directFlip, ref _directFlipErrorReported, out flipError);
-        }
-        if (panelError is not null) _onResizeError(panelError);
-        if (flipError is not null) _onResizeError(flipError);
-        return accepted;
-
-        bool PresentTo(D3D11VideoSurface surface, ref bool errorReported, out Exception? failure)
-        {
-            failure = null;
+            if (_disposed || _surface is not { } surface) return false;
             try
             {
-                bool cached = surface.PresentRustDeskFrame(handle, width, height, adapterLuid);
-                if (cached) errorReported = false;
-                return cached;
+                accepted = surface.PresentRustDeskFrame(handle, width, height, adapterLuid);
+                if (accepted) _errorReported = false;
             }
             catch (Exception error)
             {
-                if (!errorReported) failure = error;
-                errorReported = true;
-                return false;
+                if (!_errorReported) failure = error;
+                _errorReported = true;
             }
         }
+        if (failure is not null) onSurfaceError(failure);
+        return accepted;
     }
 
-    public bool AttachDirectFlipSurface(D3D11VideoSurface surface)
+    public bool AttachSurface(D3D11VideoSurface surface)
     {
         lock (_present)
         {
             if (_disposed) return false;
-            surface.EnableIdleRedraw(_onResizeError);
-            _directFlip = surface;
-            _directFlipErrorReported = false;
+            surface.EnableIdleRedraw(onSurfaceError);
+            _surface = surface;
+            _errorReported = false;
             return true;
         }
     }
 
-    public void DetachDirectFlipSurface(D3D11VideoSurface surface)
+    public void DetachSurface(D3D11VideoSurface surface)
     {
         lock (_present)
         {
-            if (ReferenceEquals(_directFlip, surface)) _directFlip = null;
+            if (ReferenceEquals(_surface, surface)) _surface = null;
         }
     }
-
-    public void Resize(uint width, uint height, float scaleX, float scaleY) =>
-        _panel.RequestResize(width, height, scaleX, scaleY);
 
     public void Dispose()
     {
@@ -82,8 +60,7 @@ internal sealed class RustDeskStreamFrames : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            _directFlip = null;
+            _surface = null;
         }
-        _panel.Dispose();
     }
 }

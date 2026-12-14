@@ -3,6 +3,7 @@
 
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Models;
+using KenFutRemote.WinUI.NativeStream;
 using KenFutRemote.WinUI.Views;
 using Microsoft.UI.Input;
 using Microsoft.UI.Text;
@@ -20,7 +21,7 @@ public sealed partial class MainWindow : Window
     private readonly Dictionary<uint, KfrRdEvent> _incomingConnected = [];
     private readonly Dictionary<uint, ContentDialog> _pendingRequestDialogs = [];
     private readonly HashSet<uint> _remoteClosedRequests = [];
-    private readonly HashSet<StreamSessionWindow> _sessions = [];
+    private readonly HashSet<ISessionHandle> _sessions = [];
 
     private readonly AppShellController _ctrl;
     private readonly WindowsSystemTray _tray;
@@ -36,7 +37,7 @@ public sealed partial class MainWindow : Window
     private bool _incomingPrivacyRequested;
     private bool _ownedExpanded = true, _assistExpanded = true;
     private ActiveStreamSession? _activeSession;
-    private StreamSessionWindow? _streamWindow;
+    private RemoteStreamSessionController? _streamWindow;
 
     internal MainWindow(AppShellController controller)
     {
@@ -292,26 +293,38 @@ public sealed partial class MainWindow : Window
     {
         if (_closed) return;
         bool tool = session.RdTarget?.Mode is KfrRdSessionMode.FileTransfer or KfrRdSessionMode.Terminal;
-        if (!tool) DisconnectActiveSession();
-        var window = new StreamSessionWindow(session, _ctrl, OnSessionClosed, OpenToolSession);
-        _sessions.Add(window);
-        UpdateSleepPrevention();
-        if (!tool)
+        if (tool)
         {
-            _streamWindow = window;
-            _activeSession = session;
-            RefreshAll();
+            var window = new StreamSessionWindow(session, _ctrl, OnSessionClosed);
+            _sessions.Add(window);
+            UpdateSleepPrevention();
+            window.Activate();
+            return;
         }
-        window.Activate();
+
+        DisconnectActiveSession();
+        var controller = new RemoteStreamSessionController(
+            session,
+            _ctrl,
+            DispatcherQueue,
+            () => _closed ? null : ShellRoot.XamlRoot,
+            () => { if (!_closed) { AppWindow.Show(); Activate(); } },
+            OnSessionClosed,
+            OpenToolSession);
+        _sessions.Add(controller);
+        _streamWindow = controller;
+        _activeSession = session;
+        UpdateSleepPrevention();
+        RefreshAll();
     }
 
     private void OpenToolSession(DeviceItem device, KfrRdSessionMode mode) => _ = ConnectDeviceAsync(device, mode);
 
-    private void OnSessionClosed(StreamSessionWindow window)
+    private void OnSessionClosed(ISessionHandle session)
     {
-        _sessions.Remove(window);
+        _sessions.Remove(session);
         UpdateSleepPrevention();
-        if (!ReferenceEquals(_streamWindow, window)) return;
+        if (!ReferenceEquals(_streamWindow, session)) return;
         _streamWindow = null;
         _activeSession = null;
         RefreshAll();

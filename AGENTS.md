@@ -34,7 +34,7 @@
 - `crates/kfr-daemon/`：双端系统守护进程（`kfrd`）。
 - `crates/kfr-cli/`：面向脚本与自动化的确定性 `--json` 命令行工具（`kfr-cli`）。
 - `apps/macos/`：macOS 原生薄壳（Swift 6，SwiftUI + AppKit + `MetalStreamView`）。
-- `apps/windows/`：Windows 原生薄壳（.NET 10，WinUI 3 + 独立 Win32 `HWND` + `D3D11VideoSurface`）。
+- `apps/windows/`：Windows 原生薄壳（.NET 10，WinUI 3 主界面/工具窗/鉴权弹窗 + 唯一纯 Win32 `HWND` 远控视频窗 `DirectFlipStreamWindow` + `D3D11VideoSurface`）。
 - `config/`：默认能力与兼容性策略配置（`kfr-policy.default.json`）。
 - `migrations/`：数据库原生 SQL 迁移脚本（唯一模式迁移来源）。
 - `docs/`：架构设计、决策记录与阶段交接文档。
@@ -102,7 +102,7 @@ dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Debug
 
 ### 5. 单一 GPU 渲染通道、FFI 边界与废弃代码清理
 
-- **统一渲染组件**：Windows 端所有 D3D11 SwapChain（`FLIP_DISCARD`）与 HLSL 逻辑收敛至 `D3D11VideoSurface`；macOS 端统一收敛至 `MetalStreamView`（`CAMetalDisplayLink` + FP16 NV12）；本地预览与远端串流共用同一渲染组件，守住 DirectFlip 与低延迟呈现路径。
+- **统一渲染组件**：Windows 端所有远控视频与本机预览统一运行在纯 Win32 `HWND` 窗口（`DirectFlipStreamWindow`）上，D3D11 SwapChain（`FLIP_DISCARD` + `ALLOW_TEARING` + 帧延迟限制）与 HLSL 逻辑收敛至 `D3D11VideoSurface`，不通过 WinUI 3 `SwapChainPanel` 合成远控画面；macOS 端统一收敛至 `MetalStreamView`（`CAMetalDisplayLink` + FP16 NV12）；本地预览与远端串流共用同一渲染组件，守住 DirectFlip 与低延迟呈现路径。
 - **极简 C ABI 纪律（`kfr_stream.h`）**：分配方负责释放，借用缓冲区生命周期止于当前回调，停止串流并等待回调完全退出后再销毁句柄；C/C++ 异常与 Rust panic 必须在各自 FFI 边界内截获，禁止跨边界展开。
 - **及时清理废弃代码**：替换下来的旧文件、空壳页面、废弃数据结构与存储类必须在同一次提交中使用 `git rm` 彻底删除，禁止留存无人调用的替代文件或兼容性残留。
 
