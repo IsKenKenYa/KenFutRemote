@@ -67,3 +67,30 @@ tungstenite = { git = "https://github.com/rustdesk-org/tungstenite-rs", rev = "e
 webrtc = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
 webrtc-util = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
 webrtc-sctp = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.dev.package.rustdesk]
+debug = "line-tables-only"
+
+[profile.dev.package.hbb_common]
+debug = "line-tables-only"
+
+[profile.dev.package.base]
+debug = "line-tables-only"
+
+[profile.dev.package.scrap]
+debug = "line-tables-only"
+
+[profile.dev.package.kfr-moonlight]
+debug = "line-tables-only"
+
+[profile.dev.package.kfr-server]
+debug = "line-tables-only"
+
+[profile.dev.package.sciter-rs]
+debug-assertions = false

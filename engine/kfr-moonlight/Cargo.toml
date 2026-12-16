@@ -25,3 +25,9 @@ vcpkg = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "rt-multi-thread", "net", "sync", "time"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

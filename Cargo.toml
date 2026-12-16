@@ -9,3 +9,9 @@ edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/KenFutRemote/KenFutRemote"
 rust-version = "1.88"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

@@ -22,6 +22,9 @@ rustc-ice-*.txt
 **/.DS_Store
 Thumbs.db
 /.pi/
+/.scratch/
+**/__pycache__/
+*.pyc
 
 # CMake / native / SwiftPM / .NET build outputs
 build/

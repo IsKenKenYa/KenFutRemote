@@ -10,7 +10,7 @@ rust-version = "1.75"
 
 [lib]
 name = "librustdesk"
-crate-type = ["cdylib", "staticlib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "naming"
@@ -302,9 +302,12 @@ strip = true
 rpath = true
 
 [profile.dev]
-debug = 1
+debug = "line-tables-only"
 
 # sciter-rs transmutes OR'ed flags into fieldless enums; rustc's debug-build
 # enum check aborts on them (release builds never had the check).
 [profile.dev.package.sciter-rs]
 debug-assertions = false
+
+[profile.dev.package."*"]
+debug = 0

@@ -15,7 +15,7 @@ fi
 export LIBCLANG_PATH="${LIBCLANG_PATH:-$(brew --prefix llvm)/lib}"
 export OPENSSL_STATIC=1
 export KFR_BUILD_CHANNEL="${KFR_BUILD_CHANNEL:-dev}"
-cargo --config "$bridge_dir/.cargo/config.toml" build --release --manifest-path "$bridge_dir/Cargo.toml" --lib --bin kfr-service
+(cd "$repo_dir" && cargo --config "$bridge_dir/.cargo/config.toml" build --release --manifest-path "$bridge_dir/Cargo.toml" --lib --bin kfr-service)
 
 build_config="${KFR_BUILD_CONFIG:-release}"
 swift build -c "$build_config" --package-path "$package_dir" --product KenFutRemoteMac
