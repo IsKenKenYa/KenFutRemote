@@ -52,8 +52,12 @@ cargo clippy --workspace --all-targets
 cargo test --workspace
 
 # 针对单个 crate 的快速测试
-cargo test -p kfr-core
-cargo test -p kfr-protocol
+cargo test -p kfr-server
+
+# Engine 引擎检查与测试（必须携带 --config 以复用共享 target-dir）
+cargo --config engine/kfr-rd-bridge/.cargo/config.toml test --locked --manifest-path engine/kfr-moonlight/Cargo.toml
+cargo --config engine/rustdesk/.cargo/config.toml test --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-embedded kfr_
+cargo --config engine/kfr-rd-bridge/.cargo/config.toml test --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
 
 # macOS 原生薄壳构建、测试与打包（仅 macOS 环境）
 swift build --package-path apps/macos
@@ -63,12 +67,28 @@ swift test --package-path apps/macos
 # Windows WinUI 3 原生薄壳构建（仅 Windows 环境）
 dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Debug
 
+# Web 管理后台开发与最新产物构建
+pnpm --dir web-admin dev
+pnpm --dir web-admin build
+
 # 本地端到端串流与连接校验（运行后必须清理临时进程与文件）
 ./scripts/e2e-local-remote-test.sh
+
+# 按访问时间修剪过期构建哈希（保留热缓存，不触发重编）
+python3 scripts/prune-build-cache.py --dry-run
+python3 scripts/prune-build-cache.py
 ```
 
-- 纯文档修改无需执行全量编译与测试；代码改动至少运行受影响包的编译与测试，协议或共享核心（`kfr-protocol`、`kfr-core`）改动必须运行 `cargo test --workspace`。
+- 纯文档修改无需执行全量编译与测试；代码改动至少运行受影响包的编译与测试，协议或共享核心改动必须运行对应工作区全量测试。
 - 在当前操作系统无法执行另一平台原生编译（例如在 macOS 上无法编译 WinUI 3，或在 Windows 上无法执行 `swift build`）时，在交付说明中如实列出未运行命令及原因，禁止跳过可运行项或伪造结果。
+
+### 构建缓存、单份编译与固态盘擦写（TBW）规范
+
+- **统一工作区配置与共享 `target-dir`**：平台共有 `rustflags`、`[env]` 与 `[net]` 统一维护在根目录 `.cargo/config.toml`；`engine/kfr-moonlight`、`engine/rustdesk` 与 `engine/kfr-rd-bridge` 各自通过子目录 `.cargo/config.toml` 将 `target-dir` 指向 `engine/kfr-rd-bridge/target`。执行 `engine/` 命令时必须传递对应 `--config` 参数或先进入对应子目录，避免跨目录重复编译相同依赖。
+- **控制 Debug 调试符号并禁用多余静态库**：各 `Cargo.toml` 统一设置第三方依赖 `[profile.dev.package."*"] debug = 0`、第一方 crate 使用 `debug = "line-tables-only"`；`engine/rustdesk/Cargo.toml` 的 `crate-type` 保持为 `["rlib"]`，禁止重新启用 `"staticlib"` 或 `"cdylib"` 生成体积超过 1 GiB 的无用静态库文件。
+- **按天龄增量修剪，禁止日常 `cargo clean`**：为降低固态盘擦写次数并保证编译速度，禁止把 `cargo clean` 当作常规清理步骤反复全量重编。定期运行 `python3 scripts/prune-build-cache.py` 清理过期历史哈希、旧版 `build` 目录结构、旧增量会话与过期 Swift `ModuleCache`，保留每个 crate 最新 2 组哈希及 3 天内变体，实现零重编写入的常态化瘦身。
+- **禁止孤立缓存副本**：禁止在仓库或 `target/` 目录内创建临时的 `step3-cargo`、`cargo-home`、`brew-cache` 等独立缓存目录。
+- **保障构建可见最新状态**：本地调整前端页面时运行 `pnpm --dir web-admin dev` 或重编 `pnpm --dir web-admin build`；调整 Rust 引擎或 macOS 客户端后通过 `./scripts/build-macos.sh` 刷新应用包与签名。
 
 ---
 
