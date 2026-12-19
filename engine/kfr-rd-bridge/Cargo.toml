@@ -94,3 +94,6 @@ debug = "line-tables-only"
 
 [profile.dev.package.sciter-rs]
 debug-assertions = false
+
+[profile.release]
+strip = "symbols"

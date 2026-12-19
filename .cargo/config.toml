@@ -1,3 +1,7 @@
+[build]
+# 全仓库（含 engine/*）统一输出至根目录 target/，避免未传 --config 时重复编译多份缓存
+target-dir = "target"
+
 [env]
 # CMake 4.x 兼容 audiopus_sys 内嵌旧版 Opus CMakeLists.txt
 CMAKE_POLICY_VERSION_MINIMUM = "3.5"

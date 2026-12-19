@@ -69,6 +69,9 @@ install_macos_bottles() {
 
     if [[ ! -f "$prefix/lib/libyuv.a" || ! -f "$prefix/include/libyuv.h" ]]; then
         local source="$vcpkg_root/libyuv" build="$vcpkg_root/libyuv-build" cmake
+        local created_source=0 created_build=0
+        [[ -e "$source" ]] || created_source=1
+        [[ -e "$build" ]] || created_build=1
         cmake="$(brew --prefix cmake)/bin/cmake"
         fetch_revision "$source" https://chromium.googlesource.com/libyuv/libyuv "$LIBYUV_COMMIT_ID"
         "$cmake" -S "$source" -B "$build" -DCMAKE_BUILD_TYPE=Release \
@@ -77,6 +80,9 @@ install_macos_bottles() {
         "$cmake" --build "$build" --target yuv --parallel 2
         cp -R "$source/include/." "$prefix/include/"
         cp "$build/libyuv.a" "$prefix/lib/"
+        # 仅清理本次运行新建的临时源码与构建目录，保留安装前已存在的目录。
+        if [[ $created_source -eq 1 ]]; then rm -rf "$source"; fi
+        if [[ $created_build -eq 1 ]]; then rm -rf "$build"; fi
     fi
 }
 

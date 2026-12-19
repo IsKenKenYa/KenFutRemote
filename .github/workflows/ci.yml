@@ -8,6 +8,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   arch-guard:
@@ -113,20 +114,20 @@ jobs:
         run: |
           bash -n scripts/setup-vcpkg-prebuilt.sh
       - name: Check RustDesk library
-        run: cargo --config engine/rustdesk/.cargo/config.toml check --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-default,kfr-embedded
+        run: cargo check --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-default,kfr-embedded
       - name: Test kfr-moonlight
-        run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml test --locked --manifest-path engine/kfr-moonlight/Cargo.toml
+        run: cargo test --locked --manifest-path engine/kfr-moonlight/Cargo.toml
       - name: Run KenFutRemote engine tests
-        run: cargo --config engine/rustdesk/.cargo/config.toml test --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-embedded kfr_
+        run: cargo test --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-embedded kfr_
       - name: Test RustDesk bridge
-        run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml test --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
+        run: cargo test --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
       - name: Build RustDesk bridge and service
         env:
           KFR_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'dev' }}
-        run: cargo --config engine/kfr-rd-bridge/.cargo/config.toml build --release --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml --lib --bin kfr-service
+        run: cargo build --release --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml --lib --bin kfr-service
       - name: Verify RustDesk bridge library
         shell: bash
-        run: test -s "engine/kfr-rd-bridge/target/release/${{ matrix.bridge }}"
+        run: test -s "target/release/${{ matrix.bridge }}"
       - uses: actions/setup-dotnet@v4
         if: runner.os == 'Windows'
         with:
@@ -142,7 +143,7 @@ jobs:
           $output = 'dist/KenFutRemote-Windows-x64'
           dotnet publish apps/windows/KenFutRemote.WinUI.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o $output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item -LiteralPath 'engine/kfr-rd-bridge/target/release/kfr-service.exe' -Destination "$output/kfr-service.exe" -Force
+          Copy-Item -LiteralPath 'target/release/kfr-service.exe' -Destination "$output/kfr-service.exe" -Force
           foreach ($file in 'KenFutRemote.WinUI.exe', 'kfr_rd_bridge.dll', 'kfr-service.exe',
               'sidecars/easytier-core.exe', 'sidecars/Packet.dll', 'sidecars/apollo/sunshine.exe') {
             $publishedFile = Get-Item -LiteralPath "$output/$file" -ErrorAction Stop

@@ -15,7 +15,7 @@ fi
 export LIBCLANG_PATH="${LIBCLANG_PATH:-$(brew --prefix llvm)/lib}"
 export OPENSSL_STATIC=1
 export KFR_BUILD_CHANNEL="${KFR_BUILD_CHANNEL:-dev}"
-(cd "$repo_dir" && cargo --config "$bridge_dir/.cargo/config.toml" build --release --manifest-path "$bridge_dir/Cargo.toml" --lib --bin kfr-service)
+(cd "$repo_dir" && cargo build --release --manifest-path "$bridge_dir/Cargo.toml" --lib --bin kfr-service)
 
 build_config="${KFR_BUILD_CONFIG:-release}"
 swift build -c "$build_config" --package-path "$package_dir" --product KenFutRemoteMac
@@ -30,8 +30,8 @@ frameworks="$contents/Frameworks"
 icon_plist="$staging_dir/icons.plist"
 mkdir -p "$contents/MacOS" "$resources" "$frameworks"
 cp "$bin_dir/KenFutRemoteMac" "$contents/MacOS/"
-if [[ -f "$bridge_dir/target/release/kfr-service" ]]; then
-    cp "$bridge_dir/target/release/kfr-service" "$contents/MacOS/"
+if [[ -f "$repo_dir/target/release/kfr-service" ]]; then
+    cp "$repo_dir/target/release/kfr-service" "$contents/MacOS/"
 fi
 cp "$info_plist" "$contents/Info.plist"
 mkdir -p "$resources/Brands"
@@ -46,11 +46,11 @@ for component in easytier-core apollo sunshine; do
     fi
 done
 
-if [[ ! -f "$bridge_dir/target/release/libkfr_rd_bridge.dylib" ]]; then
-    echo "error: expected $bridge_dir/target/release/libkfr_rd_bridge.dylib after cargo build" >&2
+if [[ ! -f "$repo_dir/target/release/libkfr_rd_bridge.dylib" ]]; then
+    echo "error: expected $repo_dir/target/release/libkfr_rd_bridge.dylib after cargo build" >&2
     exit 1
 fi
-cp "$bridge_dir/target/release/libkfr_rd_bridge.dylib" "$frameworks/"
+cp "$repo_dir/target/release/libkfr_rd_bridge.dylib" "$frameworks/"
 install_name_tool -id @rpath/libkfr_rd_bridge.dylib "$frameworks/libkfr_rd_bridge.dylib"
 
 xcrun actool --compile "$resources" --platform macosx \

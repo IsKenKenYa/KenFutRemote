@@ -33,8 +33,8 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </None>
-    <None Include="..\..\engine\kfr-rd-bridge\target\release\kfr_rd_bridge.dll"
-          Condition="'$(KfrRdBridgePath)' == '' and Exists('..\..\engine\kfr-rd-bridge\target\release\kfr_rd_bridge.dll')">
+    <None Include="..\..\target\release\kfr_rd_bridge.dll"
+          Condition="'$(KfrRdBridgePath)' == '' and Exists('..\..\target\release\kfr_rd_bridge.dll')">
       <Link>kfr_rd_bridge.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>

@@ -1,2 +1,2 @@
 [build]
-target-dir = "../kfr-rd-bridge/target"
+target-dir = "../../target"
