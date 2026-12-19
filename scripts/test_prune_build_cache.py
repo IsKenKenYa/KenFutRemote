@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import pathlib
 import sys
@@ -39,10 +40,16 @@ def make_modern_unit(
     out_files: list[str],
     mtime: float,
     has_run: bool = False,
+    fp_meta: dict[str, object] | None = None,
 ) -> pathlib.Path:
     unit = crate_dir / hash_id
     if marker:
         make_file(unit / "fingerprint" / marker, 16, mtime)
+        if fp_meta is not None:
+            make_file(unit / "fingerprint" / f"{marker}.json", 0, mtime)
+            (unit / "fingerprint" / f"{marker}.json").write_text(
+                json.dumps(fp_meta), encoding="utf-8"
+            )
     else:
         (unit / "fingerprint").mkdir(parents=True, exist_ok=True)
     for fname in out_files:
@@ -254,3 +261,49 @@ class PruneBuildCacheTests(unittest.TestCase):
                 self.assertEqual(stats.freed, 0)
             finally:
                 os.chmod(locked, 0o755)
+
+    def test_preserves_parallel_workspace_variants_in_shared_target(self) -> None:
+        now = time.time()
+        old_30d = now - 30 * 86400
+        old_10d = now - 10 * 86400
+        old_5d = now - 5 * 86400
+        fresh_1h = now - 3600
+        cutoff = now - 3 * 86400
+        target = self.base / "shared_target"
+        sock_dir = target / "debug" / "build" / "socket2"
+
+        # 合并 target/ 后多个工作区同时依赖不同版本/特性/profile，超期也不得相互挤出
+        v_root = make_modern_unit(
+            sock_dir, "1000000000000001", "lib-socket2", ["libsocket2.rlib"], old_30d,
+            fp_meta={"target": 227, "path": 111, "features": '["all"]', "profile": 10},
+        )
+        v_bridge = make_modern_unit(
+            sock_dir, "1000000000000002", "lib-socket2", ["libsocket2.rlib"], old_30d,
+            fp_meta={"target": 227, "path": 222, "features": '["all"]', "profile": 20},
+        )
+        v_old_ver = make_modern_unit(
+            sock_dir, "1000000000000003", "lib-socket2", ["libsocket2.rlib"], old_30d,
+            fp_meta={"target": 629, "path": 333, "features": '["reuseport"]', "profile": 20},
+        )
+        # 同一变体超出 keep=2 且早于 3 天的旧哈希仍正常修剪
+        same_meta = {"target": 227, "path": 444, "features": '["all"]', "profile": 20}
+        dup_old = make_modern_unit(
+            sock_dir, "2000000000000001", "lib-socket2", ["libsocket2.rlib"], old_10d, fp_meta=same_meta
+        )
+        dup_mid = make_modern_unit(
+            sock_dir, "2000000000000002", "lib-socket2", ["libsocket2.rlib"], old_5d, fp_meta=same_meta
+        )
+        dup_new = make_modern_unit(
+            sock_dir, "2000000000000003", "lib-socket2", ["libsocket2.rlib"], fresh_1h, fp_meta=same_meta
+        )
+
+        res = prune_mod.prune_cargo_target(
+            target, None, keep=2, cutoff=cutoff, dry_run=False, verbose=False, cargo_version=(1, 100)
+        )
+        self.assertEqual(res.failed, 0)
+        self.assertTrue(v_root.exists())
+        self.assertTrue(v_bridge.exists())
+        self.assertTrue(v_old_ver.exists())
+        self.assertFalse(dup_old.exists())
+        self.assertTrue(dup_mid.exists())
+        self.assertTrue(dup_new.exists())

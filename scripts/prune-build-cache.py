@@ -205,8 +205,21 @@ def modern_build_role(unit_dir: pathlib.Path) -> tuple[str, bool]:
     if not markers:
         return "incomplete", False
     marker = sorted(markers)[0]
+    fp_meta = ""
+    fp_json = fp_dir / f"{marker}.json"
+    if fp_json.is_file():
+        try:
+            meta = json.loads(fp_json.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(meta, dict):
+                # 合并多工作区 target/ 时按版本路径、特性、目标与 profile 区分并行活跃变体
+                fp_meta = (
+                    f"|t={meta.get('target')}|p={meta.get('path')}"
+                    f"|f={meta.get('features')}|pr={meta.get('profile')}"
+                )
+        except (OSError, json.JSONDecodeError):
+            pass
     if marker.startswith("run-build-script-") or (unit_dir / "run").is_dir():
-        return f"run:{marker}", True
+        return f"run:{marker}{fp_meta}", True
     out_dir = unit_dir / "out"
     if out_dir.is_dir():
         try:
@@ -215,8 +228,8 @@ def modern_build_role(unit_dir: pathlib.Path) -> tuple[str, bool]:
             out_names = []
         has_rmeta = any(n.endswith(".rmeta") for n in out_names)
         if has_rmeta and all(n.endswith((".rmeta", ".d")) for n in out_names):
-            return f"{marker}:rmeta", True
-    return f"{marker}:artifact", True
+            return f"{marker}:rmeta{fp_meta}", True
+    return f"{marker}:artifact{fp_meta}", True
 
 
 def legacy_build_role(entry: pathlib.Path) -> str:
@@ -517,9 +530,14 @@ def main() -> int:
         ],
     )
 
+    combined_active = (
+        (root_active | engine_active)
+        if (root_active is not None and engine_active is not None)
+        else None
+    )
     total = PruneStats()
     targets = [
-        (ROOT / "target", root_active),
+        (ROOT / "target", combined_active),
         (ROOT / "engine/kfr-rd-bridge/target", engine_active),
         (ROOT / "crates/kfr-server/target", root_active),
         (ROOT / "engine/rustdesk/target", engine_active),
