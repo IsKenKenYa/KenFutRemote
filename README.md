@@ -45,13 +45,27 @@ KenFutRemote/
 cargo clippy -p kfr-server --all-targets -- -D warnings
 cargo test --workspace
 
+# Prepare native codec dependencies (sets VCPKG_ROOT; on Windows run from Git Bash or set VCPKG_ROOT manually)
+eval "$(./scripts/setup-vcpkg-prebuilt.sh)"
+
+# Engine crates (all share root target/ automatically)
+cargo test --locked --manifest-path engine/kfr-moonlight/Cargo.toml
+cargo test --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-embedded kfr_
+cargo test --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
+
 # macOS native SwiftUI + Metal shell (requires macOS / Swift 6)
 swift build --package-path apps/macos
 
 # Build the macOS app bundle with appearance-aware icons (requires Xcode 26 or later)
 ./scripts/build-macos.sh
 open apps/macos/.build/KenFutRemote.app
+
+# Prune superseded build hashes (>3 days old, keeping latest 2 per crate/role)
+python3 scripts/prune-build-cache.py --dry-run
+python3 scripts/prune-build-cache.py
 ```
+
+All Rust workspaces (`kfr-server`, `kfr-moonlight`, `rustdesk`, `kfr-rd-bridge`) share the single repository-root `target/` directory with third-party dev debuginfo disabled (`debug = 0`), first-party line tables only (`debug = "line-tables-only"`), and stripped release symbols (`strip = "symbols"`). Avoid routine `cargo clean` to prevent unnecessary rebuilds and SSD writes; use `python3 scripts/prune-build-cache.py` to remove only stale hashes.
 
 ## License
 

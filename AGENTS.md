@@ -54,10 +54,10 @@ cargo test --workspace
 # 针对单个 crate 的快速测试
 cargo test -p kfr-server
 
-# Engine 引擎检查与测试（必须携带 --config 以复用共享 target-dir）
-cargo --config engine/kfr-rd-bridge/.cargo/config.toml test --locked --manifest-path engine/kfr-moonlight/Cargo.toml
-cargo --config engine/rustdesk/.cargo/config.toml test --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-embedded kfr_
-cargo --config engine/kfr-rd-bridge/.cargo/config.toml test --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
+# Engine 引擎检查与测试（统一输出至根目录 target/）
+cargo test --locked --manifest-path engine/kfr-moonlight/Cargo.toml
+cargo test --locked --manifest-path engine/rustdesk/Cargo.toml --lib --features kfr-embedded kfr_
+cargo test --locked --manifest-path engine/kfr-rd-bridge/Cargo.toml
 
 # macOS 原生薄壳构建、测试与打包（仅 macOS 环境）
 swift build --package-path apps/macos
@@ -74,7 +74,7 @@ pnpm --dir web-admin build
 # 本地端到端串流与连接校验（运行后必须清理临时进程与文件）
 ./scripts/e2e-local-remote-test.sh
 
-# 按访问时间修剪过期构建哈希（保留热缓存，不触发重编）
+# 按修改时间修剪过期构建哈希（保留热缓存，不触发重编）
 python3 scripts/prune-build-cache.py --dry-run
 python3 scripts/prune-build-cache.py
 ```
@@ -84,9 +84,9 @@ python3 scripts/prune-build-cache.py
 
 ### 构建缓存、单份编译与固态盘擦写（TBW）规范
 
-- **统一工作区配置与共享 `target-dir`**：平台共有 `rustflags`、`[env]` 与 `[net]` 统一维护在根目录 `.cargo/config.toml`；`engine/kfr-moonlight`、`engine/rustdesk` 与 `engine/kfr-rd-bridge` 各自通过子目录 `.cargo/config.toml` 将 `target-dir` 指向 `engine/kfr-rd-bridge/target`。执行 `engine/` 命令时必须传递对应 `--config` 参数或先进入对应子目录，避免跨目录重复编译相同依赖。
-- **控制 Debug 调试符号并禁用多余静态库**：各 `Cargo.toml` 统一设置第三方依赖 `[profile.dev.package."*"] debug = 0`、第一方 crate 使用 `debug = "line-tables-only"`；`engine/rustdesk/Cargo.toml` 的 `crate-type` 保持为 `["rlib"]`，禁止重新启用 `"staticlib"` 或 `"cdylib"` 生成体积超过 1 GiB 的无用静态库文件。
-- **按天龄增量修剪，禁止日常 `cargo clean`**：为降低固态盘擦写次数并保证编译速度，禁止把 `cargo clean` 当作常规清理步骤反复全量重编。定期运行 `python3 scripts/prune-build-cache.py` 清理过期历史哈希、旧版 `build` 目录结构、旧增量会话与过期 Swift `ModuleCache`，保留每个 crate 最新 2 组哈希及 3 天内变体，实现零重编写入的常态化瘦身。
+- **统一工作区配置与单一 `target-dir`**：平台共有 `rustflags`、`[env]`、`[net]` 与 `[build] target-dir = "target"` 统一维护在根目录 `.cargo/config.toml`；`engine/kfr-moonlight`、`engine/rustdesk` 与 `engine/kfr-rd-bridge` 各自通过子目录 `.cargo/config.toml` 将 `target-dir` 指向 `../../target`。无论从仓库根目录直接执行还是进入子目录执行，全部 Rust 产物与共享依赖均复用根目录 `target/`，避免漏传 `--config` 导致重复编译多份缓存。
+- **控制 Debug 调试符号、发布裁剪与禁用多余静态库**：各 `Cargo.toml` 统一设置第三方依赖 `[profile.dev.package."*"] debug = 0`、第一方 crate 使用 `debug = "line-tables-only"`；根 `Cargo.toml` 与 `engine/kfr-rd-bridge/Cargo.toml` 的 `[profile.release]` 设置 `strip = "symbols"`（不启用 `panic = "abort"`，保留 FFI 边界 `catch_unwind`）；`engine/rustdesk/Cargo.toml` 的 `crate-type` 保持为 `["rlib"]`，禁止重新启用 `"staticlib"` 或 `"cdylib"` 生成体积超过 1 GiB 的无用静态库文件；CI 统一设置 `CARGO_INCREMENTAL=0`。
+- **按天龄增量修剪，禁止日常 `cargo clean`**：为降低固态盘擦写次数并保证编译速度，禁止把 `cargo clean` 当作常规清理步骤反复全量重编。定期运行 `python3 scripts/prune-build-cache.py` 清理过期历史哈希、旧版 `build` 目录结构、旧增量会话与过期 Swift 缓存（覆盖 `ModuleCache`、`ModuleCache.noindex` 与 `SDKExplicitPrecompiledModules`），保留每个 crate 最新 2 组哈希及 3 天内变体，实现零重编写入的常态化瘦身。
 - **禁止孤立缓存副本**：禁止在仓库或 `target/` 目录内创建临时的 `step3-cargo`、`cargo-home`、`brew-cache` 等独立缓存目录。
 - **保障构建可见最新状态**：本地调整前端页面时运行 `pnpm --dir web-admin dev` 或重编 `pnpm --dir web-admin build`；调整 Rust 引擎或 macOS 客户端后通过 `./scripts/build-macos.sh` 刷新应用包与签名。
 
