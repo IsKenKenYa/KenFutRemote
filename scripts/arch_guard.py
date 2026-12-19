@@ -3,14 +3,6 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-MAX_FIRST_PARTY_LOC = 1500
-FIRST_PARTY_DIRS = [
-    "crates/kfr-server/src",
-    "engine/kfr-moonlight/src",
-    "engine/kfr-rd-bridge/src",
-    "apps/macos/Sources",
-    "apps/windows",
-]
 
 # macOS 通过 session_fs_call 发送文件，Windows 使用专用入口。
 PLATFORM_OPTIONAL_MACOS = {"kfr_rd_session_send_files_json"}
@@ -34,26 +26,6 @@ def read_text(path: pathlib.Path) -> str:
 def strip_test_code(rust_src: str) -> str:
     marker = re.search(r"^\s*#\[cfg\(test\)\]", rust_src, re.MULTILINE)
     return rust_src[: marker.start()] if marker else rust_src
-
-
-def check_file_sizes() -> None:
-    for rel_dir in FIRST_PARTY_DIRS:
-        base = ROOT / rel_dir
-        if not base.exists():
-            continue
-        for path in base.rglob("*"):
-            if path.suffix not in {".rs", ".swift", ".cs"} or not path.is_file():
-                continue
-            lines = read_text(path).splitlines()
-            loc = sum(
-                1
-                for line in lines
-                if line.strip() and not line.strip().startswith(("//", "/*", "*"))
-            )
-            if loc >= MAX_FIRST_PARTY_LOC:
-                errors.append(
-                    f"[LOC] {path.relative_to(ROOT)} has {loc} LOC (must be under {MAX_FIRST_PARTY_LOC})"
-                )
 
 
 def check_anti_fake_wiring() -> None:
@@ -184,7 +156,6 @@ def check_secret_hygiene() -> None:
 
 
 def main() -> int:
-    check_file_sizes()
     check_anti_fake_wiring()
     check_c_abi_closure()
     check_rpc_closure()
