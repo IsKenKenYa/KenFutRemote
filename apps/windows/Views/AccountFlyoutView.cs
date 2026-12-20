@@ -13,6 +13,7 @@ internal static class AccountFlyoutView
     internal static FrameworkElement Build(
         AppShellController shell,
         Action onManageDevices,
+        Action onOpenServerSettings,
         Func<Task> onAuthChanged,
         Action closeFlyout)
     {
@@ -22,7 +23,7 @@ internal static class AccountFlyoutView
         {
             container.Children.Clear();
             container.Children.Add(string.IsNullOrWhiteSpace(shell.RustDesk.AccountName)
-                ? BuildSignedOut(shell, onAuthChanged, Rebuild)
+                ? BuildSignedOut(shell, onOpenServerSettings, onAuthChanged, closeFlyout, Rebuild)
                 : BuildSignedIn(shell, onManageDevices, onAuthChanged, closeFlyout, Rebuild));
         }
 
@@ -145,7 +146,9 @@ internal static class AccountFlyoutView
 
     private static FrameworkElement BuildSignedOut(
         AppShellController shell,
+        Action onOpenServerSettings,
         Func<Task> onAuthChanged,
+        Action closeFlyout,
         Action rebuild)
     {
         var root = new StackPanel { Spacing = 10 };
@@ -194,10 +197,18 @@ internal static class AccountFlyoutView
         UiFactory.SubmitOnEnter(password, LoginAsync);
         UiFactory.SubmitOnEnter(totp, LoginAsync);
 
+        var serverButton = UiFactory.SecondaryButton("服务器设置", (_, _) =>
+        {
+            closeFlyout();
+            onOpenServerSettings();
+        });
+        serverButton.HorizontalAlignment = HorizontalAlignment.Stretch;
+
         root.Children.Add(username);
         root.Children.Add(password);
         root.Children.Add(totp);
         root.Children.Add(loginButton);
+        root.Children.Add(serverButton);
         root.Children.Add(status);
         return root;
     }

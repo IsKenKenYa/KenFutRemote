@@ -19,6 +19,8 @@ internal sealed record WinUiPreferences
     public string PreferredCodec { get; init; } = "auto";
     public KeyboardMapping KeyboardMapping { get; init; } = new();
     public bool BlockLocalScreenOnControl { get; init; }
+    public bool Hdr10Enabled { get; init; }
+    public bool SetupChecklistDismissed { get; init; }
     public SleepPreventionMode SleepPreventionMode { get; init; } = SleepPreventionMode.Always;
     public bool VerboseLoggingEnabled { get; init; }
     public bool PerfRecordingEnabled { get; init; }

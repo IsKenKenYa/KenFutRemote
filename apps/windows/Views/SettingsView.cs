@@ -20,32 +20,98 @@ internal static class SettingsView
     private static readonly string[] ThemeLabels = ["跟随系统", "浅色", "深色"];
     private static readonly string[] ModifierLabels = ["Ctrl", "Cmd / Win", "Alt / Opt"];
 
+    private sealed record SettingSearchItem(string Title, string Keywords, int TabIndex, string GroupTitle)
+    {
+        public override string ToString() => $"{Title} · {TabLabels[TabIndex]}";
+    }
+
+    private static readonly SettingSearchItem[] SearchCatalog =
+    [
+        new("开机自动启动", "自启 启动 autostart", 0, "启动"),
+        new("后台服务", "系统服务 kfr-service UAC 锁屏", 0, "系统服务"),
+        new("外观主题", "深色 浅色 跟随系统 theme dark light", 0, "外观"),
+        new("防止本机休眠", "电源 休眠 唤醒 power sleep", 0, "电源"),
+        new("被控隐私屏", "防窥 黑屏 遮挡 隐私 privacy", 0, "被控"),
+        new("同账号免密控制", "访问权限 账号 信任", 1, "访问权限"),
+        new("断开自动锁屏", "安全 锁屏 lock", 1, "访问权限"),
+        new("密码验证方式", "一次性密码 固定密码 验证", 1, "密码"),
+        new("固定密码", "无人值守 永久密码 password", 1, "密码"),
+        new("连接引擎与高清串流宿主", "高刷直连 智能组网 兼容模式 引擎", 2, "连接引擎"),
+        new("帧率与画质预设", "60Hz 144Hz 240Hz FPS 流畅 原画", 2, "画面"),
+        new("HDR10 10-bit 色彩", "HDR 10bit 广色域 高动态范围", 2, "画面"),
+        new("硬件编解码与首选编码器", "H.265 H.264 AV1 D3D11 GPU codec", 2, "硬件"),
+        new("音频设备", "声音 扬声器 音频 audio", 2, "音频"),
+        new("智能匹配与键盘映射", "Ctrl Cmd Win Alt Option 键位", 3, "键盘映射"),
+        new("系统快捷键透传", "Alt+Tab Win 快捷键", 3, "快捷键"),
+        new("服务器地址与接入码", "kfr:// 同步配置 bootstrap", 4, "服务器"),
+        new("手动服务器与服务端公钥", "ID 中继 API 公钥 连通性自检", 4, "服务器"),
+        new("详细诊断日志与性能记录", "日志 采样 帧率 诊断", 5, "记录（默认关闭）"),
+        new("导出脱敏诊断包", "导出 排障 诊断包", 5, "导出"),
+        new("硬件信息", "GPU 显存 显示器 D3D11", 5, "硬件信息"),
+        new("版本与第三方许可", "关于 版本 协议 license", 6, ""),
+    ];
+
     internal static UIElement Build(int selectedTab, AppShellController shell, Action<int> selectTab,
         Action? onServerConfigSaved = null)
     {
         int activeTab = Math.Clamp(selectedTab, 0, TabLabels.Length - 1);
         var root = new StackPanel { Spacing = 14, MaxWidth = 840, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var contentHost = new Grid();
+        var tabCache = new FrameworkElement?[TabLabels.Length];
+        var tabLabelsUi = new TextBlock[TabLabels.Length];
+        var tabIndicators = new Border[TabLabels.Length];
 
-        var tabBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 24 };
+        FrameworkElement BuildTabContent(int tab) => tab switch
+        {
+            0 => BuildGeneralTab(shell),
+            1 => BuildSecurityTab(shell.RustDesk),
+            2 => BuildStreamTab(shell),
+            3 => BuildKeyboardTab(shell),
+            4 => BuildNetworkTab(shell.RustDesk, onServerConfigSaved),
+            5 => BuildDiagnosticsTab(shell),
+            _ => BuildAboutTab(),
+        };
+
+        void SwitchTab(int tab, string? focusGroupTitle = null)
+        {
+            int next = Math.Clamp(tab, 0, TabLabels.Length - 1);
+            bool changed = next != activeTab || contentHost.Children.Count == 0;
+            activeTab = next;
+            for (int i = 0; i < TabLabels.Length; i++)
+            {
+                bool active = i == activeTab;
+                tabLabelsUi[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+                tabLabelsUi[i].Foreground = active ? UiFactory.SubtleText : UiFactory.MutedText;
+                tabIndicators[i].Background = active ? UiFactory.PrimaryBlue : UiFactory.Transparent;
+            }
+            var view = tabCache[activeTab] ??= BuildTabContent(activeTab);
+            if (changed)
+            {
+                contentHost.Children.Clear();
+                contentHost.Children.Add(view);
+                selectTab(activeTab);
+            }
+            if (!string.IsNullOrWhiteSpace(focusGroupTitle))
+            {
+                view.DispatcherQueue?.TryEnqueue(() => BringGroupIntoView(view, focusGroupTitle));
+            }
+        }
+
+        var tabBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20, VerticalAlignment = VerticalAlignment.Center };
         for (int index = 0; index < TabLabels.Length; index++)
         {
             int tab = index;
-            bool isActive = tab == activeTab;
-            var label = new TextBlock
-            {
-                Text = TabLabels[tab],
-                FontSize = 14,
-                FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
-                Foreground = isActive ? UiFactory.SubtleText : UiFactory.MutedText,
-            };
+            var label = new TextBlock { Text = TabLabels[tab], FontSize = 14 };
             var indicator = new Border
             {
                 Width = 18,
                 Height = 3,
                 CornerRadius = new CornerRadius(1.5),
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Background = isActive ? UiFactory.PrimaryBlue : UiFactory.Transparent,
             };
+            tabLabelsUi[tab] = label;
+            tabIndicators[tab] = indicator;
+
             var tabContent = new StackPanel { Spacing = 6, HorizontalAlignment = HorizontalAlignment.Center };
             tabContent.Children.Add(label);
             tabContent.Children.Add(indicator);
@@ -59,25 +125,75 @@ internal static class SettingsView
                 CornerRadius = new CornerRadius(4),
             };
             UiFactory.SetButtonHover(button, UiFactory.Transparent, UiFactory.SubtleText);
-            button.Click += (_, _) =>
-            {
-                if (tab != activeTab) selectTab(tab);
-            };
+            button.Click += (_, _) => SwitchTab(tab);
             tabBar.Children.Add(button);
         }
 
-        root.Children.Add(tabBar);
-        root.Children.Add(activeTab switch
+        var searchBox = new AutoSuggestBox
         {
-            0 => BuildGeneralTab(shell),
-            1 => BuildSecurityTab(shell.RustDesk),
-            2 => BuildStreamTab(shell),
-            3 => BuildKeyboardTab(shell),
-            4 => BuildNetworkTab(shell.RustDesk, onServerConfigSaved),
-            5 => BuildDiagnosticsTab(shell),
-            _ => BuildAboutTab(),
-        });
+            PlaceholderText = "搜索设置项…",
+            QueryIcon = new SymbolIcon(Symbol.Find),
+            Width = 220,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        AutomationProperties.SetName(searchBox, "搜索设置项");
+        searchBox.TextChanged += (_, args) =>
+        {
+            if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput) return;
+            string query = searchBox.Text.Trim();
+            searchBox.ItemsSource = query.Length == 0
+                ? null
+                : SearchCatalog.Where(item =>
+                    item.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                    item.Keywords.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                    TabLabels[item.TabIndex].Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
+        };
+        searchBox.SuggestionChosen += (_, args) =>
+        {
+            if (args.SelectedItem is SettingSearchItem match)
+            {
+                SwitchTab(match.TabIndex, match.GroupTitle);
+                searchBox.Text = match.Title;
+            }
+        };
+        searchBox.QuerySubmitted += (_, args) =>
+        {
+            var match = args.ChosenSuggestion as SettingSearchItem;
+            if (match is null && !string.IsNullOrWhiteSpace(args.QueryText))
+            {
+                string q = args.QueryText.Trim();
+                match = SearchCatalog.FirstOrDefault(item =>
+                    item.Title.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    item.Keywords.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    TabLabels[item.TabIndex].Contains(q, StringComparison.OrdinalIgnoreCase));
+            }
+            if (match is not null) SwitchTab(match.TabIndex, match.GroupTitle);
+        };
+
+        var headerRow = new Grid { ColumnSpacing = 12 };
+        headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerRow.Children.Add(tabBar);
+        Grid.SetColumn(searchBox, 1);
+        headerRow.Children.Add(searchBox);
+
+        root.Children.Add(headerRow);
+        root.Children.Add(contentHost);
+        SwitchTab(activeTab);
         return root;
+    }
+
+    private static void BringGroupIntoView(FrameworkElement tabRoot, string groupTitle)
+    {
+        if (tabRoot is not Panel panel) return;
+        foreach (var child in panel.Children)
+        {
+            if (child is TextBlock tb && string.Equals(tb.Text, groupTitle, StringComparison.Ordinal))
+            {
+                tb.StartBringIntoView();
+                return;
+            }
+        }
     }
 
     internal static MenuFlyout BuildKeyboardMenu(
@@ -197,8 +313,8 @@ internal static class SettingsView
         var privacyToggle = UiFactory.SettingsToggle(shell.BlockLocalScreenOnControl);
         privacyToggle.Toggled += (_, _) => shell.BlockLocalScreenOnControl = privacyToggle.IsOn;
         panel.Children.Add(UiFactory.SettingsCard(
-            "\uED1A", "被控时请求隐私屏",
-            "当前连接组件只记录此设置，屏幕仍可见。", privacyToggle));
+            "\uED1A", "被控时自动开启本机隐私屏",
+            "有设备远程控制本机时自动遮挡本机物理屏幕（远端画面不受影响），断开后自动恢复", privacyToggle));
 
         return panel;
     }
@@ -441,7 +557,7 @@ internal static class SettingsView
         var panel = new StackPanel { Spacing = 4 };
         var feedback = UiFactory.Caption("");
 
-        panel.Children.Add(UiFactory.SettingsGroupTitle("超级拼装引擎", isFirst: true));
+        panel.Children.Add(UiFactory.SettingsGroupTitle("连接引擎", isFirst: true));
         panel.Children.Add(AssemblySettingsView.Build(shell.RustDesk));
         panel.Children.Add(UiFactory.SettingsGroupTitle("画面"));
         var presetWarning = new InfoBar
@@ -485,6 +601,10 @@ internal static class SettingsView
         });
         panel.Children.Add(UiFactory.SettingsCard(
             "\uEC4A", "帧率与画质预设", "按网络与显示器刷新率选择串流档位", presetSegment));
+        var hdrToggle = UiFactory.SettingsToggle(shell.Hdr10Enabled);
+        hdrToggle.Toggled += (_, _) => shell.Hdr10Enabled = hdrToggle.IsOn;
+        panel.Children.Add(UiFactory.SettingsCard(
+            "\uE7F4", "HDR10 10-bit 色彩", "远控画面优先启用 10-bit HDR10 交换链，不支持的显示器自动回退 8-bit", hdrToggle));
         panel.Children.Add(presetWarning);
 
         panel.Children.Add(UiFactory.SettingsGroupTitle("硬件"));
@@ -743,7 +863,7 @@ internal static class SettingsView
         var idServer = new TextBox { Width = 260, PlaceholderText = "id.example.test:21116" };
         var relayServer = new TextBox { Width = 260, PlaceholderText = "relay.example.test:21117" };
         var apiServer = new TextBox { Width = 260, PlaceholderText = "https://api.example.test" };
-        var key = new TextBox { Width = 260, PlaceholderText = "id_ed25519.pub 内容" };
+        var key = new TextBox { Width = 260, PlaceholderText = "服务端公钥" };
         var status = UiFactory.Caption("");
         bool busy = false;
 

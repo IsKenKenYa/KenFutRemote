@@ -41,6 +41,9 @@ public sealed partial class StreamSessionWindow : Window, ISessionHandle
     private string? _lastErrorCode;
     private string? _lastDiagnosticReport;
 
+    internal string DeviceId => _session.Device.Id;
+    internal KfrRdSessionMode? ToolMode => _target?.Mode;
+
     internal StreamSessionWindow(
         ActiveStreamSession session,
         AppShellController shell,

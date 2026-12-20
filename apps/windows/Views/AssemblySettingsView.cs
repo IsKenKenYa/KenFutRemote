@@ -20,9 +20,9 @@ internal static class AssemblySettingsView
         };
         AutomationProperties.SetName(engine, "优先引擎");
         var apollo = UiFactory.SettingsToggle(false);
-        AutomationProperties.SetName(apollo, "Apollo/Sunshine 宿主");
-        var apolloCard = UiFactory.SettingsCard(KfrIcons.Host, "Apollo/Sunshine 宿主",
-            "支持高刷 HDR，虚拟屏需 Apollo 支持。", apollo);
+        AutomationProperties.SetName(apollo, "高清串流宿主");
+        var apolloCard = UiFactory.SettingsCard(KfrIcons.Host, "高清串流宿主",
+            "支持高刷与 HDR 画面输出，虚拟屏需高清串流宿主支持。", apollo);
         apolloCard.Visibility = Visibility.Collapsed;
         var summary = UiFactory.Caption("正在读取引擎状态…");
         var install = UiFactory.PrimaryButton(InstallLabel);
@@ -68,7 +68,7 @@ internal static class AssemblySettingsView
             needsInstall = !host.Available || !status.EasyTier.Available;
             string moonlight = status.MoonlightAvailable ? "已就绪" : "不可用";
             string easyTier = status.EasyTier.Running ? "已运行" : status.EasyTier.Available ? "未运行" : "未安装";
-            summary.Text = $"Moonlight 内核 {moonlight} · EasyTier P2P {easyTier}";
+            summary.Text = $"高刷直连模式 {moonlight} · 智能组网 {easyTier}";
             summary.Visibility = Visibility.Visible;
         }
 

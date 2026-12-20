@@ -1,6 +1,8 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
 // WinUI 3 主窗口导航容器与会话生命周期壳。
 
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Models;
 using KenFutRemote.WinUI.NativeStream;
@@ -16,15 +18,17 @@ namespace KenFutRemote.WinUI;
 
 public sealed partial class MainWindow : Window
 {
-    private enum RouteKind { DeviceDetail, AllDevices, RemoteAssist, Settings }
+    private enum RouteKind { DeviceDetail, AllDevices, DirectDevices, RemoteAssist, Settings }
 
     private readonly Dictionary<uint, KfrRdEvent> _incomingConnected = [];
     private readonly Dictionary<uint, ContentDialog> _pendingRequestDialogs = [];
     private readonly HashSet<uint> _remoteClosedRequests = [];
     private readonly HashSet<ISessionHandle> _sessions = [];
+    private readonly ConcurrentDictionary<ISessionHandle, string> _openToolDeviceIds = new();
 
     private readonly AppShellController _ctrl;
     private readonly WindowsSystemTray _tray;
+    private readonly IncomingPrivacyCurtain _privacyCurtain = new();
     private bool _closed;
     private bool _allowClose;
     private bool _exitRequested;
@@ -33,6 +37,7 @@ public sealed partial class MainWindow : Window
     private int _settingsTab;
     private string _allDevicesSearchQuery = "";
     private Action<IEnumerable<DeviceItem>>? _updateAllDevices;
+    private Action<IEnumerable<DeviceItem>>? _updateDirectDevices;
     private Action<KfrRdLocalIdentity>? _updateAssistIdentity;
     private bool _incomingPrivacyRequested;
     private bool _ownedExpanded = true, _assistExpanded = true;
@@ -60,6 +65,7 @@ public sealed partial class MainWindow : Window
             }),
             onPowerChanged: _ctrl.RefreshSleepPrevention);
         RefreshAll();
+        RebuildOnboardingBanner();
         _ctrl.RustDesk.EventReceived += OnRustDeskEvent;
         _ctrl.ThemeChanged += ApplyRequestedTheme;
         _ctrl.PreferenceSaveFailed += OnPreferenceSaveFailed;
@@ -77,6 +83,7 @@ public sealed partial class MainWindow : Window
             args.Cancel = true;
             if (_closed) return;
             _closed = true;
+            _privacyCurtain.Dispose();
             _tray.Dispose();
             _ctrl.RustDesk.EventReceived -= OnRustDeskEvent;
             _ctrl.ThemeChanged -= ApplyRequestedTheme;
@@ -142,6 +149,7 @@ public sealed partial class MainWindow : Window
             ApplyTitleBarTheme();
             RebuildSidebar();
             RenderStage();
+            RebuildOnboardingBanner();
             RebuildIncomingBanner();
         };
         ApplyTitleBarTheme();
@@ -155,6 +163,7 @@ public sealed partial class MainWindow : Window
         ApplyTitleBarTheme();
         RebuildSidebar();
         RenderStage();
+        RebuildOnboardingBanner();
         RebuildIncomingBanner();
     }
 
@@ -194,6 +203,8 @@ public sealed partial class MainWindow : Window
                     _route == RouteKind.DeviceDetail && _selectedDeviceId == peer.Id, peer.IsOnline, () => SelectDevice(peer.Id)));
             OwnedDevicesPanel.Children.Add(SidebarRenderer.NavButton("全部设备", "\uF0E2", _route == RouteKind.AllDevices, null,
                 () => Navigate(RouteKind.AllDevices)));
+            OwnedDevicesPanel.Children.Add(SidebarRenderer.NavButton("添加直连设备", "\uE710", _route == RouteKind.DirectDevices, null,
+                () => Navigate(RouteKind.DirectDevices)));
         }
 
         AssistPanel.Children.Clear();
@@ -211,6 +222,7 @@ public sealed partial class MainWindow : Window
     private void RenderStage()
     {
         _updateAllDevices = null;
+        _updateDirectDevices = null;
         _updateAssistIdentity = null;
         HeaderLeftHost.Children.Clear();
         MainStageHost.Children.Clear();
@@ -237,12 +249,57 @@ public sealed partial class MainWindow : Window
                     (item, mode) => _ = ConnectDeviceAsync(item, mode),
                     _allDevicesSearchQuery, query => _allDevicesSearchQuery = query, out _updateAllDevices));
                 break;
+            case RouteKind.DirectDevices:
+                HeaderLeftHost.Children.Add(UiFactory.Title("直连设备", 16));
+                MainStageHost.Children.Add(DirectDevicesView.Build(
+                    _ctrl.RustDeskPeers,
+                    (target, password, alias, platform, viewOnly) =>
+                    {
+                        var existing = _ctrl.RustDeskPeers.FirstOrDefault(item => item.Id == target);
+                        var peer = existing is not null
+                            ? new DeviceItem
+                            {
+                                Id = existing.Id,
+                                DisplayName = string.IsNullOrWhiteSpace(alias) ? existing.DisplayName : alias,
+                                Platform = platform,
+                                IsOnline = existing.IsOnline,
+                                IsFavorite = existing.IsFavorite,
+                                Alias = string.IsNullOrWhiteSpace(alias) ? existing.Alias : alias,
+                                FormattedId = existing.FormattedId,
+                            }
+                            : new DeviceItem
+                            {
+                                Id = target,
+                                DisplayName = string.IsNullOrWhiteSpace(alias) ? target : alias,
+                                Platform = platform,
+                            };
+                        OpenSession(_ctrl.CreateSession(peer, password,
+                            viewOnly ? KfrRdSessionMode.ViewOnly : KfrRdSessionMode.Control));
+                        if (!string.IsNullOrWhiteSpace(alias) && !target.Contains(':'))
+                            _ = ChangeRustDeskPeerAsync("set_peer_alias", new { id = target, alias });
+                    },
+                    item => _ = ConnectDeviceAsync(item, KfrRdSessionMode.Control),
+                    item => _ = ChangeRustDeskPeerAsync("remove_peer", new { id = item.Id }),
+                    () => RefreshRustDeskPeersAsync(showError: true),
+                    out _updateDirectDevices));
+                break;
             case RouteKind.RemoteAssist:
                 HeaderLeftHost.Children.Add(UiFactory.Title("远程协助", 16));
                 MainStageHost.Children.Add(RemoteAssistView.BuildRustDesk(_ctrl.RustDesk, (id, password, platform, viewOnly) =>
                 {
-                    var peer = _ctrl.RustDeskPeers.FirstOrDefault(item => item.Id == id) ??
-                        new DeviceItem { Id = id, DisplayName = id, Platform = platform };
+                    var existing = _ctrl.RustDeskPeers.FirstOrDefault(item => item.Id == id);
+                    var peer = existing is not null && platform is null
+                        ? existing
+                        : new DeviceItem
+                        {
+                            Id = id,
+                            DisplayName = existing?.DisplayName ?? id,
+                            Platform = platform ?? existing?.Platform ?? DevicePlatform.Windows,
+                            IsOnline = existing?.IsOnline ?? false,
+                            IsFavorite = existing?.IsFavorite ?? false,
+                            Alias = existing?.Alias,
+                            FormattedId = existing?.FormattedId,
+                        };
                     OpenSession(_ctrl.CreateSession(peer, password,
                         viewOnly ? KfrRdSessionMode.ViewOnly : KfrRdSessionMode.Control));
                 }, out _updateAssistIdentity));
@@ -250,7 +307,7 @@ public sealed partial class MainWindow : Window
             case RouteKind.Settings:
                 HeaderLeftHost.Children.Add(UiFactory.Title("设置", 16));
                 MainStageHost.Children.Add(SettingsView.Build(_settingsTab, _ctrl,
-                    tab => { _settingsTab = tab; RenderStage(); },
+                    tab => _settingsTab = tab,
                     () => _ = RefreshServerStateAsync(showPeerError: true)));
                 break;
         }
@@ -297,12 +354,14 @@ public sealed partial class MainWindow : Window
         {
             var window = new StreamSessionWindow(session, _ctrl, OnSessionClosed);
             _sessions.Add(window);
+            _openToolDeviceIds[window] = session.Device.Id;
             UpdateSleepPrevention();
             window.Activate();
             return;
         }
 
         DisconnectActiveSession();
+        string deviceId = session.Device.Id;
         var controller = new RemoteStreamSessionController(
             session,
             _ctrl,
@@ -310,7 +369,8 @@ public sealed partial class MainWindow : Window
             () => _closed ? null : ShellRoot.XamlRoot,
             () => { if (!_closed) { AppWindow.Show(); Activate(); } },
             OnSessionClosed,
-            OpenToolSession);
+            OpenToolSession,
+            hasOpenToolWindows: () => _openToolDeviceIds.Values.Any(id => id == deviceId));
         _sessions.Add(controller);
         _streamWindow = controller;
         _activeSession = session;
@@ -323,6 +383,7 @@ public sealed partial class MainWindow : Window
     private void OnSessionClosed(ISessionHandle session)
     {
         _sessions.Remove(session);
+        _openToolDeviceIds.TryRemove(session, out _);
         UpdateSleepPrevention();
         if (!ReferenceEquals(_streamWindow, session)) return;
         _streamWindow = null;
@@ -354,6 +415,7 @@ public sealed partial class MainWindow : Window
         AccountFlyout.Content = AccountFlyoutView.Build(
             _ctrl,
             () => Navigate(RouteKind.AllDevices),
+            () => { _settingsTab = 4; Navigate(RouteKind.Settings); },
             () => RefreshRustDeskPeersAsync(showError: false),
             () => AccountFlyout.Hide());
     }
@@ -402,10 +464,18 @@ public sealed partial class MainWindow : Window
         bool requested = _incomingConnected.Count > 0 && _ctrl.BlockLocalScreenOnControl;
         if (_incomingPrivacyRequested == requested) return;
         _incomingPrivacyRequested = requested;
+        bool applied = _privacyCurtain.SetEnabled(requested);
         var diagnostics = _ctrl.Diagnostics;
-        _ = Task.Run(() => diagnostics.Log(requested ? "WARN" : "INFO", "connection", requested
-            ? "入站远控已请求隐私屏，当前连接组件无法遮挡本机屏幕。"
-            : "入站远控的隐私屏请求已结束。"));
+        _ = Task.Run(() => diagnostics.Log(requested && !applied ? "WARN" : "INFO", "connection", requested
+            ? (applied ? "已启用本机隐私屏遮挡（远端画面不受影响）。" : "系统拒绝启用 WDA_EXCLUDEFROMCAPTURE 隐私屏，已自动放弃遮挡。")
+            : "入站远控隐私屏已关闭。"));
+    }
+
+    private void RebuildOnboardingBanner()
+    {
+        OnboardingHost.Children.Clear();
+        if (_ctrl.SetupChecklistDismissed) return;
+        OnboardingHost.Children.Add(SetupChecklistBanner.Build(_ctrl, () => OnboardingHost.Children.Clear()));
     }
 
     private void OnPreferenceSaveFailed() => DispatcherQueue.TryEnqueue(() =>
@@ -571,6 +641,8 @@ public sealed partial class MainWindow : Window
                 RebuildSidebar();
                 if (_updateAllDevices is { } update)
                     update(_ctrl.RustDeskPeers.Prepend(_ctrl.LocalDeviceItem));
+                else if (_updateDirectDevices is { } updateDirect)
+                    updateDirect(_ctrl.RustDeskPeers);
                 else if (_route == RouteKind.DeviceDetail) RenderStage();
             }
         }
@@ -633,4 +705,114 @@ public sealed partial class MainWindow : Window
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             await ChangeRustDeskPeerAsync("set_peer_alias", new { id = device.Id, alias = alias.Text.Trim() });
     }
+}
+
+/// <summary>
+/// 入站被控时在本机物理屏呈现黑屏遮挡，通过 WDA_EXCLUDEFROMCAPTURE 保证远端采集画面完全可见。
+/// </summary>
+internal sealed class IncomingPrivacyCurtain : IDisposable
+{
+    private const string CurtainClassName = "KenFutRemotePrivacyCurtain";
+    private const uint WS_POPUP = 0x80000000;
+    private const uint WS_EX_TOPMOST = 0x00000008;
+    private const uint WS_EX_TRANSPARENT = 0x00000020;
+    private const uint WS_EX_TOOLWINDOW = 0x00000080;
+    private const uint WS_EX_NOACTIVATE = 0x08000000;
+    private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+    private const int SW_SHOWNOACTIVATE = 4;
+    private const int SM_XVIRTUALSCREEN = 76;
+    private const int SM_YVIRTUALSCREEN = 77;
+    private const int SM_CXVIRTUALSCREEN = 78;
+    private const int SM_CYVIRTUALSCREEN = 79;
+    private const int BLACK_BRUSH = 4;
+
+    private delegate IntPtr WndProcDelegate(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    private static readonly WndProcDelegate CurtainProc = DefWindowProcW;
+    private static readonly object ClassLock = new();
+    private static bool _classRegistered;
+    private IntPtr _hwnd;
+
+    public bool SetEnabled(bool enabled)
+    {
+        if (!enabled)
+        {
+            DestroyCurtain();
+            return true;
+        }
+        if (_hwnd != IntPtr.Zero) return true;
+        IntPtr hInstance = GetModuleHandleW(null);
+        lock (ClassLock)
+        {
+            if (!_classRegistered)
+            {
+                var wc = new WNDCLASSEXW
+                {
+                    cbSize = (uint)Marshal.SizeOf<WNDCLASSEXW>(),
+                    lpfnWndProc = Marshal.GetFunctionPointerForDelegate(CurtainProc),
+                    hInstance = hInstance,
+                    hbrBackground = GetStockObject(BLACK_BRUSH),
+                    lpszClassName = CurtainClassName,
+                };
+                _classRegistered = RegisterClassExW(in wc) != 0;
+            }
+        }
+        if (!_classRegistered) return false;
+
+        int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int w = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int h = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        IntPtr hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            CurtainClassName,
+            "",
+            WS_POPUP,
+            x, y, w, h,
+            IntPtr.Zero, IntPtr.Zero, hInstance, IntPtr.Zero);
+        if (hwnd == IntPtr.Zero) return false;
+
+        // 必须先成功排除于屏幕采集之外，再显示窗口，绝不黑掉远端画面。
+        if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
+        {
+            DestroyWindow(hwnd);
+            return false;
+        }
+        _hwnd = hwnd;
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        return true;
+    }
+
+    public void Dispose() => DestroyCurtain();
+
+    private void DestroyCurtain()
+    {
+        if (_hwnd == IntPtr.Zero) return;
+        DestroyWindow(_hwnd);
+        _hwnd = IntPtr.Zero;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WNDCLASSEXW
+    {
+        public uint cbSize, style;
+        public IntPtr lpfnWndProc;
+        public int cbClsExtra, cbWndExtra;
+        public IntPtr hInstance, hIcon, hCursor, hbrBackground;
+        public string? lpszMenuName;
+        public string lpszClassName;
+        public IntPtr hIconSm;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ushort RegisterClassExW(in WNDCLASSEXW wc);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWindowExW(uint exStyle, string cls, string title, uint style,
+        int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+    [DllImport("user32.dll")] private static extern IntPtr DefWindowProcW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int cmd);
+    [DllImport("user32.dll")] private static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint dwAffinity);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandleW(string? name);
+    [DllImport("gdi32.dll")] private static extern IntPtr GetStockObject(int fnObject);
 }

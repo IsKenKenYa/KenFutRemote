@@ -11,7 +11,7 @@ namespace KenFutRemote.WinUI.Views;
 
 internal static class RemoteAssistView
 {
-    internal static UIElement BuildRustDesk(KfrRdBridgeClient bridge, Action<string, string, DevicePlatform, bool> connect,
+    internal static UIElement BuildRustDesk(KfrRdBridgeClient bridge, Action<string, string, DevicePlatform?, bool> connect,
         out Action<KfrRdLocalIdentity> updateIdentity)
     {
         string rawId = "";
@@ -277,12 +277,24 @@ internal static class RemoteAssistView
 
         var peerBox = new TextBox { Header = "伙伴的设备 ID 或 IP 地址", PlaceholderText = "例如 482 117 905" };
         var secretBox = new PasswordBox { Header = "密码", PlaceholderText = "一次性或固定密码" };
+        DevicePlatform?[] platformValues = [null, DevicePlatform.Windows, DevicePlatform.Macos, DevicePlatform.Linux];
+        var platformCombo = new ComboBox
+        {
+            Header = "目标系统",
+            ItemsSource = new[] { "自动", "Windows", "macOS", "Linux" },
+            SelectedIndex = 0,
+            Width = 128,
+            VerticalAlignment = VerticalAlignment.Bottom,
+        };
 
         void DispatchConnect(bool viewOnly)
         {
             string targetId = peerBox.Text.Trim().Replace(" ", "");
             if (targetId.Length == 0) return;
-            connect(targetId, secretBox.Password, DevicePlatform.Windows, viewOnly);
+            DevicePlatform? selectedPlatform = platformCombo.SelectedIndex >= 0 && platformCombo.SelectedIndex < platformValues.Length
+                ? platformValues[platformCombo.SelectedIndex]
+                : null;
+            connect(targetId, secretBox.Password, selectedPlatform, viewOnly);
             secretBox.Password = "";
         }
 
@@ -324,18 +336,25 @@ internal static class RemoteAssistView
         inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         inputGrid.Children.Add(peerBox);
         Grid.SetColumn(secretBox, 1);
         inputGrid.Children.Add(secretBox);
-        Grid.SetColumn(connectButton, 2);
-        inputGrid.Children.Add(connectButton);
-        Grid.SetColumn(viewOnlyButton, 3);
-        inputGrid.Children.Add(viewOnlyButton);
+        Grid.SetColumn(platformCombo, 2);
+        inputGrid.Children.Add(platformCombo);
+
+        var actionRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 10,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        actionRow.Children.Add(connectButton);
+        actionRow.Children.Add(viewOnlyButton);
 
         var partnerBody = new StackPanel { Spacing = 12, Padding = new Thickness(18, 16, 18, 16) };
         partnerBody.Children.Add(inputGrid);
+        partnerBody.Children.Add(actionRow);
         partnerCardRoot.Children.Add(partnerBody);
 
         localCardRoot.Loaded += async (_, _) =>

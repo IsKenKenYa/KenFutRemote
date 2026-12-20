@@ -12,6 +12,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     internal static readonly Guid IID_IDXGIFactory2 = new("50c83a1c-e072-4c48-87b0-3630fa36a6d0");
     internal static readonly Guid IID_IDXGIOutput1 = new("00cddea8-939b-4b83-a340-a685226666cc");
     internal static readonly Guid IID_IDXGISwapChain2 = new("a8be2ac4-199f-4946-b331-79599fb98de7");
+    internal static readonly Guid IID_IDXGISwapChain3 = new("94d99bdb-f1f8-4ab0-b236-7da0170edab1");
     internal static readonly Guid IID_ID3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
     private static readonly Guid IID_IDXGIResource = new("035f3ab4-482e-4e50-b41f-8a7f8bd8960b");
     private static readonly Guid IID_IDXGIKeyedMutex = new("9d8e1289-d7b3-465f-8126-250e349af85d");
@@ -28,7 +29,10 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     internal const uint D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20;
     internal const uint D3D11_CREATE_DEVICE_VIDEO_SUPPORT = 0x800;
     internal const uint D3D11_SDK_VERSION = 7;
+    internal const uint DXGI_FORMAT_R10G10B10A2_UNORM = 24;
     internal const uint DXGI_FORMAT_B8G8R8A8_UNORM = 87;
+    private const uint DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 = 12;
+    private const uint DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT = 0x1;
     private const uint DXGI_FORMAT_UNKNOWN = 0;
     private const uint DXGI_USAGE_RENDER_TARGET_OUTPUT = 0x20;
     private const uint DXGI_SCALING_STRETCH = 0;
@@ -98,6 +102,8 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     public uint SwapHeight { get; private set; }
     public bool IsHwndMode { get; private set; }
     public bool AllowTearing { get; private set; }
+    public bool Hdr10Requested { get; private set; }
+    public bool IsHdr10Active { get; private set; }
 
     private IntPtr _swapChain1, _swapChain2, _waitable, _backBufferRtv;
     private IntPtr _vs, _ps, _sampler, _cb;
@@ -212,10 +218,12 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     }
 
     public void InitializeForHwnd(IntPtr hwnd, uint width, uint height, bool allowTearing, bool bindPrimaryOutput,
-        bool videoSupport = false)
+        bool videoSupport = false, bool enableHdr10 = false)
     {
         IsHwndMode = true;
         AllowTearing = allowTearing;
+        Hdr10Requested = enableHdr10;
+        IsHdr10Active = false;
         _hwnd = hwnd;
         _desiredW = Math.Max(64u, width);
         _desiredH = Math.Max(64u, height);
@@ -235,6 +243,34 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
             Dispose();
             throw;
         }
+    }
+
+    internal void ResetForReconnect()
+    {
+        lock (_renderLock)
+        {
+            if (_disposed) return;
+            lock (_frameLock) ReleaseFrames();
+            Volatile.Write(ref _presentedSize, 0);
+            Volatile.Write(ref _resizeErrorReported, 0);
+        }
+    }
+
+    public bool SetHdr10Enabled(bool enabled)
+    {
+        bool active;
+        lock (_renderLock)
+        {
+            Hdr10Requested = enabled;
+            if (_disposed || _swapChain1 == IntPtr.Zero || Device == IntPtr.Zero || Factory2 == IntPtr.Zero)
+                return false;
+            if (IsHdr10Active == enabled) return IsHdr10Active;
+            ReleaseSwapChainOnly();
+            CreateSwapChain();
+            active = IsHdr10Active;
+        }
+        SignalPresent(startIfNeeded: false);
+        return active;
     }
 
     internal void EnableIdleRedraw(Action<Exception> onError) => _onResizeError = onError;
@@ -749,22 +785,86 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
     private void CreateSwapChain()
     {
-        var desc = MakeSwapDesc(_desiredW, _desiredH, _swapFlags);
         var fVtbl = VTable(Factory2);
-        IntPtr swapChain = IntPtr.Zero;
-        int result = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr, IntPtr*, int>)fVtbl[15])(
-            Factory2, Device, _hwnd, &desc, IntPtr.Zero, IntPtr.Zero, &swapChain);
-        if (result < 0 || swapChain == IntPtr.Zero)
-            throw new InvalidOperationException($"无法创建串流交换链（0x{result:X8}）。");
+        IsHdr10Active = false;
+        IntPtr swapChain = Hdr10Requested ? TryCreateHdr10SwapChain(fVtbl) : IntPtr.Zero;
+        if (swapChain != IntPtr.Zero)
+        {
+            IsHdr10Active = true;
+        }
+        else
+        {
+            var desc = MakeSwapDesc(_desiredW, _desiredH, DXGI_FORMAT_B8G8R8A8_UNORM, _swapFlags);
+            int result = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr, IntPtr*, int>)fVtbl[15])(
+                Factory2, Device, _hwnd, &desc, IntPtr.Zero, IntPtr.Zero, &swapChain);
+            if (result < 0 || swapChain == IntPtr.Zero)
+                throw new InvalidOperationException($"无法创建串流交换链（0x{result:X8}）。");
+        }
         _swapChain1 = swapChain;
         Marshal.ThrowExceptionForHR(
             ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, int>)fVtbl[8])(Factory2, _hwnd, DXGI_MWA_NO_ALT_ENTER));
         InitSwapChain2(_desiredW, _desiredH);
     }
 
-    private static DXGI_SWAP_CHAIN_DESC1 MakeSwapDesc(uint w, uint h, uint flags) => new()
+    private IntPtr TryCreateHdr10SwapChain(IntPtr* fVtbl)
     {
-        Width = w, Height = h, Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+        var desc = MakeSwapDesc(_desiredW, _desiredH, DXGI_FORMAT_R10G10B10A2_UNORM, _swapFlags);
+        IntPtr swapChain = IntPtr.Zero;
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, DXGI_SWAP_CHAIN_DESC1*, IntPtr, IntPtr, IntPtr*, int>)fVtbl[15])(
+            Factory2, Device, _hwnd, &desc, IntPtr.Zero, IntPtr.Zero, &swapChain);
+        if (hr < 0 || swapChain == IntPtr.Zero) return IntPtr.Zero;
+
+        IntPtr swapChain3 = IntPtr.Zero;
+        try
+        {
+            if (Marshal.QueryInterface(swapChain, in IID_IDXGISwapChain3, out swapChain3) == 0 && swapChain3 != IntPtr.Zero)
+            {
+                var sc3Vtbl = VTable(swapChain3);
+                uint support = 0;
+                // IDXGISwapChain3::CheckColorSpaceSupport（虚表槽位 37）与 SetColorSpace1（虚表槽位 38）。
+                int checkHr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint*, int>)sc3Vtbl[37])(
+                    swapChain3, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &support);
+                if (checkHr >= 0 && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0)
+                {
+                    int setHr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, int>)sc3Vtbl[38])(
+                        swapChain3, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                    if (setHr >= 0) return swapChain;
+                }
+            }
+        }
+        finally
+        {
+            if (swapChain3 != IntPtr.Zero) Marshal.Release(swapChain3);
+        }
+
+        // 显示器或显卡不支持 HDR10 时释放交换链并刷新上下文，回退到标准 8-bit BGRA。
+        Marshal.Release(swapChain);
+        if (Context != IntPtr.Zero)
+            ((delegate* unmanaged[Stdcall]<IntPtr, void>)VTable(Context)[111])(Context);
+        return IntPtr.Zero;
+    }
+
+    private void ReleaseSwapChainOnly()
+    {
+        if (Context != IntPtr.Zero)
+            ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, IntPtr, void>)VTable(Context)[33])(Context, 0, null, IntPtr.Zero);
+        if (_backBufferRtv != IntPtr.Zero) { Marshal.Release(_backBufferRtv); _backBufferRtv = IntPtr.Zero; }
+        if (_waitable != IntPtr.Zero)
+        {
+            if (!CloseHandle(_waitable))
+                System.Diagnostics.Trace.TraceError(new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message);
+            _waitable = IntPtr.Zero;
+        }
+        if (_swapChain2 != IntPtr.Zero) { Marshal.Release(_swapChain2); _swapChain2 = IntPtr.Zero; }
+        if (_swapChain1 != IntPtr.Zero) { Marshal.Release(_swapChain1); _swapChain1 = IntPtr.Zero; }
+        if (Context != IntPtr.Zero)
+            ((delegate* unmanaged[Stdcall]<IntPtr, void>)VTable(Context)[111])(Context);
+        IsHdr10Active = false;
+    }
+
+    private static DXGI_SWAP_CHAIN_DESC1 MakeSwapDesc(uint w, uint h, uint format, uint flags) => new()
+    {
+        Width = w, Height = h, Format = format,
         SampleDesc = new DXGI_SAMPLE_DESC { Count = 1 },
         BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount = 2,
         Scaling = DXGI_SCALING_STRETCH, SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,

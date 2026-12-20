@@ -30,6 +30,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private readonly Action _activateMainWindow;
     private readonly Action<ISessionHandle> _onClosed;
     private readonly Action<DeviceItem, KfrRdSessionMode> _openTool;
+    private readonly Func<bool>? _hasOpenToolWindows;
     private readonly DispatcherTimer _statsTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private readonly SemaphoreSlim _presetChange = new(1);
     private readonly RemoteHardwareCursorCache _cursorMetadataCache = new();
@@ -70,9 +71,14 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private bool _isFullscreen;
     private bool _capturePaused;
     private bool _pollingStats;
-    private bool _dropUploading;
+    private volatile bool _dropUploading;
     private bool _starting;
     private bool _disconnectNotified;
+    private bool _hdr10Active;
+    private bool _packetLossWarning;
+    private long _packetLossWarningUntilMs;
+    private ulong _lastDroppedFrames;
+    private double _lastActualBitrateMbps;
     private long? _lastPerfSampleMs;
     private Task _startTask = Task.CompletedTask;
     private Task _cleanupTask = Task.CompletedTask;
@@ -90,7 +96,8 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         Func<XamlRoot?> getDialogXamlRoot,
         Action activateMainWindow,
         Action<ISessionHandle> onClosed,
-        Action<DeviceItem, KfrRdSessionMode> openTool)
+        Action<DeviceItem, KfrRdSessionMode> openTool,
+        Func<bool>? hasOpenToolWindows = null)
     {
         _session = session;
         _shell = shell;
@@ -100,6 +107,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         _activateMainWindow = activateMainWindow;
         _onClosed = onClosed;
         _openTool = openTool;
+        _hasOpenToolWindows = hasOpenToolWindows;
         _target = session.RdTarget;
         _isViewOnly = _target?.Mode == KfrRdSessionMode.ViewOnly;
         _displayRefreshHz = Math.Max(60, shell.GpuReport.PrimaryDisplay.RefreshHz);
@@ -164,12 +172,6 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         int attempt = ++_mediaAttempt;
         StopRemoteSession();
         await _cleanupTask;
-        if (_window is { } previousWindow)
-        {
-            _window = null;
-            previousWindow.Close();
-            await previousWindow.Completion;
-        }
         if (_disconnectNotified) return null;
 
         _remoteAllowsInput = true;
@@ -179,6 +181,8 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         _engineLabel = null;
         _telemetryLine = "";
         _qualityLine = null;
+        _packetLossWarning = false;
+        _lastDroppedFrames = 0;
 
         var frames = new RustDeskStreamFrames(error => _dispatcher.TryEnqueue(() =>
         {
@@ -186,18 +190,40 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                 _window?.ShowNotice($"画面更新异常：{error.Message}");
         }));
 
-        LaunchWin32Window(frames, input: null);
-        if (_window is { } win)
+        // 重连或重试时直接复用现有 Win32 窗口，保留位置、尺寸与全屏状态。
+        bool reusedWindow = _window is { } existingWin &&
+            existingWin.NativeHwnd != IntPtr.Zero &&
+            existingWin.ReattachFrames(frames, MayControl, _isViewOnly);
+        if (!reusedWindow)
         {
-            if (!await win.SurfaceReady)
+            if (_window is { } previousWindow)
             {
-                frames.Dispose();
-                return win.FailureMessage ?? "无法初始化原生远控窗口。";
+                _window = null;
+                previousWindow.Close();
+                await previousWindow.Completion;
             }
-            int? refreshHz = await Task.Run(() => IntelGpuDiagnostics.ReadWindowRefreshHz(win.NativeHwnd));
-            if (refreshHz is > 1) _displayRefreshHz = refreshHz.Value;
-            if (_activePreset == "auto" || _shell.TargetFps <= 0)
-                _activeTargetFps = AppShellController.PresetTargetFps("auto", _displayRefreshHz);
+            if (_disconnectNotified) { frames.Dispose(); return null; }
+
+            LaunchWin32Window(frames, input: null);
+            if (_window is { } win)
+            {
+                if (!await win.SurfaceReady)
+                {
+                    frames.Dispose();
+                    return win.FailureMessage ?? "无法初始化原生远控窗口。";
+                }
+                _hdr10Active = win.IsHdr10Active;
+                int? refreshHz = await Task.Run(() => IntelGpuDiagnostics.ReadWindowRefreshHz(win.NativeHwnd));
+                if (refreshHz is > 1) _displayRefreshHz = refreshHz.Value;
+                if (_activePreset == "auto" || _shell.TargetFps <= 0)
+                    _activeTargetFps = AppShellController.PresetTargetFps("auto", _displayRefreshHz);
+            }
+        }
+        else
+        {
+            _hdr10Active = _window?.IsHdr10Active ?? false;
+            _window?.SetOverlayState(null);
+            PushHudState("正在重新连接远端设备…", isHealthy: false, wake: true);
         }
         if (_disconnectNotified) { frames.Dispose(); return null; }
 
@@ -219,6 +245,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     if (_disconnectNotified || attempt != _mediaAttempt || _reconnecting ||
                         generation != Volatile.Read(ref _renderGeneration)) return;
                     _mediaReady = true;
+                    _window?.SetOverlayState(null);
                     PushInputAvailability();
                     PushHudState("远端画面已连接", isHealthy: true, wake: true);
                 });
@@ -293,11 +320,18 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             ToggleRelativeMouse: () => _window?.ToggleRelativeMouse(),
             ToggleViewOnly: () => _dispatcher.TryEnqueue(ToggleViewOnly),
             ToggleFullscreen: () => _window?.ToggleFullscreen(),
+            ToggleHdr: () => _dispatcher.TryEnqueue(ToggleHdr),
+            QuickDowngradeBitrate: () => _dispatcher.TryEnqueue(QuickDowngradeBitrate),
             SendKeyChord: chord => _dispatcher.TryEnqueue(() => SendSystemKeyChord(chord)),
             UpdateMapping: mapping => _dispatcher.TryEnqueue(() => _shell.SetKeyboardMapping(mapping)),
             OpenFileTransfer: () => _dispatcher.TryEnqueue(() => _openTool(_session.Device, KfrRdSessionMode.FileTransfer)),
             OpenTerminal: () => _dispatcher.TryEnqueue(() => _openTool(_session.Device, KfrRdSessionMode.Terminal)),
-            Disconnect: () => _dispatcher.TryEnqueue(() => _ = RequestCloseAsync()),
+            Retry: () => _dispatcher.TryEnqueue(RetryConnection),
+            Disconnect: () =>
+            {
+                if (_window is { } activeWin) activeWin.RequestUserClose();
+                else _dispatcher.TryEnqueue(() => _ = RequestCloseAsync());
+            },
             MenuOpenChanged: _ => { });
 
         window.Launch(
@@ -305,6 +339,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             _activeTargetFps,
             _shell.GpuReport.AllowTearingDirectFlipReady,
             excludeFromCapture: IsLocalPreview,
+            enableHdr10: !IsLocalPreview && _shell.Hdr10Enabled,
             _diagnostics,
             frames,
             input,
@@ -314,7 +349,9 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             paths => _dispatcher.TryEnqueue(() => _ = UploadDroppedFilesAsync(paths)),
             fs => _dispatcher.TryEnqueue(() => { _isFullscreen = fs; PushHudState(); }),
             rel => _dispatcher.TryEnqueue(() => { _relativeMouseLocked = rel; PushHudState(); }),
-            paused => _dispatcher.TryEnqueue(() => { _capturePaused = paused; PushHudState(wake: true); }));
+            paused => _dispatcher.TryEnqueue(() => { _capturePaused = paused; PushHudState(wake: true); }),
+            confirmUserClose: ConfirmUserDisconnect,
+            onCopyDiagnostic: payload => _dispatcher.TryEnqueue(() => CopyTextToClipboard(payload)));
     }
 
     private void OnRustDeskEvent(KfrRdEvent message)
@@ -346,6 +383,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     string retryText = message.Attempt is { } attempt && message.MaxAttempts is { } max
                         ? $"正在重新连接（{attempt}/{max}）…"
                         : "正在重新连接…";
+                    _window?.SetOverlayState(new StreamOverlayState("正在重新连接", retryText, IsError: false));
                     PushHudState(retryText, isHealthy: false, wake: true);
                     break;
 
@@ -353,6 +391,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     if (_reconnecting) Interlocked.Increment(ref _renderGeneration);
                     _reconnecting = false;
                     _remoteAllowsInput = true;
+                    _window?.SetOverlayState(null);
                     PushInputAvailability();
                     PushHudState(_mediaReady ? "远端画面已连接" : "已连接，等待画面…", isHealthy: _mediaReady);
                     _statsTimer.Start();
@@ -432,6 +471,21 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     if (_clipboard is { } clip) await clip.ApplyRemoteTextAsync(text);
                     break;
 
+                case "clipboard_image" when message.PngBase64 is { Length: > 0 } pngB64:
+                    if (_clipboard is { } imageClip)
+                    {
+                        try
+                        {
+                            byte[] pngBytes = Convert.FromBase64String(pngB64.Trim());
+                            if (pngBytes.Length > 0) await imageClip.ApplyRemoteImageAsync(pngBytes);
+                        }
+                        catch (FormatException)
+                        {
+                            _window?.ShowNotice("收到无效的图片剪贴板数据");
+                        }
+                    }
+                    break;
+
                 case "fs_job_progress":
                 case "fs_override_confirm":
                     _dropBatch?.ApplyEvent(message);
@@ -464,9 +518,26 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             string fec = stats.FecRecoveryRate is { } rate ? $" · FEC {rate * 100:F0}%" : "";
             string ceiling = stats.EffectiveCeilingMbps is > 0 ? $"（上限 {stats.EffectiveCeilingMbps} Mbps）" : "";
             _qualityLine = $"{stats.Codec} · {stats.Width}×{stats.Height} · {bitrate}{ceiling}{fec}";
-            PushHudState();
 
+            ulong dropped = stats.UdpVideoFramesDropped ?? 0;
+            ulong deltaDropped = dropped >= _lastDroppedFrames ? dropped - _lastDroppedFrames : 0;
+            _lastDroppedFrames = dropped;
+            _lastActualBitrateMbps = stats.ActualBitrateMbps ?? (stats.BitrateKbps / 1000.0);
             long now = Environment.TickCount64;
+            bool spike = deltaDropped >= 3 || (deltaDropped >= 1 && stats.FecRecoveryRate is > 0.0 and < 0.85);
+            bool wakeForLoss = false;
+            if (spike)
+            {
+                wakeForLoss = !_packetLossWarning;
+                _packetLossWarning = true;
+                _packetLossWarningUntilMs = now + 8000;
+            }
+            else if (_packetLossWarning && now >= _packetLossWarningUntilMs)
+            {
+                _packetLossWarning = false;
+            }
+            PushHudState(wake: wakeForLoss);
+
             if (_lastPerfSampleMs is not { } prev || now - prev >= 1000)
             {
                 _lastPerfSampleMs = now;
@@ -604,6 +675,78 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         _clipboardSyncEnabled = !_clipboardSyncEnabled;
         UpdateClipboardSync();
         PushHudState();
+    }
+
+    private async void ToggleHdr()
+    {
+        if (_window is not { } win) return;
+        bool desired = !_hdr10Active;
+        _shell.Hdr10Enabled = desired;
+        try
+        {
+            bool active = await Task.Run(() => win.SetHdr10Enabled(desired));
+            _hdr10Active = active;
+            PushHudState();
+            _window?.ShowNotice(desired
+                ? (active ? "已开启 HDR10 10-bit 色彩" : "当前显示器不支持 HDR10，已保持 8-bit 色彩")
+                : "已切换为标准 8-bit 色彩");
+        }
+        catch (Exception ex)
+        {
+            _hdr10Active = win.IsHdr10Active;
+            PushHudState();
+            _window?.ShowNotice($"切换 HDR10 失败：{ex.Message}");
+        }
+    }
+
+    private void QuickDowngradeBitrate()
+    {
+        int current = _activeBitrateMbps > 0
+            ? _activeBitrateMbps
+            : (int)Math.Ceiling(Math.Max(10, _lastActualBitrateMbps));
+        int next = current switch
+        {
+            > 200 => 200,
+            > 100 => 100,
+            > 50 => 50,
+            > 25 => 25,
+            > 10 => 10,
+            _ => 5,
+        };
+        _packetLossWarning = false;
+        SelectBitrate(next);
+        _window?.ShowNotice($"已降低码率上限至 {next} Mbps");
+    }
+
+    private void RetryConnection()
+    {
+        if (_disconnectNotified || _starting) return;
+        _window?.SetOverlayState(null);
+        Start();
+    }
+
+    private bool ConfirmUserDisconnect()
+    {
+        bool hasActiveWork = _dropUploading || (_hasOpenToolWindows?.Invoke() == true);
+        if (!hasActiveWork) return true;
+        IntPtr ownerHwnd = _window?.NativeHwnd ?? IntPtr.Zero;
+        return MessageBoxW(ownerHwnd,
+            "当前仍有打开的文件传输或远程终端窗口（或正在发送文件），确定要断开远程桌面连接吗？",
+            "确认断开连接", MB_YESNO | MB_ICONQUESTION) == IDYES;
+    }
+
+    private static void CopyTextToClipboard(string text)
+    {
+        try
+        {
+            var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+            pkg.SetText(text);
+            Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+        }
+        catch (COMException error)
+        {
+            System.Diagnostics.Trace.TraceWarning($"无法复制诊断信息：{error.Message}");
+        }
     }
 
     internal void SetViewOnly(bool viewOnly)
@@ -805,34 +948,34 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private async Task ShowErrorDialogAsync(
         string message, string? errorCode = null, string? errorDetail = null, string? diagnosticReport = null)
     {
-        if (_disconnectNotified || _activeDialog is not null || _getDialogXamlRoot() is not { } xamlRoot) return;
-        _activateMainWindow();
+        if (_disconnectNotified) return;
         string? payload = !string.IsNullOrWhiteSpace(diagnosticReport)
             ? diagnosticReport
             : (!string.IsNullOrWhiteSpace(errorDetail)
                 ? $"Error Code: {errorCode ?? "KFR-CONN-1000"}\nSummary: {message}\nDetail: {errorDetail}"
                 : null);
 
+        // 远控窗口仍然存在时，直接在窗口内展示内联错误浮层，避免把焦点切回主窗口。
+        if (_window is { } win && win.NativeHwnd != IntPtr.Zero)
+        {
+            win.SetOverlayState(new StreamOverlayState(
+                $"{_session.Device.DisplayName} · 连接中断",
+                message,
+                errorCode,
+                payload,
+                IsError: true));
+            PushHudState("连接已断开", isHealthy: false, wake: true);
+            return;
+        }
+
+        if (_activeDialog is not null || _getDialogXamlRoot() is not { } xamlRoot) return;
+        _activateMainWindow();
+
         var body = new StackPanel { Spacing = 8 };
         if (!string.IsNullOrWhiteSpace(errorCode)) body.Children.Add(UiFactory.Caption($"错误码：{errorCode}"));
         body.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
         if (!string.IsNullOrWhiteSpace(payload))
-        {
-            var copyBtn = UiFactory.SecondaryButton("复制诊断信息", (_, _) =>
-            {
-                try
-                {
-                    var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
-                    pkg.SetText(payload);
-                    Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
-                }
-                catch (COMException error)
-                {
-                    System.Diagnostics.Trace.TraceWarning($"无法复制诊断信息：{error.Message}");
-                }
-            });
-            body.Children.Add(copyBtn);
-        }
+            body.Children.Add(UiFactory.SecondaryButton("复制诊断信息", (_, _) => CopyTextToClipboard(payload)));
 
         var dialog = new ContentDialog
         {
@@ -897,7 +1040,10 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         RelativeMouseLocked: _relativeMouseLocked,
         IsFullscreen: _isFullscreen,
         CapturePaused: _capturePaused,
-        KeyboardMapping: _shell.KeyboardMapping);
+        KeyboardMapping: _shell.KeyboardMapping,
+        PacketLossWarning: _packetLossWarning,
+        PacketLossHint: _packetLossWarning ? "丢帧·降码率" : null,
+        Hdr10Active: _hdr10Active);
 
     private void StopRemoteSession()
     {

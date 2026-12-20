@@ -82,6 +82,13 @@ Filename: "{app}\kfr-service.exe"; Parameters: "--install-service"; Flags: runhi
 Filename: "{app}\KenFutRemote.WinUI.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+Filename: "{sys}\sc.exe"; Parameters: "stop KenFutRemote"; Flags: runhidden waituntilterminated; RunOnceId: "StopKfrService"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM KenFutRemote.WinUI.exe /T"; Flags: runhidden waituntilterminated; RunOnceId: "StopKfrClient"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM kfr-service.exe /T"; Flags: runhidden waituntilterminated; RunOnceId: "StopKfrServiceExe"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM easytier-core.exe /T"; Flags: runhidden waituntilterminated; RunOnceId: "StopEasyTier"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM sunshine.exe /T"; Flags: runhidden waituntilterminated; RunOnceId: "StopSunshine"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM apollo.exe /T"; Flags: runhidden waituntilterminated; RunOnceId: "StopApollo"
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -Command ""Start-Sleep -Milliseconds 800"""; Flags: runhidden waituntilterminated; RunOnceId: "WaitProcessExit"
 Filename: "{app}\kfr-service.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallKfrService"; Check: FileExists(ExpandConstant('{app}\kfr-service.exe'))
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""KenFutRemote Client"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveClientFw"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""KenFutRemote Service"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveServiceFw"
@@ -124,35 +131,46 @@ begin
   AddFirewallRule('KenFutRemote Sunshine', ExpandConstant('{app}\sidecars\apollo\sunshine.exe'));
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+procedure StopProcessByImage(const ImageName: String);
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ' + ImageName + ' /T',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure StopAllRunningProcesses();
 var
   ResultCode: Integer;
   TrayWindow: HWND;
-  EasyTierPath: String;
 begin
-  // 使用托盘现有的退出命令，让应用在释放文件前移除通知区域图标。
+  // 优先通过托盘消息让主界面优雅退出并清理通知区域图标。
   TrayWindow := FindWindowByWindowName('KenFutRemoteTray');
   if (TrayWindow <> 0) and PostMessage(TrayWindow, TrayMenuCommand, TrayExitUiOnly, 0) then
-    Sleep(2500)
+    Sleep(1500)
   else if Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM KenFutRemote.WinUI.exe',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-    Sleep(2500);
+    Sleep(1500);
 
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop KenFutRemote', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(600);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM KenFutRemote.WinUI.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM kfr-service.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(400);
+
+  StopProcessByImage('KenFutRemote.WinUI.exe');
+  StopProcessByImage('kfr-service.exe');
+  StopProcessByImage('easytier-core.exe');
+  StopProcessByImage('sunshine.exe');
+  StopProcessByImage('apollo.exe');
+  Sleep(800);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopAllRunningProcesses();
   Result := '';
-  // 应用退出后只清理当前安装目录内残留的 EasyTier。
-  EasyTierPath := ExpandConstant('{app}\sidecars\easytier-core.exe');
-  if not FileExists(EasyTierPath) then
-    Exit;
-  StringChangeEx(EasyTierPath, '''', '''''', True);
-  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -NonInteractive -Command "$ErrorActionPreference = ''Stop''; ' +
-      'Get-Process -Name easytier-core -ErrorAction SilentlyContinue | ' +
-      'Where-Object { $_.Path -eq ''' + EasyTierPath + ''' } | Stop-Process"',
-      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    Result := CustomMessage('EasyTierStopError');
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    StopAllRunningProcesses();
 end;

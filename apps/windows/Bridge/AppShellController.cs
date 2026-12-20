@@ -47,6 +47,21 @@ internal sealed class AppShellController : IDisposable
             IncomingPrivacyPreferenceChanged?.Invoke();
         }
     }
+    public bool Hdr10Enabled
+    {
+        get => _preferences.Hdr10Enabled;
+        set
+        {
+            if (Hdr10Enabled == value) return;
+            SavePreferences(_preferences with { Hdr10Enabled = value });
+        }
+    }
+    public bool SetupChecklistDismissed => _preferences.SetupChecklistDismissed;
+    public void DismissSetupChecklist()
+    {
+        if (SetupChecklistDismissed) return;
+        SavePreferences(_preferences with { SetupChecklistDismissed = true });
+    }
     public string StreamPreset => _preferences.StreamPreset;
     public string PreferredCodec
     {

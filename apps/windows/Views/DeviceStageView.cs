@@ -87,7 +87,7 @@ internal static class DeviceStageView
             AddDeviceAction(menu, device.IsFavorite ? "取消收藏" : "收藏", () => onToggleFavorite(device));
             AddDeviceAction(menu, "修改设备别名", () => onEditAddressBook(device));
             AddDeviceAction(menu, "移除设备", () => onRemoveHost(device));
-            var more = Tool("\uF0E2", "");
+            var more = Tool("\uE712", "");
             more.Flyout = menu;
             AutomationProperties.SetName(more, "设备操作");
         }

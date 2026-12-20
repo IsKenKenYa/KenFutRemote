@@ -1,5 +1,5 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
-// Lightweight pure-Win32 top-center HUD pill and native popup menu owned by DirectFlipStreamWindow.
+// Lightweight pure-Win32 top-center HUD pill with inline 1-click action buttons and native popup menus.
 // Auto-hides when idle so zero overlay pixels obstruct DXGI DirectFlip / Independent Flip.
 
 using System.Collections.Concurrent;
@@ -35,7 +35,10 @@ internal sealed record NativeHudState(
     bool RelativeMouseLocked = false,
     bool IsFullscreen = false,
     bool CapturePaused = false,
-    KeyboardMapping? KeyboardMapping = null);
+    KeyboardMapping? KeyboardMapping = null,
+    bool PacketLossWarning = false,
+    string? PacketLossHint = null,
+    bool Hdr10Active = false);
 
 internal sealed record NativeHudActions(
     Action<uint> SelectDisplay,
@@ -48,15 +51,38 @@ internal sealed record NativeHudActions(
     Action ToggleRelativeMouse,
     Action ToggleViewOnly,
     Action ToggleFullscreen,
+    Action ToggleHdr,
+    Action QuickDowngradeBitrate,
     Action<StreamKeyChord> SendKeyChord,
     Action<KeyboardMapping> UpdateMapping,
     Action OpenFileTransfer,
     Action OpenTerminal,
+    Action Retry,
     Action Disconnect,
     Action<bool> MenuOpenChanged);
 
 internal sealed class NativeStreamHud : IDisposable
 {
+    private enum HudSegmentKind
+    {
+        Status,
+        PacketLoss,
+        Display,
+        Quality,
+        Privacy,
+        Fullscreen,
+        More,
+        Disconnect,
+    }
+
+    private readonly record struct HudSegment(
+        HudSegmentKind Kind,
+        RECT Rect,
+        string Label,
+        bool Active = false,
+        bool Danger = false,
+        bool Warning = false);
+
     private const string PillClassName = "KenFutRemoteNativeHudPill";
     private const uint WS_POPUP = 0x80000000;
     private const uint WS_EX_TOOLWINDOW = 0x00000080;
@@ -77,7 +103,7 @@ internal sealed class NativeStreamHud : IDisposable
     private const uint TME_LEAVE = 0x00000002;
     private const uint TimerAutoHide = 1;
     private const uint TimerNotice = 2;
-    private const uint AutoHideMs = 2600;
+    private const uint AutoHideMs = 3000;
     private const uint NoticeDurationMs = 3500;
     private const uint MF_STRING = 0x0000;
     private const uint MF_SEPARATOR = 0x0800;
@@ -93,7 +119,9 @@ internal sealed class NativeStreamHud : IDisposable
     private const uint DT_SINGLELINE = 0x0020;
     private const uint DT_VCENTER = 0x0004;
     private const uint DT_LEFT = 0x0000;
+    private const uint DT_CENTER = 0x0001;
     private const uint DT_END_ELLIPSIS = 0x8000;
+    private const uint SRCCOPY = 0x00CC0020;
 
     private const uint CmdDisplayBase = 1000;
     private const uint CmdPresetAuto = 2001;
@@ -117,6 +145,8 @@ internal sealed class NativeStreamHud : IDisposable
     private const uint CmdToggleRelativeMouse = 2504;
     private const uint CmdToggleViewOnly = 2505;
     private const uint CmdToggleFullscreen = 2506;
+    private const uint CmdToggleHdr = 2507;
+    private const uint CmdQuickDowngrade = 2508;
     private const uint CmdOpenFiles = 2601;
     private const uint CmdOpenTerminal = 2602;
     private const uint CmdDisconnect = 2999;
@@ -131,9 +161,12 @@ internal sealed class NativeStreamHud : IDisposable
 
     private readonly IntPtr _ownerHwnd;
     private readonly NativeHudActions _actions;
+    private readonly List<HudSegment> _segments = [];
     private IntPtr _pillHwnd;
     private NativeHudState _state;
     private string? _transientNotice;
+    private HudSegmentKind? _hoveredSegment;
+    private int _dividerX;
     private bool _visible;
     private bool _suppressed;
     private bool _pointerInside;
@@ -186,7 +219,7 @@ internal sealed class NativeStreamHud : IDisposable
     public void OnOwnerPointerMoved(int clientY, uint dpi)
     {
         if (_disposed || _pillHwnd == IntPtr.Zero || _menuOpen || _suppressed) return;
-        int revealZone = Scale(12, dpi);
+        int revealZone = Scale(14, dpi);
         if (clientY <= revealZone)
         {
             if (!_visible)
@@ -210,41 +243,7 @@ internal sealed class NativeStreamHud : IDisposable
         if (_state.IsHealthy && string.IsNullOrEmpty(_transientNotice)) HidePill();
     }
 
-    public void ShowPopupMenu()
-    {
-        if (_disposed || _ownerHwnd == IntPtr.Zero || _menuOpen) return;
-        _menuOpen = true;
-        _actions.MenuOpenChanged(true);
-        KillTimer(_pillHwnd, TimerAutoHide);
-
-        uint chosen = 0;
-        IntPtr menu = BuildPopupMenu();
-        if (menu == IntPtr.Zero)
-        {
-            _menuOpen = false;
-            _actions.MenuOpenChanged(false);
-            return;
-        }
-        try
-        {
-            GetClientRect(_ownerHwnd, out var client);
-            uint dpi = GetDpiForWindow(_ownerHwnd);
-            var anchor = new POINT { X = (client.Right - client.Left) / 2, Y = Scale(44, dpi) };
-            ClientToScreen(_ownerHwnd, ref anchor);
-            SetForegroundWindow(_ownerHwnd);
-            chosen = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_CENTERALIGN | TPM_TOPALIGN,
-                anchor.X, anchor.Y, _ownerHwnd, IntPtr.Zero);
-        }
-        finally
-        {
-            DestroyMenu(menu);
-            _menuOpen = false;
-            _actions.MenuOpenChanged(false);
-            ArmAutoHide();
-        }
-
-        if (chosen != 0) DispatchMenuCommand(chosen);
-    }
+    public void ShowPopupMenu() => ShowMenuAtAnchor(BuildFullPopupMenu(), anchorRect: null);
 
     public void Dispose()
     {
@@ -287,7 +286,7 @@ internal sealed class NativeStreamHud : IDisposable
             PillClassName,
             "",
             WS_POPUP,
-            0, 0, 260, 30,
+            0, 0, 420, 34,
             _ownerHwnd,
             IntPtr.Zero,
             hInstance,
@@ -317,18 +316,41 @@ internal sealed class NativeStreamHud : IDisposable
                 KillTimer(hwnd, TimerAutoHide);
                 if (!_trackingLeave)
                 {
-                    var tme = new TRACKMOUSEEVENT { cbSize = (uint)Marshal.SizeOf<TRACKMOUSEEVENT>(), dwFlags = TME_LEAVE, hwndTrack = hwnd };
+                    var tme = new TRACKMOUSEEVENT
+                    {
+                        cbSize = (uint)Marshal.SizeOf<TRACKMOUSEEVENT>(),
+                        dwFlags = TME_LEAVE,
+                        hwndTrack = hwnd,
+                    };
                     _trackingLeave = TrackMouseEvent(ref tme);
+                }
+                int mx = unchecked((short)(lParam.ToInt64() & 0xFFFF));
+                int my = unchecked((short)((lParam.ToInt64() >> 16) & 0xFFFF));
+                HudSegmentKind? nextHover = HitTest(mx, my)?.Kind;
+                if (nextHover != _hoveredSegment)
+                {
+                    _hoveredSegment = nextHover;
+                    InvalidateRect(hwnd, IntPtr.Zero, false);
                 }
                 return IntPtr.Zero;
 
             case WM_MOUSELEAVE:
                 _pointerInside = false;
                 _trackingLeave = false;
+                if (_hoveredSegment is not null)
+                {
+                    _hoveredSegment = null;
+                    InvalidateRect(hwnd, IntPtr.Zero, false);
+                }
                 ArmAutoHide();
                 return IntPtr.Zero;
 
             case WM_LBUTTONUP:
+                int cx = unchecked((short)(lParam.ToInt64() & 0xFFFF));
+                int cy = unchecked((short)((lParam.ToInt64() >> 16) & 0xFFFF));
+                HandleSegmentClick(HitTest(cx, cy));
+                return IntPtr.Zero;
+
             case WM_RBUTTONUP:
                 ShowPopupMenu();
                 return IntPtr.Zero;
@@ -353,6 +375,107 @@ internal sealed class NativeStreamHud : IDisposable
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
+    private HudSegment? HitTest(int x, int y)
+    {
+        for (int i = 0; i < _segments.Count; i++)
+        {
+            var r = _segments[i].Rect;
+            if (x >= r.Left && x <= r.Right && y >= r.Top && y <= r.Bottom)
+                return _segments[i];
+        }
+        return null;
+    }
+
+    private void HandleSegmentClick(HudSegment? segment)
+    {
+        if (segment is null)
+        {
+            ShowPopupMenu();
+            return;
+        }
+        switch (segment.Value.Kind)
+        {
+            case HudSegmentKind.PacketLoss:
+                _actions.QuickDowngradeBitrate();
+                break;
+            case HudSegmentKind.Display:
+                if (_state.Displays is { Length: 2 } twoDisplays)
+                {
+                    uint next = twoDisplays[0].Index == _state.ActiveDisplayIndex
+                        ? twoDisplays[1].Index
+                        : twoDisplays[0].Index;
+                    _actions.SelectDisplay(next);
+                }
+                else
+                {
+                    ShowMenuAtAnchor(BuildDisplayPopupMenu(), segment.Value.Rect);
+                }
+                break;
+            case HudSegmentKind.Quality:
+                ShowMenuAtAnchor(BuildQualityPopupMenu(), segment.Value.Rect);
+                break;
+            case HudSegmentKind.Privacy:
+                _actions.TogglePrivacy();
+                break;
+            case HudSegmentKind.Fullscreen:
+                _actions.ToggleFullscreen();
+                break;
+            case HudSegmentKind.More:
+                ShowMenuAtAnchor(BuildMorePopupMenu(), segment.Value.Rect);
+                break;
+            case HudSegmentKind.Disconnect:
+                _actions.Disconnect();
+                break;
+            default:
+                ShowPopupMenu();
+                break;
+        }
+    }
+
+    private void ShowMenuAtAnchor(IntPtr menu, RECT? anchorRect)
+    {
+        if (_disposed || _ownerHwnd == IntPtr.Zero || _menuOpen)
+        {
+            if (menu != IntPtr.Zero) DestroyMenu(menu);
+            return;
+        }
+        if (menu == IntPtr.Zero) return;
+
+        _menuOpen = true;
+        _actions.MenuOpenChanged(true);
+        KillTimer(_pillHwnd, TimerAutoHide);
+
+        uint chosen = 0;
+        try
+        {
+            uint dpi = GetDpiForWindow(_ownerHwnd);
+            POINT anchor;
+            if (anchorRect is { } rect && _pillHwnd != IntPtr.Zero)
+            {
+                anchor = new POINT { X = (rect.Left + rect.Right) / 2, Y = rect.Bottom + Scale(4, dpi) };
+                ClientToScreen(_pillHwnd, ref anchor);
+            }
+            else
+            {
+                GetClientRect(_ownerHwnd, out var client);
+                anchor = new POINT { X = (client.Right - client.Left) / 2, Y = Scale(48, dpi) };
+                ClientToScreen(_ownerHwnd, ref anchor);
+            }
+            SetForegroundWindow(_ownerHwnd);
+            chosen = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_CENTERALIGN | TPM_TOPALIGN,
+                anchor.X, anchor.Y, _ownerHwnd, IntPtr.Zero);
+        }
+        finally
+        {
+            DestroyMenu(menu);
+            _menuOpen = false;
+            _actions.MenuOpenChanged(false);
+            ArmAutoHide();
+        }
+
+        if (chosen != 0) DispatchMenuCommand(chosen);
+    }
+
     private void ShowPill()
     {
         if (_pillHwnd == IntPtr.Zero) return;
@@ -365,6 +488,7 @@ internal sealed class NativeStreamHud : IDisposable
         if (_pillHwnd == IntPtr.Zero || !_visible) return;
         ShowWindow(_pillHwnd, SW_HIDE);
         _visible = false;
+        _hoveredSegment = null;
     }
 
     private void ArmAutoHide()
@@ -376,16 +500,41 @@ internal sealed class NativeStreamHud : IDisposable
             KillTimer(_pillHwnd, TimerAutoHide);
     }
 
-    private string BuildPillText()
+    private string BuildStatusText()
     {
-        if (!string.IsNullOrEmpty(_transientNotice)) return $"{_transientNotice}  ▾";
-        if (!_state.IsHealthy) return $"{_state.DeviceName} · {_state.StatusText}  ▾";
+        if (!string.IsNullOrEmpty(_transientNotice)) return _transientNotice;
+        if (!_state.IsHealthy) return $"{_state.DeviceName} · {_state.StatusText}";
         string core = string.IsNullOrWhiteSpace(_state.TelemetryLine)
             ? $"{_state.DeviceName} · {_state.RouteLabel}"
             : $"{_state.DeviceName} · {_state.TelemetryLine} · {_state.RouteLabel}";
-        if (_state.CapturePaused) core += " · 快捷键已暂停";
+        if (_state.CapturePaused) core += " · 快捷键暂停";
         else if (_state.RelativeMouseLocked) core += " · 相对鼠标";
-        return core + "  ▾";
+        return core;
+    }
+
+    private List<(HudSegmentKind Kind, string Label, bool Active, bool Danger, bool Warning)> BuildActionSpecs()
+    {
+        var specs = new List<(HudSegmentKind, string, bool, bool, bool)>(7);
+        if (!_state.IsLocalPreview)
+        {
+            if (_state.PacketLossWarning && _state.IsHealthy)
+                specs.Add((HudSegmentKind.PacketLoss, _state.PacketLossHint ?? "丢帧·降码率", false, false, true));
+
+            if (_state.Displays is { Length: > 0 })
+            {
+                string dispLabel = _state.Displays.Length > 1 ? $"屏{_state.ActiveDisplayIndex + 1}" : "屏";
+                specs.Add((HudSegmentKind.Display, dispLabel, false, false, false));
+            }
+            specs.Add((HudSegmentKind.Quality, _state.Hdr10Active ? "画质·HDR" : "画质", _state.Hdr10Active, false, false));
+            if (_state.MayControl)
+                specs.Add((HudSegmentKind.Privacy, "隐私", _state.PrivacyActive, false, false));
+        }
+
+        specs.Add((HudSegmentKind.Fullscreen, _state.IsFullscreen ? "退全屏" : "全屏", _state.IsFullscreen, false, false));
+        if (!_state.IsLocalPreview)
+            specs.Add((HudSegmentKind.More, "更多▾", false, false, false));
+        specs.Add((HudSegmentKind.Disconnect, "断开", false, true, false));
+        return specs;
     }
 
     private void RepositionAndPaint()
@@ -393,11 +542,12 @@ internal sealed class NativeStreamHud : IDisposable
         if (_pillHwnd == IntPtr.Zero || _ownerHwnd == IntPtr.Zero) return;
         if (!GetClientRect(_ownerHwnd, out var client)) return;
         uint dpi = GetDpiForWindow(_ownerHwnd);
-        int clientW = Math.Max(200, client.Right - client.Left);
-        string text = BuildPillText();
-        int height = Scale(30, dpi);
-        int measuredW = MeasurePillWidth(text, dpi);
-        int width = Math.Clamp(measuredW, Scale(180, dpi), Math.Max(Scale(180, dpi), clientW - Scale(32, dpi)));
+        int clientW = Math.Max(260, client.Right - client.Left);
+        int height = Scale(34, dpi);
+        int maxPillW = Math.Max(Scale(240, dpi), clientW - Scale(24, dpi));
+        int desiredW = ComputeLayout(maxPillW, height, dpi);
+        int width = Math.Clamp(desiredW, Math.Min(Scale(240, dpi), maxPillW), maxPillW);
+        if (width != desiredW) ComputeLayout(width, height, dpi);
 
         var origin = new POINT { X = (clientW - width) / 2, Y = Scale(10, dpi) };
         ClientToScreen(_ownerHwnd, ref origin);
@@ -408,24 +558,73 @@ internal sealed class NativeStreamHud : IDisposable
         InvalidateRect(_pillHwnd, IntPtr.Zero, false);
     }
 
-    private int MeasurePillWidth(string text, uint dpi)
+    private int ComputeLayout(int availableWidth, int height, uint dpi)
     {
+        _segments.Clear();
+        string statusText = BuildStatusText();
+        var specs = BuildActionSpecs();
+
+        int btnPadX = Scale(9, dpi);
+        int btnGap = Scale(4, dpi);
+        int outerPadRight = Scale(6, dpi);
+        int dividerGap = Scale(8, dpi);
+        int leftPrefix = Scale(26, dpi); // left margin + status dot + gap
+        int btnTop = Scale(4, dpi);
+        int btnBottom = height - Scale(4, dpi);
+
         IntPtr hdc = GetDC(_pillHwnd);
-        if (hdc == IntPtr.Zero) return Scale(320, dpi);
         IntPtr font = CreateHudFont(dpi);
-        IntPtr prev = font != IntPtr.Zero ? SelectObject(hdc, font) : IntPtr.Zero;
+        IntPtr prevFont = hdc != IntPtr.Zero && font != IntPtr.Zero ? SelectObject(hdc, font) : IntPtr.Zero;
         try
         {
-            if (GetTextExtentPoint32W(hdc, text, text.Length, out var sz))
-                return sz.CX + Scale(38, dpi);
-            return Scale(320, dpi);
+            int statusTextW = MeasureText(hdc, statusText, dpi);
+            int[] btnWidths = new int[specs.Count];
+            int totalButtonsW = 0;
+            for (int i = 0; i < specs.Count; i++)
+            {
+                btnWidths[i] = MeasureText(hdc, specs[i].Label, dpi) + btnPadX * 2;
+                totalButtonsW += btnWidths[i];
+                if (i > 0) totalButtonsW += btnGap;
+            }
+
+            int idealWidth = leftPrefix + statusTextW + dividerGap * 2 + totalButtonsW + outerPadRight;
+            int finalW = Math.Min(idealWidth, availableWidth);
+
+            int rightCursor = finalW - outerPadRight;
+            for (int i = specs.Count - 1; i >= 0; i--)
+            {
+                int left = rightCursor - btnWidths[i];
+                _segments.Add(new HudSegment(
+                    specs[i].Kind,
+                    new RECT { Left = left, Top = btnTop, Right = rightCursor, Bottom = btnBottom },
+                    specs[i].Label,
+                    specs[i].Active,
+                    specs[i].Danger,
+                    specs[i].Warning));
+                rightCursor = left - btnGap;
+            }
+
+            _dividerX = rightCursor + btnGap - dividerGap;
+            int statusRight = Math.Max(leftPrefix, _dividerX - dividerGap);
+            _segments.Add(new HudSegment(
+                HudSegmentKind.Status,
+                new RECT { Left = leftPrefix, Top = 0, Right = statusRight, Bottom = height },
+                statusText));
+            return idealWidth;
         }
         finally
         {
-            if (prev != IntPtr.Zero) SelectObject(hdc, prev);
+            if (prevFont != IntPtr.Zero) SelectObject(hdc, prevFont);
             if (font != IntPtr.Zero) DeleteObject(font);
-            ReleaseDC(_pillHwnd, hdc);
+            if (hdc != IntPtr.Zero) ReleaseDC(_pillHwnd, hdc);
         }
+    }
+
+    private static int MeasureText(IntPtr hdc, string text, uint dpi)
+    {
+        if (hdc != IntPtr.Zero && text.Length > 0 && GetTextExtentPoint32W(hdc, text, text.Length, out var sz))
+            return sz.CX;
+        return Scale(Math.Max(24, text.Length * 9), dpi);
     }
 
     private void PaintPill(IntPtr hwnd)
@@ -434,57 +633,221 @@ internal sealed class NativeStreamHud : IDisposable
         if (hdc == IntPtr.Zero) return;
         uint dpi = GetDpiForWindow(hwnd);
         GetClientRect(hwnd, out var rect);
+        int w = Math.Max(1, rect.Right - rect.Left);
+        int h = Math.Max(1, rect.Bottom - rect.Top);
+
+        IntPtr memDc = CreateCompatibleDC(hdc);
+        IntPtr memBmp = memDc != IntPtr.Zero ? CreateCompatibleBitmap(hdc, w, h) : IntPtr.Zero;
+        IntPtr prevBmp = memBmp != IntPtr.Zero ? SelectObject(memDc, memBmp) : IntPtr.Zero;
+        IntPtr targetDc = memBmp != IntPtr.Zero ? memDc : hdc;
+
         IntPtr bgBrush = CreateSolidBrush(0x00221B18); // BGR #181B22
         IntPtr borderPen = CreatePen(PS_SOLID, 1, 0x004B4038);
-        uint dotColor = !string.IsNullOrEmpty(_transientNotice) ? 0x00F6823Bu // blue accent
-            : _state.IsHealthy ? 0x005EC522u // green
-            : 0x000B9EF5u; // amber
+        IntPtr divPen = CreatePen(PS_SOLID, 1, 0x00453A33);
+        uint dotColor = !string.IsNullOrEmpty(_transientNotice) ? 0x00F6823Bu
+            : _state.PacketLossWarning ? 0x000B9EF5u
+            : _state.IsHealthy ? 0x005EC522u
+            : 0x000B9EF5u;
         IntPtr dotBrush = CreateSolidBrush(dotColor);
         IntPtr dotPen = CreatePen(PS_SOLID, 1, dotColor);
         IntPtr font = CreateHudFont(dpi);
         IntPtr oldBrush = IntPtr.Zero, oldPen = IntPtr.Zero, oldFont = IntPtr.Zero;
         try
         {
-            int radius = rect.Bottom - rect.Top;
-            oldBrush = SelectObject(hdc, bgBrush);
-            oldPen = SelectObject(hdc, borderPen);
-            RoundRect(hdc, 0, 0, rect.Right - 1, rect.Bottom - 1, radius, radius);
+            oldBrush = SelectObject(targetDc, bgBrush);
+            oldPen = SelectObject(targetDc, borderPen);
+            RoundRect(targetDc, 0, 0, w - 1, h - 1, h, h);
 
             int dotSize = Scale(7, dpi);
             int dotX = Scale(12, dpi);
-            int dotY = (rect.Bottom - dotSize) / 2;
-            SelectObject(hdc, dotBrush);
-            SelectObject(hdc, dotPen);
-            Ellipse(hdc, dotX, dotY, dotX + dotSize, dotY + dotSize);
+            int dotY = (h - dotSize) / 2;
+            SelectObject(targetDc, dotBrush);
+            SelectObject(targetDc, dotPen);
+            Ellipse(targetDc, dotX, dotY, dotX + dotSize, dotY + dotSize);
 
-            oldFont = font != IntPtr.Zero ? SelectObject(hdc, font) : IntPtr.Zero;
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, 0x00F5F3F0);
-            var textRect = new RECT
+            if (_dividerX > dotX + dotSize + Scale(16, dpi))
             {
-                Left = dotX + dotSize + Scale(8, dpi),
-                Top = 0,
-                Right = rect.Right - Scale(10, dpi),
-                Bottom = rect.Bottom,
-            };
-            string text = BuildPillText();
-            DrawTextW(hdc, text, text.Length, ref textRect, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+                SelectObject(targetDc, divPen);
+                int padY = Scale(8, dpi);
+                MoveToEx(targetDc, _dividerX, padY, IntPtr.Zero);
+                LineTo(targetDc, _dividerX, h - padY);
+            }
+
+            oldFont = font != IntPtr.Zero ? SelectObject(targetDc, font) : IntPtr.Zero;
+            SetBkMode(targetDc, TRANSPARENT);
+            int btnRadius = Scale(12, dpi);
+
+            for (int i = 0; i < _segments.Count; i++)
+            {
+                var seg = _segments[i];
+                bool hovered = _hoveredSegment == seg.Kind;
+                if (seg.Kind == HudSegmentKind.Status)
+                {
+                    if (seg.Rect.Right > seg.Rect.Left + Scale(8, dpi))
+                    {
+                        SetTextColor(targetDc, hovered ? 0x00FFFFFFu : 0x00F5F3F0u);
+                        RECT tr = seg.Rect;
+                        DrawTextW(targetDc, seg.Label, seg.Label.Length, ref tr,
+                            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+                    }
+                    continue;
+                }
+
+                uint fill = seg.Danger
+                    ? (hovered ? 0x002626DCu : 0x001C1CB9u)
+                    : seg.Warning
+                        ? (hovered ? 0x00145A8Au : 0x0010456Bu)
+                        : seg.Active
+                            ? (hovered ? 0x00A8582Fu : 0x008A4725u)
+                            : (hovered ? 0x003D312Au : 0x002A221Eu);
+                uint stroke = seg.Danger
+                    ? 0x003030EFu
+                    : seg.Warning
+                        ? 0x002482C4u
+                        : seg.Active
+                            ? 0x00D87A3Bu
+                            : (hovered ? 0x00584B42u : 0x00362D27u);
+                uint textColor = seg.Warning ? 0x008AE6FDu
+                    : (seg.Danger || seg.Active || hovered) ? 0x00FFFFFFu
+                    : 0x00E4E0DCu;
+
+                IntPtr bBrush = CreateSolidBrush(fill);
+                IntPtr bPen = CreatePen(PS_SOLID, 1, stroke);
+                try
+                {
+                    SelectObject(targetDc, bBrush);
+                    SelectObject(targetDc, bPen);
+                    RoundRect(targetDc, seg.Rect.Left, seg.Rect.Top, seg.Rect.Right, seg.Rect.Bottom, btnRadius, btnRadius);
+                }
+                finally
+                {
+                    SelectObject(targetDc, bgBrush);
+                    SelectObject(targetDc, borderPen);
+                    if (bPen != IntPtr.Zero) DeleteObject(bPen);
+                    if (bBrush != IntPtr.Zero) DeleteObject(bBrush);
+                }
+
+                SetTextColor(targetDc, textColor);
+                RECT br = seg.Rect;
+                DrawTextW(targetDc, seg.Label, seg.Label.Length, ref br, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            }
+
+            if (targetDc != hdc)
+                BitBlt(hdc, 0, 0, w, h, targetDc, 0, 0, SRCCOPY);
         }
         finally
         {
-            if (oldFont != IntPtr.Zero) SelectObject(hdc, oldFont);
-            if (oldPen != IntPtr.Zero) SelectObject(hdc, oldPen);
-            if (oldBrush != IntPtr.Zero) SelectObject(hdc, oldBrush);
+            if (oldFont != IntPtr.Zero) SelectObject(targetDc, oldFont);
+            if (oldPen != IntPtr.Zero) SelectObject(targetDc, oldPen);
+            if (oldBrush != IntPtr.Zero) SelectObject(targetDc, oldBrush);
             if (font != IntPtr.Zero) DeleteObject(font);
             if (dotPen != IntPtr.Zero) DeleteObject(dotPen);
             if (dotBrush != IntPtr.Zero) DeleteObject(dotBrush);
+            if (divPen != IntPtr.Zero) DeleteObject(divPen);
             if (borderPen != IntPtr.Zero) DeleteObject(borderPen);
             if (bgBrush != IntPtr.Zero) DeleteObject(bgBrush);
+            if (prevBmp != IntPtr.Zero) SelectObject(memDc, prevBmp);
+            if (memBmp != IntPtr.Zero) DeleteObject(memBmp);
+            if (memDc != IntPtr.Zero) DeleteDC(memDc);
             EndPaint(hwnd, in ps);
         }
     }
 
-    private IntPtr BuildPopupMenu()
+    private IntPtr BuildDisplayPopupMenu()
+    {
+        IntPtr menu = CreatePopupMenu();
+        if (menu == IntPtr.Zero) return IntPtr.Zero;
+        if (_state.Displays is { Length: > 0 } displays)
+        {
+            for (int i = 0; i < displays.Length && i < 16; i++)
+            {
+                uint flags = MF_STRING | (displays[i].Index == _state.ActiveDisplayIndex ? MF_CHECKED : 0u);
+                AppendMenuW(menu, flags, CmdDisplayBase + displays[i].Index, StreamFormatting.FormatDisplayLabel(displays[i]));
+            }
+        }
+        else
+        {
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, "等待远端显示器信息");
+        }
+        return menu;
+    }
+
+    private IntPtr BuildQualityPopupMenu()
+    {
+        IntPtr menu = CreatePopupMenu();
+        if (menu == IntPtr.Zero) return IntPtr.Zero;
+        if (!string.IsNullOrWhiteSpace(_state.QualityLine))
+        {
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, _state.QualityLine);
+            AppendMenuW(menu, MF_SEPARATOR, 0, null);
+        }
+
+        AppendMenuW(menu, MF_STRING | (_state.ActivePreset == "auto" ? MF_CHECKED : 0u), CmdPresetAuto, "帧率：自动（匹配显示器刷新率）");
+        AppendMenuW(menu, MF_STRING | (_state.ActivePreset == "balanced_60" ? MF_CHECKED : 0u), CmdPreset60, "帧率：流畅省流 · 60 FPS");
+        AppendMenuW(menu, MF_STRING | (_state.ActivePreset == "smooth_144" ? MF_CHECKED : 0u), CmdPreset144, "帧率：高刷清晰 · 144 FPS");
+        AppendMenuW(menu, MF_STRING | (_state.ActivePreset == "ultra_240" ? MF_CHECKED : 0u), CmdPreset240, "帧率：极速原画 · 240 FPS");
+        AppendMenuW(menu, MF_SEPARATOR, 0, null);
+
+        IntPtr bitrateMenu = CreatePopupMenu();
+        for (int i = 0; i < BitrateChoices.Length; i++)
+        {
+            int mbps = BitrateChoices[i];
+            string label = mbps == 0 ? "自动码率" : $"{mbps} Mbps";
+            AppendMenuW(bitrateMenu, MF_STRING | (_state.BitrateMbps == mbps ? MF_CHECKED : 0u), CmdBitrateBase + (uint)i, label);
+        }
+        AppendMenuW(menu, MF_POPUP, (nuint)bitrateMenu,
+            _state.BitrateMbps == 0 ? "码率上限（自动）" : $"码率上限（{_state.BitrateMbps} Mbps）");
+
+        if (_state.PacketLossWarning)
+            AppendMenuW(menu, MF_STRING, CmdQuickDowngrade, "一键降低码率上限（缓解丢帧）");
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, null);
+        AppendMenuW(menu, MF_STRING | (_state.Hdr10Active ? MF_CHECKED : 0u), CmdToggleHdr, "HDR10 10-bit 色彩（硬件支持时生效）");
+        return menu;
+    }
+
+    private IntPtr BuildMorePopupMenu()
+    {
+        IntPtr menu = CreatePopupMenu();
+        if (menu == IntPtr.Zero) return IntPtr.Zero;
+
+        if (_state.MayControl)
+        {
+            AppendMenuW(menu, MF_STRING, CmdChordSas, "发送 Ctrl + Alt + Del");
+            IntPtr chordMenu = CreatePopupMenu();
+            AppendMenuW(chordMenu, MF_STRING, CmdChordWin, "Win / Command");
+            AppendMenuW(chordMenu, MF_STRING, CmdChordAltTab, "Alt + Tab");
+            AppendMenuW(chordMenu, MF_STRING, CmdChordLock, "远端锁屏");
+            AppendMenuW(menu, MF_POPUP, (nuint)chordMenu, "更多组合键");
+
+            var mapping = _state.KeyboardMapping ?? new KeyboardMapping();
+            IntPtr mapMenu = CreatePopupMenu();
+            AppendMenuW(mapMenu, MF_STRING | (mapping.SmartMatch ? MF_CHECKED : 0u), CmdMapSmart, "智能匹配目标系统 (Ctrl ⇄ Cmd)");
+            AppendMenuW(mapMenu, MF_STRING | (mapping.PassSystemShortcuts ? MF_CHECKED : 0u), CmdMapPassShortcuts, "透传系统快捷键");
+            AppendMenuW(menu, MF_POPUP, (nuint)mapMenu, "键盘映射");
+
+            AppendMenuW(menu, MF_SEPARATOR, 0, null);
+            AppendMenuW(menu, MF_STRING | (_state.Muted ? MF_CHECKED : 0u), CmdToggleMute, "远端静音");
+            AppendMenuW(menu, MF_STRING | (_state.ClipboardSync ? MF_CHECKED : 0u), CmdToggleClipboard, "剪贴板同步");
+            AppendMenuW(menu, MF_STRING | (_state.RelativeMouseLocked ? MF_CHECKED : 0u), CmdToggleRelativeMouse, "相对鼠标锁定 (Ctrl+Alt+M)");
+        }
+
+        AppendMenuW(menu, MF_STRING | (_state.IsViewOnly ? MF_CHECKED : 0u), CmdToggleViewOnly, "仅观看模式");
+        AppendMenuW(menu, MF_SEPARATOR, 0, null);
+        AppendMenuW(menu, MF_STRING, CmdOpenFiles, "打开文件传输…");
+        AppendMenuW(menu, MF_STRING, CmdOpenTerminal, "打开远程终端…");
+        AppendMenuW(menu, MF_SEPARATOR, 0, null);
+
+        IntPtr transportMenu = CreatePopupMenu();
+        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "auto" ? MF_CHECKED : 0u), CmdTransportAuto, "自动选路");
+        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "kfr_udp_fec" ? MF_CHECKED : 0u), CmdTransportUdp, "高速直连 (UDP)");
+        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "usb_wired" ? MF_CHECKED : 0u), CmdTransportUsb, "USB 有线直通");
+        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "rustdesk_compat" ? MF_CHECKED : 0u), CmdTransportCompat, "标准兼容模式");
+        AppendMenuW(menu, MF_POPUP, (nuint)transportMenu, "传输协议");
+        return menu;
+    }
+
+    private IntPtr BuildFullPopupMenu()
     {
         IntPtr menu = CreatePopupMenu();
         if (menu == IntPtr.Zero) return IntPtr.Zero;
@@ -494,62 +857,25 @@ internal sealed class NativeStreamHud : IDisposable
             : _state.QualityLine;
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, summary);
         if (!string.IsNullOrWhiteSpace(_state.EngineLabel))
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, $"引擎：{_state.EngineLabel}");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, $"模式：{_state.EngineLabel}");
         AppendMenuW(menu, MF_SEPARATOR, 0, null);
 
         if (!_state.IsLocalPreview)
         {
-            if (_state.Displays is { Length: > 0 } displays)
+            if (_state.Displays is { Length: > 0 })
             {
-                IntPtr dispMenu = CreatePopupMenu();
-                for (int i = 0; i < displays.Length && i < 16; i++)
-                {
-                    uint flags = MF_STRING | (displays[i].Index == _state.ActiveDisplayIndex ? MF_CHECKED : 0u);
-                    AppendMenuW(dispMenu, flags, CmdDisplayBase + displays[i].Index, StreamFormatting.FormatDisplayLabel(displays[i]));
-                }
-                AppendMenuW(menu, MF_POPUP, (nuint)dispMenu, "切换显示器");
+                IntPtr dispSub = BuildDisplayPopupMenu();
+                if (dispSub != IntPtr.Zero) AppendMenuW(menu, MF_POPUP, (nuint)dispSub, "切换显示器");
             }
 
-            IntPtr fpsMenu = CreatePopupMenu();
-            AppendMenuW(fpsMenu, MF_STRING | (_state.ActivePreset == "auto" ? MF_CHECKED : 0u), CmdPresetAuto, "自动（匹配显示器刷新率）");
-            AppendMenuW(fpsMenu, MF_STRING | (_state.ActivePreset == "balanced_60" ? MF_CHECKED : 0u), CmdPreset60, "流畅省流 · 60 FPS");
-            AppendMenuW(fpsMenu, MF_STRING | (_state.ActivePreset == "smooth_144" ? MF_CHECKED : 0u), CmdPreset144, "高刷清晰 · 144 FPS");
-            AppendMenuW(fpsMenu, MF_STRING | (_state.ActivePreset == "ultra_240" ? MF_CHECKED : 0u), CmdPreset240, "极速原画 · 240 FPS");
-            AppendMenuW(menu, MF_POPUP, (nuint)fpsMenu, $"帧率档位（{_state.TargetFps} FPS）");
-
-            IntPtr bitrateMenu = CreatePopupMenu();
-            for (int i = 0; i < BitrateChoices.Length; i++)
-            {
-                int mbps = BitrateChoices[i];
-                string label = mbps == 0 ? "自动码率" : $"{mbps} Mbps";
-                AppendMenuW(bitrateMenu, MF_STRING | (_state.BitrateMbps == mbps ? MF_CHECKED : 0u), CmdBitrateBase + (uint)i, label);
-            }
-            AppendMenuW(menu, MF_POPUP, (nuint)bitrateMenu, _state.BitrateMbps == 0 ? "码率上限（自动）" : $"码率上限（{_state.BitrateMbps} Mbps）");
-
-            IntPtr transportMenu = CreatePopupMenu();
-            AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "auto" ? MF_CHECKED : 0u), CmdTransportAuto, "自动选路");
-            AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "kfr_udp_fec" ? MF_CHECKED : 0u), CmdTransportUdp, "KFR UDP+FEC");
-            AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "usb_wired" ? MF_CHECKED : 0u), CmdTransportUsb, "USB 有线直通");
-            AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "rustdesk_compat" ? MF_CHECKED : 0u), CmdTransportCompat, "RustDesk 兼容");
-            AppendMenuW(menu, MF_POPUP, (nuint)transportMenu, "传输协议");
-
+            IntPtr qualitySub = BuildQualityPopupMenu();
+            if (qualitySub != IntPtr.Zero)
+                AppendMenuW(menu, MF_POPUP, (nuint)qualitySub, $"画质与帧率（{_state.TargetFps} FPS）");
             AppendMenuW(menu, MF_SEPARATOR, 0, null);
 
             if (_state.MayControl)
             {
-                IntPtr chordMenu = CreatePopupMenu();
-                AppendMenuW(chordMenu, MF_STRING, CmdChordSas, "Ctrl + Alt + Del (SAS)");
-                AppendMenuW(chordMenu, MF_STRING, CmdChordWin, "Win / Command");
-                AppendMenuW(chordMenu, MF_STRING, CmdChordAltTab, "Alt + Tab");
-                AppendMenuW(chordMenu, MF_STRING, CmdChordLock, "远端锁屏");
-                AppendMenuW(menu, MF_POPUP, (nuint)chordMenu, "发送组合键");
-
-                var mapping = _state.KeyboardMapping ?? new KeyboardMapping();
-                IntPtr mapMenu = CreatePopupMenu();
-                AppendMenuW(mapMenu, MF_STRING | (mapping.SmartMatch ? MF_CHECKED : 0u), CmdMapSmart, "智能匹配目标系统 (Ctrl ⇄ Cmd)");
-                AppendMenuW(mapMenu, MF_STRING | (mapping.PassSystemShortcuts ? MF_CHECKED : 0u), CmdMapPassShortcuts, "透传系统快捷键");
-                AppendMenuW(menu, MF_POPUP, (nuint)mapMenu, "键盘映射");
-
+                AppendMenuW(menu, MF_STRING, CmdChordSas, "发送 Ctrl + Alt + Del");
                 AppendMenuW(menu, MF_STRING | (_state.PrivacyActive ? MF_CHECKED : 0u), CmdTogglePrivacy, "防窥隐私屏");
                 AppendMenuW(menu, MF_STRING | (_state.Muted ? MF_CHECKED : 0u), CmdToggleMute, "远端静音");
                 AppendMenuW(menu, MF_STRING | (_state.ClipboardSync ? MF_CHECKED : 0u), CmdToggleClipboard, "剪贴板同步");
@@ -602,6 +928,8 @@ internal sealed class NativeStreamHud : IDisposable
             case CmdToggleRelativeMouse: _actions.ToggleRelativeMouse(); break;
             case CmdToggleViewOnly: _actions.ToggleViewOnly(); break;
             case CmdToggleFullscreen: _actions.ToggleFullscreen(); break;
+            case CmdToggleHdr: _actions.ToggleHdr(); break;
+            case CmdQuickDowngrade: _actions.QuickDowngradeBitrate(); break;
             case CmdOpenFiles: _actions.OpenFileTransfer(); break;
             case CmdOpenTerminal: _actions.OpenTerminal(); break;
             case CmdDisconnect: _actions.Disconnect(); break;
@@ -684,12 +1012,18 @@ internal sealed class NativeStreamHud : IDisposable
     [DllImport("user32.dll")] private static extern uint TrackPopupMenuEx(IntPtr menu, uint flags, int x, int y, IntPtr hwnd, IntPtr tpm);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int DrawTextW(IntPtr hdc, string text, int count, ref RECT rect, uint format);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandleW(string? name);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int cx, int cy);
+    [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr hdc, int x, int y, int cx, int cy, IntPtr hdcSrc, int x1, int y1, uint rop);
+    [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr hdc);
     [DllImport("gdi32.dll")] private static extern IntPtr CreateSolidBrush(uint color);
     [DllImport("gdi32.dll")] private static extern IntPtr CreatePen(int style, int width, uint color);
     [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
     [DllImport("gdi32.dll")] private static extern bool RoundRect(IntPtr hdc, int l, int t, int r, int b, int w, int h);
     [DllImport("gdi32.dll")] private static extern bool Ellipse(IntPtr hdc, int l, int t, int r, int b);
+    [DllImport("gdi32.dll")] private static extern bool MoveToEx(IntPtr hdc, int x, int y, IntPtr lppt);
+    [DllImport("gdi32.dll")] private static extern bool LineTo(IntPtr hdc, int x, int y);
     [DllImport("gdi32.dll")] private static extern int SetBkMode(IntPtr hdc, int mode);
     [DllImport("gdi32.dll")] private static extern uint SetTextColor(IntPtr hdc, uint color);
     [DllImport("gdi32.dll")] private static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);

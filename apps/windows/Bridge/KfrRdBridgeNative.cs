@@ -142,7 +142,8 @@ public sealed record KfrRdSessionStats(
     [property: JsonPropertyName("effective_ceiling_mbps")] uint? EffectiveCeilingMbps = null,
     [property: JsonPropertyName("ceiling_reason")] string? CeilingReason = null,
     [property: JsonPropertyName("engine")] string? Engine = null,
-    [property: JsonPropertyName("engine_fallback_reason")] string? EngineFallbackReason = null)
+    [property: JsonPropertyName("engine_fallback_reason")] string? EngineFallbackReason = null,
+    [property: JsonPropertyName("udp_video_frames_dropped")] ulong? UdpVideoFramesDropped = null)
 {
     internal string? EngineLabel => KfrRdPreferredEngine.SessionLabel(Engine, EngineFallbackReason);
 }
@@ -155,12 +156,12 @@ internal sealed record KfrRdPreferredEngine([property: JsonPropertyName("engine"
 
     internal static string? SessionLabel(string? engine, string? fallbackReason) => (engine, fallbackReason) switch
     {
-        (ApolloMoonlight, _) => "Apollo · Moonlight",
-        (RustDesk, "peer_apollo_unavailable") => "RustDesk（对端 Apollo 未就绪，已自动回退）",
-        (RustDesk, "route_unreachable") => "RustDesk（Apollo 路径不可达，已自动回退）",
-        (RustDesk, "moonlight_connection_failed") => "RustDesk（Moonlight 连接失败，已自动回退）",
-        (RustDesk, { } reason) => $"RustDesk（{reason}，已自动回退）",
-        (RustDesk, null) => "RustDesk",
+        (ApolloMoonlight, _) => "高刷直连模式",
+        (RustDesk, "peer_apollo_unavailable") => "标准兼容模式（对端高清串流宿主未就绪，已自动回退）",
+        (RustDesk, "route_unreachable") => "标准兼容模式（高刷直连路径不可达，已自动回退）",
+        (RustDesk, "moonlight_connection_failed") => "标准兼容模式（高刷直连失败，已自动回退）",
+        (RustDesk, { } reason) => $"标准兼容模式（{reason}，已自动回退）",
+        (RustDesk, null) => "标准兼容模式",
         _ => engine,
     };
 }
@@ -259,9 +260,12 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("transport_tier")] string? TransportTier = null,
     [property: JsonPropertyName("is_local")] bool? IsLocal = null,
     [property: JsonPropertyName("engine")] string? Engine = null,
-    [property: JsonPropertyName("engine_fallback_reason")] string? EngineFallbackReason = null)
+    [property: JsonPropertyName("engine_fallback_reason")] string? EngineFallbackReason = null,
+    [property: JsonPropertyName("png_base64")] string? PngBase64 = null,
+    [property: JsonPropertyName("enabled")] bool? Enabled = null)
 {
     internal ulong? Handle => FeatureHandle ?? SessionHandle;
+    [JsonIgnore] internal string? PermissionName => Name;
     [JsonIgnore] internal byte[]? TerminalBytes { get; init; }
 }
 
@@ -429,7 +433,7 @@ public sealed class KfrRdBridgeClient : IDisposable
         Task.Run(() => Call<KfrRdPreferredEngine>("set_preferred_engine", "更新优先引擎", new { engine }));
 
     internal Task<KfrRdAssemblyStatus> GetAssemblyStatusAsync() =>
-        Task.Run(() => Call<KfrRdAssemblyStatus>("get_assembly_status", "读取拼装引擎状态"));
+        Task.Run(() => Call<KfrRdAssemblyStatus>("get_assembly_status", "读取连接引擎状态"));
 
     internal async Task<KfrRdAssemblyStatus> InstallAssemblyComponentsAsync(Action<int, string> onProgress)
     {
@@ -453,7 +457,7 @@ public sealed class KfrRdBridgeClient : IDisposable
     }
 
     internal Task<KfrRdApolloHostResult> SetApolloHostEnabledAsync(bool enabled) =>
-        Task.Run(() => Call<KfrRdApolloHostResult>("set_apollo_host_enabled", "更新 Apollo/Sunshine 宿主", new { enabled }));
+        Task.Run(() => Call<KfrRdApolloHostResult>("set_apollo_host_enabled", "更新高清串流宿主", new { enabled }));
 
     public KfrRdLocalIdentity GetLocalIdentity()
     {
@@ -703,6 +707,15 @@ public sealed class KfrRdBridgeClient : IDisposable
         {
             if (!canSend()) return false;
             Call<CommandResponse>("set_clipboard", "同步剪贴板", new { session_handle = session, text });
+            return true;
+        });
+
+    internal bool SetClipboardImage(ulong session, byte[] pngBytes, Func<bool> canSend) =>
+        WithSession(session, () =>
+        {
+            if (!canSend()) return false;
+            Call<CommandResponse>("set_clipboard_image", "同步图片剪贴板",
+                new { session_handle = session, png_base64 = Convert.ToBase64String(pngBytes) });
             return true;
         });
     public void SendFiles(ulong session, IReadOnlyList<string> paths) => Command(session,

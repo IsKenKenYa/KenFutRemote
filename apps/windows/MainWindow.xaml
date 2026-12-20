@@ -222,6 +222,7 @@
 
             <StackPanel Grid.Row="1" Spacing="6">
                 <InfoBar x:Name="PreferenceStatus" Severity="Error" />
+                <StackPanel x:Name="OnboardingHost" Spacing="6" />
                 <StackPanel x:Name="IncomingStatusHost" Spacing="6" />
             </StackPanel>
 
