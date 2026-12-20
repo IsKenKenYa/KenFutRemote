@@ -7,8 +7,9 @@ use base::config::keys::{
     OPTION_KFR_AUTO_LOCK_ON_DISCONNECT, OPTION_KFR_CHROMA_444, OPTION_KFR_REMOTE_ASSIST,
     OPTION_KFR_STREAM_BITRATE_MBPS, OPTION_KFR_TRANSPORT_MODE,
 };
-use hbb_common::config::{
-    Config, OVERWRITE_SETTINGS, preset_permanent_password_storage_is_usable_for_auth,
+use hbb_common::{
+    base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD},
+    config::{Config, OVERWRITE_SETTINGS, preset_permanent_password_storage_is_usable_for_auth},
 };
 use librustdesk::audio_service;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -71,6 +72,23 @@ struct ServiceControl {
 struct ClipboardPush {
     session_handle: u64,
     text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClipboardImagePush {
+    session_handle: u64,
+    png_base64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WakeOnLanRequest {
+    mac: String,
+    #[serde(default)]
+    broadcast_ip: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -141,7 +159,12 @@ struct BitratePreference {
 }
 
 pub(crate) fn call(method: &str, parameters: &str) -> Response {
-    if parameters.len() > 64 * 1024 {
+    let max_param_bytes = if method == "set_clipboard_image" {
+        8 * 1024 * 1024
+    } else {
+        64 * 1024
+    };
+    if parameters.len() > max_param_bytes {
         return Err("RPC parameters are too large".into());
     }
     let parameters: Value = serde_json::from_str(parameters).map_err(|_| "Invalid JSON")?;
@@ -225,6 +248,42 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
                 .set_clipboard(text)
                 .map_err(|_| "Clipboard is unavailable for this session")?;
             Ok(json!({"ok": true}))
+        }
+        "set_clipboard_image" => {
+            const MAX_IMAGE_BYTES: usize = 6 * 1024 * 1024;
+            let ClipboardImagePush {
+                session_handle,
+                png_base64,
+            } = parse(parameters)?;
+            let png_bytes = BASE64_STANDARD
+                .decode(png_base64.trim())
+                .map_err(|_| "Invalid PNG base64 payload")?;
+            if png_bytes.is_empty() || png_bytes.len() > MAX_IMAGE_BYTES {
+                return Err("Clipboard image exceeds 6 MiB limit or is empty".into());
+            }
+            session::get(session_handle)
+                .map_err(|_| "Unknown session")?
+                .set_clipboard_image(png_bytes)
+                .map_err(|_| "Clipboard is unavailable for this session")?;
+            Ok(json!({"ok": true}))
+        }
+        "send_wol" => {
+            let WakeOnLanRequest {
+                mac,
+                broadcast_ip,
+                port,
+            } = parse(parameters)?;
+            let mac_bytes = parse_mac_address(&mac)?;
+            let ip: std::net::Ipv4Addr = match broadcast_ip.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| "Invalid broadcast IPv4 address")?,
+                _ => std::net::Ipv4Addr::BROADCAST,
+            };
+            let port = port.filter(|value| *value > 0).unwrap_or(9);
+            send_wol_packet(mac_bytes, ip, port)?;
+            Ok(json!({"ok": true, "target": format!("{ip}:{port}")}))
         }
         "get_server_config" => encode(ServerConfig::get()),
         "set_server_config" => encode(parse::<ServerConfig>(parameters)?.save()?),
@@ -539,6 +598,41 @@ fn install_assembly_components() -> Response {
 
 fn parse<T: DeserializeOwned>(parameters: Value) -> Result<T, &'static str> {
     serde_json::from_value(parameters).map_err(|_| "Invalid RPC parameters")
+}
+
+fn parse_mac_address(raw: &str) -> Result<[u8; 6], String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| *ch != ':' && *ch != '-' && *ch != '.')
+        .collect();
+    if cleaned.len() != 12 {
+        return Err("MAC address must contain 6 hexadecimal bytes".into());
+    }
+    let mut mac = [0u8; 6];
+    for (index, slot) in mac.iter_mut().enumerate() {
+        let pair = &cleaned[index * 2..index * 2 + 2];
+        *slot = u8::from_str_radix(pair, 16)
+            .map_err(|_| "MAC address contains non-hexadecimal characters")?;
+    }
+    Ok(mac)
+}
+
+fn send_wol_packet(mac: [u8; 6], broadcast: std::net::Ipv4Addr, port: u16) -> Result<(), String> {
+    let mut packet = [0u8; 102];
+    packet[..6].fill(0xFF);
+    for chunk in packet[6..].chunks_exact_mut(6) {
+        chunk.copy_from_slice(&mac);
+    }
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        .map_err(|error| format!("Could not open UDP socket for Wake-on-LAN ({error})"))?;
+    socket
+        .set_broadcast(true)
+        .map_err(|error| format!("Could not enable UDP broadcast ({error})"))?;
+    socket
+        .send_to(&packet, (broadcast, port))
+        .map_err(|error| format!("Could not send Wake-on-LAN packet ({error})"))?;
+    Ok(())
 }
 
 fn encode(value: impl Serialize) -> Response {

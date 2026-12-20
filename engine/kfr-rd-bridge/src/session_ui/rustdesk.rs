@@ -225,6 +225,17 @@ impl InvokeUiSession for SessionUi {
             .emit(json!({"type": "clipboard", "session_handle": self.handle, "text": text}));
     }
 
+    fn image_clipboard_received(&self, png: &[u8]) {
+        if png.is_empty() {
+            return;
+        }
+        self.events.emit(json!({
+            "type": "clipboard_image",
+            "session_handle": self.handle,
+            "png_base64": STANDARD.encode(png),
+        }));
+    }
+
     fn transfer_progress(&self, id: i32, finished: u64, total: u64) {
         self.rustdesk_transfer_progress(id, finished, total);
     }
@@ -354,8 +365,20 @@ impl InvokeUiSession for SessionUi {
         self.emit_displays();
     }
     fn set_platform_additions(&self, _: &str) {}
-    fn update_privacy_mode(&self) {}
-    fn set_permission(&self, _: &str, _: bool) {}
+    fn update_privacy_mode(&self) {
+        self.events.emit(json!({
+            "type": "privacy_mode",
+            "session_handle": self.handle,
+        }));
+    }
+    fn set_permission(&self, name: &str, enabled: bool) {
+        self.events.emit(json!({
+            "type": "permission_changed",
+            "session_handle": self.handle,
+            "name": name,
+            "enabled": enabled,
+        }));
+    }
     fn close_success(&self) {}
     fn set_fingerprint(&self, _: String) {}
     fn clear_all_jobs(&self) {
@@ -365,8 +388,19 @@ impl InvokeUiSession for SessionUi {
     fn update_transfer_list(&self) {}
     fn load_last_job(&self, _: i32, _: &str, _: bool) {}
     fn confirm_delete_files(&self, _: i32, _: i32, _: String) {}
-    fn update_block_input_state(&self, _: bool) {}
-    fn adapt_size(&self) {}
+    fn update_block_input_state(&self, on: bool) {
+        self.events.emit(json!({
+            "type": "block_input_state",
+            "session_handle": self.handle,
+            "enabled": on,
+        }));
+    }
+    fn adapt_size(&self) {
+        self.events.emit(json!({
+            "type": "adapt_size",
+            "session_handle": self.handle,
+        }));
+    }
     fn on_rgba(&self, _display: usize, _rgb: &mut scrap::ImageRgb) {
         #[cfg(target_os = "macos")]
         crate::ffi::boundary((), || {

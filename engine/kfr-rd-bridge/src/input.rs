@@ -271,6 +271,10 @@ pub(crate) enum Input {
     ClipboardText {
         text: String,
     },
+    #[serde(skip)]
+    ClipboardImage {
+        png_bytes: Vec<u8>,
+    },
 }
 
 impl Input {
@@ -330,6 +334,14 @@ impl Input {
                     .send(Data::Message(clipboard_message(text)))
                     .map_err(|_| UNAVAILABLE);
             }
+            Self::ClipboardImage { png_bytes } => {
+                if !session.is_text_clipboard_required() || png_bytes.is_empty() {
+                    return Err(UNAVAILABLE);
+                }
+                return sender
+                    .send(Data::Message(clipboard_image_message(png_bytes)))
+                    .map_err(|_| UNAVAILABLE);
+            }
         };
         session.send_mouse(mask, x, y, false, false, false, false);
         Ok(())
@@ -349,6 +361,17 @@ fn clipboard_message(text: String) -> Message {
     message.set_clipboard(Clipboard {
         format: ClipboardFormat::Text.into(),
         content: text.into_bytes().into(),
+        ..Default::default()
+    });
+    message
+}
+
+fn clipboard_image_message(png_bytes: Vec<u8>) -> Message {
+    let mut message = Message::new();
+    message.set_clipboard(Clipboard {
+        format: ClipboardFormat::ImagePng.into(),
+        compress: false,
+        content: png_bytes.into(),
         ..Default::default()
     });
     message

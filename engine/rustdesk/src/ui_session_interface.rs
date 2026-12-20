@@ -1810,6 +1810,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn update_block_input_state(&self, on: bool);
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
     fn text_clipboard_received(&self, _text: &str) {}
+    fn image_clipboard_received(&self, _png: &[u8]) {}
     fn transfer_progress(&self, _id: i32, _finished: u64, _total: u64) {}
     fn adapt_size(&self);
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);

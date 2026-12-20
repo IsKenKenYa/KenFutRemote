@@ -84,7 +84,7 @@ impl ActiveSession {
                 modifiers,
             } => self.key(u32::from(scancode), pressed, modifiers),
             Input::Text { text } => result(self.stream.send_text(&text)),
-            Input::ClipboardText { .. } => Err(UNAVAILABLE),
+            Input::ClipboardText { .. } | Input::ClipboardImage { .. } => Err(UNAVAILABLE),
         }
     }
 

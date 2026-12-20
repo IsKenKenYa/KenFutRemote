@@ -144,6 +144,10 @@ fn bridge_lifecycle_through_public_abi() {
     assert_eq!(rpc("control_service", json!({"action": "unknown"}))["ok"], false);
     assert_eq!(rpc("set_clipboard", json!({"session_handle": 0, "text": "中文"}))["error"], "Unknown session");
     assert_eq!(rpc("set_clipboard", json!({"session_handle": 0, "text": null}))["error"], "Invalid RPC parameters");
+    assert_eq!(rpc("set_clipboard_image", json!({"session_handle": 0, "png_base64": "iVBORw=="}))["error"], "Unknown session");
+    assert_eq!(rpc("set_clipboard_image", json!({"session_handle": 0, "png_base64": "%%%"}))["error"], "Invalid PNG base64 payload");
+    assert_eq!(rpc("send_wol", json!({"mac": "AA:BB:CC:DD:EE:FF", "broadcast_ip": "127.0.0.1", "port": 9}))["ok"], true);
+    assert!(rpc("send_wol", json!({"mac": "bad-mac"}))["error"].is_string());
 
     let mut local_peer = PeerConfig::default();
     local_peer.info.platform = "Linux".into();

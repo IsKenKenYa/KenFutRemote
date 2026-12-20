@@ -403,6 +403,10 @@ impl Connection {
         self.apply_input(Input::ClipboardText { text })
     }
 
+    pub(crate) fn set_clipboard_image(&self, png_bytes: Vec<u8>) -> Command {
+        self.apply_input(Input::ClipboardImage { png_bytes })
+    }
+
     fn apply_input(&self, input: Input) -> Command {
         if let Some(active) = self.moonlight.lock().unwrap().as_mut() {
             self.require_control()?;

@@ -131,8 +131,10 @@ impl ParsedPeerInfo {
 
 impl<T: InvokeUiSession> Remote<T> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn notify_text_clipboard(&self, clipboard: &Clipboard) {
-        if clipboard.format.enum_value() != Ok(ClipboardFormat::Text) {
+    fn notify_clipboard(&self, clipboard: &Clipboard) {
+        const MAX_IMAGE_CLIPBOARD_BYTES: usize = 6 * 1024 * 1024;
+        let format = clipboard.format.enum_value();
+        if !matches!(format, Ok(ClipboardFormat::Text | ClipboardFormat::ImagePng)) {
             return;
         }
         let decompressed;
@@ -142,8 +144,18 @@ impl<T: InvokeUiSession> Remote<T> {
         } else {
             clipboard.content.as_ref()
         };
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            self.handler.text_clipboard_received(text);
+        match format {
+            Ok(ClipboardFormat::Text) => {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    self.handler.text_clipboard_received(text);
+                }
+            }
+            Ok(ClipboardFormat::ImagePng)
+                if !bytes.is_empty() && bytes.len() <= MAX_IMAGE_CLIPBOARD_BYTES =>
+            {
+                self.handler.image_clipboard_received(bytes);
+            }
+            _ => {}
         }
     }
 
@@ -1929,7 +1941,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
                             self.initial_clipboard_pending = false;
-                            self.notify_text_clipboard(&cb);
+                            self.notify_clipboard(&cb);
                             update_clipboard(vec![cb], ClipboardSide::Client);
                         }
                         #[cfg(target_os = "ios")]
@@ -1968,10 +1980,14 @@ impl<T: InvokeUiSession> Remote<T> {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
                             self.initial_clipboard_pending = false;
-                            if let Some(cb) = _mcb.clipboards.iter().find(|cb| {
-                                cb.format.enum_value() == Ok(ClipboardFormat::Text)
-                            }) {
-                                self.notify_text_clipboard(cb);
+                            for cb in &_mcb.clipboards {
+                                if matches!(
+                                    cb.format.enum_value(),
+                                    Ok(ClipboardFormat::Text | ClipboardFormat::ImagePng)
+                                ) {
+                                    self.notify_clipboard(cb);
+                                    break;
+                                }
                             }
                             update_clipboard(_mcb.clipboards, ClipboardSide::Client);
                         }
