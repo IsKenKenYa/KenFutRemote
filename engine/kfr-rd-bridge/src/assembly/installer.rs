@@ -225,7 +225,7 @@ fn install_sunshine(stage: &Path, archive: &Path, output: &Path) -> io::Result<(
     }
     fs::create_dir_all(output)?;
     let destination = output.join("apollo");
-    let backup = stage.path().join("apollo-previous");
+    let backup = stage.join("apollo-previous");
     let had_existing = destination.exists();
     if had_existing {
         fs::rename(&destination, &backup)?;
