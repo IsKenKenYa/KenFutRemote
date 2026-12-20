@@ -15,7 +15,7 @@ enum SleepPreventionMode: String, CaseIterable, Codable, Sendable {
         switch self {
         case .off: "关闭"
         case .always: "始终保持唤醒"
-        case .acPowerOnly: "仅接通电源时"
+        case .acPowerOnly: "仅接通电源时唤醒"
         }
     }
 

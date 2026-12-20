@@ -156,4 +156,70 @@ struct DesktopSettingsTests {
         #expect(StreamDropHintTracker.suggestedLowerBitrateMbps(currentKbps: 60_000, targetMbps: nil) == 25)
         #expect(StreamDropHintTracker.suggestedLowerBitrateMbps(currentKbps: 20_000, targetMbps: nil) == 10)
     }
+
+    @Test func sleepPreventionTitlesAndSearchIndexMatch() {
+        #expect(SleepPreventionMode.off.title == "关闭")
+        #expect(SleepPreventionMode.always.title == "始终保持唤醒")
+        #expect(SleepPreventionMode.acPowerOnly.title == "仅接通电源时唤醒")
+
+        let hits = SettingsSearchIndex.search("休眠")
+        #expect(hits.contains { $0.id == "general.sleep" && $0.tab == .general })
+    }
+
+    @Test @MainActor func wakeOnLanMacValidationAndPersistence() throws {
+        #expect(WakeOnLanAddress.normalize("aa:bb:cc:dd:ee:ff") == "AA:BB:CC:DD:EE:FF")
+        #expect(WakeOnLanAddress.normalize("01-23-45-67-89-ab") == "01:23:45:67:89:AB")
+        #expect(WakeOnLanAddress.normalize("0123.4567.89ab") == "01:23:45:67:89:AB")
+        #expect(WakeOnLanAddress.normalize("  aabbccddeeff  ") == "AA:BB:CC:DD:EE:FF")
+        #expect(!WakeOnLanAddress.isValid(""))
+        #expect(!WakeOnLanAddress.isValid("bad-mac"))
+        #expect(!WakeOnLanAddress.isValid("AA:BB:CC:DD:EE"))
+        #expect(!WakeOnLanAddress.isValid("AA:BB:CC:DD:EE:GG"))
+
+        let suite = "KenFutRemote.WakeOnLan.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AppStore(defaults: defaults)
+        #expect(!store.setWakeOnLanMac("not-a-mac", for: "peer-1"))
+        #expect(store.wakeOnLanMac(for: "peer-1") == nil)
+
+        #expect(store.setWakeOnLanMac("aa-bb-cc-dd-ee-ff", for: "peer-1"))
+        #expect(store.wakeOnLanMac(for: "peer-1") == "AA:BB:CC:DD:EE:FF")
+        #expect(AppStore(defaults: defaults).wakeOnLanMac(for: "peer-1") == "AA:BB:CC:DD:EE:FF")
+
+        #expect(store.setWakeOnLanMac("   ", for: "peer-1"))
+        #expect(store.wakeOnLanMac(for: "peer-1") == nil)
+        #expect(AppStore(defaults: defaults).wakeOnLanMac(for: "peer-1") == nil)
+    }
+
+    @Test func gamepadBitmaskTriggersSticksAndActiveMask() {
+        #expect(GamepadInputState.buttonFlags() == 0)
+        #expect(GamepadInputState.buttonFlags(a: true) == MoonlightGamepadFlags.a)
+        #expect(GamepadInputState.buttonFlags(b: true) == MoonlightGamepadFlags.b)
+        #expect(GamepadInputState.buttonFlags(x: true) == MoonlightGamepadFlags.x)
+        #expect(GamepadInputState.buttonFlags(y: true) == MoonlightGamepadFlags.y)
+        #expect(GamepadInputState.buttonFlags(up: true, right: true, leftShoulder: true, start: true, leftThumbstick: true)
+                == (MoonlightGamepadFlags.up | MoonlightGamepadFlags.right | MoonlightGamepadFlags.leftShoulder
+                    | MoonlightGamepadFlags.play | MoonlightGamepadFlags.leftStickClick))
+        #expect(GamepadInputState.buttonFlags(down: true, left: true, rightShoulder: true, back: true, rightThumbstick: true, home: true)
+                == (MoonlightGamepadFlags.down | MoonlightGamepadFlags.left | MoonlightGamepadFlags.rightShoulder
+                    | MoonlightGamepadFlags.back | MoonlightGamepadFlags.rightStickClick | MoonlightGamepadFlags.special))
+
+        #expect(GamepadInputState.encodeTrigger(-0.5) == 0)
+        #expect(GamepadInputState.encodeTrigger(0.0) == 0)
+        #expect(GamepadInputState.encodeTrigger(0.5) == 128)
+        #expect(GamepadInputState.encodeTrigger(1.0) == 255)
+        #expect(GamepadInputState.encodeTrigger(2.0) == 255)
+
+        #expect(GamepadInputState.encodeStickAxis(-2.0) == Int16.min)
+        #expect(GamepadInputState.encodeStickAxis(-1.0) == Int16.min)
+        #expect(GamepadInputState.encodeStickAxis(0.0) == 0)
+        #expect(GamepadInputState.encodeStickAxis(1.0) == Int16.max)
+        #expect(GamepadInputState.encodeStickAxis(2.0) == Int16.max)
+
+        #expect(GamepadInputState.activeMask(for: []) == 0)
+        #expect(GamepadInputState.activeMask(for: [0]) == 0x0001)
+        #expect(GamepadInputState.activeMask(for: [0, 2]) == 0x0005)
+    }
 }

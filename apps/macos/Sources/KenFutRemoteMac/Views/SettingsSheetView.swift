@@ -314,7 +314,7 @@ struct SettingsSheetView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 180)
+                    .frame(width: 200)
                 }
             }
 

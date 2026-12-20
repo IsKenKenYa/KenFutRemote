@@ -320,6 +320,68 @@ final class KfrRdBridge: @unchecked Sendable {
         guard result.ok else { throw KfrRdBridgeError.rejected("同步剪贴板图片") }
     }
 
+    func sendWakeOnLan(mac: String, broadcastIp: String? = nil, port: UInt16 = 9) throws {
+        guard let normalizedMac = WakeOnLanAddress.normalize(mac) else {
+            throw KfrRdBridgeError.invalidText
+        }
+        let cleanedBroadcast = broadcastIp?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cleanedBroadcast, cleanedBroadcast.utf8.contains(0) {
+            throw KfrRdBridgeError.invalidText
+        }
+        struct Parameters: Encodable {
+            let mac: String
+            let broadcast_ip: String?
+            let port: UInt16
+        }
+        let params = Parameters(
+            mac: normalizedMac,
+            broadcast_ip: cleanedBroadcast?.isEmpty == true ? nil : cleanedBroadcast,
+            port: port == 0 ? 9 : port
+        )
+        let result: KfrRdAcknowledgment = try call("send_wol", json: Self.json(params))
+        guard result.ok else { throw KfrRdBridgeError.rejected("发送远程唤醒信号") }
+    }
+
+    func sendGamepadEvent(
+        _ sessionHandle: UInt64,
+        controllerNumber: UInt8,
+        activeMask: UInt16,
+        buttonFlags: UInt32,
+        leftTrigger: UInt8,
+        rightTrigger: UInt8,
+        leftX: Int16,
+        leftY: Int16,
+        rightX: Int16,
+        rightY: Int16
+    ) throws {
+        struct Parameters: Encodable {
+            let session_handle: UInt64
+            let controller_number: UInt8
+            let active_gamepad_mask: UInt16
+            let button_flags: UInt32
+            let left_trigger: UInt8
+            let right_trigger: UInt8
+            let left_stick_x: Int16
+            let left_stick_y: Int16
+            let right_stick_x: Int16
+            let right_stick_y: Int16
+        }
+        let params = Parameters(
+            session_handle: sessionHandle,
+            controller_number: controllerNumber,
+            active_gamepad_mask: activeMask,
+            button_flags: buttonFlags,
+            left_trigger: leftTrigger,
+            right_trigger: rightTrigger,
+            left_stick_x: leftX,
+            left_stick_y: leftY,
+            right_stick_x: rightX,
+            right_stick_y: rightY
+        )
+        let result: KfrRdAcknowledgment = try call("send_gamepad_event", json: Self.json(params))
+        guard result.ok else { throw KfrRdBridgeError.rejected("发送手柄输入") }
+    }
+
     func call<T: Decodable>(_ method: String, json: String = "{}") throws -> T {
         guard !method.utf8.contains(0), !json.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
         let operation = switch method {
@@ -330,6 +392,8 @@ final class KfrRdBridge: @unchecked Sendable {
         case "set_preferred_codec": "设置优先编码器"
         case "set_clipboard": "同步剪贴板"
         case "set_clipboard_image": "同步剪贴板图片"
+        case "send_wol": "发送远程唤醒信号"
+        case "send_gamepad_event": "发送手柄输入"
         case "get_local_identity": "读取本机 ID"
         case "refresh_one_time_password": "刷新一次性密码"
         case "get_permanent_password_status": "读取固定密码设置"

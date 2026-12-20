@@ -26,6 +26,8 @@ struct MainSidebarView: View {
     @State private var editingRustDeskPeer: DeviceItem?
     @State private var peerToRemove: DeviceItem?
     @State private var rustDeskAlias = ""
+    @State private var rustDeskMac = ""
+    @State private var rustDeskMacError: String?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -287,6 +289,7 @@ struct MainSidebarView: View {
                         onOpenStreamWindow: { sessionId in
                             openWindow(id: "stream-session", value: sessionId)
                         },
+                        onWakeOnLan: triggerWakeOnLan,
                         peerActions: peerMenuActions(device)
                     )
                 } else {
@@ -296,6 +299,8 @@ struct MainSidebarView: View {
                 DirectDevicesView(
                     store: store,
                     onConnect: { launchSession(device: $0, mode: .control) },
+                    onEditDevice: { beginEditAddressBook($0) },
+                    onWakeOnLan: triggerWakeOnLan,
                     onRemove: { peerToRemove = $0 }
                 )
             case .allDevices:
@@ -306,6 +311,7 @@ struct MainSidebarView: View {
                     onWatch: { launchSession(device: $0, mode: .viewOnly) },
                     onToggleFavorite: { device in toggleFavorite(device) },
                     onEditAddressBook: { device in beginEditAddressBook(device) },
+                    onWakeOnLan: triggerWakeOnLan,
                     onRevokeOrRemove: { peerToRemove = $0 },
                     onAddDevice: { store.selectedDestination = .directDevices },
                     onConnectByID: { store.selectedDestination = .remoteAssist },
@@ -472,16 +478,41 @@ struct MainSidebarView: View {
 
     private func rustDeskAliasSheet(_ device: DeviceItem) -> some View {
         VStack(alignment: .leading, spacing: CcSpace.s3) {
-            Text("编辑设备别名")
+            Text("编辑设备信息")
                 .font(CcType.title3)
                 .foregroundStyle(CcPalette.textPrimary)
-            TextField("设备别名", text: $rustDeskAlias)
-                .textFieldStyle(.roundedBorder)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("设备别名")
+                    .font(CcType.footnoteMedium)
+                    .foregroundStyle(CcPalette.textSecondary)
+                TextField("设备别名", text: $rustDeskAlias)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("MAC 地址（可选，用于远程唤醒 WOL）")
+                    .font(CcType.footnoteMedium)
+                    .foregroundStyle(CcPalette.textSecondary)
+                TextField("例如 AA:BB:CC:DD:EE:FF", text: $rustDeskMac)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: rustDeskMac) { _, _ in rustDeskMacError = nil }
+                if let rustDeskMacError {
+                    Text(rustDeskMacError)
+                        .font(CcType.caption)
+                        .foregroundStyle(CcPalette.danger)
+                }
+            }
+
             HStack {
                 Button("取消") { editingRustDeskPeer = nil }
                     .buttonStyle(KfrActionButtonStyle(variant: .secondary))
                 Spacer()
                 Button("保存") {
+                    guard store.setWakeOnLanMac(rustDeskMac, for: device.id) else {
+                        rustDeskMacError = "MAC 地址格式无效，请输入 6 组十六进制字节（如 AA:BB:CC:DD:EE:FF）"
+                        return
+                    }
                     let alias = rustDeskAlias.trimmingCharacters(in: .whitespacesAndNewlines)
                     editingRustDeskPeer = nil
                     Task { await store.changeRustDeskPeer("set_peer_alias", id: device.id, alias: alias) }
@@ -491,7 +522,7 @@ struct MainSidebarView: View {
             }
         }
         .padding(CcSpace.s5)
-        .frame(width: 340)
+        .frame(width: 380)
     }
 
     // MARK: - Actions
@@ -504,8 +535,21 @@ struct MainSidebarView: View {
     }
 
     private func peerMenuActions(_ device: DeviceItem) -> DevicePeerMenuActions {
-        DevicePeerMenuActions(device: device, toggleFavorite: toggleFavorite,
-                              editAlias: beginEditAddressBook, remove: { peerToRemove = $0 })
+        DevicePeerMenuActions(
+            device: device,
+            toggleFavorite: toggleFavorite,
+            editAlias: beginEditAddressBook,
+            wakeOnLan: triggerWakeOnLan,
+            remove: { peerToRemove = $0 }
+        )
+    }
+
+    private func triggerWakeOnLan(_ device: DeviceItem) {
+        if store.wakeOnLanMac(for: device.id) == nil {
+            beginEditAddressBook(device)
+            return
+        }
+        Task { await store.sendWakeOnLan(for: device) }
     }
 
     private func launchSession(device: DeviceItem, mode: KfrRdSessionMode) {
@@ -521,8 +565,10 @@ struct MainSidebarView: View {
     }
 
     private func beginEditAddressBook(_ device: DeviceItem) {
-        guard let peer = store.rustDeskPeers.first(where: { $0.id == device.id }) else { return }
-        rustDeskAlias = peer.alias ?? ""
+        let peer = store.rustDeskPeers.first(where: { $0.id == device.id })
+        rustDeskAlias = peer?.alias ?? ""
+        rustDeskMac = store.wakeOnLanMac(for: device.id) ?? ""
+        rustDeskMacError = nil
         editingRustDeskPeer = device
     }
 }

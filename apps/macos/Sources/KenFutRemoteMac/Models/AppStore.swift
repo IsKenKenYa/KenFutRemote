@@ -25,6 +25,7 @@ final class AppStore {
     private static let sleepPreventionKey = "kfr.sleepPreventionMode"
     private static let streamSettingsKey = "kfr.streamSettings"
     private static let keyboardSettingsKey = "kfr.streamKeyboardSettings"
+    private static let wakeOnLanMacsKey = "kfr.deviceWakeOnLanMacs"
     var rdIdentity: KfrRdLocalIdentity?
     var rdIdentityError: String?
     var rustDeskAccount: String?
@@ -57,6 +58,7 @@ final class AppStore {
         }
     }
     private(set) var streamInputs: [String: StreamInputRouter] = [:]
+    private(set) var wakeOnLanMacs: [String: String] = [:]
     private var remoteResolutionHints: [String: String] = [:]
     var streamKeyboardSettings: StreamKeyboardSettings {
         didSet { savePreference(streamKeyboardSettings, key: Self.keyboardSettingsKey) }
@@ -96,6 +98,7 @@ final class AppStore {
         streamKeyboardSettings = Self.loadPreference(StreamKeyboardSettings(), defaults: defaults,
                                                      key: Self.keyboardSettingsKey, diagnostics: diagnostics)
         autoPrivacyScreenOnIncoming = defaults.bool(forKey: Self.autoPrivacyScreenKey)
+        wakeOnLanMacs = (defaults.dictionary(forKey: Self.wakeOnLanMacsKey) as? [String: String]) ?? [:]
         if let saved = defaults.string(forKey: Self.sleepPreventionKey) {
             sleepPreventionMode = SleepPreventionMode(rawValue: saved) ?? .off
         } else {
@@ -324,7 +327,41 @@ final class AppStore {
     func changeRustDeskPeer(_ method: String, id: String, alias: String? = nil, favorite: Bool? = nil) async {
         do {
             try await rdService.changePeer(method, id: id, alias: alias, favorite: favorite)
+            if method == "remove_peer", wakeOnLanMacs.removeValue(forKey: id) != nil {
+                defaults.set(wakeOnLanMacs, forKey: Self.wakeOnLanMacsKey)
+            }
             try await refreshRustDeskPeers()
+        } catch {
+            alertMessage = error.localizedDescription
+        }
+    }
+
+    func wakeOnLanMac(for deviceId: String) -> String? {
+        wakeOnLanMacs[deviceId]
+    }
+
+    @discardableResult
+    func setWakeOnLanMac(_ rawMac: String, for deviceId: String) -> Bool {
+        let trimmed = rawMac.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            wakeOnLanMacs.removeValue(forKey: deviceId)
+            defaults.set(wakeOnLanMacs, forKey: Self.wakeOnLanMacsKey)
+            return true
+        }
+        guard let normalized = WakeOnLanAddress.normalize(trimmed) else { return false }
+        wakeOnLanMacs[deviceId] = normalized
+        defaults.set(wakeOnLanMacs, forKey: Self.wakeOnLanMacsKey)
+        return true
+    }
+
+    func sendWakeOnLan(for device: DeviceItem, broadcastIp: String? = nil, port: UInt16 = 9) async {
+        guard let mac = wakeOnLanMac(for: device.id) else {
+            alertMessage = "请先为「\(device.displayName)」配置 MAC 地址后再发送远程唤醒。"
+            return
+        }
+        do {
+            try await rdService.sendWakeOnLan(mac: mac, broadcastIp: broadcastIp, port: port)
+            alertMessage = "已向「\(device.displayName)」（\(mac)）发送远程唤醒信号（WOL）。"
         } catch {
             alertMessage = error.localizedDescription
         }

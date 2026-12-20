@@ -10,6 +10,7 @@ struct DeviceGridView: View {
     let onWatch: (DeviceItem) -> Void
     let onToggleFavorite: (DeviceItem) -> Void
     let onEditAddressBook: (DeviceItem) -> Void
+    var onWakeOnLan: ((DeviceItem) -> Void)? = nil
     let onRevokeOrRemove: (DeviceItem) -> Void
     let onAddDevice: () -> Void
     let onConnectByID: () -> Void
@@ -50,6 +51,7 @@ struct DeviceGridView: View {
                                 onWatch: { onWatch(device) },
                                 onToggleFavorite: { onToggleFavorite(device) },
                                 onEditAddressBook: { onEditAddressBook(device) },
+                                onWakeOnLan: onWakeOnLan.map { handler in { handler(device) } },
                                 onRevokeOrRemove: { onRevokeOrRemove(device) }
                             )
                         }
@@ -125,6 +127,7 @@ private struct DeviceGridCard: View {
     let onWatch: () -> Void
     let onToggleFavorite: () -> Void
     let onEditAddressBook: () -> Void
+    let onWakeOnLan: (() -> Void)?
     let onRevokeOrRemove: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -205,7 +208,10 @@ private struct DeviceGridCard: View {
             Button("仅观看", systemImage: KfrIcon.viewOnly.rawValue, action: onWatch)
             Divider()
             Button(isFavorite ? "取消收藏" : "收藏设备", systemImage: KfrIcon.favorite.rawValue, action: onToggleFavorite)
-            Button("编辑别名…", systemImage: KfrIcon.edit.rawValue, action: onEditAddressBook)
+            Button("编辑别名与 MAC…", systemImage: KfrIcon.edit.rawValue, action: onEditAddressBook)
+            if !device.isOnline, let onWakeOnLan {
+                Button("远程唤醒 (WOL)", systemImage: KfrIcon.power.rawValue, action: onWakeOnLan)
+            }
             Divider()
             Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive, action: onRevokeOrRemove)
         }

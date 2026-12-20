@@ -4,6 +4,39 @@ struct KfrRdAcknowledgment: Decodable, Sendable {
     let ok: Bool
 }
 
+enum WakeOnLanAddress {
+    /// 校验并规范化 6 字节 MAC 地址（兼容冒号、短横线、点号或无分隔符），输出 `AA:BB:CC:DD:EE:FF`。
+    static func normalize(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.utf8.contains(0) else { return nil }
+        var hex: [UInt8] = []
+        hex.reserveCapacity(12)
+        for byte in trimmed.utf8 {
+            if byte == 0x3A || byte == 0x2D || byte == 0x2E { // ':', '-', '.'
+                continue
+            }
+            let isDigit = (0x30...0x39).contains(byte)
+            let isUpperHex = (0x41...0x46).contains(byte)
+            let isLowerHex = (0x61...0x66).contains(byte)
+            guard isDigit || isUpperHex || isLowerHex else { return nil }
+            hex.append(isLowerHex ? (byte - 32) : byte)
+        }
+        guard hex.count == 12 else { return nil }
+        var formatted = String()
+        formatted.reserveCapacity(17)
+        for index in stride(from: 0, to: 12, by: 2) {
+            if index > 0 { formatted.append(":") }
+            formatted.append(Character(UnicodeScalar(hex[index])))
+            formatted.append(Character(UnicodeScalar(hex[index + 1])))
+        }
+        return formatted
+    }
+
+    static func isValid(_ raw: String) -> Bool {
+        normalize(raw) != nil
+    }
+}
+
 struct KfrRdBootstrapServerResponse: Decodable, Equatable, Sendable {
     let idServer: String
     let relayServer: String

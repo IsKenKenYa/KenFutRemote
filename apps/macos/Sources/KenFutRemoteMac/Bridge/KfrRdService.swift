@@ -119,6 +119,10 @@ actor KfrRdService {
         try connection().setApolloHostEnabled(enabled)
     }
 
+    func sendWakeOnLan(mac: String, broadcastIp: String? = nil, port: UInt16 = 9) throws {
+        try connection().sendWakeOnLan(mac: mac, broadcastIp: broadcastIp, port: port)
+    }
+
     func perform<T: Sendable>(_ command: @Sendable (KfrRdBridge) throws -> T) throws -> T {
         try command(connection())
     }

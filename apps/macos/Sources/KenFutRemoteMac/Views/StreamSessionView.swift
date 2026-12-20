@@ -155,6 +155,7 @@ struct StreamSessionView: View {
     @State private var clipboardSyncEnabled: Bool = true
     @State private var clipboardPollTask: Task<Void, Never>?
     @State private var clipboardWriteTask: Task<Void, Never>?
+    @State private var gamepadForwarder = MacGamepadForwarder()
     @State private var audioMute = StreamAudioMuteState()
     @State private var updatingAudioMute = false
     @State private var syncRemoteCursorShape: Bool = true
@@ -884,6 +885,7 @@ struct StreamSessionView: View {
             isReconnecting = false
             input.grantInput(false)
             updateClipboardSync()
+            updateGamepadForwarder()
             activeSheet = nil
             statusText = challenge.isTwoFactor ? "等待两步验证…" : "等待设备密码…"
             if authentication?.isTwoFactor != challenge.isTwoFactor || authentication?.isRetry != challenge.isRetry {
@@ -916,6 +918,7 @@ struct StreamSessionView: View {
                 statusText = "已连接，正在等待远端画面…"
                 input.grantInput(session.effectivePermission != .viewOnly)
                 updateClipboardSync()
+                updateGamepadForwarder()
                 if let handle = rdLink?.handle {
                     let preset = activeStreamPreset
                     let codec = session.settings.preferredCodec
@@ -1064,6 +1067,14 @@ struct StreamSessionView: View {
         }
     }
 
+    private func updateGamepadForwarder() {
+        if !isLocalMacLoopback, rdReady, input.acceptsInput, let link = rdLink {
+            gamepadForwarder.start(link: link)
+        } else {
+            gamepadForwarder.stop()
+        }
+    }
+
     private func pollClipboard(handle: UInt64) async {
         await clipboardSync.beginPolling()
         while !Task.isCancelled {
@@ -1194,6 +1205,7 @@ struct StreamSessionView: View {
         lastInputErrorAt = nil
         rdReady = false
         updateClipboardSync()
+        gamepadForwarder.stop()
         isReconnecting = false
         rdLink = nil
         updatingAudioMute = false

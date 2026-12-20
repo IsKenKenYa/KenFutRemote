@@ -8,6 +8,7 @@ struct DeviceDetailView: View {
     let device: DeviceItem
     let onLaunchSession: (DeviceItem, KfrRdSessionMode) -> Void
     let onOpenStreamWindow: (String) -> Void
+    var onWakeOnLan: ((DeviceItem) -> Void)? = nil
     let peerActions: DevicePeerMenuActions
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -76,17 +77,35 @@ struct DeviceDetailView: View {
             }
             .buttonStyle(KfrActionButtonStyle(variant: .primary, large: true))
         } else if canLaunch {
-            Button {
-                onLaunchSession(device, .control)
-            } label: {
-                HStack(spacing: CcSpace.s2) {
-                    Text(device.isLocalPreview ? "本机画面自测" : "进入桌面")
-                    Image(systemName: KfrIcon.enter.rawValue)
-                        .font(.system(size: 13, weight: .semibold))
-                        .offset(x: (heroHovering && !reduceMotion) ? 2 : 0)
+            HStack(spacing: CcSpace.s2) {
+                Button {
+                    onLaunchSession(device, .control)
+                } label: {
+                    HStack(spacing: CcSpace.s2) {
+                        Text(device.isLocalPreview ? "本机画面自测" : "进入桌面")
+                        Image(systemName: KfrIcon.enter.rawValue)
+                            .font(.system(size: 13, weight: .semibold))
+                            .offset(x: (heroHovering && !reduceMotion) ? 2 : 0)
+                    }
+                }
+                .buttonStyle(KfrActionButtonStyle(variant: .primary, large: true))
+
+                if !device.isOnline, !device.isLocalPreview, let onWakeOnLan {
+                    Button {
+                        onWakeOnLan(device)
+                    } label: {
+                        Label("远程唤醒 (WOL)", systemImage: KfrIcon.power.rawValue)
+                    }
+                    .buttonStyle(KfrActionButtonStyle(variant: .secondary, large: true))
                 }
             }
-            .buttonStyle(KfrActionButtonStyle(variant: .primary, large: true))
+        } else if !device.isOnline, !device.isLocalPreview, let onWakeOnLan {
+            Button {
+                onWakeOnLan(device)
+            } label: {
+                Label("远程唤醒 (WOL)", systemImage: KfrIcon.power.rawValue)
+            }
+            .buttonStyle(KfrActionButtonStyle(variant: .secondary, large: true))
         }
     }
 
@@ -201,13 +220,19 @@ struct DevicePeerMenuActions: View {
     let device: DeviceItem
     let toggleFavorite: (DeviceItem) -> Void
     let editAlias: (DeviceItem) -> Void
+    var wakeOnLan: ((DeviceItem) -> Void)? = nil
     let remove: (DeviceItem) -> Void
 
     var body: some View {
         Button(device.favorite == true ? "取消收藏" : "收藏", systemImage: KfrIcon.favorite.rawValue) {
             toggleFavorite(device)
         }
-        Button("编辑别名…", systemImage: KfrIcon.edit.rawValue) { editAlias(device) }
+        Button("编辑别名与 MAC…", systemImage: KfrIcon.edit.rawValue) { editAlias(device) }
+        if !device.isOnline, let wakeOnLan {
+            Button("远程唤醒 (WOL)", systemImage: KfrIcon.power.rawValue) {
+                wakeOnLan(device)
+            }
+        }
         Divider()
         Button("移除设备", systemImage: KfrIcon.delete.rawValue, role: .destructive) {
             remove(device)

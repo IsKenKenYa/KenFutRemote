@@ -6,6 +6,8 @@ import SwiftUI
 struct DirectDevicesView: View {
     @Bindable var store: AppStore
     let onConnect: (DeviceItem) -> Void
+    var onEditDevice: ((DeviceItem) -> Void)? = nil
+    var onWakeOnLan: ((DeviceItem) -> Void)? = nil
     let onRemove: (DeviceItem) -> Void
     @Environment(\.openWindow) private var openWindow
 
@@ -134,7 +136,9 @@ struct DirectDevicesView: View {
                                 Text(device.displayName)
                                     .font(CcType.bodySemibold)
                                     .foregroundStyle(CcPalette.textPrimary)
-                                Text("\(device.platform.displayName) · \(device.id)")
+                                let savedMac = store.wakeOnLanMac(for: device.id)
+                                Text(savedMac.map { "\(device.platform.displayName) · \(device.id) · MAC \($0)" }
+                                     ?? "\(device.platform.displayName) · \(device.id)")
                                     .font(CcType.captionMono)
                                     .foregroundStyle(CcPalette.textSecondary)
                             }
@@ -142,6 +146,21 @@ struct DirectDevicesView: View {
                             Spacer()
 
                             CcStatusPill(online: device.isOnline)
+
+                            if !device.isOnline, let onWakeOnLan {
+                                Button("远程唤醒 (WOL)") {
+                                    onWakeOnLan(device)
+                                }
+                                .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                            }
+
+                            if let onEditDevice {
+                                Button("MAC") {
+                                    onEditDevice(device)
+                                }
+                                .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                                .help("编辑别名与远程唤醒 MAC 地址")
+                            }
 
                             Button("连接") {
                                 onConnect(device)
