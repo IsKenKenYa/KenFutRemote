@@ -17,11 +17,16 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     State, VERSION, admin,
-    auth::{Totp, hash_password, totp_step, verify_password},
+    auth::{
+        TOTP_ISSUER, Totp, build_otpauth_uri, generate_totp_secret, hash_password, totp_step,
+        verify_password, verify_totp_code,
+    },
     compat,
     identity::{random_token, token_hash},
-    mesh, signal_ws,
-    storage::{self, USER_COLUMNS, User, now, valid_password, valid_peer_id, valid_username},
+    mesh, relay_ws,
+    rendezvous::OnlineKind,
+    signal_ws,
+    storage::{self, USER_SELECT_COLUMNS, User, now, valid_password, valid_peer_id, valid_username},
 };
 
 const SESSION_TTL: i64 = 24 * 60 * 60;
@@ -105,9 +110,13 @@ pub(crate) fn router(state: Arc<State>, path: Option<&Path>) -> Router {
         )
         .route("/api/v1/bootstrap", get(bootstrap))
         .route(signal_ws::PATH, get(signal_ws::upgrade))
+        .route(relay_ws::PATH, get(relay_ws::upgrade))
         .route("/api/v1/mesh/config", get(mesh::config))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/me", get(me))
+        .route("/api/v1/auth/totp/setup", post(totp_setup))
+        .route("/api/v1/auth/totp/enable", post(totp_enable))
+        .route("/api/v1/auth/totp/disable", post(totp_disable))
         .route("/api/v1/auth/register", post(register))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/devices", get(devices))
@@ -164,7 +173,7 @@ pub(crate) fn bearer_hash(headers: &HeaderMap) -> ApiResult<Vec<u8>> {
 
 pub(crate) async fn session_user(state: &State, hash: &[u8]) -> ApiResult<Option<User>> {
     Ok(sqlx::query_as(&format!(
-        "SELECT {USER_COLUMNS} FROM users WHERE disabled = 0 AND id IN
+        "SELECT {USER_SELECT_COLUMNS} FROM users WHERE disabled = 0 AND id IN
          (SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?)"
     ))
     .bind(hash)
@@ -180,7 +189,7 @@ async fn bootstrap(
     let settings = storage::settings(&state.db).await?;
     Ok(Json(json!({
         "api_url": info.api_url, "id_server": info.id_server, "relay_server": info.relay_server,
-        "public_key": info.public_key, "stun_addr": info.stun_addr, "derp_ws_url": null,
+        "public_key": info.public_key, "stun_addr": info.stun_addr, "derp_ws_url": info.derp_ws_url,
         "signal_ws_url": info.signal_ws_url, "udp_relay_addr": info.udp_relay_addr,
         "access_code": info.access_code,
         "allow_register": settings.allow_register, "server_version": VERSION
@@ -216,6 +225,169 @@ async fn me(auth: Authenticated) -> Json<User> {
     Json(auth.user)
 }
 
+#[derive(Serialize)]
+struct TotpSetupResponse {
+    secret: String,
+    otpauth_uri: String,
+    issuer: &'static str,
+    account: String,
+}
+
+async fn totp_setup(
+    axum::extract::State(state): axum::extract::State<Arc<State>>,
+    auth: Authenticated,
+) -> ApiResult<Json<TotpSetupResponse>> {
+    let secret = generate_totp_secret()?;
+    let otpauth_uri = build_otpauth_uri(TOTP_ISSUER, &auth.user.username, &secret)?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let affected = sqlx::query(
+        "INSERT INTO user_totp_secrets(user_id, secret_base32, enabled, last_used_step)
+         VALUES (?, ?, 0, NULL)
+         ON CONFLICT(user_id) DO UPDATE SET
+             secret_base32 = excluded.secret_base32,
+             enabled = 0,
+             last_used_step = NULL
+         WHERE user_totp_secrets.enabled = 0",
+    )
+    .bind(&auth.user.id)
+    .bind(&secret)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if affected != 1 {
+        return Err(ApiError::conflict(
+            "Two-factor authentication is already enabled",
+        ));
+    }
+    tx.commit().await?;
+    Ok(Json(TotpSetupResponse {
+        secret,
+        otpauth_uri,
+        issuer: TOTP_ISSUER,
+        account: auth.user.username,
+    }))
+}
+
+#[derive(Deserialize)]
+struct TotpEnableRequest {
+    #[serde(alias = "totp_code", alias = "tfaCode")]
+    code: String,
+}
+
+async fn totp_enable(
+    axum::extract::State(state): axum::extract::State<Arc<State>>,
+    auth: Authenticated,
+    Json(req): Json<TotpEnableRequest>,
+) -> ApiResult<Json<Value>> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let row: Option<(String, bool)> =
+        sqlx::query_as("SELECT secret_base32, enabled FROM user_totp_secrets WHERE user_id = ?")
+            .bind(&auth.user.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((secret, enabled)) = row else {
+        return Err(ApiError::bad("Start two-factor setup first"));
+    };
+    if enabled {
+        return Err(ApiError::conflict(
+            "Two-factor authentication is already enabled",
+        ));
+    }
+    let Some(step) = verify_totp_code(&secret, req.code.trim(), now())? else {
+        return Err(ApiError::bad("Invalid two-factor verification code"));
+    };
+    let updated = sqlx::query(
+        "UPDATE user_totp_secrets SET enabled = 1, last_used_step = ?
+         WHERE user_id = ? AND enabled = 0",
+    )
+    .bind(step)
+    .bind(&auth.user.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(ApiError::conflict(
+            "Two-factor authentication is already enabled",
+        ));
+    }
+    storage::audit(&mut tx, &auth.user.id, "auth.totp.enable", &auth.user.id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"totp_enabled": true})))
+}
+
+#[derive(Deserialize)]
+struct TotpDisableRequest {
+    password: Option<String>,
+    #[serde(alias = "totp_code", alias = "tfaCode")]
+    code: Option<String>,
+}
+
+async fn totp_disable(
+    axum::extract::State(state): axum::extract::State<Arc<State>>,
+    auth: Authenticated,
+    Json(req): Json<TotpDisableRequest>,
+) -> ApiResult<Json<Value>> {
+    let password = req.password.filter(|value| !value.is_empty());
+    let code = req
+        .code
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if password.is_none() && code.is_none() {
+        return Err(ApiError::bad(
+            "Provide current password or two-factor code",
+        ));
+    }
+    let row: Option<(String, bool, Option<i64>)> = sqlx::query_as(
+        "SELECT secret_base32, enabled, last_used_step FROM user_totp_secrets WHERE user_id = ?",
+    )
+    .bind(&auth.user.id)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((secret, true, last_used_step)) = row else {
+        return Err(ApiError::conflict(
+            "Two-factor authentication is not enabled",
+        ));
+    };
+    if let Some(password) = password {
+        if !valid_password(&password) {
+            return Err(ApiError::bad("Invalid password or two-factor code"));
+        }
+        let hash: Option<String> =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ? AND disabled = 0")
+                .bind(&auth.user.id)
+                .fetch_optional(&state.db)
+                .await?;
+        let Some(hash) = hash else {
+            return Err(ApiError::unauthorized());
+        };
+        if !verify_password(password, hash).await? {
+            return Err(ApiError::bad("Invalid password or two-factor code"));
+        }
+    }
+    if let Some(code) = code {
+        let Some(step) = verify_totp_code(&secret, &code, now())? else {
+            return Err(ApiError::bad("Invalid password or two-factor code"));
+        };
+        if last_used_step.is_some_and(|last| last >= step) {
+            return Err(ApiError::bad("Invalid password or two-factor code"));
+        }
+    }
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let removed = sqlx::query("DELETE FROM user_totp_secrets WHERE user_id = ? AND enabled = 1")
+        .bind(&auth.user.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if removed != 1 {
+        return Err(ApiError::conflict(
+            "Two-factor authentication is not enabled",
+        ));
+    }
+    storage::audit(&mut tx, &auth.user.id, "auth.totp.disable", &auth.user.id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"totp_enabled": false})))
+}
+
 pub(crate) async fn authenticate(state: &State, credentials: Credentials) -> ApiResult<Login> {
     if !valid_username(&credentials.username) || !valid_password(&credentials.password) {
         return Err(ApiError::unauthorized());
@@ -227,7 +399,7 @@ pub(crate) async fn authenticate(state: &State, credentials: Credentials) -> Api
         password_hash: String,
     }
     let account: Option<Account> = sqlx::query_as(&format!(
-        "SELECT {USER_COLUMNS}, password_hash FROM users WHERE username = ? AND disabled = 0"
+        "SELECT {USER_SELECT_COLUMNS}, password_hash FROM users WHERE username = ? AND disabled = 0"
     ))
     .bind(&credentials.username)
     .fetch_optional(&state.db)
@@ -392,6 +564,10 @@ pub(crate) struct Device {
     pub last_seen: i64,
     #[sqlx(skip)]
     pub online: bool,
+    #[sqlx(skip)]
+    pub rendezvous_online: bool,
+    #[sqlx(skip)]
+    pub connection_state: OnlineKind,
 }
 
 async fn heartbeat(
@@ -469,6 +645,12 @@ pub(crate) async fn save_heartbeat(
     tx.commit().await?;
     state.peers.heartbeat(&device.peer_id);
     device.online = true;
+    device.rendezvous_online = state.peers.is_live(&device.peer_id);
+    device.connection_state = if device.rendezvous_online {
+        OnlineKind::Rendezvous
+    } else {
+        OnlineKind::Heartbeat
+    };
     Ok(device)
 }
 
@@ -479,9 +661,17 @@ async fn devices(
     let mut devices: Vec<Device> = sqlx::query_as(
         "SELECT peer_id, user_id, name, platform, last_seen FROM devices WHERE user_id = ? ORDER BY peer_id"
     ).bind(auth.user.id).fetch_all(&state.db).await?;
-    let online = state.peers.online_ids();
+    let presence = state.peers.presence();
     for device in &mut devices {
-        device.online = online.contains(&device.peer_id);
+        if let Some(state) = presence.get(&device.peer_id) {
+            device.online = true;
+            device.rendezvous_online = state.kind == OnlineKind::Rendezvous;
+            device.connection_state = state.kind;
+        } else {
+            device.online = false;
+            device.rendezvous_online = false;
+            device.connection_state = OnlineKind::Offline;
+        }
     }
     Ok(Json(devices))
 }

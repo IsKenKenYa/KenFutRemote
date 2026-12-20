@@ -1,15 +1,21 @@
+mod support;
+
 use std::{
     net::SocketAddr,
     sync::{Arc, atomic::AtomicU64},
     time::Duration,
 };
 
-use kfr_server::udp_relay::UdpRelay;
+use axum::http::StatusCode;
+use kfr_server::{Ports, State, udp_relay::UdpRelay};
+use serde_json::Value;
 use tokio::{
     net::UdpSocket,
     task::JoinSet,
-    time::{Instant, timeout},
+    time::{Instant, sleep, timeout},
 };
+
+use support::{ADMIN_TOKEN, directory, json_request};
 
 const REGISTER: u8 = 0x01;
 const DATA: u8 = 0x02;
@@ -186,6 +192,122 @@ async fn drops_over_budget_datagrams_without_blocking_another_session() {
         "forwarded {} packets with budget for {packet_limit}",
         INITIAL_PACKETS + received
     );
+
+    tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn admin_sessions_exposes_audits_and_disconnects_udp_relay_sessions() {
+    let dir = directory();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_addr = socket.local_addr().unwrap();
+    let state = State::open(
+        dir.path(),
+        "127.0.0.1",
+        Ports {
+            http: 21114,
+            id: 21116,
+            nat: 21115,
+            relay: 21117,
+            udp_relay: udp_addr.port(),
+        },
+        false,
+        200,
+        ADMIN_TOKEN,
+    )
+    .await
+    .unwrap();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(state.udp_relay.clone().serve(socket));
+
+    let a = peer(udp_addr).await;
+    let b = peer(udp_addr).await;
+    register(&a, 0x2A, false).await;
+    register(&b, 0x2A, true).await;
+
+    let msg = packet(DATA, 0x2A, b"hello-udp-relay");
+    a.send(&msg).await.unwrap();
+    assert_eq!(receive(&b).await, msg);
+
+    let router = state.router(None);
+    let sessions = json_request(
+        &router,
+        "GET",
+        "/api/v1/admin/sessions",
+        Some(ADMIN_TOKEN),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    let expected_id = format!("udp-{}", "2a".repeat(16));
+    let udp_session = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == expected_id)
+        .expect("missing active udp relay session");
+    assert_eq!(udp_session["mode"], "udp");
+    assert_eq!(udp_session["peer_a"], a.local_addr().unwrap().to_string());
+    assert_eq!(udp_session["peer_b"], b.local_addr().unwrap().to_string());
+
+    let overview = json_request(
+        &router,
+        "GET",
+        "/api/v1/admin/overview",
+        Some(ADMIN_TOKEN),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(overview["active_udp_relay_sessions"], 1);
+    assert_eq!(overview["active_relay_sessions"], 1);
+
+    json_request(
+        &router,
+        "DELETE",
+        &format!("/api/v1/admin/sessions/{expected_id}"),
+        Some(ADMIN_TOKEN),
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    assert_eq!(state.udp_relay.active_sessions(), 0);
+    assert!(state.udp_relay.snapshot().is_empty());
+
+    // 断开后继续发送报文不再被转发。
+    sleep(Duration::from_millis(20)).await;
+    a.send(&msg).await.unwrap();
+    let mut buf = [0u8; 128];
+    assert!(timeout(Duration::from_millis(50), b.recv(&mut buf)).await.is_err());
+
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let logs = json_request(
+                &router,
+                "GET",
+                "/api/v1/admin/audit-logs?limit=20",
+                Some(ADMIN_TOKEN),
+                Value::Null,
+                StatusCode::OK,
+            )
+            .await;
+            let actions: Vec<&str> = logs
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["action"].as_str())
+                .collect();
+            if actions.contains(&"relay.udp.start")
+                && actions.contains(&"relay.udp.end")
+                && actions.contains(&"relay.disconnect")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     tasks.shutdown().await;
 }

@@ -23,6 +23,10 @@ async fn api_permissions_devices_and_signed_tickets() {
         boot["signal_ws_url"],
         "wss://example.test:21114/api/v1/signal/ws"
     );
+    assert_eq!(
+        boot["derp_ws_url"],
+        "wss://example.test:21114/api/v1/relay/ws"
+    );
     assert_eq!(boot["udp_relay_addr"], "example.test:21118");
     assert_eq!(boot["stun_addr"], "example.test:21116");
     let (url, fingerprint) = decode_access_code(text(&boot["access_code"])).unwrap();
@@ -160,6 +164,8 @@ async fn api_permissions_devices_and_signed_tickets() {
     )
     .await;
     assert_eq!(device["online"], true);
+    assert_eq!(device["rendezvous_online"], false);
+    assert_eq!(device["connection_state"], "heartbeat");
     assert_eq!(
         json_request(&router, "GET", devices, token, Value::Null, S::OK).await[0],
         device

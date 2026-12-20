@@ -248,6 +248,18 @@ jobs:
       - run: cargo clippy -p kfr-server --all-targets -- -D warnings
       - run: cargo test -p kfr-server
       - run: bash -n deploy/install-kfrs.sh
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: web-admin/pnpm-lock.yaml
+      - name: Build web-admin assets
+        run: |
+          pnpm --dir web-admin install --frozen-lockfile
+          pnpm --dir web-admin build
       - name: Build and package static kfrs
         shell: bash
         run: |
@@ -267,7 +279,8 @@ jobs:
           mkdir -p dist
           archive="kfrs-linux-${ARCH}.tar.gz"
           tar -czf "dist/$archive" -C "target/$target/release" kfrs \
-            -C "${GITHUB_WORKSPACE}/deploy" Dockerfile docker-compose.yml
+            -C "${GITHUB_WORKSPACE}/deploy" Dockerfile docker-compose.yml \
+            -C "${GITHUB_WORKSPACE}" web-admin/dist
           (cd dist && sha256sum "$archive" > "$archive.sha256")
       - uses: actions/upload-artifact@v4
         with:

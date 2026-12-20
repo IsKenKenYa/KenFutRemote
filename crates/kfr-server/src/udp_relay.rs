@@ -1,18 +1,26 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     io::ErrorKind,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
 };
 
 use anyhow::Result;
+use data_encoding::HEXLOWER;
+use sqlx::SqlitePool;
 use tokio::{
     net::UdpSocket,
+    sync::Notify,
     time::{Instant, MissedTickBehavior, interval},
+};
+
+use crate::{
+    relay::SessionSnapshot,
+    storage::{now, record_audit},
 };
 
 pub const MAX_DATAGRAM_BYTES: usize = 64 * 1024;
@@ -29,12 +37,18 @@ const KEEPALIVE: u8 = 0x03;
 const REGISTER_ACK: u8 = 0x81;
 const PAIRED: u8 = 0x01;
 
+const SESSION_ID_PREFIX: &str = "udp-";
+
 type SessionId = [u8; 16];
 type Sessions = HashMap<SessionId, Session>;
 
 pub struct UdpRelay {
     max_mbps: Arc<AtomicU64>,
     active: AtomicUsize,
+    snapshots: Mutex<Vec<SessionSnapshot>>,
+    pending_disconnects: Mutex<HashSet<SessionId>>,
+    disconnect_notify: Notify,
+    db: Option<SqlitePool>,
 }
 
 impl UdpRelay {
@@ -42,6 +56,21 @@ impl UdpRelay {
         Self {
             max_mbps,
             active: AtomicUsize::new(0),
+            snapshots: Mutex::new(Vec::new()),
+            pending_disconnects: Mutex::new(HashSet::new()),
+            disconnect_notify: Notify::new(),
+            db: None,
+        }
+    }
+
+    pub fn with_audit_db(max_mbps: Arc<AtomicU64>, db: SqlitePool) -> Self {
+        Self {
+            max_mbps,
+            active: AtomicUsize::new(0),
+            snapshots: Mutex::new(Vec::new()),
+            pending_disconnects: Mutex::new(HashSet::new()),
+            disconnect_notify: Notify::new(),
+            db: Some(db),
         }
     }
 
@@ -49,9 +78,48 @@ impl UdpRelay {
         self.active.load(Relaxed)
     }
 
+    pub fn snapshot(&self) -> Vec<SessionSnapshot> {
+        self.snapshots
+            .lock()
+            .expect("udp relay snapshot lock poisoned")
+            .clone()
+    }
+
+    pub fn disconnect(&self, id: &str) -> bool {
+        let Some(session_id) = parse_session_id(id) else {
+            return false;
+        };
+        let canonical = format_session_id(&session_id);
+        let removed = {
+            let mut snapshots = self
+                .snapshots
+                .lock()
+                .expect("udp relay snapshot lock poisoned");
+            let before = snapshots.len();
+            snapshots.retain(|item| item.id != canonical);
+            let removed = snapshots.len() < before;
+            if removed {
+                self.active.store(snapshots.len(), Relaxed);
+            }
+            removed
+        };
+        if !removed {
+            return false;
+        }
+        self.pending_disconnects
+            .lock()
+            .expect("udp relay disconnect lock poisoned")
+            .insert(session_id);
+        self.disconnect_notify.notify_one();
+        true
+    }
+
     pub async fn serve(self: Arc<Self>, socket: UdpSocket) -> Result<()> {
         socket.writable().await?;
-        let _active = ActiveCount(&self.active);
+        let _active = ActiveGuard {
+            active: &self.active,
+            snapshots: &self.snapshots,
+        };
         let mut sessions = Sessions::new();
         // 多读一个字节，用于识别超长报文，防止转发截断后的内容。
         let mut buffer = vec![0; MAX_DATAGRAM_BYTES + 1];
@@ -64,6 +132,7 @@ impl UdpRelay {
                     self.handle(&socket, &mut sessions, &buffer[..size], from);
                 }
                 _ = gc.tick() => self.collect(&mut sessions),
+                _ = self.disconnect_notify.notified() => self.apply_disconnects(&mut sessions),
             }
         }
     }
@@ -108,59 +177,203 @@ impl UdpRelay {
             && let Some(to) = session.other_peer(from)
             && session.bucket.try_consume(packet.len())
         {
+            if from == session.first {
+                session.tx_bytes = session.tx_bytes.saturating_add(packet.len() as u64);
+            } else {
+                session.rx_bytes = session.rx_bytes.saturating_add(packet.len() as u64);
+            }
             send(socket, packet, to);
         }
     }
 
     fn register(&self, sessions: &mut Sessions, id: SessionId, from: SocketAddr) -> Option<bool> {
         let full = sessions.len() >= MAX_SESSIONS;
+        let now_instant = Instant::now();
         let session = match sessions.entry(id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(_) if full => return None,
             Entry::Vacant(entry) => entry.insert(Session {
                 first: from,
                 second: None,
-                last_seen: Instant::now(),
+                started_at: now(),
+                last_seen: now_instant,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                last_tx: 0,
+                last_rx: 0,
+                last_sample: now_instant,
+                tx_bps: 0,
+                rx_bps: 0,
                 bucket: TokenBucket::new(self.max_mbps.clone()),
             }),
         };
+        let mut newly_paired = None;
         if !session.contains(from) {
             if session.second.is_some() {
                 return None;
             }
             session.second = Some(from);
-            self.active.fetch_add(1, Relaxed);
+            session.started_at = now();
+            session.last_sample = now_instant;
+            newly_paired = Some((session.first, from));
         }
-        session.last_seen = Instant::now();
-        Some(session.second.is_some())
+        session.last_seen = now_instant;
+        let paired = session.second.is_some();
+        if let Some((first, second)) = newly_paired {
+            self.publish_snapshots(sessions);
+            if let Some(db) = &self.db {
+                let formatted = format_session_id(&id);
+                record_audit(
+                    db,
+                    "relay".into(),
+                    "relay.udp.start",
+                    format!("{formatted} ({first} -> {second})"),
+                );
+            }
+        }
+        Some(paired)
     }
 
     fn collect(&self, sessions: &mut Sessions) {
-        let now = Instant::now();
-        let mut active = 0;
-        sessions.retain(|_, session| {
+        let now_instant = Instant::now();
+        let mut ended = Vec::new();
+        sessions.retain(|id, session| {
             let paired = session.second.is_some();
             let timeout = if paired { IDLE_TIMEOUT } else { ORPHAN_TIMEOUT };
-            let keep = now.duration_since(session.last_seen) < timeout;
-            active += usize::from(keep && paired);
+            let keep = now_instant.duration_since(session.last_seen) < timeout;
+            if keep && paired {
+                let millis = (now_instant
+                    .duration_since(session.last_sample)
+                    .as_millis() as u64)
+                    .max(1);
+                session.tx_bps = session
+                    .tx_bytes
+                    .saturating_sub(session.last_tx)
+                    .saturating_mul(8_000)
+                    / millis;
+                session.rx_bps = session
+                    .rx_bytes
+                    .saturating_sub(session.last_rx)
+                    .saturating_mul(8_000)
+                    / millis;
+                session.last_tx = session.tx_bytes;
+                session.last_rx = session.rx_bytes;
+                session.last_sample = now_instant;
+            } else if !keep && let Some(second) = session.second {
+                ended.push((*id, session.first, second));
+            }
             keep
         });
-        self.active.store(active, Relaxed);
+        self.publish_snapshots(sessions);
+        if let Some(db) = &self.db {
+            for (id, first, second) in ended {
+                let formatted = format_session_id(&id);
+                record_audit(
+                    db,
+                    "relay".into(),
+                    "relay.udp.end",
+                    format!("{formatted} ({first} -> {second})"),
+                );
+            }
+        }
+    }
+
+    fn apply_disconnects(&self, sessions: &mut Sessions) {
+        let ids: Vec<SessionId> = self
+            .pending_disconnects
+            .lock()
+            .expect("udp relay disconnect lock poisoned")
+            .drain()
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut ended = Vec::new();
+        for id in ids {
+            if let Some(session) = sessions.remove(&id)
+                && let Some(second) = session.second
+            {
+                ended.push((id, session.first, second));
+            }
+        }
+        self.publish_snapshots(sessions);
+        if let Some(db) = &self.db {
+            for (id, first, second) in ended {
+                let formatted = format_session_id(&id);
+                record_audit(
+                    db,
+                    "relay".into(),
+                    "relay.udp.end",
+                    format!("{formatted} ({first} -> {second})"),
+                );
+            }
+        }
+    }
+
+    fn publish_snapshots(&self, sessions: &Sessions) {
+        let list: Vec<SessionSnapshot> = sessions
+            .iter()
+            .filter_map(|(id, session)| {
+                let second = session.second?;
+                Some(SessionSnapshot {
+                    id: format_session_id(id),
+                    peer_ids: [session.first.to_string(), second.to_string()],
+                    started_at: session.started_at,
+                    tx_bytes: session.tx_bytes,
+                    rx_bytes: session.rx_bytes,
+                    tx_bps: session.tx_bps,
+                    rx_bps: session.rx_bps,
+                })
+            })
+            .collect();
+        self.active.store(list.len(), Relaxed);
+        *self
+            .snapshots
+            .lock()
+            .expect("udp relay snapshot lock poisoned") = list;
     }
 }
 
-struct ActiveCount<'a>(&'a AtomicUsize);
+fn format_session_id(id: &SessionId) -> String {
+    format!("{SESSION_ID_PREFIX}{}", HEXLOWER.encode(id))
+}
 
-impl Drop for ActiveCount<'_> {
+fn parse_session_id(id: &str) -> Option<SessionId> {
+    let hex = id.strip_prefix(SESSION_ID_PREFIX).unwrap_or(id);
+    if hex.len() != 32 {
+        return None;
+    }
+    let decoded = HEXLOWER.decode(hex.as_bytes()).ok()?;
+    SessionId::try_from(decoded.as_slice()).ok()
+}
+
+struct ActiveGuard<'a> {
+    active: &'a AtomicUsize,
+    snapshots: &'a Mutex<Vec<SessionSnapshot>>,
+}
+
+impl Drop for ActiveGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(0, Relaxed);
+        self.active.store(0, Relaxed);
+        self.snapshots
+            .lock()
+            .expect("udp relay snapshot lock poisoned")
+            .clear();
     }
 }
 
 struct Session {
     first: SocketAddr,
     second: Option<SocketAddr>,
+    started_at: i64,
     last_seen: Instant,
+    tx_bytes: u64,
+    rx_bytes: u64,
+    last_tx: u64,
+    last_rx: u64,
+    last_sample: Instant,
+    tx_bps: u64,
+    rx_bps: u64,
     bucket: TokenBucket,
 }
 

@@ -43,9 +43,12 @@ pub struct User {
     pub role: String,
     pub disabled: bool,
     pub created_at: i64,
+    #[sqlx(default)]
+    pub totp_enabled: bool,
 }
 
 pub const USER_COLUMNS: &str = "id, username, role, disabled, created_at";
+pub const USER_SELECT_COLUMNS: &str = "id, username, role, disabled, created_at, EXISTS(SELECT 1 FROM user_totp_secrets WHERE user_id = users.id AND enabled = 1) AS totp_enabled";
 
 pub async fn insert_user(
     tx: &mut SqliteConnection,
@@ -137,6 +140,24 @@ pub async fn audit(
         .execute(tx)
         .await?;
     Ok(())
+}
+
+pub fn record_audit(db: &SqlitePool, actor: String, action: &'static str, target: String) {
+    let db = db.clone();
+    tokio::spawn(async move {
+        if let Err(error) = sqlx::query(
+            "INSERT INTO audit_logs(actor, action, target, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(actor)
+        .bind(action)
+        .bind(target)
+        .bind(now())
+        .execute(&db)
+        .await
+        {
+            tracing::trace!(%error, action, "background audit write failed");
+        }
+    });
 }
 
 pub fn now() -> i64 {

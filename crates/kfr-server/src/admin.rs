@@ -14,7 +14,9 @@ use crate::{
     State, VERSION,
     api::{ApiError, ApiResult, bearer_hash, session_user, validate_credentials},
     auth::hash_password,
-    storage::{self, Audit, Invite, Settings, USER_COLUMNS, User, now},
+    relay::SessionSnapshot,
+    rendezvous::OnlineKind,
+    storage::{self, Audit, Invite, Settings, USER_COLUMNS, USER_SELECT_COLUMNS, User, now},
 };
 
 pub(crate) fn router() -> Router<Arc<State>> {
@@ -61,16 +63,38 @@ async fn overview(Extract(state): Extract<Arc<State>>, _: Admin) -> ApiResult<Js
     let total_users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
         .fetch_one(&state.db)
         .await?;
-    let sessions = state.relay.snapshot();
+    let presence = state.peers.presence();
+    let rendezvous_online = presence
+        .values()
+        .filter(|item| item.kind == OnlineKind::Rendezvous)
+        .count();
+    let heartbeat_only = presence.len().saturating_sub(rendezvous_online);
+    let tcp_sessions = state.relay.snapshot();
+    let udp_sessions = state.udp_relay.snapshot();
+    let ws_sessions = state.relay_ws.snapshot();
+    let relay_tx_bps = tcp_sessions.iter().map(|s| s.tx_bps).sum::<u64>()
+        + udp_sessions.iter().map(|s| s.tx_bps).sum::<u64>()
+        + ws_sessions.iter().map(|s| s.tx_bps).sum::<u64>();
+    let relay_rx_bps = tcp_sessions.iter().map(|s| s.rx_bps).sum::<u64>()
+        + udp_sessions.iter().map(|s| s.rx_bps).sum::<u64>()
+        + ws_sessions.iter().map(|s| s.rx_bps).sum::<u64>();
     Ok(Json(json!({
-        "online_devices": state.peers.online_ids().len(), "total_devices": total_devices,
-        "active_relay_sessions": sessions.len(), "relay_tx_bps": sessions.iter().map(|s| s.tx_bps).sum::<u64>(),
-        "relay_rx_bps": sessions.iter().map(|s| s.rx_bps).sum::<u64>(), "total_users": total_users,
+        "online_devices": presence.len(),
+        "rendezvous_online_devices": rendezvous_online,
+        "heartbeat_only_devices": heartbeat_only,
+        "total_devices": total_devices,
+        "active_relay_sessions": tcp_sessions.len() + udp_sessions.len() + ws_sessions.len(),
+        "active_tcp_relay_sessions": tcp_sessions.len(),
+        "active_udp_relay_sessions": udp_sessions.len(),
+        "active_ws_relay_sessions": ws_sessions.len(),
+        "relay_tx_bps": relay_tx_bps,
+        "relay_rx_bps": relay_rx_bps,
+        "total_users": total_users,
         "server_version": VERSION, "public_key": state.info.public_key,
         "bootstrap_url": state.info.bootstrap_url, "uptime_secs": state.started.elapsed().as_secs(),
         "access_code": state.info.access_code, "signal_ws_url": state.info.signal_ws_url,
+        "derp_ws_url": state.info.derp_ws_url,
         "udp_relay_addr": state.info.udp_relay_addr, "stun_addr": state.info.stun_addr,
-        "active_udp_relay_sessions": state.udp_relay.active_sessions(),
     })))
 }
 
@@ -92,17 +116,23 @@ async fn devices(Extract(state): Extract<Arc<State>>, _: Admin) -> ApiResult<Jso
          WHERE peer_id NOT IN (SELECT peer_id FROM devices)
          ORDER BY peer_id"
     ).fetch_all(&state.db).await?;
-    let online = state.peers.online_ids();
-    let addrs = state.peers.online_addrs();
+    let presence = state.peers.presence();
     let values = devices
         .into_iter()
         .map(|device| {
-            let ip = addrs.get(&device.peer_id).map(ToString::to_string);
+            let entry = presence.get(&device.peer_id);
+            let ip = entry.and_then(|p| p.ip).map(|addr| addr.to_string());
+            let connection_state = entry.map_or(OnlineKind::Offline, |p| p.kind);
+            let rendezvous_online = connection_state == OnlineKind::Rendezvous;
+            let transport = entry.and_then(|p| p.transport);
             let mut value = json!({
                 "peer_id": device.peer_id, "user_id": device.user_id,
                 "name": device.name, "device_name": device.name, "platform": device.platform,
                 "last_seen": device.last_seen,
-                "online": ip.is_some() || online.contains(&device.peer_id),
+                "online": entry.is_some(),
+                "rendezvous_online": rendezvous_online,
+                "connection_state": connection_state,
+                "transport": transport,
                 "ip": ip, "remote_ip": ip,
             });
             if let Some(owner) = device.owner_username {
@@ -148,29 +178,42 @@ async fn delete_device(
     state.peers.remove(&id);
     state.signal.remove(&id);
     state.relay.disconnect_peer(&id);
+    state.relay_ws.disconnect_peer(&id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn relay_session_json(mode: &'static str, session: SessionSnapshot, rate_limit: u64) -> Value {
+    json!({
+        "id": session.id,
+        "mode": mode,
+        "protocol": mode,
+        "peer_ids": session.peer_ids,
+        "peer_a": session.peer_ids[0],
+        "peer_b": session.peer_ids[1],
+        "started_at": session.started_at,
+        "created_at_unix": session.started_at,
+        "tx_bytes": session.tx_bytes,
+        "rx_bytes": session.rx_bytes,
+        "forwarded_bytes": session.tx_bytes.saturating_add(session.rx_bytes),
+        "tx_bps": session.tx_bps,
+        "rx_bps": session.rx_bps,
+        "rate_limit_mbps": rate_limit,
+    })
 }
 
 async fn sessions(Extract(state): Extract<Arc<State>>, _: Admin) -> Json<Vec<Value>> {
     let rate_limit = state.relay.max_mbps.load(Relaxed);
-    Json(
-        state
-            .relay
-            .snapshot()
-            .into_iter()
-            .map(|session| {
-                json!({
-                    "id": session.id, "peer_ids": session.peer_ids,
-                    "peer_a": session.peer_ids[0], "peer_b": session.peer_ids[1],
-                    "started_at": session.started_at, "created_at_unix": session.started_at,
-                    "tx_bytes": session.tx_bytes, "rx_bytes": session.rx_bytes,
-                    "forwarded_bytes": session.tx_bytes.saturating_add(session.rx_bytes),
-                    "tx_bps": session.tx_bps, "rx_bps": session.rx_bps,
-                    "rate_limit_mbps": rate_limit,
-                })
-            })
-            .collect(),
-    )
+    let mut rows = Vec::new();
+    for session in state.relay.snapshot() {
+        rows.push(relay_session_json("tcp", session, rate_limit));
+    }
+    for session in state.udp_relay.snapshot() {
+        rows.push(relay_session_json("udp", session, rate_limit));
+    }
+    for session in state.relay_ws.snapshot() {
+        rows.push(relay_session_json("ws", session, rate_limit));
+    }
+    Json(rows)
 }
 
 async fn disconnect(
@@ -178,7 +221,10 @@ async fn disconnect(
     admin: Admin,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if !state.relay.disconnect(&id) {
+    let disconnected = state.relay.disconnect(&id)
+        || state.udp_relay.disconnect(&id)
+        || state.relay_ws.disconnect(&id);
+    if !disconnected {
         return Err(ApiError::missing("Relay session not found"));
     }
     let mut tx = state.db.begin().await?;
@@ -189,7 +235,7 @@ async fn disconnect(
 
 async fn users(Extract(state): Extract<Arc<State>>, _: Admin) -> ApiResult<Json<Vec<Value>>> {
     let users: Vec<User> = sqlx::query_as(&format!(
-        "SELECT {USER_COLUMNS} FROM users ORDER BY username"
+        "SELECT {USER_SELECT_COLUMNS} FROM users ORDER BY username"
     ))
     .fetch_all(&state.db)
     .await?;
@@ -302,7 +348,7 @@ async fn apply_user_update(
     };
     let _write = state.peers.writes.lock().await;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let updated: User = sqlx::query_as(&format!(
+    let mut updated: User = sqlx::query_as(&format!(
         "UPDATE users SET role = coalesce(?, role), password_hash = coalesce(?, password_hash),
          disabled = coalesce(?, disabled) WHERE id = ? RETURNING {USER_COLUMNS}"
     ))
@@ -313,6 +359,12 @@ async fn apply_user_update(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::missing("User not found"))?;
+    updated.totp_enabled = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_totp_secrets WHERE user_id = ? AND enabled = 1)",
+    )
+    .bind(&updated.id)
+    .fetch_one(&mut *tx)
+    .await?;
     if action != "user.reset-password" {
         let administrators: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM users WHERE role = 'admin' AND disabled = 0)",
@@ -345,6 +397,7 @@ fn user_json(user: User) -> Value {
         "id": user.id, "username": user.username,
         "role": user.role, "is_admin": user.role == "admin",
         "disabled": user.disabled, "enabled": !user.disabled,
+        "totp_enabled": user.totp_enabled,
         "created_at": user.created_at, "created_at_unix": user.created_at,
     })
 }
@@ -492,8 +545,16 @@ fn audit_detail(action: &str) -> Option<&'static str> {
         "auth.login" => "登录",
         "auth.logout" => "退出登录",
         "auth.register" => "注册账号",
+        "auth.totp.enable" => "启用两步验证",
+        "auth.totp.disable" => "停用两步验证",
         "device.delete" => "移除设备",
         "relay.disconnect" => "断开中继会话",
+        "relay.tcp.start" => "建立 TCP 中继会话",
+        "relay.tcp.end" => "结束 TCP 中继会话",
+        "relay.udp.start" => "建立 UDP 中继会话",
+        "relay.udp.end" => "结束 UDP 中继会话",
+        "relay.ws.start" => "建立 WS 中继会话",
+        "relay.ws.end" => "结束 WS 中继会话",
         "invite.create" => "生成邀请码",
         "invite.delete" => "删除邀请码",
         "settings.update" => "更新系统设置",

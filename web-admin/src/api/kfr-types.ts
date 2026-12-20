@@ -7,7 +7,7 @@ export interface LoginRequest {
 export interface LoginResponse {
   token?: string
   access_token?: string
-  user?: { id?: string; username?: string; role?: string; disabled?: boolean }
+  user?: { id?: string; username?: string; role?: string; disabled?: boolean; totp_enabled?: boolean }
   username?: string
   role?: string
   is_admin?: boolean
@@ -16,10 +16,35 @@ export interface LoginResponse {
   message?: string
 }
 
+export interface AuthUserProfile {
+  id: string
+  username: string
+  role: string
+  disabled: boolean
+  created_at: number
+  totp_enabled: boolean
+}
+
+export interface TotpSetupResponse {
+  secret: string
+  otpauth_uri: string
+  issuer: string
+  account: string
+}
+
+export interface TotpStatusResponse {
+  totp_enabled: boolean
+}
+
 export interface AdminOverview {
   online_devices: number
+  rendezvous_online_devices?: number
+  heartbeat_only_devices?: number
   total_devices: number
   active_relay_sessions: number
+  active_tcp_relay_sessions?: number
+  active_udp_relay_sessions?: number
+  active_ws_relay_sessions?: number
   relay_tx_bps: number
   relay_rx_bps: number
   total_users: number
@@ -28,11 +53,13 @@ export interface AdminOverview {
   bootstrap_url: string
   access_code?: string
   signal_ws_url?: string
+  derp_ws_url?: string
   udp_relay_addr?: string
   stun_addr?: string
-  active_udp_relay_sessions?: number
   uptime_secs: number
 }
+
+export type DeviceConnectionState = 'rendezvous' | 'heartbeat' | 'offline'
 
 export interface AdminDevice {
   peer_id: string
@@ -41,6 +68,9 @@ export interface AdminDevice {
   os?: string
   platform?: string
   online: boolean
+  rendezvous_online?: boolean
+  connection_state?: DeviceConnectionState
+  transport?: string | null
   owner?: string
   owner_username?: string
   owner_user_id?: string
@@ -51,8 +81,12 @@ export interface AdminDevice {
   version?: string
 }
 
+export type RelaySessionMode = 'tcp' | 'udp' | 'ws'
+
 export interface AdminRelaySession {
   id: string
+  mode?: RelaySessionMode
+  protocol?: string
   peer_a?: string
   peer_b?: string
   source_peer_id?: string
@@ -60,6 +94,8 @@ export interface AdminRelaySession {
   forwarded_bytes: number
   tx_bytes?: number
   rx_bytes?: number
+  tx_bps?: number
+  rx_bps?: number
   rate_limit_mbps?: number
   max_mbps?: number
   created_at_unix?: number
@@ -74,6 +110,7 @@ export interface AdminUser {
   is_admin?: boolean
   disabled?: boolean
   enabled?: boolean
+  totp_enabled?: boolean
   status?: string
   device_count?: number
   created_at_unix?: number

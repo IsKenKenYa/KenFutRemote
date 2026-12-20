@@ -13,6 +13,7 @@ use anyhow::{Context, Result, ensure};
 use bytes::BytesMut;
 use futures_util::StreamExt;
 use serde::Serialize;
+use sqlx::SqlitePool;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -22,7 +23,7 @@ use tokio::{
 use tokio_util::{codec::Framed, sync::CancellationToken};
 
 use crate::{
-    storage::now,
+    storage::{now, record_audit},
     wire::{BytesCodec, MAX_CONTROL_FRAME, Packet},
 };
 
@@ -42,6 +43,7 @@ pub struct Relay {
     slots: Mutex<Registry>,
     pub max_mbps: Arc<AtomicU64>,
     clock: Instant,
+    db: Option<SqlitePool>,
 }
 
 enum Slot {
@@ -75,7 +77,7 @@ struct Sample {
     rx_bps: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SessionSnapshot {
     pub id: String,
     pub peer_ids: [String; 2],
@@ -92,6 +94,16 @@ impl Relay {
             slots: Mutex::new(HashMap::new()),
             max_mbps: Arc::new(AtomicU64::new(max_mbps)),
             clock: Instant::now(),
+            db: None,
+        }
+    }
+
+    pub fn with_audit_db(max_mbps: u64, db: SqlitePool) -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            max_mbps: Arc::new(AtomicU64::new(max_mbps)),
+            clock: Instant::now(),
+            db: Some(db),
         }
     }
 
@@ -203,9 +215,14 @@ impl Relay {
         let Some((first, second, session)) = self.pair(&request.uuid, endpoint)? else {
             return Ok(());
         };
+        let audit_target = session_audit_target(&request.uuid, &session.peer_ids);
+        if let Some(db) = &self.db {
+            record_audit(db, "relay".into(), "relay.tcp.start", audit_target.clone());
+        }
         let guard = ActiveGuard {
             relay: self,
             id: request.uuid,
+            audit_target,
         };
         let bucket = TokenBucket::new(self.max_mbps.clone());
         let (first_read, first_write) = first.stream.into_split();
@@ -340,9 +357,18 @@ pub fn valid_uuid(uuid: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
 }
 
+pub(crate) fn session_audit_target(id: &str, peer_ids: &[String; 2]) -> String {
+    if peer_ids[0].is_empty() && peer_ids[1].is_empty() {
+        id.to_owned()
+    } else {
+        format!("{id} ({} -> {})", peer_ids[0], peer_ids[1])
+    }
+}
+
 struct ActiveGuard<'a> {
     relay: &'a Relay,
     id: String,
+    audit_target: String,
 }
 
 impl Drop for ActiveGuard<'_> {
@@ -352,6 +378,14 @@ impl Drop for ActiveGuard<'_> {
             .lock()
             .expect("relay registry lock poisoned")
             .remove(&self.id);
+        if let Some(db) = &self.relay.db {
+            record_audit(
+                db,
+                "relay".into(),
+                "relay.tcp.end",
+                self.audit_target.clone(),
+            );
+        }
     }
 }
 
@@ -404,14 +438,14 @@ impl Pipe<'_> {
     }
 }
 
-struct TokenBucket {
+pub(crate) struct TokenBucket {
     used_until_ns: AtomicI64,
     started: Instant,
     limit: Arc<AtomicU64>,
 }
 
 impl TokenBucket {
-    fn new(limit: Arc<AtomicU64>) -> Self {
+    pub(crate) fn new(limit: Arc<AtomicU64>) -> Self {
         Self {
             used_until_ns: AtomicI64::new(i64::MIN),
             started: Instant::now(),
@@ -419,7 +453,7 @@ impl TokenBucket {
         }
     }
 
-    fn reserve(&self, bytes: usize) -> Duration {
+    pub(crate) fn reserve(&self, bytes: usize) -> Duration {
         let rate = self.limit.load(Relaxed).max(1);
         let nanos_per_chunk = (BUFFER_SIZE as u64 * 8_000).div_ceil(rate) as i64;
         let cost = (bytes as u64 * 8_000).div_ceil(rate) as i64;

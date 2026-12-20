@@ -1,13 +1,14 @@
 mod transport;
 
 use std::{
-    collections::HashMap,
-    net::SocketAddr,
+    collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Result, ensure};
+use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
@@ -29,6 +30,7 @@ use crate::{
 use transport::Transport;
 
 const ONLINE_TTL: Duration = Duration::from_secs(45);
+const HEARTBEAT_TTL: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 1024;
@@ -59,6 +61,22 @@ impl Peer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnlineKind {
+    Rendezvous,
+    Heartbeat,
+    #[default]
+    Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerPresence {
+    pub kind: OnlineKind,
+    pub ip: Option<IpAddr>,
+    pub transport: Option<&'static str>,
+}
+
 #[derive(Default)]
 pub struct Peers {
     live: Mutex<HashMap<String, Peer>>,
@@ -68,38 +86,65 @@ pub struct Peers {
 
 impl Peers {
     pub fn heartbeat(&self, id: &str) {
-        self.heartbeats
-            .lock()
-            .expect("heartbeat lock poisoned")
-            .insert(id.to_owned(), Instant::now());
+        let mut heartbeats = self.heartbeats.lock().expect("heartbeat lock poisoned");
+        heartbeats.retain(|_, seen| seen.elapsed() < HEARTBEAT_TTL);
+        heartbeats.insert(id.to_owned(), Instant::now());
     }
 
-    pub fn online_ids(&self) -> std::collections::HashSet<String> {
-        let mut ids: std::collections::HashSet<_> = self
-            .live
-            .lock()
-            .expect("peer lock poisoned")
-            .iter()
-            .filter(|(_, peer)| peer.online())
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.extend(
-            self.heartbeats
-                .lock()
-                .expect("heartbeat lock poisoned")
-                .iter()
-                .filter(|(_, seen)| seen.elapsed() < ONLINE_TTL)
-                .map(|(id, _)| id.clone()),
-        );
-        ids
+    pub fn is_live(&self, id: &str) -> bool {
+        let mut live = self.live.lock().expect("peer lock poisoned");
+        live.retain(|_, peer| peer.online());
+        live.contains_key(id)
     }
 
-    pub fn online_addrs(&self) -> HashMap<String, std::net::IpAddr> {
-        self.live
-            .lock()
-            .expect("peer lock poisoned")
-            .iter()
-            .filter(|(_, peer)| peer.online())
+    pub fn live_ids(&self) -> HashSet<String> {
+        let mut live = self.live.lock().expect("peer lock poisoned");
+        live.retain(|_, peer| peer.online());
+        live.keys().cloned().collect()
+    }
+
+    pub fn presence(&self) -> HashMap<String, PeerPresence> {
+        let mut result = HashMap::new();
+        {
+            let mut live = self.live.lock().expect("peer lock poisoned");
+            live.retain(|_, peer| peer.online());
+            for (id, peer) in live.iter() {
+                let transport = match peer.delivery {
+                    Delivery::Tcp(_) => "tcp",
+                    Delivery::Udp => "udp",
+                };
+                result.insert(
+                    id.clone(),
+                    PeerPresence {
+                        kind: OnlineKind::Rendezvous,
+                        ip: Some(peer.address.ip().to_canonical()),
+                        transport: Some(transport),
+                    },
+                );
+            }
+        }
+        {
+            let mut heartbeats = self.heartbeats.lock().expect("heartbeat lock poisoned");
+            heartbeats.retain(|_, seen| seen.elapsed() < HEARTBEAT_TTL);
+            for id in heartbeats.keys() {
+                result.entry(id.clone()).or_insert(PeerPresence {
+                    kind: OnlineKind::Heartbeat,
+                    ip: None,
+                    transport: Some("http"),
+                });
+            }
+        }
+        result
+    }
+
+    pub fn online_ids(&self) -> HashSet<String> {
+        self.presence().into_keys().collect()
+    }
+
+    pub fn online_addrs(&self) -> HashMap<String, IpAddr> {
+        let mut live = self.live.lock().expect("peer lock poisoned");
+        live.retain(|_, peer| peer.online());
+        live.iter()
             .map(|(id, peer)| (id.clone(), peer.address.ip().to_canonical()))
             .collect()
     }
@@ -137,7 +182,7 @@ impl Peers {
         self.heartbeats
             .lock()
             .expect("heartbeat lock poisoned")
-            .retain(|_, seen| seen.elapsed() < ONLINE_TTL);
+            .retain(|_, seen| seen.elapsed() < HEARTBEAT_TTL);
     }
 
     fn refresh(&self, id: &str, addr: SocketAddr, delivery: &Delivery) -> bool {
@@ -285,7 +330,8 @@ impl Rendezvous {
                     .await?
             }
             Packet::OnlineRequest(request) => {
-                let online = self.peers.online_ids();
+                // 仅返回真正建立 rendezvous 通道的在线节点，避免误报仅 HTTP 心跳的节点。
+                let online = self.peers.live_ids();
                 let mut states = vec![0; request.peers.len().div_ceil(8)];
                 for (index, id) in request.peers.iter().enumerate() {
                     if online.contains(id) {
@@ -689,4 +735,49 @@ fn registration(result: i32) -> Packet {
         result,
         keep_alive: KEEP_ALIVE.as_secs() as i32,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn distinguishes_rendezvous_live_peers_from_expiring_http_heartbeats() {
+        let peers = Peers::default();
+        let addr: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        peers.live.lock().unwrap().insert(
+            "live-peer".into(),
+            Peer {
+                address: addr,
+                pk: vec![7; 32],
+                seen: Instant::now(),
+                delivery: Delivery::Udp,
+            },
+        );
+        peers.heartbeat("hb-peer");
+
+        let presence = peers.presence();
+        assert_eq!(presence["live-peer"].kind, OnlineKind::Rendezvous);
+        assert_eq!(presence["live-peer"].transport, Some("udp"));
+        assert_eq!(presence["live-peer"].ip, Some(addr.ip()));
+        assert_eq!(presence["hb-peer"].kind, OnlineKind::Heartbeat);
+        assert_eq!(presence["hb-peer"].transport, Some("http"));
+        assert_eq!(presence["hb-peer"].ip, None);
+
+        // live_ids 仅包含真实 rendezvous 连接，不含仅 HTTP 心跳节点。
+        assert!(peers.live_ids().contains("live-peer"));
+        assert!(!peers.live_ids().contains("hb-peer"));
+
+        // 超过 HEARTBEAT_TTL 后，仅 HTTP 心跳节点自动过期，rendezvous 节点仍在有效期内。
+        tokio::time::advance(HEARTBEAT_TTL).await;
+        let after_hb_expiry = peers.presence();
+        assert!(after_hb_expiry.contains_key("live-peer"));
+        assert!(!after_hb_expiry.contains_key("hb-peer"));
+        assert!(peers.heartbeats.lock().unwrap().is_empty());
+
+        // 超过 ONLINE_TTL 后，rendezvous 节点同样过期。
+        tokio::time::advance(ONLINE_TTL - HEARTBEAT_TTL).await;
+        assert!(peers.presence().is_empty());
+        assert!(peers.live_ids().is_empty());
+    }
 }

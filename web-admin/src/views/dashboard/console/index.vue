@@ -91,7 +91,9 @@
             <ArtSvgIcon icon="ri:pulse-line" class="text-xl text-theme" />
           </div>
         </div>
-        <span class="mt-4 text-xs text-g-500">当前通过中继转发的实时连接</span>
+        <span class="mt-4 text-xs text-g-500">
+          TCP {{ overview?.active_tcp_relay_sessions ?? 0 }} · UDP {{ overview?.active_udp_relay_sessions ?? 0 }} · WS {{ overview?.active_ws_relay_sessions ?? 0 }}
+        </span>
       </div>
 
       <!-- 实时中继吞吐 TX/RX -->
@@ -215,7 +217,7 @@
         </div>
       </div>
 
-      <dl v-if="endpoints.some(({ value }) => value)" class="mt-4 grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <dl v-if="endpoints.some(({ value }) => value)" class="mt-4 grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-4 gap-4">
         <template v-for="{ key, label, value } in endpoints" :key="key">
           <div v-if="value" class="min-w-0 rounded-xl border border-full-d p-4 bg-g-100/60">
             <dt class="flex items-center justify-between gap-2 text-sm font-medium text-g-800">
@@ -257,6 +259,7 @@
 
   const endpoints = computed(() => [
     { key: 'signal_ws_url', label: 'WebSocket 打洞', value: overview.value?.signal_ws_url },
+    { key: 'derp_ws_url', label: 'WebSocket 中继', value: overview.value?.derp_ws_url },
     { key: 'udp_relay_addr', label: 'UDP 数据报中继', value: overview.value?.udp_relay_addr },
     { key: 'stun_addr', label: 'STUN', value: overview.value?.stun_addr }
   ])

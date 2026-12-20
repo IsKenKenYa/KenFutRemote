@@ -140,6 +140,14 @@ pub(crate) struct SignalAuth {
     session: Option<Arc<SignalSession>>,
 }
 
+impl SignalAuth {
+    pub(crate) fn actor(&self) -> String {
+        self.session
+            .as_ref()
+            .map_or_else(|| "admin-token".into(), |s| s.user_id.clone())
+    }
+}
+
 struct SignalSession {
     user_id: String,
     hash: Vec<u8>,

@@ -6,11 +6,14 @@ import type {
   AdminRelaySession,
   AdminSettings,
   AdminUser,
+  AuthUserProfile,
   CreateInviteRequest,
   CreateUserRequest,
   LoginRequest,
   LoginResponse,
   PatchUserRequest,
+  TotpSetupResponse,
+  TotpStatusResponse,
 } from './kfr-types'
 
 const TOKEN_STORAGE_KEY = 'kfr_admin_token'
@@ -29,6 +32,12 @@ const serverErrorMessages = new Map([
   ['Use a password of 8–1024 bytes', '密码长度须为 8 至 1024 字节'],
   ['Uses and TTL hours must be positive', '使用次数和有效小时数必须大于 0'],
   ['Relay rate must be 1–100000 Mbps', '中继限速必须在 1 至 100000 Mbps 之间'],
+  ['Two-factor authentication is already enabled', '两步验证已处于启用状态'],
+  ['Two-factor authentication is not enabled', '两步验证尚未启用'],
+  ['Start two-factor setup first', '请先生成两步验证密钥'],
+  ['Invalid two-factor verification code', '动态验证码无效或已过期，请核对后重试'],
+  ['Provide current password or two-factor code', '请输入当前登录密码或 6 位动态验证码'],
+  ['Invalid password or two-factor code', '当前密码或动态验证码不正确'],
   ['Server operation failed', '服务端操作失败，请检查服务端日志']
 ])
 
@@ -228,6 +237,30 @@ export const api = {
       // 退出请求返回时，用户可能已经重新登录。
       if (getAuthToken() === token) clearAuthSession()
     }
+  },
+
+  getMe(): Promise<AuthUserProfile> {
+    return request<AuthUserProfile>('/api/v1/auth/me')
+  },
+
+  setupTotp(): Promise<TotpSetupResponse> {
+    return request<TotpSetupResponse>('/api/v1/auth/totp/setup', {
+      method: 'POST',
+    })
+  },
+
+  enableTotp(code: string): Promise<TotpStatusResponse> {
+    return request<TotpStatusResponse>('/api/v1/auth/totp/enable', {
+      method: 'POST',
+      body: JSON.stringify({ code: code.trim() }),
+    })
+  },
+
+  disableTotp(payload: { password?: string; code?: string }): Promise<TotpStatusResponse> {
+    return request<TotpStatusResponse>('/api/v1/auth/totp/disable', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
   },
 
   getOverview(): Promise<AdminOverview> {

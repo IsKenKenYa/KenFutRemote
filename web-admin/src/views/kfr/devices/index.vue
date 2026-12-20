@@ -25,6 +25,13 @@
           <ElRadioButton value="offline">离线</ElRadioButton>
         </ElRadioGroup>
 
+        <ElRadioGroup v-else v-model="modeFilter" size="default">
+          <ElRadioButton value="all">全部</ElRadioButton>
+          <ElRadioButton value="tcp">TCP</ElRadioButton>
+          <ElRadioButton value="udp">UDP</ElRadioButton>
+          <ElRadioButton value="ws">WS</ElRadioButton>
+        </ElRadioGroup>
+
         <ElButton :loading="loading" @click="loadData">
           <ArtSvgIcon icon="ri:refresh-line" class="mr-1" />
           刷新
@@ -48,17 +55,17 @@
         </template>
       </ElTableColumn>
 
-      <ElTableColumn label="状态" width="110">
+      <ElTableColumn label="状态" width="145">
         <template #default="{ row }">
           <span
             class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium"
-            :class="row.online ? 'bg-success/10 text-success' : 'bg-g-200 text-g-600'"
+            :class="deviceStatusClass(row)"
           >
             <span
               class="w-1.5 h-1.5 rounded-full bg-current"
-              :class="{ 'kfr-dot-breathe': row.online }"
+              :class="{ 'kfr-dot-breathe': isRendezvousOnline(row) }"
             />
-            {{ row.online ? '在线' : '离线' }}
+            {{ deviceStatusLabel(row) }}
           </span>
         </template>
       </ElTableColumn>
@@ -97,6 +104,17 @@
       <ElTableColumn prop="id" label="会话 ID" min-width="180">
         <template #default="{ row }">
           <span class="font-mono-kfr text-xs text-g-900">{{ row.id }}</span>
+        </template>
+      </ElTableColumn>
+
+      <ElTableColumn label="模式" width="95">
+        <template #default="{ row }">
+          <span
+            class="inline-flex items-center px-2 py-0.5 rounded text-xs font-mono-kfr font-medium uppercase"
+            :class="sessionModeClass(row)"
+          >
+            {{ sessionMode(row) }}
+          </span>
         </template>
       </ElTableColumn>
 
@@ -184,6 +202,7 @@
   const loading = ref(true)
   const searchQuery = ref('')
   const statusFilter = ref<'all' | 'online' | 'offline'>('all')
+  const modeFilter = ref<'all' | 'tcp' | 'udp' | 'ws'>('all')
 
   function osIcon(os?: string): string {
     const val = (os || '').toLowerCase()
@@ -208,6 +227,43 @@
 
   function deviceLastSeen(item: AdminDevice): number | string | undefined {
     return item.last_seen_unix ?? item.last_seen_at
+  }
+
+  function isRendezvousOnline(item: AdminDevice): boolean {
+    if (item.connection_state) return item.connection_state === 'rendezvous'
+    if (typeof item.rendezvous_online === 'boolean') return item.rendezvous_online
+    return item.online
+  }
+
+  function deviceStatusLabel(item: AdminDevice): string {
+    if (item.connection_state === 'rendezvous' || item.rendezvous_online) {
+      return item.transport ? `在线 · ${item.transport.toUpperCase()}` : '在线'
+    }
+    if (item.connection_state === 'heartbeat') {
+      return '仅心跳'
+    }
+    return item.online ? '在线' : '离线'
+  }
+
+  function deviceStatusClass(item: AdminDevice): string {
+    if (item.connection_state === 'rendezvous' || item.rendezvous_online) {
+      return 'bg-success/10 text-success'
+    }
+    if (item.connection_state === 'heartbeat') {
+      return 'bg-warning/15 text-warning'
+    }
+    return item.online ? 'bg-success/10 text-success' : 'bg-g-200 text-g-600'
+  }
+
+  function sessionMode(item: AdminRelaySession): string {
+    return (item.mode || item.protocol || 'tcp').toLowerCase()
+  }
+
+  function sessionModeClass(item: AdminRelaySession): string {
+    const mode = sessionMode(item)
+    if (mode === 'udp') return 'bg-success/10 text-success'
+    if (mode === 'ws') return 'bg-warning/15 text-warning'
+    return 'bg-theme/10 text-theme'
   }
 
   function sessionPeerA(item: AdminRelaySession): string {
@@ -252,10 +308,14 @@
 
   const filteredSessions = computed(() => {
     const q = searchQuery.value.trim().toLowerCase()
-    if (!q) return sessions.value
-    return sessions.value.filter((item) =>
-      [item.id, sessionPeerA(item), sessionPeerB(item)].join(' ').toLowerCase().includes(q)
-    )
+    return sessions.value.filter((item) => {
+      if (modeFilter.value !== 'all' && sessionMode(item) !== modeFilter.value) return false
+      if (!q) return true
+      return [item.id, sessionMode(item), sessionPeerA(item), sessionPeerB(item)]
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    })
   })
 
   const { currentPage: devicesPage, pageSize: devicesPageSize, pageRows: pagedDevices } =
@@ -263,7 +323,7 @@
   const { currentPage: sessionsPage, pageSize: sessionsPageSize, pageRows: pagedSessions } =
     useTablePagination(filteredSessions)
   watch([searchQuery, statusFilter], () => { devicesPage.value = 1 })
-  watch(searchQuery, () => { sessionsPage.value = 1 })
+  watch([searchQuery, modeFilter], () => { sessionsPage.value = 1 })
 
   async function loadData(): Promise<void> {
     loading.value = true

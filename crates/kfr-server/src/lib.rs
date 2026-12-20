@@ -6,6 +6,7 @@ mod compat;
 mod identity;
 mod mesh;
 pub mod relay;
+pub mod relay_ws;
 pub mod rendezvous;
 mod signal_ws;
 mod storage;
@@ -57,6 +58,8 @@ pub struct ServerInfo {
     #[serde(default)]
     pub signal_ws_url: String,
     #[serde(default)]
+    pub derp_ws_url: String,
+    #[serde(default)]
     pub udp_relay_addr: String,
     #[serde(default)]
     pub stun_addr: String,
@@ -100,6 +103,7 @@ pub fn decode_access_code(code: &str) -> Result<(String, String)> {
 pub struct State {
     pub db: SqlitePool,
     pub relay: Arc<Relay>,
+    pub relay_ws: Arc<relay_ws::RelayWs>,
     pub peers: Arc<Peers>,
     pub signal: Arc<signal_ws::SignalHub>,
     pub udp_relay: Arc<udp_relay::UdpRelay>,
@@ -150,6 +154,7 @@ impl State {
             relay_server: format!("{host}:{}", ports.relay),
             public_key: identity.public_key.clone(),
             signal_ws_url: format!("{ws_scheme}://{host}:{}{}", ports.http, signal_ws::PATH),
+            derp_ws_url: format!("{ws_scheme}://{host}:{}{}", ports.http, relay_ws::PATH),
             udp_relay_addr: format!("{host}:{}", ports.udp_relay),
             stun_addr: format!("{host}:{}", ports.id),
             ports,
@@ -164,14 +169,20 @@ impl State {
                 anyhow::bail!("KFR_EASYTIER_PEERS must be UTF-8")
             }
         };
-        let relay = Arc::new(Relay::new(max_mbps));
+        let relay = Arc::new(Relay::with_audit_db(max_mbps, db.clone()));
         relay
             .max_mbps
             .store(u64::from(settings.relay_max_mbps_per_session), Relaxed);
+        let relay_ws = Arc::new(relay_ws::RelayWs::new(relay.max_mbps.clone(), db.clone()));
+        let udp_relay = Arc::new(udp_relay::UdpRelay::with_audit_db(
+            relay.max_mbps.clone(),
+            db.clone(),
+        ));
         Ok(Arc::new(Self {
             db,
-            udp_relay: Arc::new(udp_relay::UdpRelay::new(relay.max_mbps.clone())),
+            udp_relay,
             relay,
+            relay_ws,
             peers: Arc::new(Peers::default()),
             signal: Arc::new(signal_ws::SignalHub::default()),
             identity,
@@ -251,6 +262,7 @@ mod tests {
         assert_eq!(info.ports.udp_relay, 21118);
         assert_eq!(info.access_code, "");
         assert_eq!(info.signal_ws_url, "");
+        assert_eq!(info.derp_ws_url, "");
         assert_eq!(info.udp_relay_addr, "");
         assert_eq!(info.stun_addr, "");
     }

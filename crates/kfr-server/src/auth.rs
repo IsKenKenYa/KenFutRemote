@@ -3,13 +3,19 @@ use std::sync::{Arc, LazyLock};
 use anyhow::{Context, Result};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use data_encoding::BASE32_NOPAD;
-use ring::hmac;
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
 use sqlx::SqlitePool;
 use tokio::{sync::Semaphore, task::spawn_blocking};
+use url::Url;
 
 use crate::{identity::random_token, storage::now};
 
 const TOTP_STEP_SECONDS: i64 = 30;
+const TOTP_SECRET_BYTES: usize = 20;
+pub(crate) const TOTP_ISSUER: &str = "KenFutRemote";
 static HASH_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
 
 pub async fn hash_password(password: String) -> Result<String> {
@@ -40,6 +46,35 @@ pub async fn verify_password(password: String, hash: String) -> Result<bool> {
     .await?
 }
 
+pub(crate) fn generate_totp_secret() -> Result<String> {
+    let mut secret = [0u8; TOTP_SECRET_BYTES];
+    SystemRandom::new()
+        .fill(&mut secret)
+        .map_err(|_| anyhow::anyhow!("generating TOTP secret"))?;
+    Ok(BASE32_NOPAD.encode(&secret))
+}
+
+pub(crate) fn build_otpauth_uri(issuer: &str, account: &str, secret_base32: &str) -> Result<String> {
+    let mut uri = Url::parse("otpauth://totp/")?;
+    uri.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("building otpauth URI"))?
+        .push(&format!("{issuer}:{account}"));
+    uri.query_pairs_mut()
+        .append_pair("secret", secret_base32)
+        .append_pair("issuer", issuer)
+        .append_pair("algorithm", "SHA1")
+        .append_pair("digits", "6")
+        .append_pair("period", &TOTP_STEP_SECONDS.to_string());
+    Ok(uri.to_string())
+}
+
+pub(crate) fn verify_totp_code(secret_base32: &str, code: &str, time: i64) -> Result<Option<i64>> {
+    let secret = BASE32_NOPAD
+        .decode(secret_base32.as_bytes())
+        .context("invalid stored TOTP secret")?;
+    Ok(verify_totp(&secret, code, time))
+}
+
 pub async fn totp_step(db: &SqlitePool, user_id: &str, code: Option<&str>) -> Result<Totp> {
     let secret: Option<(String,)> = sqlx::query_as(
         "SELECT secret_base32 FROM user_totp_secrets WHERE user_id = ? AND enabled = 1",
@@ -53,10 +88,7 @@ pub async fn totp_step(db: &SqlitePool, user_id: &str, code: Option<&str>) -> Re
     let Some(code) = code else {
         return Ok(Totp::Required);
     };
-    let secret = BASE32_NOPAD
-        .decode(secret.as_bytes())
-        .context("invalid stored TOTP secret")?;
-    Ok(verify_totp(&secret, code, now()).map_or(Totp::Invalid, Totp::Verified))
+    Ok(verify_totp_code(&secret, code, now())?.map_or(Totp::Invalid, Totp::Verified))
 }
 
 pub enum Totp {

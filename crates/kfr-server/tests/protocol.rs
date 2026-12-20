@@ -247,6 +247,8 @@ async fn registrations_nat_online_and_peer_signed_punch() {
     .await;
     assert_eq!(devices[0]["peer_id"], "peer123");
     assert_eq!(devices[0]["online"], true);
+    assert_eq!(devices[0]["rendezvous_online"], true);
+    assert_eq!(devices[0]["connection_state"], "rendezvous");
     assert_eq!(devices[0]["ip"], "127.0.0.1");
     assert_eq!(devices[0]["remote_ip"], "127.0.0.1");
 
