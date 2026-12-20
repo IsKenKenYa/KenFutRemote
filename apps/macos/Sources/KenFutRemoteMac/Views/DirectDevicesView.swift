@@ -37,7 +37,7 @@ struct DirectDevicesView: View {
                 .font(CcType.title3)
                 .foregroundStyle(CcPalette.textPrimary)
 
-            Text("支持输入局域网直连地址（如 192.168.1.20:21118 或 Tailscale IP）或 9 位 RustDesk 设备 ID。")
+            Text("支持输入局域网直连地址（如 192.168.1.20:21118 或 Tailscale IP）或 9 位设备编号。")
                 .font(CcType.footnote)
                 .foregroundStyle(CcPalette.textSecondary)
 
@@ -64,7 +64,7 @@ struct DirectDevicesView: View {
                 }
 
                 if rdAddress.contains(":") && !rdAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text("直接连接 IP:端口 不支持保存别名；如需保存别名，请填写 9 位 RustDesk 设备 ID。")
+                    Text("直接连接 IP:端口 不支持保存别名；如需保存别名，请填写 9 位设备编号。")
                         .font(CcType.caption)
                         .foregroundStyle(CcPalette.textSecondary)
                 }

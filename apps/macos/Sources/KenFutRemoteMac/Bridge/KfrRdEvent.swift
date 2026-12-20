@@ -20,6 +20,11 @@ struct KfrRdEvent: Decodable, Sendable {
         case fsJobProgress = "fs_job_progress"
         case fsOverrideConfirm = "fs_override_confirm"
         case terminalOutput = "terminal_output"
+        case clipboardImage = "clipboard_image"
+        case privacyMode = "privacy_mode"
+        case permissionChanged = "permission_changed"
+        case blockInputState = "block_input_state"
+        case adaptSize = "adapt_size"
     }
 
     enum Payload: Sendable {
@@ -50,6 +55,9 @@ struct KfrRdEvent: Decodable, Sendable {
     let shape: String?
     let visible: Bool?
     let text: String?
+    let pngBase64: String?
+    let name: String?
+    let enabled: Bool?
     let percent: Int?
     let errorCode: String?
     let errorMessage: String?
@@ -60,6 +68,8 @@ struct KfrRdEvent: Decodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, state, displays, shape, visible, text, percent, handle, title, prompt, attempt, reason
+        case name, enabled
+        case pngBase64 = "png_base64"
         case canRemember = "can_remember"
         case maxAttempts = "max_attempts"
         case isRetry = "is_retry"
@@ -99,6 +109,9 @@ struct KfrRdEvent: Decodable, Sendable {
         shape = try values.decodeIfPresent(String.self, forKey: .shape)
         visible = try values.decodeIfPresent(Bool.self, forKey: .visible)
         text = try values.decodeIfPresent(String.self, forKey: .text)
+        pngBase64 = try values.decodeIfPresent(String.self, forKey: .pngBase64)
+        name = try values.decodeIfPresent(String.self, forKey: .name)
+        enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled)
         percent = try values.decodeIfPresent(Int.self, forKey: .percent)
         errorCode = try values.decodeIfPresent(String.self, forKey: .errorCode)
         errorMessage = try values.decodeIfPresent(String.self, forKey: .errorMessage)

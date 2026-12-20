@@ -64,6 +64,13 @@ public struct RemoteDisplayDescriptor: Codable, Sendable, Equatable, Identifiabl
 }
 
 actor MacClipboardSyncController {
+    enum LocalClipboardContent: Equatable, Sendable {
+        case text(String)
+        case image(Data)
+    }
+
+    static let maxImageBytes = 6 * 1024 * 1024
+
     private static let generalPasteboard = ClipboardPasteboard(name: .general)
     private let pasteboard: ClipboardPasteboard
     private var lastChangeCount: Int?
@@ -81,11 +88,22 @@ actor MacClipboardSyncController {
         await pasteboard.applyRemoteText(text)
     }
 
+    func applyRemoteImage(_ pngData: Data) async {
+        await pasteboard.applyRemoteImage(pngData)
+    }
+
     func pollLocalText() async -> String? {
         let change = await pasteboard.localChange(since: lastChangeCount)
         guard !Task.isCancelled else { return nil }
         lastChangeCount = change.count
         return change.text
+    }
+
+    func pollLocalContent() async -> LocalClipboardContent? {
+        let change = await pasteboard.localContentChange(since: lastChangeCount)
+        guard !Task.isCancelled else { return nil }
+        lastChangeCount = change.count
+        return change.content
     }
 
     // 共用写入记录，避免把一个会话收到的内容发送给另一个会话。
@@ -105,6 +123,15 @@ actor MacClipboardSyncController {
             if pasteboard.setString(text, forType: .string) { remoteChangeCount = count }
         }
 
+        func applyRemoteImage(_ pngData: Data) {
+            guard !Task.isCancelled, !pngData.isEmpty, pngData.count <= MacClipboardSyncController.maxImageBytes else {
+                return
+            }
+            let pasteboard = board
+            let count = pasteboard.clearContents()
+            if pasteboard.setData(pngData, forType: .png) { remoteChangeCount = count }
+        }
+
         func localChange(since previous: Int?) -> (count: Int?, text: String?) {
             let pasteboard = board
             let count = pasteboard.changeCount
@@ -114,6 +141,33 @@ actor MacClipboardSyncController {
             let text = pasteboard.string(forType: .string)
             guard pasteboard.changeCount == count else { return (previous, nil) }
             return (count, text.flatMap { $0.isEmpty ? nil : $0 })
+        }
+
+        func localContentChange(since previous: Int?) -> (count: Int?, content: LocalClipboardContent?) {
+            let pasteboard = board
+            let count = pasteboard.changeCount
+            guard let previous, previous != count, remoteChangeCount != count else {
+                return (count, nil)
+            }
+            if let text = pasteboard.string(forType: .string), !text.isEmpty {
+                guard pasteboard.changeCount == count else { return (previous, nil) }
+                return (count, .text(text))
+            }
+            if let png = pasteboard.data(forType: .png), !png.isEmpty {
+                guard pasteboard.changeCount == count else { return (previous, nil) }
+                guard png.count <= MacClipboardSyncController.maxImageBytes else { return (count, nil) }
+                return (count, .image(png))
+            }
+            if let tiff = pasteboard.data(forType: .tiff), !tiff.isEmpty,
+               let bitmap = NSBitmapImageRep(data: tiff),
+               let png = bitmap.representation(using: .png, properties: [:]),
+               !png.isEmpty {
+                guard pasteboard.changeCount == count else { return (previous, nil) }
+                guard png.count <= MacClipboardSyncController.maxImageBytes else { return (count, nil) }
+                return (count, .image(png))
+            }
+            guard pasteboard.changeCount == count else { return (previous, nil) }
+            return (count, nil)
         }
     }
 }

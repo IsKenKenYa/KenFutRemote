@@ -166,6 +166,30 @@ struct KfrRdEventTests {
         #expect(reply.serverConfig.idServer == "id.example.test:21116")
     }
 
+    @Test func newBridgeEventsDecodeWithoutThrowing() throws {
+        let img = try decode(#"{"type":"clipboard_image","session_handle":9,"png_base64":"iVBORw0KGgo="}"#)
+        #expect(img.type == .clipboardImage)
+        #expect(img.sessionHandle == 9)
+        #expect(img.pngBase64 == "iVBORw0KGgo=")
+
+        let privacy = try decode(#"{"type":"privacy_mode","session_handle":9}"#)
+        #expect(privacy.type == .privacyMode)
+        #expect(privacy.sessionHandle == 9)
+
+        let perm = try decode(#"{"type":"permission_changed","session_handle":9,"name":"clipboard","enabled":false}"#)
+        #expect(perm.type == .permissionChanged)
+        #expect(perm.name == "clipboard")
+        #expect(perm.enabled == false)
+
+        let blockInput = try decode(#"{"type":"block_input_state","session_handle":9,"enabled":true}"#)
+        #expect(blockInput.type == .blockInputState)
+        #expect(blockInput.enabled == true)
+
+        let adapt = try decode(#"{"type":"adapt_size","session_handle":9}"#)
+        #expect(adapt.type == .adaptSize)
+        #expect(adapt.sessionHandle == 9)
+    }
+
     private func decode(_ json: String) throws -> KfrRdEvent {
         try JSONDecoder().decode(KfrRdEvent.self, from: Data(json.utf8))
     }

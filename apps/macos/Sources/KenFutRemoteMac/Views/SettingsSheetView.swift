@@ -1,9 +1,60 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
-// 独立设置窗口（7 页签 + macOS 26 顶部玻璃页签栏 + 圆角分组表单），遵循 docs/design/kfr-design-pages.html #settings 规范。
+// 独立设置窗口（7 页签 + macOS 系统设置风格玻璃侧栏与搜索 + 圆角分组表单），遵循 docs/design/kfr-design-pages.html #settings 规范。
 
 import AppKit
 import ServiceManagement
 import SwiftUI
+
+struct SettingsSearchItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let tab: SettingsTab
+    let group: String
+    let title: String
+    let keywords: String
+
+    var breadcrumb: String {
+        group.isEmpty ? tab.rawValue : "\(tab.rawValue) › \(group)"
+    }
+}
+
+enum SettingsSearchIndex {
+    static let allItems: [SettingsSearchItem] = [
+        SettingsSearchItem(id: "general.login", tab: .general, group: "启动", title: "开机自动启动", keywords: "登录 后台 自启 启动"),
+        SettingsSearchItem(id: "general.appearance", tab: .general, group: "外观", title: "外观", keywords: "深色 浅色 跟随系统 主题"),
+        SettingsSearchItem(id: "general.sleep", tab: .general, group: "电源", title: "防止本机休眠", keywords: "唤醒 电源 休眠 接通电源"),
+        SettingsSearchItem(id: "general.privacy", tab: .general, group: "被控", title: "被控时遮挡本机屏幕并静音", keywords: "隐私屏 黑屏 静音"),
+        SettingsSearchItem(id: "general.onboarding", tab: .general, group: "被控", title: "权限设置引导", keywords: "首次启动 引导 屏幕录制 辅助功能 本地网络"),
+        SettingsSearchItem(id: "security.assist", tab: .security, group: "访问权限", title: "允许他人远程协助", keywords: "协助 临时连接 入站"),
+        SettingsSearchItem(id: "security.sameAccount", tab: .security, group: "访问权限", title: "允许同账号设备控制本机", keywords: "账号 免密 同账号"),
+        SettingsSearchItem(id: "security.approveMode", tab: .security, group: "密码", title: "密码验证方式", keywords: "一次性密码 固定密码 验证"),
+        SettingsSearchItem(id: "security.permanentPassword", tab: .security, group: "密码", title: "固定密码", keywords: "密码 无人值守 清除"),
+        SettingsSearchItem(id: "security.autoLock", tab: .security, group: "连接", title: "断开连接时自动锁屏", keywords: "锁屏 安全 断开"),
+        SettingsSearchItem(id: "security.permissions", tab: .security, group: "系统权限", title: "屏幕录制、辅助功能与本地网络权限", keywords: "权限 授权 录屏 输入监控 完全磁盘访问 签名"),
+        SettingsSearchItem(id: "stream.engine", tab: .stream, group: "连接引擎", title: "优先引擎与高清串流宿主", keywords: "引擎 高刷直连模式 智能组网 高清串流宿主 组件初始化"),
+        SettingsSearchItem(id: "stream.resolution", tab: .stream, group: "画面", title: "采集分辨率", keywords: "分辨率 带宽 画面"),
+        SettingsSearchItem(id: "stream.preset", tab: .stream, group: "画面", title: "帧率与画质档位", keywords: "帧率 画质 码率 60 144 240"),
+        SettingsSearchItem(id: "stream.codec", tab: .stream, group: "高级", title: "优先视频编码器", keywords: "编码器 H.264 H.265 HEVC AV1"),
+        SettingsSearchItem(id: "stream.audio", tab: .stream, group: "音频", title: "音频设备", keywords: "声音 扬声器 麦克风 音频"),
+        SettingsSearchItem(id: "stream.hardware", tab: .stream, group: "硬件", title: "硬件编解码", keywords: "VideoToolbox GPU 硬件"),
+        SettingsSearchItem(id: "keyboard.smart", tab: .keyboard, group: "键盘映射", title: "智能匹配目标系统", keywords: "Ctrl Command Win Alt Option 映射"),
+        SettingsSearchItem(id: "keyboard.passthrough", tab: .keyboard, group: "快捷键", title: "向远端透传系统快捷键", keywords: "快捷键 Alt+Tab Cmd+Tab 透传"),
+        SettingsSearchItem(id: "network.bootstrap", tab: .network, group: "服务器", title: "服务器地址 / 接入码", keywords: "服务器 接入码 同步 kfr://"),
+        SettingsSearchItem(id: "network.manual", tab: .network, group: "高级手动配置", title: "ID 服务器、中继服务器与服务端公钥", keywords: "ID 中继 API 公钥 Key 剪贴板导入"),
+        SettingsSearchItem(id: "diagnostics.logs", tab: .diagnostics, group: "记录", title: "详细诊断日志与串流性能记录", keywords: "日志 性能 采样 卡顿"),
+        SettingsSearchItem(id: "diagnostics.export", tab: .diagnostics, group: "导出", title: "导出脱敏诊断包", keywords: "诊断包 导出 清空缓冲"),
+        SettingsSearchItem(id: "about.version", tab: .about, group: "关于", title: "KenFutRemote 版本与第三方许可", keywords: "版本 许可 开源 AGPL"),
+    ]
+
+    static func search(_ rawQuery: String) -> [SettingsSearchItem] {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        let terms = query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        return allItems.filter { item in
+            let haystack = "\(item.tab.rawValue) \(item.group) \(item.title) \(item.keywords)".lowercased()
+            return terms.allSatisfy { haystack.contains($0) }
+        }
+    }
+}
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "常规"
@@ -32,7 +83,10 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 struct SettingsSheetView: View {
     @Bindable var store: AppStore
     @AppStorage("kfr.appearance") private var appearanceRaw: String = KfrAppearanceMode.system.rawValue
+    @AppStorage("kfr.onboardingCompleted") private var onboardingCompleted = false
 
+    @State private var searchQuery = ""
+    @State private var showPermissionOnboarding = false
     @State private var launchStatus: String?
     @State private var launchAtLogin = false
     @State private var changingLaunchAtLogin = false
@@ -50,107 +104,165 @@ struct SettingsSheetView: View {
     @State private var copiedVersion = false
     @State private var showThirdPartyNotices = false
 
-    var body: some View {
-        VStack(spacing: 0) {
-            settingsHeader
-            Rectangle().fill(CcPalette.macRowLine).frame(height: 0.5)
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
+    private var searchResults: [SettingsSearchItem] {
+        SettingsSearchIndex.search(trimmedSearchQuery)
+    }
+
+    private var sidebarSelection: Binding<SettingsTab?> {
+        Binding(
+            get: { store.settingsTab },
+            set: { tab in
+                guard let tab else { return }
+                store.settingsTab = tab
+                if !searchQuery.isEmpty { searchQuery = "" }
+            }
+        )
+    }
+
+    var body: some View {
+        NavigationSplitView {
+            List(SettingsTab.allCases, selection: sidebarSelection) { tab in
+                settingsSidebarRow(tab)
+                    .tag(tab)
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 185, ideal: 205, max: 230)
+        } detail: {
             ScrollView {
                 VStack(alignment: .leading, spacing: CcSpace.s4) {
-                    switch store.settingsTab {
-                    case .general:
-                        generalTab
-                    case .security:
-                        securityTab
-                    case .stream:
-                        streamTab
-                    case .keyboard:
-                        keyboardTab
-                    case .network:
-                        networkTab
-                    case .diagnostics:
-                        diagnosticsTab
-                    case .about:
-                        aboutTab
+                    Text(trimmedSearchQuery.isEmpty ? store.settingsTab.rawValue : "搜索结果 · \(searchResults.count) 项")
+                        .font(CcType.title2)
+                        .foregroundStyle(CcPalette.textPrimary)
+
+                    if !trimmedSearchQuery.isEmpty {
+                        searchResultsView
+                    } else {
+                        switch store.settingsTab {
+                        case .general:
+                            generalTab
+                        case .security:
+                            securityTab
+                        case .stream:
+                            streamTab
+                        case .keyboard:
+                            keyboardTab
+                        case .network:
+                            networkTab
+                        case .diagnostics:
+                            diagnosticsTab
+                        case .about:
+                            aboutTab
+                        }
                     }
                 }
                 .padding(.horizontal, CcSpace.s5)
                 .padding(.top, 18)
                 .padding(.bottom, 22)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(CcPalette.bgContent)
         }
-        .ignoresSafeArea(.container, edges: .top)
-        .frame(width: 680, height: 560)
-        .background(CcPalette.bgContent)
+        .navigationSplitViewStyle(.balanced)
+        .searchable(text: $searchQuery, placement: .sidebar, prompt: "搜索设置项")
+        .frame(width: 780, height: 580)
         .task {
             await updateLaunchAtLogin()
             await store.diagnostics.refreshHardwareProfile(engineAbiVersion: store.engineAbiVersion)
         }
         .onExitCommand {
-            NSApp.keyWindow?.performClose(nil)
+            if !searchQuery.isEmpty {
+                searchQuery = ""
+            } else {
+                NSApp.keyWindow?.performClose(nil)
+            }
         }
         .sheet(isPresented: $showThirdPartyNotices) {
             thirdPartyNoticesSheet
         }
+        .sheet(isPresented: $showPermissionOnboarding) {
+            PermissionOnboardingView(permissions: store.permissions) {
+                onboardingCompleted = true
+                showPermissionOnboarding = false
+            }
+        }
     }
 
-    // MARK: - macOS Glass Toolbar Header + 7 Compact Tabs
+    // MARK: - macOS System Settings Sidebar & Search Results
 
-    private var settingsHeader: some View {
-        VStack(spacing: 4) {
-            ZStack {
-                Text(store.settingsTab.rawValue)
-                    .font(CcType.bodySemibold)
-                    .foregroundStyle(CcPalette.textPrimary)
+    private func settingsSidebarRow(_ tab: SettingsTab) -> some View {
+        let isSelected = store.settingsTab == tab && trimmedSearchQuery.isEmpty
+        return HStack(spacing: 8) {
+            Image(systemName: tab.symbolName)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(isSelected ? .white : CcPalette.textSecondary)
+                .frame(width: 22, height: 22)
+                .background(
+                    isSelected ? CcPalette.accent : CcPalette.bgSubtle,
+                    in: .rect(cornerRadius: 6)
+                )
+                .accessibilityHidden(true)
+
+            Text(tab.rawValue)
+                .font(CcType.body)
+                .foregroundStyle(CcPalette.textPrimary)
+
+            Spacer(minLength: 4)
+
+            if tab == .security && store.permissions.missingHostPermissionsCount > 0 {
+                CcStatusDot(color: CcPalette.warning)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private var searchResultsView: some View {
+        if searchResults.isEmpty {
+            VStack(spacing: CcSpace.s2) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 24, weight: .light))
+                    .foregroundStyle(CcPalette.textTertiary)
+                Text("没有找到与「\(trimmedSearchQuery)」相关的设置")
+                    .font(CcType.footnote)
+                    .foregroundStyle(CcPalette.textSecondary)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 36)
-
-            HStack(spacing: 2) {
-                ForEach(SettingsTab.allCases) { tab in
-                    let isSelected = store.settingsTab == tab
+            .padding(.top, 64)
+        } else {
+            MacSettingsGroup {
+                ForEach(Array(searchResults.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 { MacFormDivider() }
                     Button {
-                        store.settingsTab = tab
+                        store.settingsTab = item.tab
+                        searchQuery = ""
                     } label: {
-                        VStack(spacing: 3) {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: tab.symbolName)
-                                    .font(.system(size: 18, weight: .regular))
-                                if tab == .security && store.permissions.missingHostPermissionsCount > 0 {
-                                    CcStatusDot(color: CcPalette.warning)
-                                        .offset(x: 4, y: -2)
-                                }
+                        HStack(spacing: CcSpace.s3) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .font(CcType.body)
+                                    .foregroundStyle(CcPalette.textPrimary)
+                                Text(item.breadcrumb)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(CcPalette.textSecondary)
                             }
-                            Text(tab.rawValue)
-                                .font(.system(size: 11, weight: isSelected ? .medium : .regular))
+                            Spacer(minLength: CcSpace.s2)
+                            Image(systemName: KfrIcon.chevronRight.rawValue)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(CcPalette.textTertiary)
                         }
-                        .foregroundStyle(isSelected ? CcPalette.accentText : CcPalette.textSecondary)
-                        .frame(width: 68, height: 50)
-                        .background(
-                            isSelected ? CcPalette.macTabSelectedBg : Color.clear,
-                            in: .rect(cornerRadius: 10)
-                        )
-                        .overlay {
-                            if isSelected {
-                                RoundedRectangle(cornerRadius: 10)
-                                    .strokeBorder(CcPalette.macTabSelectedBorder, lineWidth: 0.5)
-                            }
-                        }
-                        .shadow(
-                            color: isSelected ? CcPalette.shadow1Opacity : .clear,
-                            radius: 3,
-                            y: 1
-                        )
-                        .contentShape(.rect(cornerRadius: 10))
+                        .padding(.horizontal, CcSpace.s3)
+                        .padding(.vertical, CcSpace.s2)
+                        .frame(minHeight: 42)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .focusEffectDisabled()
                 }
             }
-            .padding(.bottom, 10)
         }
-        .padding(.horizontal, 10)
-        .background(.ultraThinMaterial)
     }
 
     // MARK: - Tab 1: 常规
@@ -214,6 +326,18 @@ struct SettingsSheetView: View {
                     Toggle("被控时遮挡本机屏幕并静音", isOn: $store.autoPrivacyScreenOnIncoming)
                     .labelsHidden()
                     .toggleStyle(.switch)
+                }
+
+                MacFormDivider()
+
+                MacSettingsRow(
+                    title: "权限设置引导",
+                    subtitle: "检查屏幕录制、辅助功能与本地网络授权状态"
+                ) {
+                    Button("打开引导") {
+                        showPermissionOnboarding = true
+                    }
+                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
                 }
             }
         }
@@ -572,7 +696,7 @@ struct SettingsSheetView: View {
                     }
                     MacFormDivider()
                     MacSettingsRow(title: "公钥 Key") {
-                        TextField("id_ed25519.pub 内容", text: $serverConfig.key)
+                        TextField("服务端公钥", text: $serverConfig.key)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 240)
                     }

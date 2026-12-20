@@ -24,6 +24,75 @@ struct StreamAudioMuteState {
     }
 }
 
+struct StreamDropHintTracker: Sendable {
+    static let spikeThreshold = 3
+    static let sustainedSampleThreshold = 3
+    static let fecLossThreshold = 0.05
+    static let cooldownDuration: Duration = .seconds(12)
+
+    private(set) var isVisible = false
+    private(set) var lastDropCount = 0
+    private(set) var dismissedForSession = false
+    private var sustainedSamples = 0
+    private var cooldownUntil: ContinuousClock.Instant?
+
+    mutating func record(coalescedDrops: Int, now: ContinuousClock.Instant) {
+        guard !dismissedForSession else { return }
+        if let cooldownUntil, now < cooldownUntil { return }
+        if coalescedDrops > Self.spikeThreshold {
+            lastDropCount = coalescedDrops
+            sustainedSamples += 1
+            isVisible = true
+        } else if coalescedDrops > 0 {
+            lastDropCount = coalescedDrops
+            sustainedSamples += 1
+            if sustainedSamples >= Self.sustainedSampleThreshold {
+                isVisible = true
+            }
+        } else {
+            sustainedSamples = 0
+        }
+    }
+
+    mutating func recordPacketLoss(fecRecoveryRate: Double?, now: ContinuousClock.Instant) {
+        guard !dismissedForSession, let rate = fecRecoveryRate else { return }
+        if let cooldownUntil, now < cooldownUntil { return }
+        if rate >= Self.fecLossThreshold {
+            sustainedSamples += 1
+            if sustainedSamples >= Self.sustainedSampleThreshold {
+                isVisible = true
+            }
+        }
+    }
+
+    mutating func dismiss() {
+        dismissedForSession = true
+        isVisible = false
+    }
+
+    mutating func markBitrateLowered(now: ContinuousClock.Instant) {
+        isVisible = false
+        sustainedSamples = 0
+        lastDropCount = 0
+        cooldownUntil = now.advanced(by: Self.cooldownDuration)
+    }
+
+    mutating func reset() {
+        isVisible = false
+        lastDropCount = 0
+        dismissedForSession = false
+        sustainedSamples = 0
+        cooldownUntil = nil
+    }
+
+    static func suggestedLowerBitrateMbps(currentKbps: Double?, targetMbps: Double?) -> UInt32 {
+        let currentMbps = max(targetMbps ?? 0, (currentKbps ?? 0) / 1000.0)
+        if currentMbps > 100 { return 50 }
+        if currentMbps > 50 { return 25 }
+        return 10
+    }
+}
+
 struct StreamSessionView: View {
     let session: ActiveStreamSession
     let input: StreamInputRouter
@@ -75,6 +144,11 @@ struct StreamSessionView: View {
     @State private var streamWindowRef = StreamWindowRef()
     @State private var isFullScreen = false
     @State private var isConfirmingQuit = false
+    @State private var isConfirmingDisconnect = false
+    @State private var pendingDisconnectReason = ""
+    @State private var activeFileJobIds: Set<Int32> = []
+    @State private var hasDragDropUpload = false
+    @State private var dropHint = StreamDropHintTracker()
     @State private var didNotifyDisconnect = false
     @State private var liveRouteTag: String?
     @State private var clipboardSync = MacClipboardSyncController()
@@ -175,6 +249,12 @@ struct StreamSessionView: View {
             Button("退出 KenFutRemote", role: .destructive) { NSApp.terminate(nil) }
             Button("取消", role: .cancel) {}
         }
+        .alert("断开与 \(session.device.displayName) 的连接？", isPresented: $isConfirmingDisconnect) {
+            Button("取消", role: .cancel) {}
+            Button("断开", role: .destructive, action: triggerDisconnect)
+        } message: {
+            Text(pendingDisconnectReason)
+        }
         .sheet(item: $activeSheet) { sheet in
             if let handle = rdLink?.handle, rdReady {
                 switch sheet {
@@ -237,6 +317,9 @@ struct StreamSessionView: View {
                         }
                         presentedFrames = stats.totalPresentedFrames
                         showNoFrameTimeoutHint = false
+                        if !isLocalMacLoopback && rdReady {
+                            dropHint.record(coalescedDrops: stats.coalescedDrops, now: .now)
+                        }
                         let cause = stats.coalescedDrops > 4 ? "frame_loss" : (stats.gpuMs > 6.5 ? "render" : "healthy")
                         diagnostics.recordPerfSample(
                             renderFps: stats.fps,
@@ -327,6 +410,11 @@ struct StreamSessionView: View {
                     .background(.black.opacity(0.72), in: Capsule())
                     .padding(.top, isFullScreen ? 56 : 8)
                     .allowsHitTesting(false)
+            } else if dropHint.isVisible && !isLocalMacLoopback && rdReady {
+                packetLossHintBanner
+                    .padding(.top, isFullScreen ? 56 : 8)
+                    .padding(.horizontal, CcSpace.s4)
+                    .transition(.opacity)
             } else if let warning = activeHighLoadWarning, warning != dismissedLoadWarning {
                 highLoadWarningBanner(warning)
                     .padding(.top, isFullScreen ? 56 : 8)
@@ -334,7 +422,12 @@ struct StreamSessionView: View {
                     .transition(.opacity)
             }
         }
-        .modifier(StreamDragDropOverlay(service: rdService, handle: fileTransferHandle, canUpload: input.acceptsInput))
+        .modifier(StreamDragDropOverlay(
+            service: rdService,
+            handle: fileTransferHandle,
+            canUpload: input.acceptsInput,
+            onActiveUploadChanged: { hasDragDropUpload = $0 }
+        ))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .bottomTrailing) {
             if let commandToast {
@@ -416,7 +509,7 @@ struct StreamSessionView: View {
                 onOpenFileTransfer: { activeSheet = .fileTransfer },
                 onOpenTerminal: { activeSheet = .terminal },
                 onToggleFullscreen: { streamWindowRef.window?.toggleFullScreen(nil) },
-                onDisconnect: { triggerDisconnect() }
+                onDisconnect: { requestDisconnect() }
         )
     }
 
@@ -477,6 +570,27 @@ struct StreamSessionView: View {
         )
     }
 
+    nonisolated static func disconnectConfirmationReason(hasActiveFileTransfers: Bool, hasOpenTerminal: Bool) -> String? {
+        switch (hasActiveFileTransfers, hasOpenTerminal) {
+        case (true, true): "正在进行的文件传输和已打开的远程终端都会中止。"
+        case (true, false): "正在进行的文件传输会中止。"
+        case (false, true): "已打开的远程终端会话将会关闭。"
+        case (false, false): nil
+        }
+    }
+
+    private func requestDisconnect() {
+        if let reason = Self.disconnectConfirmationReason(
+            hasActiveFileTransfers: !activeFileJobIds.isEmpty || hasDragDropUpload,
+            hasOpenTerminal: activeSheet == .terminal
+        ) {
+            pendingDisconnectReason = reason
+            isConfirmingDisconnect = true
+        } else {
+            triggerDisconnect()
+        }
+    }
+
     private func triggerDisconnect() {
         guard !didNotifyDisconnect else { return }
         didNotifyDisconnect = true
@@ -492,6 +606,63 @@ struct StreamSessionView: View {
         }
         renderController.clearPendingFrame()
         onDisconnect()
+    }
+
+    private var suggestedLowerBitrateMbps: UInt32 {
+        StreamDropHintTracker.suggestedLowerBitrateMbps(
+            currentKbps: rdStats?.bitrateKbps,
+            targetMbps: rdStats?.targetBitrateMbps
+        )
+    }
+
+    private var packetLossHintBanner: some View {
+        let targetMbps = suggestedLowerBitrateMbps
+        let message = dropHint.lastDropCount > 0
+            ? "网络波动 · 丢帧 \(dropHint.lastDropCount)，建议将码率降至 \(targetMbps) Mbps"
+            : "网络波动，建议将码率降至 \(targetMbps) Mbps"
+        return HStack(spacing: CcSpace.s2) {
+            Image(systemName: KfrIcon.warning.rawValue)
+                .font(.system(size: 13))
+                .foregroundStyle(CcPalette.warning)
+            Text(message)
+                .font(CcType.footnote)
+                .foregroundStyle(CcPalette.overlayText)
+                .lineLimit(1)
+            Button("降低码率") {
+                lowerBitrateForPacketLoss(to: targetMbps)
+            }
+            .buttonStyle(.plain)
+            .font(CcType.footnoteMedium)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .frame(height: 22)
+            .background(CcPalette.accent, in: Capsule())
+            Button("忽略") {
+                dropHint.dismiss()
+            }
+            .buttonStyle(.plain)
+            .font(CcType.footnote)
+            .foregroundStyle(CcPalette.overlayMuted)
+            .padding(.horizontal, 6)
+            .frame(height: 22)
+        }
+        .padding(.horizontal, CcSpace.s3)
+        .padding(.vertical, 6)
+        .modifier(CcGlassSurface(
+            shape: Capsule(),
+            tint: CcPalette.overlayBg,
+            dark: true
+        ))
+    }
+
+    private func lowerBitrateForPacketLoss(to targetMbps: UInt32) {
+        dropHint.markBitrateLowered(now: .now)
+        let peerId = session.device.id.contains(":") ? nil : session.device.id
+        runRustDeskCommand({ bridge, handle in
+            _ = try bridge.setStreamBitrate(targetMbps, chroma444: false, peerId: peerId, sessionHandle: handle)
+        }) {
+            showCommandToast("已将码率降至 \(targetMbps) Mbps")
+        }
     }
 
     private func highLoadWarningBanner(_ message: String) -> some View {
@@ -790,6 +961,15 @@ struct StreamSessionView: View {
             if case .quality(let stats) = event.payload {
                 rdStats = stats
                 if stats.fps > 0 { measuredCaptureFps = stats.fps }
+                dropHint.recordPacketLoss(fecRecoveryRate: stats.fecRecoveryRate, now: .now)
+            }
+        case .fsJobProgress:
+            if case .fileJob(let job) = event.payload, job.id != 0 {
+                if job.done || (job.error?.isEmpty == false) {
+                    activeFileJobIds.remove(job.id)
+                } else {
+                    activeFileJobIds.insert(job.id)
+                }
             }
         case .displays:
             if let displays = event.displays, let index = event.activeIndex {
@@ -821,6 +1001,15 @@ struct StreamSessionView: View {
         case .clipboard:
             if !Task.isCancelled, clipboardPollingHandle != nil, let text = event.text {
                 let task = Task { await clipboardSync.applyRemoteText(text) }
+                clipboardWriteTask = task
+                await task.value
+            }
+        case .clipboardImage:
+            if !Task.isCancelled, clipboardPollingHandle != nil,
+               let pngBase64 = event.pngBase64,
+               let pngData = Data(base64Encoded: pngBase64),
+               !pngData.isEmpty {
+                let task = Task { await clipboardSync.applyRemoteImage(pngData) }
                 clipboardWriteTask = task
                 await task.value
             }
@@ -881,11 +1070,16 @@ struct StreamSessionView: View {
             do {
                 try await Task.sleep(for: .milliseconds(350))
                 guard clipboardPollingHandle == handle else { return }
-                guard let text = await clipboardSync.pollLocalText() else { continue }
+                guard let content = await clipboardSync.pollLocalContent() else { continue }
                 guard clipboardPollingHandle == handle, !Task.isCancelled else { return }
                 try await rdService.perform {
                     try Task.checkCancellation()
-                    try $0.setClipboard(handle, text: text)
+                    switch content {
+                    case .text(let text):
+                        try $0.setClipboard(handle, text: text)
+                    case .image(let pngData):
+                        try $0.setClipboardImage(handle, pngData: pngData)
+                    }
                 }
             } catch is CancellationError {
                 return
@@ -949,7 +1143,7 @@ struct StreamSessionView: View {
 
         isStartingCapture = true
         showNoFrameTimeoutHint = false
-        statusText = "正在启动 ScreenCaptureKit NV12 零拷贝采集…"
+        statusText = "正在启动系统硬件采集…"
         defer { isStartingCapture = false }
 
         let controller = renderController
@@ -980,7 +1174,7 @@ struct StreamSessionView: View {
             )
             captureSource = source
             clearCaptureError()
-            statusText = "ScreenCaptureKit 已启动，正在等待首帧画面…"
+            statusText = "系统硬件采集已启动，正在等待首帧画面…"
 
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(3))
@@ -1006,6 +1200,10 @@ struct StreamSessionView: View {
         terminalPassword = nil
         authentication = nil
         activeSheet = nil
+        isConfirmingDisconnect = false
+        activeFileJobIds.removeAll()
+        hasDragDropUpload = false
+        dropHint.reset()
         showQualityPanel = false
         input.detach()
         removeRemoteKeyboardMonitor()

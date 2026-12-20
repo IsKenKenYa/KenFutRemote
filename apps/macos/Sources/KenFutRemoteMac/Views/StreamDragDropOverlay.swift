@@ -5,6 +5,7 @@ struct StreamDragDropOverlay: ViewModifier {
     let service: KfrRdService
     let handle: UInt64?
     let canUpload: Bool
+    var onActiveUploadChanged: ((Bool) -> Void)? = nil
     @State private var targeted = false
     @State private var message: String?
     @State private var errorMessage: String?
@@ -120,6 +121,7 @@ struct StreamDragDropOverlay: ViewModifier {
             return false
         }
         uploadTask = Task { await upload(providers, handle: handle) }
+        onActiveUploadChanged?(true)
         return true
     }
 
@@ -244,6 +246,7 @@ struct StreamDragDropOverlay: ViewModifier {
 
     private func finish(message: String = "文件传输完成") {
         uploadTask = nil
+        onActiveUploadChanged?(false)
         actionTask?.cancel()
         actionTask = nil
         activeJobs.removeAll()
@@ -259,6 +262,7 @@ struct StreamDragDropOverlay: ViewModifier {
     private func reset() {
         uploadTask?.cancel()
         uploadTask = nil
+        onActiveUploadChanged?(false)
         actionTask?.cancel()
         actionTask = nil
         dismissTask?.cancel()

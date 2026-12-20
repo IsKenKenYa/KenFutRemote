@@ -143,16 +143,42 @@ private struct MenuBarStatusContent: View {
         }
         if serviceHost.bundledServicePath != nil {
             Divider()
-            let install = !serviceHost.isBackgroundDaemonInstalled
-            Button(install ? "安装后台系统服务（支持锁屏/登录界面）" : "卸载后台系统服务") {
-                Task {
-                    if let message = await serviceHost.runServiceAction(install: install) {
-                        appDelegate.showMainWindow(using: openWindow)
-                        store.alertMessage = message
+            if serviceHost.isBackgroundDaemonInstalled {
+                let daemonState = serviceHost.hasDaemonBinaryDrift
+                    ? "需更新"
+                    : (serviceHost.isBackgroundDaemonRunning ? "运行中" : "已停止")
+                Text("后台服务：\(daemonState)")
+                if serviceHost.hasDaemonBinaryDrift {
+                    Button("更新后台系统服务") {
+                        Task {
+                            if let message = await serviceHost.runServiceAction(install: true) {
+                                appDelegate.showMainWindow(using: openWindow)
+                                store.alertMessage = message
+                            }
+                        }
+                    }
+                    .disabled(serviceHost.isServiceActionRunning)
+                }
+                Button("卸载后台系统服务") {
+                    Task {
+                        if let message = await serviceHost.runServiceAction(install: false) {
+                            appDelegate.showMainWindow(using: openWindow)
+                            store.alertMessage = message
+                        }
                     }
                 }
+                .disabled(serviceHost.isServiceActionRunning)
+            } else {
+                Button("安装后台系统服务") {
+                    Task {
+                        if let message = await serviceHost.runServiceAction(install: true) {
+                            appDelegate.showMainWindow(using: openWindow)
+                            store.alertMessage = message
+                        }
+                    }
+                }
+                .disabled(serviceHost.isServiceActionRunning)
             }
-            .disabled(serviceHost.isServiceActionRunning)
         }
         Divider()
         Button("退出 KenFutRemote") {

@@ -309,6 +309,17 @@ final class KfrRdBridge: @unchecked Sendable {
         guard result.ok else { throw KfrRdBridgeError.rejected("同步剪贴板") }
     }
 
+    func setClipboardImage(_ sessionHandle: UInt64, pngData: Data) throws {
+        guard !pngData.isEmpty else { throw KfrRdBridgeError.invalidText }
+        struct Parameters: Encodable {
+            let session_handle: UInt64
+            let png_base64: String
+        }
+        let json = try Self.json(Parameters(session_handle: sessionHandle, png_base64: pngData.base64EncodedString()))
+        let result: KfrRdAcknowledgment = try call("set_clipboard_image", json: json)
+        guard result.ok else { throw KfrRdBridgeError.rejected("同步剪贴板图片") }
+    }
+
     func call<T: Decodable>(_ method: String, json: String = "{}") throws -> T {
         guard !method.utf8.contains(0), !json.utf8.contains(0) else { throw KfrRdBridgeError.invalidText }
         let operation = switch method {
@@ -318,6 +329,7 @@ final class KfrRdBridge: @unchecked Sendable {
         case "set_stream_preset": "切换串流档位"
         case "set_preferred_codec": "设置优先编码器"
         case "set_clipboard": "同步剪贴板"
+        case "set_clipboard_image": "同步剪贴板图片"
         case "get_local_identity": "读取本机 ID"
         case "refresh_one_time_password": "刷新一次性密码"
         case "get_permanent_password_status": "读取固定密码设置"
@@ -328,9 +340,9 @@ final class KfrRdBridge: @unchecked Sendable {
         case "set_remote_assist_enabled": "更新远程协助设置"
         case "get_preferred_engine": "读取优先引擎"
         case "set_preferred_engine": "更新优先引擎"
-        case "get_assembly_status": "读取拼装引擎状态"
+        case "get_assembly_status": "读取连接引擎状态"
         case "install_assembly_components": "下载并初始化组件"
-        case "set_apollo_host_enabled": "更新 Apollo/Sunshine 宿主"
+        case "set_apollo_host_enabled": "更新高清串流宿主"
         case "get_auto_lock_on_disconnect": "读取断开连接时自动锁屏设置"
         case "set_auto_lock_on_disconnect": "更新断开连接时自动锁屏设置"
         case "list_audio_devices": "读取音频设备列表"

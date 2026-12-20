@@ -10,7 +10,7 @@ struct AssemblySettingsGroup: View {
     @State private var installFailed = false
 
     var body: some View {
-        MacSettingsGroup(title: "超级拼装引擎") {
+        MacSettingsGroup(title: "连接引擎") {
             if let engine, let status {
                 MacSettingsRow(title: "优先引擎") {
                     Picker("优先引擎", selection: Binding(
@@ -28,11 +28,11 @@ struct AssemblySettingsGroup: View {
                     .disabled(saving)
                 }
                 MacFormDivider()
-                MacSettingsRow(title: "Moonlight 内核") {
+                MacSettingsRow(title: "高刷直连模式") {
                     statusLabel(status.moonlightAvailable ? "已就绪" : "不可用", ready: status.moonlightAvailable)
                 }
                 MacFormDivider()
-                MacSettingsRow(title: "EasyTier P2P") {
+                MacSettingsRow(title: "智能组网") {
                     statusLabel(
                         status.easytier.running ? "已运行" : (status.easytier.available ? "未运行" : "未安装"),
                         ready: status.easytier.running
@@ -40,12 +40,12 @@ struct AssemblySettingsGroup: View {
                 }
                 MacFormDivider()
                 MacSettingsRow(
-                    title: "Apollo/Sunshine 宿主",
+                    title: "高清串流宿主",
                     subtitle: status.apollo.available && !store.canEnableIncomingControl && !status.apollo.running
                         ? "请授予屏幕录制权限并重启应用。" : nil
                 ) {
                     if status.apollo.available {
-                        Toggle("Apollo/Sunshine 宿主", isOn: Binding(
+                        Toggle("高清串流宿主", isOn: Binding(
                             get: { status.apollo.running }, set: { enabled in
                                 guard enabled != status.apollo.running else { return }
                                 save {

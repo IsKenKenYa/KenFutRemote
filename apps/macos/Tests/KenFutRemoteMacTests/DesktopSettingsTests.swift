@@ -62,4 +62,98 @@ struct DesktopSettingsTests {
         let data = try JSONSerialization.data(withJSONObject: stats)
         #expect(try JSONDecoder().decode(KfrRdSessionStats.self, from: data).engine == engine)
     }
+
+    @Test func settingsSearchIndexMatchesTabsAndBreadcrumbs() {
+        #expect(SettingsSearchIndex.search("").isEmpty)
+        #expect(SettingsSearchIndex.search("   ").isEmpty)
+
+        let passwordHits = SettingsSearchIndex.search("密码")
+        #expect(passwordHits.contains { $0.tab == .security && $0.breadcrumb == "安全 › 密码" })
+
+        let bitrateHits = SettingsSearchIndex.search("码率")
+        #expect(bitrateHits.contains { $0.tab == .stream && $0.breadcrumb == "串流 › 画面" })
+
+        let onboardingHits = SettingsSearchIndex.search("引导")
+        #expect(onboardingHits.contains { $0.tab == .general && $0.breadcrumb == "常规 › 被控" })
+
+        #expect(SettingsSearchIndex.search("不存在的设置项xyz").isEmpty)
+    }
+
+    @Test func launchctlPrintParserDistinguishesRunningAndStoppedStates() {
+        let runningOutput = """
+        system/com.iskenkenya.kfremote.service = {
+            active count = 1
+            state = running
+            pid = 1234
+        }
+        """
+        let stoppedOutput = """
+        system/com.iskenkenya.kfremote.service = {
+            active count = 0
+            state = not running
+        }
+        """
+        #expect(MacSystemServiceHost.parseLaunchctlPrintRunning(runningOutput))
+        #expect(!MacSystemServiceHost.parseLaunchctlPrintRunning(stoppedOutput))
+        #expect(!MacSystemServiceHost.parseLaunchctlPrintRunning(""))
+    }
+
+    @Test func binaryDriftDetectionComparesSizeAndSha256() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kfr-drift-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let bundled = dir.appendingPathComponent("bundled")
+        let installed = dir.appendingPathComponent("installed")
+        try Data("same-binary-payload-v1".utf8).write(to: bundled)
+
+        // 目标文件缺失视为存在漂移。
+        #expect(MacSystemServiceHost.detectBinaryDrift(bundledPath: bundled.path, installedPath: installed.path))
+
+        // 内容完全一致无漂移。
+        try Data("same-binary-payload-v1".utf8).write(to: installed)
+        #expect(!MacSystemServiceHost.detectBinaryDrift(bundledPath: bundled.path, installedPath: installed.path))
+
+        // 等长但内容不同应检出漂移。
+        try Data("same-binary-payload-v2".utf8).write(to: installed)
+        #expect(MacSystemServiceHost.detectBinaryDrift(bundledPath: bundled.path, installedPath: installed.path))
+
+        // 体积不同应检出漂移。
+        try Data("short".utf8).write(to: installed)
+        #expect(MacSystemServiceHost.detectBinaryDrift(bundledPath: bundled.path, installedPath: installed.path))
+    }
+
+    @Test func streamDisconnectConfirmationAndDropHintLogic() {
+        #expect(StreamSessionView.disconnectConfirmationReason(hasActiveFileTransfers: false, hasOpenTerminal: false) == nil)
+        #expect(StreamSessionView.disconnectConfirmationReason(hasActiveFileTransfers: true, hasOpenTerminal: false)?.contains("文件传输") == true)
+        #expect(StreamSessionView.disconnectConfirmationReason(hasActiveFileTransfers: false, hasOpenTerminal: true)?.contains("终端") == true)
+        #expect(StreamSessionView.disconnectConfirmationReason(hasActiveFileTransfers: true, hasOpenTerminal: true)?.contains("文件传输") == true)
+
+        var tracker = StreamDropHintTracker()
+        let t0 = ContinuousClock.now
+        tracker.record(coalescedDrops: 1, now: t0)
+        #expect(!tracker.isVisible)
+        tracker.record(coalescedDrops: 2, now: t0.advanced(by: .seconds(1)))
+        #expect(!tracker.isVisible)
+        tracker.record(coalescedDrops: 1, now: t0.advanced(by: .seconds(2)))
+        #expect(tracker.isVisible)
+
+        tracker.markBitrateLowered(now: t0.advanced(by: .seconds(3)))
+        #expect(!tracker.isVisible)
+        // 冷却期内不再触发。
+        tracker.record(coalescedDrops: 10, now: t0.advanced(by: .seconds(5)))
+        #expect(!tracker.isVisible)
+        // 冷却期后突增丢帧 > 3 立即触发。
+        tracker.record(coalescedDrops: 5, now: t0.advanced(by: .seconds(20)))
+        #expect(tracker.isVisible)
+        // 忽略后本次会话不再提示。
+        tracker.dismiss()
+        #expect(!tracker.isVisible)
+        tracker.record(coalescedDrops: 9, now: t0.advanced(by: .seconds(40)))
+        #expect(!tracker.isVisible)
+
+        #expect(StreamDropHintTracker.suggestedLowerBitrateMbps(currentKbps: 120_000, targetMbps: nil) == 50)
+        #expect(StreamDropHintTracker.suggestedLowerBitrateMbps(currentKbps: 60_000, targetMbps: nil) == 25)
+        #expect(StreamDropHintTracker.suggestedLowerBitrateMbps(currentKbps: 20_000, targetMbps: nil) == 10)
+    }
 }

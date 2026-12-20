@@ -77,10 +77,22 @@ struct IncomingSecurityView: View {
     }
 }
 
-/// 临时远程协助入站连接请求确认弹窗（macOS 按钮顺序：左「拒绝」，右主按钮「允许」）。
+/// 临时远程协助入站连接请求确认弹窗（macOS 按钮顺序：左「拒绝」，右主按钮「允许」，30 秒无操作自动拒绝）。
 struct IncomingRequestDialogView: View {
+    static let defaultTimeoutSeconds = 30
+
     let store: AppStore
     let peer: KfrRdIncomingPeer
+    let timeoutSeconds: Int
+    @State private var remainingSeconds: Int
+
+    init(store: AppStore, peer: KfrRdIncomingPeer, timeoutSeconds: Int = Self.defaultTimeoutSeconds) {
+        self.store = store
+        self.peer = peer
+        let clamped = max(1, timeoutSeconds)
+        self.timeoutSeconds = clamped
+        _remainingSeconds = State(initialValue: clamped)
+    }
 
     private var busy: Bool {
         store.pendingIncomingActions.contains(peer.id)
@@ -98,8 +110,8 @@ struct IncomingRequestDialogView: View {
                     .font(CcType.title3)
                     .foregroundStyle(CcPalette.textPrimary)
 
-                Text("通过设备 ID 与一次性密码验证")
-                    .font(CcType.footnote)
+                Text("通过设备编号与一次性密码验证 · \(remainingSeconds) 秒后自动拒绝")
+                    .font(CcType.footnote.monospacedDigit())
                     .foregroundStyle(CcPalette.textSecondary)
             }
 
@@ -127,9 +139,10 @@ struct IncomingRequestDialogView: View {
             .background(CcPalette.bgSubtle, in: .rect(cornerRadius: 10))
 
             HStack(spacing: CcSpace.s2) {
-                Button("拒绝") {
+                Button("拒绝（\(remainingSeconds)）") {
                     Task { await store.respondToIncoming(.reject, peer: peer) }
                 }
+                .monospacedDigit()
                 .buttonStyle(KfrActionButtonStyle(variant: .secondary))
                 .frame(maxWidth: .infinity)
                 .keyboardShortcut(.cancelAction)
@@ -147,6 +160,20 @@ struct IncomingRequestDialogView: View {
         .padding(CcSpace.s5)
         .frame(width: 400)
         .interactiveDismissDisabled()
+        .task(id: peer.id) {
+            remainingSeconds = timeoutSeconds
+            while remainingSeconds > 0 && !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                remainingSeconds -= 1
+            }
+            guard !Task.isCancelled, !busy else { return }
+            await store.respondToIncoming(.reject, peer: peer)
+        }
     }
 }
 

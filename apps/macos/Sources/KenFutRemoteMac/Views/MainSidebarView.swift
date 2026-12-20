@@ -17,6 +17,8 @@ struct MainSidebarView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @AppStorage("kfr.onboardingCompleted") private var onboardingCompleted = false
+    @State private var showOnboarding = false
     @State private var ownedExpanded = true
     @State private var assistExpanded = true
     @State private var showAccountPopover = false
@@ -47,6 +49,17 @@ struct MainSidebarView: View {
         .onAppear {
             registerOpenWindow(openWindow)
             store.showSettings = { [openSettings] in openSettings() }
+        }
+        .task {
+            if !onboardingCompleted {
+                showOnboarding = true
+            }
+        }
+        .sheet(isPresented: $showOnboarding, onDismiss: { onboardingCompleted = true }) {
+            PermissionOnboardingView(permissions: store.permissions) {
+                onboardingCompleted = true
+                showOnboarding = false
+            }
         }
         .sheet(item: $editingRustDeskPeer) { device in
             rustDeskAliasSheet(device)

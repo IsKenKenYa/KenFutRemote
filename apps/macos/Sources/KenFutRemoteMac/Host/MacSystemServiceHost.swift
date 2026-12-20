@@ -1,6 +1,7 @@
 // KenFutRemote macOS Native Shell (AGPL-3.0-only)
 // 防休眠电源断言（IOPMAssertion）与后台系统守护服务（kfr-service）启停管理。
 
+import CryptoKit
 import Foundation
 import IOKit.ps
 import IOKit.pwr_mgt
@@ -37,10 +38,23 @@ final class MacSystemServiceHost {
     @ObservationIgnored private var powerSource: CFRunLoopSource?
     @ObservationIgnored private var sleepMode = SleepPreventionMode.off
     @ObservationIgnored private var hasActiveSession = false
+    struct ServiceStatusSnapshot: Equatable, Sendable {
+        let binary: String?
+        let installed: Bool
+        let running: Bool
+        let binaryDrifted: Bool
+    }
+
+    nonisolated static let launchDomainTarget = "system/com.iskenkenya.kfremote.service"
+    nonisolated static let daemonPlistPath = "/Library/LaunchDaemons/com.iskenkenya.kfremote.service.plist"
+    nonisolated static let installedHelperPath = "/Library/PrivilegedHelperTools/com.iskenkenya.kfremote.service"
+
     @ObservationIgnored
     private let serviceQueue = DispatchQueue(label: "com.iskenkenya.kfremote.service", qos: .userInitiated)
     private(set) var bundledServicePath: String?
     private(set) var isBackgroundDaemonInstalled = false
+    private(set) var isBackgroundDaemonRunning = false
+    private(set) var hasDaemonBinaryDrift = false
     private(set) var isServiceActionRunning = false
 
     func startPowerMonitoring() {
@@ -125,13 +139,12 @@ final class MacSystemServiceHost {
     }
 
     func refreshServiceStatus() async {
-        let status: (binary: String?, installed: Bool) = await withCheckedContinuation { continuation in
+        let status: ServiceStatusSnapshot = await withCheckedContinuation { continuation in
             serviceQueue.async {
                 continuation.resume(returning: Self.readServiceStatus())
             }
         }
-        bundledServicePath = status.binary
-        isBackgroundDaemonInstalled = status.installed
+        applyServiceStatus(status)
     }
 
     func runServiceAction(install: Bool) async -> String? {
@@ -139,27 +152,111 @@ final class MacSystemServiceHost {
         isServiceActionRunning = true
         defer { isServiceActionRunning = false }
 
-        let result: (status: (binary: String?, installed: Bool), error: String?) = await withCheckedContinuation { continuation in
+        let result: (status: ServiceStatusSnapshot, error: String?) = await withCheckedContinuation { continuation in
             serviceQueue.async {
                 let error = Self.performServiceAction(install: install)
                 let status = Self.readServiceStatus()
                 continuation.resume(returning: (status: status, error: error))
             }
         }
-        bundledServicePath = result.status.binary
-        isBackgroundDaemonInstalled = result.status.installed
+        applyServiceStatus(result.status)
         return result.error
     }
 
-    private nonisolated static func readServiceStatus() -> (binary: String?, installed: Bool) {
+    private func applyServiceStatus(_ status: ServiceStatusSnapshot) {
+        bundledServicePath = status.binary
+        isBackgroundDaemonInstalled = status.installed
+        isBackgroundDaemonRunning = status.running
+        hasDaemonBinaryDrift = status.binaryDrifted
+    }
+
+    private nonisolated static func readServiceStatus() -> ServiceStatusSnapshot {
         let candidate = Bundle.main.bundleURL
             .appendingPathComponent("Contents/MacOS/kfr-service")
             .path
-        let daemonPlist = "/Library/LaunchDaemons/com.iskenkenya.kfremote.service.plist"
-        return (
-            FileManager.default.isExecutableFile(atPath: candidate) ? candidate : nil,
-            FileManager.default.fileExists(atPath: daemonPlist)
+        let bundled = FileManager.default.isExecutableFile(atPath: candidate) ? candidate : nil
+        let installed = FileManager.default.fileExists(atPath: daemonPlistPath)
+        let running = installed ? queryLaunchctlRunning(timeoutSeconds: 1.5) : false
+        let binaryDrifted: Bool = if installed, let bundled {
+            detectBinaryDrift(bundledPath: bundled, installedPath: installedHelperPath)
+        } else {
+            false
+        }
+        return ServiceStatusSnapshot(
+            binary: bundled,
+            installed: installed,
+            running: running,
+            binaryDrifted: binaryDrifted
         )
+    }
+
+    /// 解析 `launchctl print system/com.iskenkenya.kfremote.service` 输出判断守护进程是否处于运行态。
+    nonisolated static func parseLaunchctlPrintRunning(_ output: String) -> Bool {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("state =") {
+                let value = line.dropFirst("state =".count).trimmingCharacters(in: .whitespaces).lowercased()
+                return value == "running"
+            }
+        }
+        return false
+    }
+
+    /// 比较应用内置 `kfr-service` 与系统已安装副本的体积和 SHA-256 摘要，识别版本漂移。
+    nonisolated static func detectBinaryDrift(bundledPath: String, installedPath: String) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: installedPath) else { return true }
+        guard let bundledAttrs = try? fm.attributesOfItem(atPath: bundledPath),
+              let installedAttrs = try? fm.attributesOfItem(atPath: installedPath) else {
+            return false
+        }
+        if let bundledSize = bundledAttrs[.size] as? NSNumber,
+           let installedSize = installedAttrs[.size] as? NSNumber,
+           bundledSize.uint64Value != installedSize.uint64Value {
+            return true
+        }
+        guard let bundledDigest = sha256Digest(atPath: bundledPath),
+              let installedDigest = sha256Digest(atPath: installedPath) else {
+            return false
+        }
+        return bundledDigest != installedDigest
+    }
+
+    private nonisolated static func sha256Digest(atPath path: String) -> SHA256Digest? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = (try? handle.read(upToCount: 65_536)) ?? nil
+            guard let chunk, !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize()
+    }
+
+    private nonisolated static func queryLaunchctlRunning(timeoutSeconds: Double) -> Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        task.arguments = ["print", launchDomainTarget]
+        let outputPipe = Pipe()
+        task.standardOutput = outputPipe
+        task.standardError = FileHandle.nullDevice
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + timeoutSeconds)
+        timer.setEventHandler {
+            if task.isRunning { task.terminate() }
+        }
+        do {
+            try task.run()
+        } catch {
+            return false
+        }
+        timer.resume()
+        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        timer.cancel()
+        guard task.terminationStatus == 0 else { return false }
+        return parseLaunchctlPrintRunning(String(decoding: data, as: UTF8.self))
     }
 
     private nonisolated static func performServiceAction(install: Bool) -> String? {
