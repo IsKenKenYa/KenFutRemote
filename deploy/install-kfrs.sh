@@ -144,7 +144,7 @@ configure() {
         if [[ -f $env_file ]]; then
             awk '!/^(PUBLIC_HOST|KFR_IMAGE)=/' "$env_file"
         else
-            printf '%s\n' 'KFR_TLS_AUTO=true' 'KFR_RELAY_MAX_MBPS_PER_SESSION=200'
+            printf '%s\n' 'KFR_TLS_AUTO=true' 'KFR_RELAY_MAX_MBPS_PER_SESSION=200' 'KFR_EASYTIER_PEERS='
             if [[ $mode == docker && -n ${bin}${url} ]]; then
                 printf '%s\n' 'KFR_BUILD_CONTEXT=./image' 'KFR_DOCKERFILE=Dockerfile' \
                     'KFR_BUILD_TARGET=release-runtime'

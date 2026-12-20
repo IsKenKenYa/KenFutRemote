@@ -1,4 +1,10 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use kfr_moonlight::{GamepadEvent, MoonlightSession};
 
@@ -15,20 +21,30 @@ const WHEEL_UNIT: f64 = 120.0;
 pub(in crate::session) struct ActiveSession {
     pub(super) stream: MoonlightSession,
     pub(super) dimensions: (i16, i16),
+    audio_muted: Arc<AtomicBool>,
     keys: BTreeMap<u32, (u8, u8)>,
     buttons: u8,
     scroll_remainder: [f64; 2],
 }
 
 impl ActiveSession {
-    pub(super) fn new(stream: MoonlightSession, dimensions: (i16, i16)) -> Self {
+    pub(super) fn new(
+        stream: MoonlightSession,
+        dimensions: (i16, i16),
+        audio_muted: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             stream,
             dimensions,
+            audio_muted,
             keys: BTreeMap::new(),
             buttons: 0,
             scroll_remainder: [0.0; 2],
         }
+    }
+
+    pub(in crate::session) fn set_audio_mute(&self, muted: bool) {
+        self.audio_muted.store(muted, Ordering::Relaxed);
     }
 
     pub(in crate::session) fn send_events(

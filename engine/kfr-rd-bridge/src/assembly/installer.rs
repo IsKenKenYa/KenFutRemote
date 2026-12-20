@@ -122,6 +122,9 @@ fn install_release(
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
         .map_err(network_error)?;
+    let total_bytes = response.content_length().unwrap_or(0);
+    let mut downloaded: u64 = 0;
+    let mut last_percent: u8 = 0;
     let mut file = fs::File::create(&archive).map_err(storage_error)?;
     let mut hash = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -134,13 +137,21 @@ fn install_release(
         }
         file.write_all(&buffer[..count]).map_err(storage_error)?;
         hash.update(&buffer[..count]);
+        downloaded = downloaded.saturating_add(count as u64);
+        if total_bytes > 0 {
+            let percent = ((downloaded.saturating_mul(100)) / total_bytes).min(99) as u8;
+            if percent >= last_percent.saturating_add(2) {
+                last_percent = percent;
+                progress("download", percent, &format!("正在下载 {name}（{percent}%）"));
+            }
+        }
     }
     drop(file);
-    progress("verify", 1, &format!("正在校验 {name}"));
+    progress("verify", 99, &format!("正在校验 {name}"));
     if format!("{:x}", hash.finalize()) != release.sha256 {
         return Err(format!("{name} 下载文件校验失败，请重试。"));
     }
-    progress("extract", 2, &format!("正在安装 {name}"));
+    progress("extract", 100, &format!("正在安装 {name}"));
     match layout {
         Layout::EasyTier {
             archive_dir,
@@ -213,7 +224,19 @@ fn install_sunshine(stage: &Path, archive: &Path, output: &Path) -> io::Result<(
         ));
     }
     fs::create_dir_all(output)?;
-    fs::rename(runtime, output.join("apollo"))
+    let destination = output.join("apollo");
+    let backup = stage.path().join("apollo-previous");
+    let had_existing = destination.exists();
+    if had_existing {
+        fs::rename(&destination, &backup)?;
+    }
+    if let Err(error) = fs::rename(&runtime, &destination) {
+        if had_existing {
+            let _ = fs::rename(&backup, &destination);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

@@ -214,13 +214,26 @@ impl ApolloHostSidecar {
         #[cfg(windows)]
         let binary = stage_windows_runtime(binary, &managed.home)?;
         let directory = binary.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let log_dir = self.config_dir.join("logs");
+        let stderr_stdio = fs::create_dir_all(&log_dir)
+            .ok()
+            .and_then(|()| {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(log_dir.join("apollo-stderr.log"))
+                    .ok()
+            })
+            .map(Stdio::from)
+            .unwrap_or_else(Stdio::null);
         let mut command = Command::new(&binary);
         command
             .current_dir(directory)
             .arg(&managed.config)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_stdio);
         #[cfg(unix)]
         command
             .env("HOME", &managed.home)
@@ -276,7 +289,7 @@ impl ApolloHostSidecar {
             "origin_web_ui_allowed = pc\nupnp = disabled\nport = {HTTP_PORT}\n\
              fec_percentage = 20\nhevc_mode = 3\nav1_mode = 3\nmin_threads = 2\n\
              file_state = pairings.json\ncredentials_file = admin.json\nfile_apps = apps.json\n\
-             cert = host.crt\npkey = host.key\nlog_path = host.log\nmin_log_level = none\n"
+             cert = host.crt\npkey = host.key\nlog_path = host.log\nmin_log_level = warning\n"
         );
         if cfg!(windows) && self.virtual_display {
             settings.push_str("always_use_virtual_display = enabled\n");

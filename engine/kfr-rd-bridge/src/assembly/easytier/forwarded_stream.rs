@@ -137,6 +137,7 @@ async fn streams_idr_through_allocated_ports_with_local_apollo_present() {
                 launch,
                 SessionCallbacks {
                     video: Box::new(move |frame| frames.send(frame).is_ok()),
+                    audio: None,
                     rumble: Box::new(|_, _, _| {}),
                 },
                 sleep(DEADLINE),

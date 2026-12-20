@@ -55,7 +55,7 @@ pub(crate) struct Assembly {
 impl Assembly {
     pub(crate) fn new(config_dir: PathBuf) -> Self {
         Self {
-            easytier: EasyTierSidecar::default(),
+            easytier: EasyTierSidecar::with_log_dir(config_dir.join("logs")),
             apollo: ApolloHostSidecar::new(config_dir.clone(), false),
             config_dir,
             mesh_config: None,

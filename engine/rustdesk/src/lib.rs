@@ -16,8 +16,8 @@ pub use self::server::*;
 mod client;
 #[cfg(feature = "kfr-zero-copy")]
 pub use client::{
-    peer_online, register_video_egress, D3d11Frame, Data, FrameContext, QualityStatus,
-    VideoEgressCodec, VideoEgressFrame, VideoEgressRegistration, VideoEgressTarget,
+    peer_online, register_video_egress, AudioHandler, D3d11Frame, Data, FrameContext,
+    QualityStatus, VideoEgressCodec, VideoEgressFrame, VideoEgressRegistration, VideoEgressTarget,
 };
 #[cfg(feature = "kfr-zero-copy")]
 pub use common::input as session_input;

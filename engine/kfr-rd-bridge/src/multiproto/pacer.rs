@@ -33,9 +33,14 @@ impl Pacer {
         self.queued_bytes += packets.iter().map(Vec::len).sum::<usize>();
         self.video.extend(packets);
         let spread = (frame_interval / 2).max(Duration::from_micros(1));
-        self.rate_bps = (self.queued_bytes as f64 * 8.0 / spread.as_secs_f64())
-            .max(target_bps as f64 * 1.5)
-            .max(1.0);
+        let burst_rate = self.queued_bytes as f64 * 8.0 / spread.as_secs_f64();
+        self.rate_bps = if target_bps > 0 {
+            let min_rate = target_bps as f64 * 1.5;
+            let max_rate = target_bps as f64 * 2.5;
+            burst_rate.clamp(min_rate, max_rate)
+        } else {
+            burst_rate.max(1.0)
+        };
         if !self.unpaced && self.next.is_none() {
             self.next = Some(now);
         }
@@ -81,6 +86,7 @@ mod tests {
     fn spreads_frame_and_allows_urgent_bypass() {
         let mut pacer = Pacer::default();
         let start = Instant::now();
+        // 10 * 1000 bytes over 20ms at target_bps = 2_000_000 -> capped at 2.5x = 5_000_000 bps (1.6ms/pkt).
         pacer.push_frame(
             start,
             vec![vec![0; 1_000]; 10],
@@ -93,11 +99,29 @@ mod tests {
         assert!(pacer.poll_timeout().unwrap() <= Instant::now());
         assert_eq!(pacer.poll(start), Some(vec![7]));
         for i in 1..10 {
-            let now = start + Duration::from_millis(i);
+            let now = start + Duration::from_micros(1_600 * i);
             assert_eq!(pacer.poll_timeout(), Some(now));
             assert!(pacer.poll(now).is_some());
         }
         assert!(pacer.poll_timeout().is_none());
+    }
+
+    #[test]
+    fn giant_keyframe_is_capped_by_target_bandwidth() {
+        let mut pacer = Pacer::default();
+        let start = Instant::now();
+        // 100 KiB I-frame at 10 Mbps target -> max pacing 25 Mbps (320us per 1000B packet), not 100 Mbps.
+        pacer.push_frame(
+            start,
+            vec![vec![0; 1_000]; 100],
+            10_000_000,
+            Duration::from_millis(16),
+        );
+        assert!(pacer.poll(start).is_some());
+        assert_eq!(
+            pacer.poll_timeout(),
+            Some(start + Duration::from_micros(320))
+        );
     }
 
     #[test]

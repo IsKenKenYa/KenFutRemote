@@ -2,22 +2,31 @@ use std::{
     io,
     net::{Ipv4Addr, TcpStream},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc as std_mpsc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 
-use base::config::keys::{OPTION_CODEC_PREFERENCE, OPTION_CUSTOM_FPS};
+use base::{
+    config::keys::{OPTION_CODEC_PREFERENCE, OPTION_CUSTOM_FPS},
+    message_proto::{AudioFormat, AudioFrame},
+};
 use hbb_common::{
+    bytes::Bytes,
     config::LanPeers,
     rendezvous_proto::ConnType,
     tokio::{self, net, task::spawn_blocking},
     tokio_util::sync::CancellationToken,
 };
 use kfr_moonlight::{
-    ClientIdentity, HostCertificate, MoonlightSession, SessionCallbacks, SessionSlot, StreamConfig,
-    VideoFrame,
+    AudioEvent, ClientIdentity, HostCertificate, MoonlightSession, SessionCallbacks, SessionSlot,
+    StreamConfig, VideoFrame,
 };
-use librustdesk::{InvokeUiSession, Session};
+use librustdesk::{AudioHandler, InvokeUiSession, Session, StreamBitrate};
 
 use crate::{
     assembly::{
@@ -41,11 +50,11 @@ const PIN_RETRY_DELAY: Duration = Duration::from_millis(150);
 const LAN_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const FORWARD_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const QUALITY_PERIOD: Duration = Duration::from_secs(1);
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_NAME: &str = "KenFutRemote";
 const DEFAULT_DIMENSIONS: (i32, i32) = (1920, 1080);
 const DEFAULT_FPS: i32 = 60;
-const DEFAULT_BITRATE_MBPS: u32 = 20;
+const AUDIO_QUEUE_CAPACITY: usize = 64;
 
 pub(crate) struct StartError {
     reason: &'static str,
@@ -135,11 +144,14 @@ pub(super) async fn run(
     let target = spawn_blocking(move || prepare(assembly, &peer, caps))
         .await
         .map_err(|_| "Could not prepare Apollo route")??;
-    let config = stream_config(session, caps)?;
+    let config = stream_config(session, caps, target.route == "direct")?;
     let ui = &session.ui_handler;
     let frames = Arc::new(Mutex::new(Frames::default()));
+    let audio_muted = Arc::new(AtomicBool::new(
+        session.get_toggle_option("disable-audio".to_owned()),
+    ));
     let session_id = session.lc.read().unwrap().session_id;
-    let callbacks = callbacks(ui, session_id, frames.clone());
+    let callbacks = callbacks(ui, session_id, frames.clone(), audio_muted.clone());
     if cancel.is_cancelled() {
         return Ok(());
     }
@@ -161,7 +173,7 @@ pub(super) async fn run(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                stop(ActiveSession::new(stream, (0, 0))).await;
+                stop(ActiveSession::new(stream, (0, 0), audio_muted.clone())).await;
                 return Ok(());
             }
             _ = interval.tick() => {}
@@ -169,14 +181,14 @@ pub(super) async fn run(
         if stream.terminated() || started.elapsed() >= FIRST_FRAME_TIMEOUT {
             let error = frames.lock().unwrap().decode_error.take()
                 .unwrap_or_else(|| "Moonlight did not receive video from the Apollo host".into());
-            stop(ActiveSession::new(stream, (0, 0))).await;
+            stop(ActiveSession::new(stream, (0, 0), audio_muted.clone())).await;
             return Err(error.into());
         }
         let frame = frames.lock().unwrap();
         if frame.count != 0 {
             let size = frame.dimensions;
             drop(frame);
-            *active.lock().unwrap() = Some(ActiveSession::new(stream, size));
+            *active.lock().unwrap() = Some(ActiveSession::new(stream, size, audio_muted.clone()));
             ui.moonlight_started(
                 route,
                 size,
@@ -370,26 +382,41 @@ async fn submit_pin(signal: &SignalClient, peer: &str, pin: String) -> Result<()
     }
 }
 
-fn stream_config(session: &Session<SessionUi>, caps: AssemblyCaps) -> Result<StreamConfig, String> {
+fn preferred_dimensions() -> (i32, i32) {
+    let Ok(display) = scrap::Display::primary() else {
+        return DEFAULT_DIMENSIONS;
+    };
+    let width = (display.width() as i32).clamp(1280, 3840) & !1;
+    let height = (display.height() as i32).clamp(720, 2160) & !1;
+    if width >= 1280 && height >= 720 {
+        (width, height)
+    } else {
+        DEFAULT_DIMENSIONS
+    }
+}
+
+fn stream_config(
+    session: &Session<SessionUi>,
+    caps: AssemblyCaps,
+    lan_direct: bool,
+) -> Result<StreamConfig, String> {
     let login = session.lc.read().unwrap();
     let settings = StreamSettings::read(|key| login.get_option(key))?;
+    let (width, height) = preferred_dimensions();
     let fps = login
         .get_option(OPTION_CUSTOM_FPS)
         .parse::<i32>()
         .ok()
         .filter(|fps| *fps > 0)
         .unwrap_or(DEFAULT_FPS);
-    let bitrate = match settings.bitrate.bitrate_mbps {
-        0 => DEFAULT_BITRATE_MBPS as i32,
-        value => value as i32,
-    };
-    let mut config = StreamConfig::new(
-        DEFAULT_DIMENSIONS.0,
-        DEFAULT_DIMENSIONS.1,
-        fps,
-        bitrate * 1000,
-    )
-    .map_err(|error| error.to_string())?;
+    let route_limit = StreamBitrate::route_ceiling_mbps(lan_direct, false);
+    let bitrate_kbps = (settings
+        .bitrate
+        .target_mbps(width as u32, height as u32, fps as u32, route_limit)
+        * 1000.0)
+        .round() as i32;
+    let mut config = StreamConfig::new(width, height, fps, bitrate_kbps)
+        .map_err(|error| error.to_string())?;
     config.chroma_444 = settings.bitrate.chroma_444;
     config.virtual_display = caps.supports_virtual_display;
     let codec = login.get_option(OPTION_CODEC_PREFERENCE);
@@ -412,7 +439,56 @@ fn stream_config(session: &Session<SessionUi>, caps: AssemblyCaps) -> Result<Str
     Ok(config)
 }
 
-fn callbacks(ui: &SessionUi, session_id: u64, frames: Arc<Mutex<Frames>>) -> SessionCallbacks {
+fn spawn_audio_sink(muted: Arc<AtomicBool>) -> Box<dyn Fn(AudioEvent) + Send + Sync> {
+    let (tx, rx) = std_mpsc::sync_channel::<AudioEvent>(AUDIO_QUEUE_CAPACITY);
+    let _ = thread::Builder::new()
+        .name("kfr-ml-audio".into())
+        .spawn(move || {
+            let mut handler = AudioHandler::default();
+            while let Ok(event) = rx.recv() {
+                match event {
+                    AudioEvent::Init(cfg) => {
+                        handler.handle_format(AudioFormat {
+                            sample_rate: cfg.sample_rate,
+                            channels: cfg.channels,
+                            ..Default::default()
+                        });
+                    }
+                    AudioEvent::Sample(data) => {
+                        if !muted.load(Ordering::Relaxed) {
+                            handler.handle_frame(AudioFrame {
+                                data: Bytes::from(data),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    AudioEvent::Cleanup => {
+                        handler = AudioHandler::default();
+                    }
+                }
+            }
+        });
+    let sender = Mutex::new(tx);
+    Box::new(move |event| {
+        if let Ok(tx) = sender.lock() {
+            match event {
+                AudioEvent::Sample(_) => {
+                    let _ = tx.try_send(event);
+                }
+                AudioEvent::Init(_) | AudioEvent::Cleanup => {
+                    let _ = tx.send(event);
+                }
+            }
+        }
+    })
+}
+
+fn callbacks(
+    ui: &SessionUi,
+    session_id: u64,
+    frames: Arc<Mutex<Frames>>,
+    audio_muted: Arc<AtomicBool>,
+) -> SessionCallbacks {
     let video_ui = ui.clone();
     let rumble_ui = ui.clone();
     let present = ui.moonlight_presenter(session_id);
@@ -445,6 +521,7 @@ fn callbacks(ui: &SessionUi, session_id: u64, frames: Arc<Mutex<Frames>>) -> Ses
                 }
             }
         }),
+        audio: Some(spawn_audio_sink(audio_muted)),
         rumble: Box::new(move |controller, low, high| {
             rumble_ui.moonlight_rumble(controller, low, high)
         }),

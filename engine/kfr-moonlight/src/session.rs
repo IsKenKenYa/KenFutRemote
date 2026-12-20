@@ -25,8 +25,23 @@ pub struct VideoFrame {
     pub height: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AudioConfig {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub samples_per_frame: u32,
+}
+
+#[derive(Debug)]
+pub enum AudioEvent {
+    Init(AudioConfig),
+    Sample(Vec<u8>),
+    Cleanup,
+}
+
 pub struct SessionCallbacks {
     pub video: Box<dyn Fn(VideoFrame) -> bool + Send + Sync>,
+    pub audio: Option<Box<dyn Fn(AudioEvent) + Send + Sync>>,
     pub rumble: Box<dyn Fn(u16, u16, u16) + Send + Sync>,
 }
 
@@ -129,6 +144,7 @@ impl MoonlightSession {
                 "No Moonlight video format matches the stream settings",
             ));
         }
+        let has_audio = callbacks.audio.is_some();
         let callbacks = Box::new(callbacks);
         // LiStartConnection 失败时自行清理。成功时由 Drop 等待 C 工作线程退出。
         let result = unsafe {
@@ -151,6 +167,9 @@ impl MoonlightSession {
                 ptr::from_ref(callbacks.as_ref()).cast(),
                 video,
                 rumble,
+                has_audio.then_some(audio_init),
+                has_audio.then_some(audio_sample),
+                has_audio.then_some(audio_cleanup),
                 ptr::from_ref(&slot.0.interrupted).cast(),
                 interrupted,
             )
@@ -322,6 +341,50 @@ unsafe extern "C" fn rumble(context: *const c_void, controller: u16, low: u16, h
     drop(outcome);
 }
 
+unsafe extern "C" fn audio_init(
+    context: *const c_void,
+    sample_rate: i32,
+    channels: i32,
+    samples_per_frame: i32,
+) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if sample_rate <= 0 || channels <= 0 || samples_per_frame <= 0 {
+            return;
+        }
+        if let Some(callback) = unsafe { &*context.cast::<SessionCallbacks>() }.audio.as_ref() {
+            callback(AudioEvent::Init(AudioConfig {
+                sample_rate: sample_rate as u32,
+                channels: channels as u32,
+                samples_per_frame: samples_per_frame as u32,
+            }));
+        }
+    }));
+    drop(outcome);
+}
+
+unsafe extern "C" fn audio_sample(context: *const c_void, data: *const u8, length: i32) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        const MAX_AUDIO_PACKET: usize = 64 * 1024;
+        if data.is_null() || length <= 0 || length as usize > MAX_AUDIO_PACKET {
+            return;
+        }
+        if let Some(callback) = unsafe { &*context.cast::<SessionCallbacks>() }.audio.as_ref() {
+            let bytes = unsafe { slice::from_raw_parts(data, length as usize) }.to_vec();
+            callback(AudioEvent::Sample(bytes));
+        }
+    }));
+    drop(outcome);
+}
+
+unsafe extern "C" fn audio_cleanup(context: *const c_void) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(callback) = unsafe { &*context.cast::<SessionCallbacks>() }.audio.as_ref() {
+            callback(AudioEvent::Cleanup);
+        }
+    }));
+    drop(outcome);
+}
+
 unsafe extern "C" fn interrupted(context: *const c_void) -> bool {
     unsafe { &*context.cast::<AtomicBool>() }.load(Ordering::Acquire)
 }
@@ -353,6 +416,9 @@ unsafe extern "C" {
             u64,
         ) -> i32,
         rumble: unsafe extern "C" fn(*const c_void, u16, u16, u16),
+        audio_init: Option<unsafe extern "C" fn(*const c_void, i32, i32, i32)>,
+        audio_sample: Option<unsafe extern "C" fn(*const c_void, *const u8, i32)>,
+        audio_cleanup: Option<unsafe extern "C" fn(*const c_void)>,
         interruption_context: *const c_void,
         interrupted: unsafe extern "C" fn(*const c_void) -> bool,
     ) -> i32;

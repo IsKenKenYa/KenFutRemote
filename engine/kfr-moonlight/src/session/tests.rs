@@ -46,6 +46,7 @@ async fn native_rtsp_failure_and_cancellation_release_session_slot() {
             launch,
             SessionCallbacks {
                 video: Box::new(|_| panic!("RTSP failure must not start video")),
+                audio: None,
                 rumble: Box::new(|_, _, _| panic!("RTSP failure must not start input")),
             },
             async {

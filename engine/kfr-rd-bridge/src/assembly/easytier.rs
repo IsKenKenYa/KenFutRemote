@@ -164,6 +164,7 @@ pub struct EasyTierStatus {
 
 pub struct EasyTierSidecar {
     binary_path: Option<PathBuf>,
+    log_dir: Option<PathBuf>,
     running: Option<Running>,
     last_error: Option<String>,
 }
@@ -172,12 +173,15 @@ struct Running {
     child: Child,
     mesh_ipv4: Ipv4Addr,
     peer_count: usize,
+    args: Vec<String>,
+    network_secret: String,
 }
 
 impl Default for EasyTierSidecar {
     fn default() -> Self {
         Self {
             binary_path: discover_binary(),
+            log_dir: None,
             running: None,
             last_error: None,
         }
@@ -185,6 +189,12 @@ impl Default for EasyTierSidecar {
 }
 
 impl EasyTierSidecar {
+    pub(crate) fn with_log_dir(log_dir: PathBuf) -> Self {
+        let mut sidecar = Self::default();
+        sidecar.log_dir = Some(log_dir);
+        sidecar
+    }
+
     pub(crate) fn refresh_binary(&mut self) {
         if self.binary_path.is_none() {
             self.binary_path = discover_binary();
@@ -192,13 +202,23 @@ impl EasyTierSidecar {
     }
 
     pub fn start(&mut self, config: &MeshConfig, rules: &[PortForwardRule]) -> io::Result<()> {
+        let next_args = build_args(config, rules);
+        if let Some(running) = self.running.as_mut()
+            && running.child.try_wait()?.is_none()
+            && running.args == next_args.as_slice()
+            && running.network_secret == config.network_secret
+        {
+            return Ok(());
+        }
         self.stop()?;
-        let result = self.spawn(config, rules);
+        let result = self.spawn(config, &next_args);
         self.last_error = result.as_ref().err().map(ToString::to_string);
         self.running = Some(Running {
             child: result?,
             mesh_ipv4: config.mesh_ipv4,
             peer_count: config.peers.len(),
+            args: next_args.0,
+            network_secret: config.network_secret.clone(),
         });
         Ok(())
     }
@@ -243,16 +263,22 @@ impl EasyTierSidecar {
         }
     }
 
-    fn spawn(&self, config: &MeshConfig, rules: &[PortForwardRule]) -> io::Result<Child> {
+    fn spawn(&self, config: &MeshConfig, args: &EasyTierArgs) -> io::Result<Child> {
         let binary = self.binary_path.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "EasyTier binary is unavailable")
         })?;
+        let stderr_stdio = self
+            .log_dir
+            .as_deref()
+            .and_then(|dir| open_sidecar_log(dir, "easytier.log"))
+            .map(Stdio::from)
+            .unwrap_or_else(Stdio::null);
         let mut command = Command::new(binary);
         command
-            .args(build_args(config, rules).as_slice())
+            .args(args.as_slice())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_stdio);
         // EasyTier 启动时会打印配置。禁止从父进程继承 EasyTier 的配置与文件日志选项。
         for (key, _) in env::vars_os() {
             if key
@@ -273,6 +299,16 @@ impl Drop for EasyTierSidecar {
             hbb_common::log::error!("Could not stop EasyTier: {error}");
         }
     }
+}
+
+fn open_sidecar_log(dir: &Path, filename: &str) -> Option<fs::File> {
+    fs::create_dir_all(dir).ok()?;
+    fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(dir.join(filename))
+        .ok()
 }
 
 fn discover_binary() -> Option<PathBuf> {
@@ -427,6 +463,7 @@ mod tests {
         let directory = tempfile::tempdir_in(".").unwrap();
         let mut sidecar = EasyTierSidecar {
             binary_path: executable(&directory.path().join(BINARY)),
+            log_dir: None,
             running: None,
             last_error: None,
         };

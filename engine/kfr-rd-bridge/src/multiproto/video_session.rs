@@ -18,7 +18,7 @@ use super::{
     ws_signal_client::{self, CandidateKind, SignalClient},
 };
 
-const FRAME_QUEUE: usize = 3;
+const FRAME_QUEUE: usize = 6;
 const WIRE_MTU: usize = 1_200;
 const PARITY_SHARDS: usize = 4;
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -35,6 +35,7 @@ pub(super) struct VideoSession {
     events: mpsc::Receiver<MediaEvent>,
     frames: mpsc::Sender<OutgoingFrame>,
     frame_id: u64,
+    awaiting_keyframe: bool,
     worker: JoinHandle<()>,
 }
 
@@ -101,6 +102,7 @@ impl VideoSession {
             events: event_rx,
             frames,
             frame_id: 0,
+            awaiting_keyframe: false,
             worker,
         }
     }
@@ -119,18 +121,34 @@ impl VideoMedia for VideoSession {
 
     fn send_video(&mut self, frame: &VideoFrame, target_kbps: u32) -> bool {
         let encoded = match &frame.union {
-            Some(video_frame::Union::H264s(encoded) | video_frame::Union::H265s(encoded)) => encoded,
+            Some(
+                video_frame::Union::H264s(encoded)
+                | video_frame::Union::H265s(encoded)
+                | video_frame::Union::Av1s(encoded)
+                | video_frame::Union::Vp9s(encoded)
+                | video_frame::Union::Vp8s(encoded),
+            ) => encoded,
             _ => return false,
         };
+        let keyframe = encoded.frames.iter().any(|frame| frame.key);
+        // 队列溢出丢弃非关键帧后，跳过后续受损 P 帧链，等待下一关键帧重新同步。
+        if self.awaiting_keyframe && !keyframe {
+            return true;
+        }
         self.frame_id += 1;
         match self.frames.try_reserve() {
-            Ok(slot) => slot.send(OutgoingFrame {
-                id: self.frame_id,
-                keyframe: encoded.frames.iter().any(|frame| frame.key),
-                frame: frame.clone(),
-                target_kbps,
-            }),
-            Err(mpsc::error::TrySendError::Full(())) => {}
+            Ok(slot) => {
+                self.awaiting_keyframe = false;
+                slot.send(OutgoingFrame {
+                    id: self.frame_id,
+                    keyframe,
+                    frame: frame.clone(),
+                    target_kbps,
+                });
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.awaiting_keyframe = true;
+            }
             Err(mpsc::error::TrySendError::Closed(())) => return false,
         }
         true

@@ -5,7 +5,10 @@ mod web;
 use std::ffi::{CStr, c_char};
 
 pub use identity::{ClientIdentity, HostCertificate};
-pub use session::{GamepadEvent, MoonlightSession, SessionCallbacks, SessionSlot, VideoFrame};
+pub use session::{
+    AudioConfig, AudioEvent, GamepadEvent, MoonlightSession, SessionCallbacks, SessionSlot,
+    VideoFrame,
+};
 pub use web::{LaunchResult, launch_desktop, pair_with_host};
 
 pub const H264: i32 = 0x0001;

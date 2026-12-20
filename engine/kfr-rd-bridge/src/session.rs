@@ -348,6 +348,11 @@ impl Connection {
     }
 
     pub(crate) fn set_audio_mute(&self, muted: bool) -> Command {
+        if let Some(active) = self.moonlight.lock().unwrap().as_ref() {
+            self.require_video()?;
+            active.set_audio_mute(muted);
+            return Ok(());
+        }
         self.command(|| {
             self.require_video()?;
             const DISABLE_AUDIO: &str = "disable-audio";
