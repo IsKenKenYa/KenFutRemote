@@ -131,6 +131,7 @@ public sealed record KfrRdSessionCapabilities(
     [property: JsonPropertyName("live_display_switch")] bool LiveDisplaySwitch = true,
     [property: JsonPropertyName("live_privacy_mode")] bool LivePrivacyMode = true,
     [property: JsonPropertyName("live_bitrate_switch")] bool LiveBitrateSwitch = true,
+    [property: JsonPropertyName("live_transport_switch")] bool LiveTransportSwitch = true,
     [property: JsonPropertyName("clipboard")] bool Clipboard = true,
     [property: JsonPropertyName("sas")] bool Sas = true,
     [property: JsonPropertyName("gamepad")] bool Gamepad = false)
@@ -142,6 +143,7 @@ public sealed record KfrRdSessionCapabilities(
         LiveDisplaySwitch: false,
         LivePrivacyMode: false,
         LiveBitrateSwitch: false,
+        LiveTransportSwitch: false,
         Clipboard: false,
         Sas: false,
         Gamepad: true);
@@ -172,6 +174,7 @@ public sealed record KfrRdSessionStats(
     [property: JsonPropertyName("udp_video_frames_dropped")] ulong? UdpVideoFramesDropped = null,
     [property: JsonPropertyName("capabilities")] KfrRdSessionCapabilities? Capabilities = null,
     [property: JsonPropertyName("rx_fps")] int? RxFps = null,
+    [property: JsonPropertyName("decode_fps")] int? DecodeFps = null,
     [property: JsonPropertyName("last_frame_age_ms")] ulong? LastFrameAgeMs = null,
     [property: JsonPropertyName("last_peer_activity_age_ms")] ulong? LastPeerActivityAgeMs = null)
 {
@@ -295,6 +298,7 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("capabilities")] KfrRdSessionCapabilities? Capabilities = null,
     [property: JsonPropertyName("rtt_ms")] double? RttMs = null,
     [property: JsonPropertyName("fps")] double? Fps = null,
+    [property: JsonPropertyName("decode_fps")] int? DecodeFps = null,
     [property: JsonPropertyName("bitrate_kbps")] double? BitrateKbps = null,
     [property: JsonPropertyName("last_peer_activity_age_ms")] ulong? LastPeerActivityAgeMs = null,
     [property: JsonPropertyName("png_base64")] string? PngBase64 = null,

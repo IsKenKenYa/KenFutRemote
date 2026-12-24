@@ -1196,6 +1196,13 @@ internal static class SettingsView
         string rawDepth = probeDepth?.Trim() ?? "";
         string normalizedDepth = rawDepth.ToLowerInvariant();
 
+        if (normalizedDepth == "http_auth_required")
+            return $"TLS 可达（需登录验权）{rtt}{detailSuffix}";
+        if (normalizedDepth == "http_rejected")
+            return trimmedDetail.Length > 0
+                ? $"不可达{rtt}{detailSuffix}"
+                : $"不可达{rtt}（入口拒绝）";
+
         if (!reachable)
         {
             if (trimmedDetail.Length > 0) return $"不可达{rtt}{detailSuffix}";

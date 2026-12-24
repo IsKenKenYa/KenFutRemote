@@ -82,6 +82,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private double _renderedFps;
     private double _renderMs;
     private int? _rxFps;
+    private int? _decodeFps;
     private int _presetChangeSeq;
     private int _bitrateChangeSeq;
     private int _transportChangeSeq;
@@ -206,6 +207,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         _renderedFps = 0;
         _renderMs = 0;
         _rxFps = null;
+        _decodeFps = null;
         _inputPausedForStaleFrame = false;
         Volatile.Write(ref _lastVideoFrameTickMs, 0);
         Volatile.Write(ref _lastPeerActivityTickMs, 0);
@@ -481,8 +483,12 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     break;
 
                 case "quality":
-                    if ((message.RttMs ?? 0) > 0 || (message.Fps ?? 0) > 0 || (message.BitrateKbps ?? 0) > 0)
+                    if (message.LastPeerActivityAgeMs is { } eventPeerAge)
+                        RecordPeerActivity(eventPeerAge > (ulong)long.MaxValue ? long.MaxValue : (long)eventPeerAge);
+                    else if ((message.Fps ?? 0) > 0 || (message.BitrateKbps ?? 0) > 0)
                         RecordPeerActivity();
+                    if (message.DecodeFps is { } eventDecodeFps)
+                        _decodeFps = eventDecodeFps > 0 ? eventDecodeFps : null;
                     if (!string.IsNullOrWhiteSpace(message.RouteTag)) _liveRouteTag = message.RouteTag;
                     if (!string.IsNullOrWhiteSpace(message.TransportTier)) _liveTransportTier = message.TransportTier;
                     _engineLabel = KfrRdPreferredEngine.SessionLabel(message.Engine, message.EngineFallbackReason);
@@ -573,11 +579,31 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         UpdateGamepadForwarding();
     }
 
-    private void RecordPeerActivity()
+    private void RecordPeerActivity(long? ageMs = null)
     {
         long now = Environment.TickCount64;
-        Volatile.Write(ref _lastPeerActivityTickMs, now);
-        if (_inputPausedForStaleFrame)
+        long observed;
+        if (ageMs is { } age)
+        {
+            if (age < 0 || age > StaleFrameGuardThresholdMs) return;
+            observed = Math.Max(1, now - age);
+        }
+        else
+        {
+            observed = now;
+        }
+
+        // 仅允许单调推进活跃时刻，防止周期轮询的陈旧快照反向覆盖或不断推迟 5 秒超时判定。
+        long current = Volatile.Read(ref _lastPeerActivityTickMs);
+        while (observed > current)
+        {
+            long prior = Interlocked.CompareExchange(ref _lastPeerActivityTickMs, observed, current);
+            if (prior == current) break;
+            current = prior;
+        }
+
+        if (_inputPausedForStaleFrame &&
+            now - Volatile.Read(ref _lastPeerActivityTickMs) <= StaleFrameGuardThresholdMs)
         {
             _inputPausedForStaleFrame = false;
             PushInputAvailability();
@@ -667,9 +693,9 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             if (!string.IsNullOrWhiteSpace(stats.TransportTier)) _liveTransportTier = stats.TransportTier;
             _engineLabel = stats.EngineLabel ?? _engineLabel;
             ApplySessionCapabilities(stats.EffectiveCapabilities);
-            if (stats.LastPeerActivityAgeMs is { } peerAge && peerAge < (ulong)StaleFrameGuardThresholdMs)
-                RecordPeerActivity();
-            else if (stats.LastPeerActivityAgeMs is null && (stats.RttMs > 0 || stats.Fps > 0))
+            if (stats.LastPeerActivityAgeMs is { } peerAge)
+                RecordPeerActivity(peerAge > (ulong)long.MaxValue ? long.MaxValue : (long)peerAge);
+            else if (stats.Fps > 0 || stats.BitrateKbps > 0)
                 RecordPeerActivity();
 
             var (renderedFps, renderMs) = _window?.ReadRenderTelemetry() ?? (0, 0);
@@ -677,11 +703,17 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             _renderMs = renderMs;
             double rxFps = stats.RxFps is int reportedRx and >= 0 ? reportedRx : stats.Fps;
             _rxFps = stats.RxFps is int validRx and >= 0 ? validRx : (int)Math.Round(Math.Max(0, stats.Fps));
+            int? decodeFps = stats.DecodeFps is int reportedDecode && reportedDecode > 0 ? reportedDecode : null;
+            _decodeFps = decodeFps;
 
             string bitrate = StreamFormatting.FormatBitrate(stats);
             string fpsLabel = renderedFps > 0
-                ? $"收帧 {rxFps:F0} / 渲染 {renderedFps:F0} FPS"
-                : $"{rxFps:F0} FPS";
+                ? (decodeFps is int dec
+                    ? $"收帧 {rxFps:F0} / 解码 {dec} / 渲染 {renderedFps:F0} FPS"
+                    : $"收帧 {rxFps:F0} / 渲染 {renderedFps:F0} FPS")
+                : (decodeFps is int decOnly
+                    ? $"收帧 {rxFps:F0} / 解码 {decOnly} FPS"
+                    : $"{rxFps:F0} FPS");
             _telemetryLine = $"{fpsLabel} · {stats.RttMs:F0} ms · {bitrate}";
             string fec = stats.FecRecoveryRate is { } rate ? $" · FEC {rate * 100:F0}%" : "";
             string ceiling = stats.EffectiveCeilingMbps is > 0 ? $"（上限 {stats.EffectiveCeilingMbps} Mbps）" : "";
@@ -883,15 +915,19 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         if (handle == 0 || !_mediaReady) return;
         string prevMode = _activeTransportMode;
         int seq = ++_transportChangeSeq;
+        bool liveSwitch = _capabilities.LiveTransportSwitch;
         _activeTransportMode = mode;
         PushHudState();
         try
         {
-            var res = await _shell.RustDesk.SetTransportModeAsync(mode, RpcPeerId, handle);
+            var res = await _shell.RustDesk.SetTransportModeAsync(
+                mode, RpcPeerId, sessionHandle: liveSwitch ? handle : null);
             if (_rdSession != handle || seq != _transportChangeSeq) return;
             if (!res.Ok) throw new KfrRdBridgeException("传输协议未切换。");
             _activeTransportMode = res.Mode;
             PushHudState();
+            if (!liveSwitch)
+                _window?.ShowNotice("已保存传输协议，下次重连生效");
         }
         catch (KfrRdBridgeException error)
         {
@@ -1377,7 +1413,8 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         StaleFrameWarning: _inputPausedForStaleFrame,
         RenderedFps: _renderedFps,
         RenderLatencyMs: _renderMs,
-        RxFps: _rxFps);
+        RxFps: _rxFps,
+        DecodeFps: _decodeFps);
 
     private void StopRemoteSession()
     {

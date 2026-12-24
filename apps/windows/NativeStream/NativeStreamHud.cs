@@ -43,7 +43,8 @@ internal sealed record NativeHudState(
     bool StaleFrameWarning = false,
     double RenderedFps = 0,
     double RenderLatencyMs = 0,
-    int? RxFps = null);
+    int? RxFps = null,
+    int? DecodeFps = null);
 
 internal sealed record NativeHudActions(
     Action<uint> SelectDisplay,
@@ -790,11 +791,13 @@ internal sealed class NativeStreamHud : IDisposable
     private string? BuildFrameTelemetryMenuLine()
     {
         if (_state.IsLocalPreview) return null;
-        if (_state.RxFps is null && _state.RenderedFps <= 0) return null;
+        if (_state.RxFps is null && _state.DecodeFps is not > 0 && _state.RenderedFps <= 0) return null;
         string rxText = _state.RxFps is { } rx ? $"{rx}" : "—";
         string renderText = _state.RenderedFps > 0 ? $"{_state.RenderedFps:F0}" : "0";
         string latency = _state.RenderLatencyMs > 0 ? $" · 渲染耗时 {_state.RenderLatencyMs:F1} ms" : "";
-        return $"收帧 {rxText} FPS / 渲染 {renderText} FPS{latency}";
+        if (_state.DecodeFps is int decode && decode > 0)
+            return $"收帧 {rxText} / 解码 {decode} / 渲染 {renderText} FPS{latency}";
+        return $"收帧 {rxText} / 渲染 {renderText} FPS{latency}";
     }
 
     private IntPtr BuildDisplayPopupMenu()
@@ -901,12 +904,13 @@ internal sealed class NativeStreamHud : IDisposable
         AppendMenuW(menu, MF_STRING, CmdOpenTerminal, "打开远程终端…");
         AppendMenuW(menu, MF_SEPARATOR, 0, null);
 
+        string transportSuffix = caps.LiveTransportSwitch ? "" : "（重连生效）";
         IntPtr transportMenu = CreatePopupMenu();
-        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "auto" ? MF_CHECKED : 0u), CmdTransportAuto, "自动选路");
-        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "kfr_udp_fec" ? MF_CHECKED : 0u), CmdTransportUdp, "高速直连 (UDP)");
-        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "usb_wired" ? MF_CHECKED : 0u), CmdTransportUsb, "USB 有线直通");
-        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "rustdesk_compat" ? MF_CHECKED : 0u), CmdTransportCompat, "标准兼容模式");
-        AppendMenuW(menu, MF_POPUP, (nuint)transportMenu, "传输协议");
+        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "auto" ? MF_CHECKED : 0u), CmdTransportAuto, $"自动选路{transportSuffix}");
+        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "kfr_udp_fec" ? MF_CHECKED : 0u), CmdTransportUdp, $"高速直连 (UDP){transportSuffix}");
+        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "usb_wired" ? MF_CHECKED : 0u), CmdTransportUsb, $"USB 有线直通{transportSuffix}");
+        AppendMenuW(transportMenu, MF_STRING | (_state.TransportMode == "rustdesk_compat" ? MF_CHECKED : 0u), CmdTransportCompat, $"标准兼容模式{transportSuffix}");
+        AppendMenuW(menu, MF_POPUP, (nuint)transportMenu, $"传输协议{transportSuffix}");
         return menu;
     }
 
