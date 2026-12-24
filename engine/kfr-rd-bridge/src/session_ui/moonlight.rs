@@ -92,6 +92,9 @@ impl SessionUi {
             if produced && !handled && ui.video.read().unwrap().is_some() {
                 return Err("Moonlight D3D11 共享纹理无法交给播放窗口".into());
             }
+            if produced && handled {
+                ui.note_video_frame();
+            }
             Ok(produced && handled)
         }
     }
@@ -110,6 +113,7 @@ impl SessionUi {
             telemetry.route = route;
             telemetry.target_bitrate_mbps = f64::from(bitrate) / 1000.0;
         }
+        self.note_peer_activity();
         self.sync_displays(&vec![DisplayInfo {
             width: i32::from(size.0),
             height: i32::from(size.1),
@@ -128,6 +132,7 @@ impl SessionUi {
             Some(CodecFormat::H265) => 1,
             _ => return Err("macOS Moonlight 视频回调需要 H.264 或 HEVC".into()),
         };
+        self.note_video_frame();
         let callback = self.video.read().unwrap();
         let Some((callback, user_data)) = *callback else {
             return Err("Moonlight 视频回调尚未注册".into());
@@ -150,6 +155,9 @@ impl SessionUi {
     }
 
     pub(crate) fn moonlight_quality(&self, fps: f64, kbps: f64, format: i32, rtt: Option<u32>) {
+        if rtt.is_some() || fps > 0.0 {
+            self.note_peer_activity();
+        }
         let quality = {
             let mut telemetry = self.telemetry.write().unwrap();
             telemetry.fps = fps.round() as i32;
@@ -160,7 +168,7 @@ impl SessionUi {
             if let Some(rtt) = rtt {
                 telemetry.rtt_ms = rtt as i32;
             }
-            telemetry.json()
+            telemetry.json(self.last_frame_age_ms(), self.last_peer_activity_age_ms())
         };
         self.emit_quality(quality);
     }

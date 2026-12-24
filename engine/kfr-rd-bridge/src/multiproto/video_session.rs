@@ -20,7 +20,7 @@ use super::{
 
 const FRAME_QUEUE: usize = 6;
 const WIRE_MTU: usize = 1_200;
-const PARITY_SHARDS: usize = 4;
+const CLEAN_FRAMES_PER_DECAY: u32 = 120;
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(2);
@@ -164,6 +164,8 @@ async fn send_video(
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut last_frame = None;
     let mut direct_alive_until = None;
+    let mut loss_level: u8 = 0;
+    let mut clean_frames: u32 = 0;
     loop {
         let watch_direct = channel.can_fallback();
         let switch = tokio::select! {
@@ -182,12 +184,25 @@ async fn send_video(
                         direct_alive_until = None;
                         Ok(false)
                     }
-                    Ok(ReceiveEvent::RelayRequested) => Ok(true),
+                    Ok(ReceiveEvent::RelayRequested) => {
+                        loss_level = loss_level.saturating_add(1).min(2);
+                        clean_frames = 0;
+                        Ok(true)
+                    }
+                    Ok(ReceiveEvent::Loss) => {
+                        loss_level = loss_level.saturating_add(1).min(2);
+                        clean_frames = 0;
+                        Ok(false)
+                    }
                     Ok(_) => Ok(false),
                     Err(error) => Err(error),
                 }
             }
-            _ = time::sleep_until(direct_alive_until.unwrap_or_else(Instant::now)), if watch_direct && direct_alive_until.is_some() => Ok(true),
+            _ = time::sleep_until(direct_alive_until.unwrap_or_else(Instant::now)), if watch_direct && direct_alive_until.is_some() => {
+                loss_level = loss_level.saturating_add(1).min(2);
+                clean_frames = 0;
+                Ok(true)
+            }
             frame = frames.recv() => {
                 let Some(frame) = frame else { return Ok(()) };
                 let payload = frame.frame.write_to_bytes().map_err(io::Error::other)?;
@@ -195,9 +210,17 @@ async fn send_video(
                 let interval = last_frame.replace(now).map_or(DEFAULT_FRAME_INTERVAL, |last| {
                     (now - last).min(DEFAULT_FRAME_INTERVAL)
                 });
+                let parity = adaptive_parity_shards(payload.len(), WIRE_MTU, loss_level);
+                if loss_level > 0 {
+                    clean_frames = clean_frames.saturating_add(1);
+                    if clean_frames >= CLEAN_FRAMES_PER_DECAY {
+                        loss_level -= 1;
+                        clean_frames = 0;
+                    }
+                }
                 channel.send_frame(
                     &udp_fec::VideoFrame { frame_id: frame.id, keyframe: frame.keyframe, payload },
-                    PARITY_SHARDS,
+                    parity,
                     WIRE_MTU,
                     u64::from(frame.target_kbps) * 1_000,
                     interval,
@@ -307,9 +330,39 @@ fn stats(channel: &UdpMediaChannel) -> MediaStats {
     }
 }
 
+/// 按帧分片规模与当前丢包等级动态分配 RS-FEC 冗余分片：
+/// 极小帧仅附 1 校验分片，常规帧起底 2 校验分片以抗双包微突发，避免小帧固定 4 分片带来 50% 冗余开销。
+pub(crate) fn adaptive_parity_shards(payload_len: usize, wire_mtu: usize, loss_level: u8) -> usize {
+    let effective_mtu = wire_mtu.saturating_sub(128).max(256);
+    let data_shards = payload_len.div_ceil(effective_mtu).clamp(1, 64);
+    match loss_level {
+        0 if data_shards <= 3 => 1,
+        0 => (data_shards / 8).clamp(2, 4),
+        1 => (data_shards / 5).clamp(2, 6),
+        _ => (data_shards / 3).clamp(3, 8),
+    }
+}
+
 async fn publish(events: &mpsc::Sender<MediaEvent>, event: MediaEvent) -> io::Result<()> {
     events
         .send(event)
         .await
         .map_err(|_| io::ErrorKind::BrokenPipe.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adaptive_parity_shards;
+
+    #[test]
+    fn adaptive_fec_scales_with_frame_size_and_loss_level() {
+        // 极小帧（<=3 分片）仅 1 冗余分片；小帧（~8 分片）减半至 2 分片并保留双包突发恢复能力。
+        assert_eq!(adaptive_parity_shards(2_400, 1_200, 0), 1);
+        assert_eq!(adaptive_parity_shards(8_000, 1_200, 0), 2);
+        assert_eq!(adaptive_parity_shards(16_000, 1_200, 0), 2);
+        assert_eq!(adaptive_parity_shards(36_000, 1_200, 0), 4);
+        // 弱网丢包升级时自动拉高冗余保护。
+        assert!(adaptive_parity_shards(16_000, 1_200, 1) >= 3);
+        assert!(adaptive_parity_shards(36_000, 1_200, 2) >= 6);
+    }
 }

@@ -1491,7 +1491,12 @@ pub async fn handle_read_jobs(
                     .await?;
             }
             Ok(Some(block)) => {
+                let large_chunk = block.data.len() >= 64 * 1024;
                 stream.send(&new_block(block)).await?;
+                // 让出执行权，避免大文件连续发包饿死同连接上的键鼠与视频帧任务。
+                if large_chunk {
+                    hbb_common::tokio::task::yield_now().await;
+                }
             }
             Ok(None) => {
                 if job.job_completed() {

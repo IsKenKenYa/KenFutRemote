@@ -57,8 +57,9 @@ const DEFAULT_FPS: i32 = 60;
 const AUDIO_QUEUE_CAPACITY: usize = 64;
 
 pub(crate) struct StartError {
-    reason: &'static str,
-    detail: String,
+    pub(crate) reason: &'static str,
+    pub(crate) detail: String,
+    pub(crate) midstream: bool,
 }
 
 impl StartError {
@@ -66,6 +67,7 @@ impl StartError {
         Self {
             reason: "peer_apollo_unavailable",
             detail: "Apollo is unavailable for this peer".into(),
+            midstream: false,
         }
     }
 
@@ -73,6 +75,15 @@ impl StartError {
         Self {
             reason: "route_unreachable",
             detail: detail.into(),
+            midstream: false,
+        }
+    }
+
+    fn midstream_lost(detail: impl Into<String>) -> Self {
+        Self {
+            reason: "moonlight_disconnected",
+            detail: detail.into(),
+            midstream: true,
         }
     }
 }
@@ -82,6 +93,7 @@ impl From<String> for StartError {
         Self {
             reason: "moonlight_connection_failed",
             detail,
+            midstream: false,
         }
     }
 }
@@ -202,6 +214,7 @@ pub(super) async fn run(
     }
 
     let mut sampled = started;
+    let mut lost_error: Option<String> = None;
     loop {
         tokio::select! {
             biased;
@@ -216,10 +229,7 @@ pub(super) async fn run(
             let Some(active) = active.as_mut() else { break };
             if active.stream.terminated() {
                 let error = frames.lock().unwrap().decode_error.take();
-                ui.connection_error(
-                    "Apollo/Moonlight",
-                    error.as_deref().unwrap_or("The Apollo host ended the stream"),
-                );
+                lost_error = Some(error.unwrap_or_else(|| "The Apollo host ended the stream".into()));
                 break;
             }
             let mut video = frames.lock().unwrap();
@@ -238,11 +248,18 @@ pub(super) async fn run(
             rtt,
         );
     }
-    ui.begin_stop();
     let ended = active.lock().unwrap().take();
     if let Some(ended) = ended {
         stop(ended).await;
     }
+    if let Some(error) = lost_error
+        && !cancel.is_cancelled()
+        && !ui.ended()
+    {
+        ui.clear_moonlight_state();
+        return Err(StartError::midstream_lost(error));
+    }
+    ui.begin_stop();
     Ok(())
 }
 
@@ -505,6 +522,7 @@ fn callbacks(
             );
             match present(frame) {
                 Ok(true) => {
+                    video_ui.note_video_frame();
                     let mut frames = frames.lock().unwrap();
                     frames.codec = codec;
                     frames.dimensions = (width, height);

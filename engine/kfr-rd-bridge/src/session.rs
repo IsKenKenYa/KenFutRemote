@@ -157,10 +157,34 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
             boundary((), || {
                 runtime.block_on(async {
                     if matches!(mode, Mode::Control | Mode::ViewOnly) && engine != PreferredEngine::Rustdesk {
-                        let Err(error) = moonlight::run(&active, &id, assembly, &moonlight_worker, &stop_connect).await else {
-                            return;
-                        };
-                        if stop_connect.is_cancelled() || !moonlight::rustdesk_after_moonlight_failure(&ui, engine, error) {
+                        const MAX_MOONLIGHT_RECOVERIES: u32 = 2;
+                        let mut attempt = 0u32;
+                        let mut fallback_to_rustdesk = false;
+                        loop {
+                            let Err(error) = moonlight::run(&active, &id, assembly.clone(), &moonlight_worker, &stop_connect).await else {
+                                return;
+                            };
+                            if stop_connect.is_cancelled() || ui.ended() {
+                                return;
+                            }
+                            if error.midstream && attempt < MAX_MOONLIGHT_RECOVERIES {
+                                attempt += 1;
+                                if !ui.reconnecting(attempt, &error.detail) {
+                                    return;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    _ = stop_connect.cancelled() => return,
+                                    _ = tokio::time::sleep(Duration::from_secs(u64::from(attempt))) => {}
+                                }
+                                continue;
+                            }
+                            if moonlight::rustdesk_after_moonlight_failure(&ui, engine, error) {
+                                fallback_to_rustdesk = true;
+                            }
+                            break;
+                        }
+                        if !fallback_to_rustdesk {
                             return;
                         }
                     }

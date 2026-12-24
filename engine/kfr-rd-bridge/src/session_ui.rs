@@ -4,8 +4,9 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use base::message_proto::{
@@ -53,6 +54,8 @@ pub(crate) struct SessionUi {
     cursor_visible: Arc<AtomicBool>,
     cursor_shapes: Arc<Mutex<CursorShapes>>,
     video: Arc<Callback<VideoCallback>>,
+    last_frame_unix_ms: Arc<AtomicU64>,
+    last_peer_activity_unix_ms: Arc<AtomicU64>,
     telemetry: Arc<RwLock<Telemetry>>,
     jobs: Arc<AtomicI32>,
     transfers: Arc<Mutex<HashMap<i32, FileProgress>>>,
@@ -98,17 +101,29 @@ impl Telemetry {
         self.stream_settings.profile(self.bitrate_tier())
     }
 
-    fn json(&self) -> Value {
+    fn json(&self, last_frame_age_ms: Option<u64>, last_peer_activity_age_ms: Option<u64>) -> Value {
         let display = self.displays.get(self.active);
         let (width, height) = display.map(dimensions).unwrap_or_default();
+        let capabilities = json!({
+            "live_fps_switch": !self.moonlight,
+            "live_display_switch": !self.moonlight,
+            "live_privacy_mode": !self.moonlight,
+            "live_bitrate_switch": !self.moonlight,
+            "clipboard": !self.moonlight,
+            "sas": !self.moonlight,
+            "gamepad": self.moonlight,
+        });
         if self.moonlight {
             return json!({
                 "engine": "apollo_moonlight", "route_tag": self.route,
-                "fps": self.fps, "rtt_ms": self.rtt_ms, "codec": self.codec,
+                "fps": self.fps, "rx_fps": self.fps, "rtt_ms": self.rtt_ms, "codec": self.codec,
                 "width": width, "height": height, "bitrate_kbps": self.bitrate_kbps,
                 "target_bitrate_mbps": self.target_bitrate_mbps,
                 "actual_bitrate_mbps": self.bitrate_kbps / 1000.0,
                 "display_refresh_hz": display.map_or(0, |display| display.refresh_rate_hz),
+                "last_frame_age_ms": last_frame_age_ms,
+                "last_peer_activity_age_ms": last_peer_activity_age_ms,
+                "capabilities": capabilities,
             });
         }
         let bitrate_tier = self.bitrate_tier();
@@ -122,7 +137,7 @@ impl Telemetry {
         json!({
             "engine": "rustdesk",
             "engine_fallback_reason": self.engine_fallback_reason,
-            "fps": self.fps, "rtt_ms": self.rtt_ms, "route_tag": self.route, "codec": self.codec,
+            "fps": self.fps, "rx_fps": self.fps, "rtt_ms": self.rtt_ms, "route_tag": self.route, "codec": self.codec,
             "width": width, "height": height, "bitrate_kbps": self.bitrate_kbps,
             "transport_tier": tier,
             "effective_ceiling_mbps": bitrate_tier.bitrate_ceiling_mbps(),
@@ -137,6 +152,9 @@ impl Telemetry {
             "target_bitrate_mbps": self.target_bitrate_mbps,
             "actual_bitrate_mbps": self.bitrate_kbps / 1_000.0,
             "display_refresh_hz": display.map_or(0, |display| display.refresh_rate_hz),
+            "last_frame_age_ms": last_frame_age_ms,
+            "last_peer_activity_age_ms": last_peer_activity_age_ms,
+            "capabilities": capabilities,
         })
     }
 }
@@ -269,7 +287,10 @@ impl SessionUi {
     }
 
     pub(crate) fn stats(&self) -> Value {
-        self.telemetry.read().unwrap().json()
+        self.telemetry
+            .read()
+            .unwrap()
+            .json(self.last_frame_age_ms(), self.last_peer_activity_age_ms())
     }
 
     pub(crate) fn engine_fallback(&self, reason: &'static str) {
@@ -342,7 +363,51 @@ impl SessionUi {
         self.set_video(None, 0);
     }
 
+    pub(crate) fn note_peer_activity(&self) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.last_peer_activity_unix_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_video_frame(&self) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.last_frame_unix_ms.store(now_ms, Ordering::Relaxed);
+        self.last_peer_activity_unix_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn last_frame_age_ms(&self) -> Option<u64> {
+        let last = self.last_frame_unix_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return None;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(last, |d| d.as_millis() as u64);
+        Some(now_ms.saturating_sub(last))
+    }
+
+    pub(crate) fn last_peer_activity_age_ms(&self) -> Option<u64> {
+        let last = self.last_peer_activity_unix_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return None;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(last, |d| d.as_millis() as u64);
+        Some(now_ms.saturating_sub(last))
+    }
+
+    pub(crate) fn clear_moonlight_state(&self) {
+        self.telemetry.write().unwrap().moonlight = false;
+        self.last_frame_unix_ms.store(0, Ordering::Relaxed);
+        self.last_peer_activity_unix_ms.store(0, Ordering::Relaxed);
+    }
+
     pub(crate) fn video_frame(&self, display: usize, frame: VideoEgressFrame<'_>) -> bool {
+        self.note_video_frame();
         let callback = self.video.read().unwrap();
         let Some((callback, user_data)) = *callback else {
             // 原生解码器尚未接入时丢弃 Annex B 帧，保留已协商的编解码器。

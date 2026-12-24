@@ -1,23 +1,33 @@
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use hbb_common::tokio::{
-    self,
-    net::{TcpStream, lookup_host},
-    time::timeout,
+use hbb_common::{
+    sodiumoxide,
+    tokio::{
+        self,
+        net::{UdpSocket, lookup_host},
+        time::timeout,
+    },
 };
 use reqwest::Url;
 use serde_json::{Value, json};
+use tokio_tungstenite::{
+    connect_async_tls_with_config,
+    tungstenite::{Error as WsError, client::IntoClientRequest, protocol::WebSocketConfig},
+};
 
-use super::{udp_channel::MediaEndpoint, usb_wired};
+use super::{udp_channel::MediaEndpoint, usb_wired, ws_signal_client::tls_connector};
 use crate::{
     api::http::http_client_for,
     config::{STATE, ServerConfig},
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2_000);
+const KFRU_REGISTER: u8 = 0x01;
+const KFRU_REGISTER_ACK: u8 = 0x81;
+const KFRU_HEADER_BYTES: usize = 24;
 
 pub(crate) fn run() -> Result<Value, String> {
     let (runtime, assembly) = {
@@ -68,17 +78,15 @@ pub(crate) fn run() -> Result<Value, String> {
 async fn probe_api(api_server: String) -> Value {
     let trimmed = api_server.trim().to_owned();
     if trimmed.is_empty() {
-        return json!({"configured": false, "reachable": false, "rtt_ms": null, "detail": "未配置服务器地址"});
+        return json!({"configured": false, "reachable": false, "rtt_ms": null, "probe_depth": "none", "detail": "未配置服务器地址"});
     }
     let Ok(mut url) = Url::parse(&trimmed) else {
-        return json!({"configured": true, "reachable": false, "rtt_ms": null, "detail": "服务器地址格式无效"});
+        return json!({"configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "none", "detail": "服务器地址格式无效"});
     };
-    let bootstrap_url = url
-        .join("/api/v1/bootstrap")
-        .unwrap_or_else(|_| {
-            url.set_path("/api/v1/bootstrap");
-            url
-        });
+    let bootstrap_url = url.join("/api/v1/bootstrap").unwrap_or_else(|_| {
+        url.set_path("/api/v1/bootstrap");
+        url
+    });
     let display = bootstrap_url.as_str().to_owned();
     let started = Instant::now();
     let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -97,9 +105,9 @@ async fn probe_api(api_server: String) -> Value {
     .await;
     let rtt_ms = started.elapsed().as_millis() as u64;
     match result {
-        Ok(Ok(())) => json!({"configured": true, "reachable": true, "rtt_ms": rtt_ms, "detail": display}),
-        Ok(Err(error)) => json!({"configured": true, "reachable": false, "rtt_ms": null, "detail": error}),
-        Err(_) => json!({"configured": true, "reachable": false, "rtt_ms": null, "detail": "探测任务中断"}),
+        Ok(Ok(())) => json!({"configured": true, "reachable": true, "rtt_ms": rtt_ms, "probe_depth": "http_bootstrap", "detail": display}),
+        Ok(Err(error)) => json!({"configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "http_bootstrap", "detail": error}),
+        Err(_) => json!({"configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "http_bootstrap", "detail": "探测任务中断"}),
     }
 }
 
@@ -110,16 +118,16 @@ async fn probe_stun(stun_addr: String, id_server: String) -> Value {
         id_server.trim().to_owned()
     };
     if target.is_empty() {
-        return json!({"configured": false, "reachable": false, "rtt_ms": null, "reflexive_addr": null, "detail": "未配置 STUN 地址"});
+        return json!({"configured": false, "reachable": false, "rtt_ms": null, "reflexive_addr": null, "probe_depth": "none", "detail": "未配置 STUN 地址"});
     }
     let addr = match resolve_socket_addr(&target, 21116).await {
         Ok(addr) => addr,
         Err(detail) => {
-            return json!({"configured": true, "reachable": false, "rtt_ms": null, "reflexive_addr": null, "detail": detail});
+            return json!({"configured": true, "reachable": false, "rtt_ms": null, "reflexive_addr": null, "probe_depth": "dns", "detail": detail});
         }
     };
     let Ok(endpoint) = MediaEndpoint::open() else {
-        return json!({"configured": true, "reachable": false, "rtt_ms": null, "reflexive_addr": null, "detail": "本机 UDP 端口打开失败"});
+        return json!({"configured": true, "reachable": false, "rtt_ms": null, "reflexive_addr": null, "probe_depth": "none", "detail": "本机 UDP 端口打开失败"});
     };
     let started = Instant::now();
     match timeout(PROBE_TIMEOUT, endpoint.reflexive_address(addr)).await {
@@ -130,6 +138,7 @@ async fn probe_stun(stun_addr: String, id_server: String) -> Value {
                 "reachable": true,
                 "rtt_ms": rtt_ms,
                 "reflexive_addr": reflexive.to_string(),
+                "probe_depth": "stun_binding",
                 "detail": target,
             })
         }
@@ -138,6 +147,7 @@ async fn probe_stun(stun_addr: String, id_server: String) -> Value {
             "reachable": false,
             "rtt_ms": null,
             "reflexive_addr": null,
+            "probe_depth": "stun_binding",
             "detail": format!("UDP STUN 无响应（{}）", error.kind()),
         }),
         Err(_) => json!({
@@ -145,53 +155,147 @@ async fn probe_stun(stun_addr: String, id_server: String) -> Value {
             "reachable": false,
             "rtt_ms": null,
             "reflexive_addr": null,
+            "probe_depth": "stun_binding",
             "detail": "UDP STUN 超时，当前网络可能拦截 UDP",
         }),
     }
 }
 
-async fn probe_udp_relay(udp_relay_addr: String) -> Value {
+/// 发送真实 24 字节 KFRU REGISTER 探测包并等待 KFRU REGISTER_ACK，杜绝仅解析域名就误报可达。
+pub(crate) async fn probe_udp_relay(udp_relay_addr: String) -> Value {
     let target = udp_relay_addr.trim().to_owned();
     if target.is_empty() {
-        return json!({"configured": false, "reachable": false, "detail": "未配置 UDP 中继地址"});
+        return json!({"configured": false, "reachable": false, "rtt_ms": null, "probe_depth": "none", "detail": "未配置 UDP 中继地址"});
     }
-    match resolve_socket_addr(&target, 21118).await {
-        Ok(addr) => json!({"configured": true, "reachable": true, "detail": addr.to_string()}),
-        Err(detail) => json!({"configured": true, "reachable": false, "detail": detail}),
-    }
-}
+    let addr = match resolve_socket_addr(&target, 21118).await {
+        Ok(addr) => addr,
+        Err(detail) => {
+            return json!({"configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "dns", "detail": detail});
+        }
+    };
+    let bind_addr: SocketAddr = if addr.is_ipv6() {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = match UdpSocket::bind(bind_addr).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            return json!({"configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "handshake", "detail": format!("UDP 套接字创建失败（{}）", error.kind())});
+        }
+    };
+    let _ = sodiumoxide::init();
+    let mut token = [0u8; 16];
+    sodiumoxide::randombytes::randombytes_into(&mut token);
+    let mut packet = [0u8; KFRU_HEADER_BYTES];
+    packet[..4].copy_from_slice(b"KFRU");
+    packet[4] = KFRU_REGISTER;
+    packet[8..24].copy_from_slice(&token);
 
-async fn probe_ws_relay(derp_ws_url: String) -> Value {
-    let target = derp_ws_url.trim().to_owned();
-    if target.is_empty() {
-        return json!({"configured": false, "reachable": false, "rtt_ms": null, "detail": "未配置 HTTPS 隧道中继地址"});
-    }
-    let Ok(url) = Url::parse(&target) else {
-        return json!({"configured": true, "reachable": false, "rtt_ms": null, "detail": "隧道中继地址格式无效"});
-    };
-    let Some(host) = url.host_str() else {
-        return json!({"configured": true, "reachable": false, "rtt_ms": null, "detail": "缺少主机名"});
-    };
-    let port = url.port_or_known_default().unwrap_or(443);
     let started = Instant::now();
-    match timeout(PROBE_TIMEOUT, TcpStream::connect((host, port))).await {
-        Ok(Ok(_)) => json!({
+    if let Err(error) = socket.send_to(&packet, addr).await {
+        return json!({"configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "handshake", "detail": format!("UDP 发包失败（{}）", error.kind())});
+    }
+    let mut buf = [0u8; 64];
+    let handshake = timeout(PROBE_TIMEOUT, async {
+        loop {
+            let (len, from) = socket.recv_from(&mut buf).await?;
+            if from == addr && len >= KFRU_HEADER_BYTES && &buf[..4] == b"KFRU" && buf[4] == KFRU_REGISTER_ACK && buf[8..24] == token {
+                return Ok::<(), std::io::Error>(());
+            }
+        }
+    })
+    .await;
+    match handshake {
+        Ok(Ok(())) => json!({
             "configured": true,
             "reachable": true,
             "rtt_ms": started.elapsed().as_millis() as u64,
-            "detail": target,
+            "probe_depth": "handshake",
+            "detail": addr.to_string(),
         }),
         Ok(Err(error)) => json!({
             "configured": true,
             "reachable": false,
             "rtt_ms": null,
-            "detail": format!("TCP 连接失败（{}）", error.kind()),
+            "probe_depth": "handshake",
+            "detail": format!("UDP 中继无握手响应（{}）", error.kind()),
         }),
         Err(_) => json!({
             "configured": true,
             "reachable": false,
             "rtt_ms": null,
-            "detail": "连接超时",
+            "probe_depth": "handshake",
+            "detail": "UDP 中继握手超时，端口可能被防火墙拦截或服务未监听",
+        }),
+    }
+}
+
+/// 发起真实 TLS + WebSocket 升级探测，仅当握手到达 /api/v1/relay/ws（101/401/400）才判定可达。
+pub(crate) async fn probe_ws_relay(derp_ws_url: String) -> Value {
+    let target = derp_ws_url.trim().to_owned();
+    if target.is_empty() {
+        return json!({"configured": false, "reachable": false, "rtt_ms": null, "probe_depth": "none", "detail": "未配置 HTTPS 隧道中继地址"});
+    }
+    let Ok(mut url) = Url::parse(&target) else {
+        return json!({"configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "none", "detail": "隧道中继地址格式无效"});
+    };
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return json!({"configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "none", "detail": "仅支持 ws/wss 隧道地址"});
+    }
+    url.query_pairs_mut().append_pair("uuid", "kfr-doctor-probe");
+    let Ok(request) = url.as_str().into_client_request() else {
+        return json!({"configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "tls_websocket", "detail": "无法构建 WebSocket 探测请求"});
+    };
+    let limits = WebSocketConfig::default().max_message_size(Some(4096));
+    let started = Instant::now();
+    let result = timeout(
+        PROBE_TIMEOUT,
+        connect_async_tls_with_config(request, Some(limits), true, tls_connector(&url)),
+    )
+    .await;
+    let rtt_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(Ok((mut socket, _))) => {
+            let _ = socket.close(None).await;
+            json!({
+                "configured": true,
+                "reachable": true,
+                "rtt_ms": rtt_ms,
+                "probe_depth": "tls_websocket",
+                "detail": target,
+            })
+        }
+        Ok(Err(WsError::Http(response))) if matches!(response.status().as_u16(), 400 | 401 | 403) => {
+            // /api/v1/relay/ws 需鉴权或参数校验，返回 401/400 说明 TLS 与 WS 路由本身已正常响应。
+            json!({
+                "configured": true,
+                "reachable": true,
+                "rtt_ms": rtt_ms,
+                "probe_depth": "tls_websocket",
+                "detail": target,
+            })
+        }
+        Ok(Err(WsError::Http(response))) => json!({
+            "configured": true,
+            "reachable": false,
+            "rtt_ms": null,
+            "probe_depth": "tls_websocket",
+            "detail": format!("隧道端点返回 HTTP {}，请确认服务端版本", response.status().as_u16()),
+        }),
+        Ok(Err(error)) => json!({
+            "configured": true,
+            "reachable": false,
+            "rtt_ms": null,
+            "probe_depth": "tls_websocket",
+            "detail": format!("TLS/WebSocket 握手失败（{error}）"),
+        }),
+        Err(_) => json!({
+            "configured": true,
+            "reachable": false,
+            "rtt_ms": null,
+            "probe_depth": "tls_websocket",
+            "detail": "TLS/WebSocket 握手超时",
         }),
     }
 }
@@ -276,14 +380,14 @@ fn build_summary(
     if !api_ok {
         return "无法访问服务器控制接口，请检查服务器地址、端口放行与 TLS 配置。".into();
     }
-    if stun_ok && ipv6 > 0 {
-        return "公网 IPv6 与 UDP 打洞均可用，优先走直连不消耗服务器带宽。".into();
+    if stun_ok && ipv6 > 0 && udp_ok {
+        return "公网 IPv6、UDP 打洞与 UDP 中继握手均正常，优先直连不消耗服务器带宽。".into();
     }
     if stun_ok && udp_ok {
-        return "UDP 打洞与中继链路正常，跨网可自动优先直连并由低延迟中继兜底。".into();
+        return "UDP 打洞与中继握手正常，跨网可自动优先直连并由低延迟中继兜底。".into();
     }
-    if !stun_ok && ws_ok {
-        return "当前网络可能限制了 UDP，已检测到 HTTPS 隧道中继可用，可自动穿透受限防火墙。".into();
+    if (!stun_ok || !udp_ok) && ws_ok {
+        return "UDP 链路受限，已验证 HTTPS 隧道中继握手可用，可自动穿透受限防火墙。".into();
     }
-    "服务器控制面可达，但中继与打洞探测受限，请检查防火墙与安全组端口放行。".into()
+    "服务器控制面可达，但 UDP 中继与隧道中继握手均失败，请检查防火墙与服务端监听状态。".into()
 }

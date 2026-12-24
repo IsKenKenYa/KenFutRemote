@@ -66,9 +66,10 @@ fn quality_events_and_stats_use_the_active_displays_refresh_and_measured_bitrate
         kfr_target_bitrate_kbps: Some(50_000),
         ..Default::default()
     });
-    let stats = ui.stats();
+    let mut stats = ui.stats();
+    assert!(stats.as_object_mut().unwrap().remove("last_peer_activity_age_ms").and_then(|v| v.as_u64()).is_some());
     assert_eq!(stats, json!({
-        "engine":"rustdesk", "engine_fallback_reason":null, "fps":120, "rtt_ms":11, "route_tag":"relay", "codec":"",
+        "engine":"rustdesk", "engine_fallback_reason":null, "fps":120, "rx_fps":120, "rtt_ms":11, "route_tag":"relay", "codec":"",
         "width":2560, "height":1440, "bitrate_kbps":40_960.0,
         "transport_tier":"relay", "target_bitrate_mbps":50.0,
         "effective_ceiling_mbps":120, "ceiling_reason":"public_relay_cap",
@@ -77,11 +78,34 @@ fn quality_events_and_stats_use_the_active_displays_refresh_and_measured_bitrate
         "udp_video_frames_dropped":0, "tcp_video_frames_received":0,
         "udp_video_frame_sequence_gaps":0,
         "actual_bitrate_mbps":40.96, "display_refresh_hz":144,
+        "last_frame_age_ms":null,
+        "capabilities": {
+            "live_fps_switch": true,
+            "live_display_switch": true,
+            "live_privacy_mode": true,
+            "live_bitrate_switch": true,
+            "clipboard": true,
+            "sas": true,
+            "gamepad": false,
+        },
+    }));
+    ui.note_video_frame();
+    assert!(ui.stats()["last_frame_age_ms"].as_u64().is_some());
+    ui.moonlight_started("lan", (1920, 1080), 144, 50_000, false);
+    assert_eq!(ui.stats()["capabilities"], json!({
+        "live_fps_switch": false,
+        "live_display_switch": false,
+        "live_privacy_mode": false,
+        "live_bitrate_switch": false,
+        "clipboard": false,
+        "sas": false,
+        "gamepad": true,
     }));
     let mut event = std::iter::from_fn(|| receiver.try_recv().ok())
         .find(|event| event["type"] == "quality").unwrap();
     assert_eq!(event.as_object_mut().unwrap().remove("session_handle"), Some(json!(17)));
     event.as_object_mut().unwrap().remove("type");
+    assert!(event.as_object_mut().unwrap().remove("last_peer_activity_age_ms").and_then(|v| v.as_u64()).is_some());
     assert_eq!(event, stats);
 }
 

@@ -271,7 +271,9 @@ async fn authenticated_signaling_opens_direct_and_relay_media() {
     assert!(fec_rate > 0.0);
 
     // 最后一帧交付时可能还有校验包在路上。
-    let frame_packets = packetize(&[0; 16], 1, true, &message.video_frame().write_to_bytes().unwrap(), 4, 1_200 - AUTH_OVERHEAD).unwrap().len();
+    let payload_bytes = message.video_frame().write_to_bytes().unwrap();
+    let parity = crate::multiproto::video_session::adaptive_parity_shards(payload_bytes.len(), 1_200, 0);
+    let frame_packets = packetize(&[0; 16], 1, true, &payload_bytes, parity, 1_200 - AUTH_OVERHEAD).unwrap().len();
     let expected_packets = frame_packets * 20;
     timeout(Duration::from_secs(1), async {
         while fault.direct.load(Relaxed) < expected_packets || !fault.reverse_heartbeat.load(Relaxed) {
@@ -581,6 +583,57 @@ async fn ws_relay_fallback_carries_encrypted_fec_frames_when_udp_is_blocked() {
     assert!(received.keyframe);
     assert_eq!(received.payload, payload);
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_doctor_probes_distinguish_live_handshakes_from_dead_ports() {
+    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stun = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dead_udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dead_udp_port = dead_udp_sock.local_addr().unwrap().port();
+    drop(dead_udp_sock);
+    let ports = kfr_server::Ports {
+        http: tcp.local_addr().unwrap().port(),
+        id: stun.local_addr().unwrap().port(),
+        nat: 21115,
+        relay: 21117,
+        udp_relay: udp_relay_sock.local_addr().unwrap().port(),
+    };
+    let state = kfr_server::State::open(directory.path(), "127.0.0.1", ports, true, 200, ADMIN_TOKEN)
+        .await
+        .unwrap();
+    let info = state.info().clone();
+    let router = state.router(None);
+    let udp_relay = state.udp_relay.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(TlsListener::new(tcp), router).await.unwrap();
+    });
+    let udp_task = tokio::spawn(async move { udp_relay.serve(udp_relay_sock).await.unwrap() });
+
+    let live_udp = crate::multiproto::doctor::probe_udp_relay(info.udp_relay_addr.clone()).await;
+    assert_eq!(live_udp["reachable"], true);
+    assert_eq!(live_udp["probe_depth"], "handshake");
+    assert!(live_udp["rtt_ms"].is_u64());
+
+    let dead_udp = crate::multiproto::doctor::probe_udp_relay(format!("127.0.0.1:{dead_udp_port}")).await;
+    assert_eq!(dead_udp["reachable"], false);
+    assert_eq!(dead_udp["probe_depth"], "handshake");
+
+    let live_ws = crate::multiproto::doctor::probe_ws_relay(info.derp_ws_url.clone()).await;
+    assert_eq!(live_ws["reachable"], true);
+    assert_eq!(live_ws["probe_depth"], "tls_websocket");
+    assert!(live_ws["rtt_ms"].is_u64());
+
+    let bad_path_ws = crate::multiproto::doctor::probe_ws_relay(
+        info.derp_ws_url.replace("/api/v1/relay/ws", "/api/v1/does-not-exist"),
+    )
+    .await;
+    assert_eq!(bad_path_ws["reachable"], false);
+
+    server.abort();
+    udp_task.abort();
 }
 
 fn encoded_frame() -> EncodedFrame {

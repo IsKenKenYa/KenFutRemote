@@ -73,6 +73,7 @@ impl InvokeUiSession for SessionUi {
             })
             .is_ok()
         {
+            self.note_peer_activity();
             self.state("connected");
         }
     }
@@ -139,23 +140,30 @@ impl InvokeUiSession for SessionUi {
         }
         let profile = data.profile();
         if previous != tier {
-            let quality = data.json();
+            let quality = data.json(self.last_frame_age_ms(), self.last_peer_activity_age_ms());
             drop(data);
             self.emit_quality(quality);
         }
         Some(profile)
     }
 
-    fn kfr_video_stats(&self, stats: MediaStats, _frame_received: bool) {
+    fn kfr_video_stats(&self, stats: MediaStats, frame_received: bool) {
+        if frame_received {
+            self.note_peer_activity();
+        }
         self.telemetry.write().unwrap().udp_stats = stats;
     }
 
     fn kfr_tcp_video_frame(&self) {
+        self.note_peer_activity();
         let mut data = self.telemetry.write().unwrap();
         data.tcp_video_frames_received += 1;
     }
 
     fn update_quality_status(&self, quality: QualityStatus) {
+        if quality.delay.is_some() || !quality.fps.is_empty() || quality.speed.is_some() {
+            self.note_peer_activity();
+        }
         let mut data = self.telemetry.write().unwrap();
         if let Some(fps) = quality.fps.get(&data.active) {
             data.fps = (*fps).max(0);
@@ -179,12 +187,13 @@ impl InvokeUiSession for SessionUi {
         {
             data.bitrate_kbps = speed * 8.192;
         }
-        let quality = data.json();
+        let quality = data.json(self.last_frame_age_ms(), self.last_peer_activity_age_ms());
         drop(data);
         self.emit_quality(quality);
     }
 
     fn set_cursor_data(&self, data: CursorData) {
+        self.note_peer_activity();
         let shape = data.id.to_string();
         let changed = {
             let mut shapes = self.cursor_shapes.lock().unwrap();
