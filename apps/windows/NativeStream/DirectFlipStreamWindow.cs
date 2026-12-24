@@ -52,6 +52,9 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const uint WM_DPICHANGED = 0x02E0;
     private const int HTCLIENT = 1;
     private const int WA_INACTIVE = 0;
+    private const int SIZE_RESTORED = 0;
+    private const int SIZE_MINIMIZED = 1;
+    private const int SIZE_MAXIMIZED = 2;
     private const int VK_RETURN = 0x0D;
     private const int VK_ESCAPE = 0x1B;
     private const int VK_F11 = 0x7A;
@@ -90,6 +93,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const uint WM_OPEN_HUD_MENU = 0x800A;
     private const uint WM_REQUEST_USER_CLOSE = 0x800B;
     private const uint WM_SET_OVERLAY = 0x800C;
+    private const uint WM_RELEASE_HELD_INPUTS = 0x800D;
 
     private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
@@ -100,6 +104,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private const string ClassName = "KenFutRemoteDirectFlipHwnd";
 
     private readonly object _surfaceAttachLock = new();
+    private readonly object _renderTelemetryLock = new();
     private Thread? _windowThread;
     private LocalSurfacePreview? _loopback;
     private RustDeskStreamFrames? _rustDeskFrames;
@@ -116,6 +121,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private Action<bool>? _onFullscreenChanged;
     private Action<bool>? _onRelativeMouseChanged;
     private Action<bool>? _onCapturePausedChanged;
+    private Action<bool>? _onMinimizedChanged;
     private Func<bool>? _confirmUserClose;
     private Action<string>? _onCopyDiagnostic;
     private Func<KeyboardMapping>? _readMapping;
@@ -126,11 +132,17 @@ public sealed class DirectFlipStreamWindow : IDisposable
     private volatile bool _remoteInputEnabled;
     private volatile bool _mayControl;
     private volatile bool _isViewOnly;
+    private volatile bool _minimized;
     private bool _stoppingSurface;
     private volatile bool _closeRequested;
     private bool _isFullscreen;
     private bool _isFocused;
     private volatile bool _showDetailedTelemetryInTitle;
+    private double _renderedFps;
+    private double _renderMs;
+    private int _renderWindowFrames;
+    private long _renderWindowStartTicks;
+    private long _lastRenderPresentTicks;
     private RECT _windowedRect;
     private RemoteCursorState _remoteCursor = new();
     private readonly RemoteHardwareCursorCache _cursorCache = new();
@@ -143,10 +155,35 @@ public sealed class DirectFlipStreamWindow : IDisposable
     internal Task Completion => _completion.Task;
     internal Task<bool> SurfaceReady => _ready.Task;
     internal bool IsHdr10Active => _remoteSurface?.IsHdr10Active ?? false;
+    internal bool IsMinimized => _minimized;
     internal string? FailureMessage { get; private set; }
     public event Action? Closed;
 
     internal bool SetHdr10Enabled(bool enabled) => _remoteSurface?.SetHdr10Enabled(enabled) ?? false;
+
+    internal (double RenderedFps, double RenderMs) ReadRenderTelemetry()
+    {
+        long now = Stopwatch.GetTimestamp();
+        lock (_renderTelemetryLock)
+        {
+            if (_minimized || _lastRenderPresentTicks == 0) return (0, 0);
+            double sinceLast = (now - _lastRenderPresentTicks) / (double)Stopwatch.Frequency;
+            if (sinceLast >= 1.5) return (0, _renderMs);
+            if (_renderedFps <= 0 && _renderWindowFrames > 0 && _renderWindowStartTicks != 0)
+            {
+                double elapsed = (now - _renderWindowStartTicks) / (double)Stopwatch.Frequency;
+                if (elapsed >= 0.1) return (_renderWindowFrames / elapsed, _renderMs);
+            }
+            return (_renderedFps, _renderMs);
+        }
+    }
+
+    internal void ReleaseAllHeldInputs()
+    {
+        IntPtr hwnd = NativeHwnd;
+        if (hwnd != IntPtr.Zero && !_closeRequested)
+            PostMessageW(hwnd, WM_RELEASE_HELD_INPUTS, IntPtr.Zero, IntPtr.Zero);
+    }
 
     internal bool ReattachFrames(RustDeskStreamFrames nextFrames, bool mayControl, bool isViewOnly)
     {
@@ -158,6 +195,8 @@ public sealed class DirectFlipStreamWindow : IDisposable
             _isViewOnly = isViewOnly;
             _rustDeskFrames?.DetachSurface(surface);
             surface.ResetForReconnect();
+            surface.SetPaused(_minimized);
+            ResetRenderTelemetry();
             if (!nextFrames.AttachSurface(surface))
                 return false;
             _rustDeskFrames = nextFrames;
@@ -273,7 +312,8 @@ public sealed class DirectFlipStreamWindow : IDisposable
         Action<bool> onRelativeMouseChanged,
         Action<bool> onCapturePausedChanged,
         Func<bool>? confirmUserClose = null,
-        Action<string>? onCopyDiagnostic = null)
+        Action<string>? onCopyDiagnostic = null,
+        Action<bool>? onMinimizedChanged = null)
     {
         if (_windowThread is not null) return;
         _hudState = initialHud;
@@ -282,6 +322,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
         _onFullscreenChanged = onFullscreenChanged;
         _onRelativeMouseChanged = onRelativeMouseChanged;
         _onCapturePausedChanged = onCapturePausedChanged;
+        _onMinimizedChanged = onMinimizedChanged;
         _confirmUserClose = confirmUserClose;
         _onCopyDiagnostic = onCopyDiagnostic;
         _readMapping = readMapping;
@@ -397,11 +438,16 @@ public sealed class DirectFlipStreamWindow : IDisposable
             {
                 surface.InitializeForHwnd(hwnd, width, height, allowTearing, bindPrimaryOutput: false,
                     videoSupport: true, enableHdr10: _enableHdr10);
+                surface.FramePresented += RecordRenderedFrame;
+                bool initiallyMinimized = IsIconic(hwnd);
+                _minimized = initiallyMinimized;
+                surface.SetPaused(initiallyMinimized);
                 if (!frames.AttachSurface(surface)) throw new InvalidOperationException("远端会话已关闭。");
                 _remoteSurface = surface;
             }
             catch (Exception ex)
             {
+                surface.FramePresented -= RecordRenderedFrame;
                 surface.Dispose();
                 FailureMessage = $"无法初始化 D3D11 远控窗口：{ex.Message}";
             }
@@ -409,6 +455,9 @@ public sealed class DirectFlipStreamWindow : IDisposable
         else
         {
             StartLocalPreview(hwnd, width, height, deviceName, targetFps, allowTearing, diagnostics);
+            bool initiallyMinimized = IsIconic(hwnd);
+            _minimized = initiallyMinimized;
+            _loopback?.SetPaused(initiallyMinimized);
         }
 
         if (_rustDeskFrames is not null && _mayControl && FailureMessage is null)
@@ -521,6 +570,12 @@ public sealed class DirectFlipStreamWindow : IDisposable
         _loopback = new LocalSurfacePreview();
         _loopback.TelemetryUpdated += t =>
         {
+            lock (_renderTelemetryLock)
+            {
+                _renderedFps = t.RenderFps;
+                _renderMs = t.RenderMs;
+                _lastRenderPresentTicks = Stopwatch.GetTimestamp();
+            }
             string jank = StreamFormatting.ClassifyLoopbackJank(t);
             diagnostics.RecordPerfSample(t.RenderFps, t.CaptureFps, t.RenderMs, t.CaptureMs, t.CaptureWidth, t.CaptureHeight, t.PixelFormat, jank);
             if (NativeHwnd != IntPtr.Zero)
@@ -580,10 +635,23 @@ public sealed class DirectFlipStreamWindow : IDisposable
                 return IntPtr.Zero;
 
             case WM_SIZE:
-                RequestSurfaceResize(hWnd);
-                _hud?.OnOwnerBoundsChanged();
+            {
+                long sizeType = wParam.ToInt64();
+                bool nowMinimized = sizeType switch
+                {
+                    SIZE_MINIMIZED => true,
+                    SIZE_RESTORED or SIZE_MAXIMIZED => IsIconic(hWnd),
+                    _ => IsIconic(hWnd),
+                };
+                UpdateMinimizedState(hWnd, nowMinimized);
+                if (!nowMinimized)
+                {
+                    RequestSurfaceResize(hWnd);
+                    _hud?.OnOwnerBoundsChanged();
+                }
                 _overlay?.OnOwnerBoundsChanged();
                 return IntPtr.Zero;
+            }
 
             case WM_DPICHANGED:
                 var suggested = Marshal.PtrToStructure<RECT>(lParam);
@@ -678,6 +746,12 @@ public sealed class DirectFlipStreamWindow : IDisposable
                 SyncKeyboardHookState();
                 return IntPtr.Zero;
 
+            case WM_RELEASE_HELD_INPUTS:
+                UnlockRelativeMouseOnThread();
+                _remoteInput?.ReleaseAll(hWnd);
+                SyncKeyboardHookState();
+                return IntPtr.Zero;
+
             case WM_UPDATE_MAPPING:
                 if (_keyboardHook is { } kh) kh.CaptureSystemShortcuts = wParam != IntPtr.Zero;
                 SyncKeyboardHookState();
@@ -688,9 +762,11 @@ public sealed class DirectFlipStreamWindow : IDisposable
                 _hud?.UpdateState(nextHud, wake: wParam != IntPtr.Zero);
                 if (_rustDeskFrames is not null)
                 {
-                    string title = nextHud.IsHealthy && !string.IsNullOrWhiteSpace(nextHud.TelemetryLine)
-                        ? $"{nextHud.DeviceName} · {nextHud.TelemetryLine} · {nextHud.RouteLabel}"
-                        : $"{nextHud.DeviceName} · {nextHud.StatusText}";
+                    string title = nextHud.StaleFrameWarning
+                        ? $"{nextHud.DeviceName} · 等待远端响应… · {nextHud.RouteLabel}"
+                        : nextHud.IsHealthy && !string.IsNullOrWhiteSpace(nextHud.TelemetryLine)
+                            ? $"{nextHud.DeviceName} · {nextHud.TelemetryLine} · {nextHud.RouteLabel}"
+                            : $"{nextHud.DeviceName} · {nextHud.StatusText}";
                     SetWindowTextW(hWnd, title);
                 }
                 if (_remoteSurface?.PresentedVideoSize.Width == 0) InvalidateRect(hWnd, IntPtr.Zero, false);
@@ -897,13 +973,69 @@ public sealed class DirectFlipStreamWindow : IDisposable
     internal void SetRawInputSink(IStreamInputSink? sink) => Volatile.Write(ref _rawInputSink, sink);
     private IStreamInputSink? GetRawInputSink() => Volatile.Read(ref _rawInputSink);
 
+    private void RecordRenderedFrame(double presentMs)
+    {
+        long now = Stopwatch.GetTimestamp();
+        lock (_renderTelemetryLock)
+        {
+            _renderMs = presentMs;
+            _lastRenderPresentTicks = now;
+            if (_renderWindowStartTicks == 0)
+            {
+                _renderWindowStartTicks = now;
+                _renderWindowFrames = 1;
+                return;
+            }
+            _renderWindowFrames++;
+            double elapsed = (now - _renderWindowStartTicks) / (double)Stopwatch.Frequency;
+            if (elapsed >= 0.5)
+            {
+                _renderedFps = _renderWindowFrames / elapsed;
+                _renderWindowStartTicks = now;
+                _renderWindowFrames = 0;
+            }
+        }
+    }
+
+    private void ResetRenderTelemetry()
+    {
+        lock (_renderTelemetryLock)
+        {
+            _renderedFps = 0;
+            _renderMs = 0;
+            _renderWindowFrames = 0;
+            _renderWindowStartTicks = 0;
+            _lastRenderPresentTicks = 0;
+        }
+    }
+
+    private void UpdateMinimizedState(IntPtr hwnd, bool minimized)
+    {
+        if (_minimized == minimized) return;
+        _minimized = minimized;
+        _remoteSurface?.SetPaused(minimized);
+        _loopback?.SetPaused(minimized);
+        ResetRenderTelemetry();
+        if (minimized)
+        {
+            UnlockRelativeMouseOnThread();
+            _remoteInput?.ReleaseAll(hwnd);
+            _hud?.OnOwnerMinimized();
+        }
+        _onMinimizedChanged?.Invoke(minimized);
+    }
+
     private void StopSurface()
     {
         D3D11VideoSurface? surface;
         lock (_surfaceAttachLock)
         {
             surface = Interlocked.Exchange(ref _remoteSurface, null);
-            if (surface is not null) _rustDeskFrames?.DetachSurface(surface);
+            if (surface is not null)
+            {
+                surface.FramePresented -= RecordRenderedFrame;
+                _rustDeskFrames?.DetachSurface(surface);
+            }
         }
         surface?.Dispose();
         Interlocked.Exchange(ref _loopback, null)?.Dispose();
@@ -1043,6 +1175,7 @@ public sealed class DirectFlipStreamWindow : IDisposable
         int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
 
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool SetWindowTextW(IntPtr hWnd, string lpString);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);

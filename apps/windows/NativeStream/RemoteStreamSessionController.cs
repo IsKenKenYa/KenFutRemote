@@ -18,6 +18,8 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private const uint MB_YESNO = 0x00000004;
     private const uint MB_ICONQUESTION = 0x00000020;
     private const int IDYES = 6;
+    private const long StaleFrameGuardThresholdMs = 5000;
+    private const long SleepJumpResetThresholdMs = 3000;
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int MessageBoxW(IntPtr hwnd, string text, string caption, uint type);
@@ -60,6 +62,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private string? _qualityLine;
     private KfrRdDisplay[] _displays = [];
     private uint _activeDisplayIndex;
+    private KfrRdSessionCapabilities _capabilities = KfrRdSessionCapabilities.DefaultRustDesk;
     private RemoteCursorState _remoteCursor = new();
     private bool _mediaReady;
     private bool _reconnecting;
@@ -71,6 +74,20 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private bool _relativeMouseLocked;
     private bool _isFullscreen;
     private bool _capturePaused;
+    private bool _windowMinimized;
+    private volatile bool _inputPausedForStaleFrame;
+    private long _lastVideoFrameTickMs;
+    private long _lastPeerActivityTickMs;
+    private long _lastLivenessCheckTickMs;
+    private double _renderedFps;
+    private double _renderMs;
+    private int? _rxFps;
+    private int _presetChangeSeq;
+    private int _bitrateChangeSeq;
+    private int _transportChangeSeq;
+    private int _privacyChangeSeq;
+    private int _muteChangeSeq;
+    private int _displayChangeSeq;
     private bool _pollingStats;
     private volatile bool _dropUploading;
     private bool _starting;
@@ -87,7 +104,8 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
 
     private bool IsLocalPreview => _session.Device.Id == AppShellController.LocalSelfId;
     private bool MayControl => !IsLocalPreview && _target?.Mode != KfrRdSessionMode.ViewOnly;
-    private bool AllowRemoteInput => _mediaReady && !_reconnecting && _remoteAllowsInput && !_isViewOnly;
+    private bool AllowRemoteInput =>
+        _mediaReady && !_reconnecting && _remoteAllowsInput && !_isViewOnly && !_inputPausedForStaleFrame;
     private string? RpcPeerId => _target?.PeerId is { Length: > 0 } id && !id.Contains(':') ? id : null;
 
     internal RemoteStreamSessionController(
@@ -178,11 +196,19 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
 
         _remoteAllowsInput = true;
         _isViewOnly = target.Mode == KfrRdSessionMode.ViewOnly;
+        _capabilities = KfrRdSessionCapabilities.DefaultRustDesk;
         _liveTransportTier = null;
         _liveRouteTag = "";
         _engineLabel = null;
         _telemetryLine = "";
         _qualityLine = null;
+        _renderedFps = 0;
+        _renderMs = 0;
+        _rxFps = null;
+        _inputPausedForStaleFrame = false;
+        Volatile.Write(ref _lastVideoFrameTickMs, 0);
+        Volatile.Write(ref _lastPeerActivityTickMs, 0);
+        _lastLivenessCheckTickMs = 0;
         _packetLossWarning = false;
         _lastDroppedFrames = 0;
 
@@ -224,10 +250,12 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         else
         {
             _hdr10Active = _window?.IsHdr10Active ?? false;
+            _windowMinimized = _window?.IsMinimized ?? false;
             _window?.SetOverlayState(null);
             PushHudState("正在重新连接远端设备…", isHealthy: false, wake: true);
         }
         if (_disconnectNotified) { frames.Dispose(); return null; }
+        _windowMinimized = _window?.IsMinimized ?? false;
 
         var bridge = _shell.RustDesk;
         ulong handle = 0;
@@ -239,13 +267,19 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             {
                 int generation = Volatile.Read(ref _renderGeneration);
                 if (!frames.Present(data, width, height, luid)) return;
+                Volatile.Write(ref _lastVideoFrameTickMs, Environment.TickCount64);
                 bool recovered = Interlocked.Exchange(ref frameError, 0) != 0;
                 if (_reconnecting || generation != Volatile.Read(ref _renderGeneration)) return;
-                if (Interlocked.Exchange(ref firstFrameGeneration, generation) == generation && !recovered) return;
+                bool firstFrame = Interlocked.Exchange(ref firstFrameGeneration, generation) != generation;
+                bool staleActive = _inputPausedForStaleFrame;
+                if (!firstFrame && !recovered && !staleActive) return;
                 _dispatcher.TryEnqueue(() =>
                 {
                     if (_disconnectNotified || attempt != _mediaAttempt || _reconnecting ||
                         generation != Volatile.Read(ref _renderGeneration)) return;
+                    bool clearedStale = _inputPausedForStaleFrame;
+                    if (!firstFrame && !recovered && !clearedStale) return;
+                    _inputPausedForStaleFrame = false;
                     _mediaReady = true;
                     _window?.SetOverlayState(null);
                     PushInputAvailability();
@@ -353,7 +387,8 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             rel => _dispatcher.TryEnqueue(() => { _relativeMouseLocked = rel; PushHudState(); }),
             paused => _dispatcher.TryEnqueue(() => { _capturePaused = paused; PushHudState(wake: true); }),
             confirmUserClose: ConfirmUserDisconnect,
-            onCopyDiagnostic: payload => _dispatcher.TryEnqueue(() => CopyTextToClipboard(payload)));
+            onCopyDiagnostic: payload => _dispatcher.TryEnqueue(() => CopyTextToClipboard(payload)),
+            onMinimizedChanged: minimized => _dispatcher.TryEnqueue(() => OnWindowMinimizedChanged(minimized)));
     }
 
     private void OnRustDeskEvent(KfrRdEvent message)
@@ -381,6 +416,8 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     _dropBatch?.ConnectionLost();
                     _reconnecting = true;
                     _mediaReady = false;
+                    _inputPausedForStaleFrame = false;
+                    Volatile.Write(ref _lastVideoFrameTickMs, 0);
                     PushInputAvailability();
                     string retryText = message.Attempt is { } attempt && message.MaxAttempts is { } max
                         ? $"正在重新连接（{attempt}/{max}）…"
@@ -393,6 +430,11 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     if (_reconnecting) Interlocked.Increment(ref _renderGeneration);
                     _reconnecting = false;
                     _remoteAllowsInput = true;
+                    _inputPausedForStaleFrame = false;
+                    long connectedNow = Environment.TickCount64;
+                    Volatile.Write(ref _lastVideoFrameTickMs, connectedNow);
+                    Volatile.Write(ref _lastPeerActivityTickMs, connectedNow);
+                    _lastLivenessCheckTickMs = connectedNow;
                     _window?.SetOverlayState(null);
                     PushInputAvailability();
                     PushHudState(_mediaReady ? "远端画面已连接" : "已连接，等待画面…", isHealthy: _mediaReady);
@@ -406,6 +448,10 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     _mediaReady = false;
                     _reconnecting = false;
                     _remoteAllowsInput = false;
+                    _inputPausedForStaleFrame = false;
+                    Volatile.Write(ref _lastVideoFrameTickMs, 0);
+                    Volatile.Write(ref _lastPeerActivityTickMs, 0);
+                    _lastLivenessCheckTickMs = 0;
                     PushInputAvailability();
                     if (_activeDialog is { Tag: true } twoFaDialog)
                     {
@@ -428,27 +474,35 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     _liveRouteTag = route;
                     if (!string.IsNullOrWhiteSpace(message.TransportTier)) _liveTransportTier = message.TransportTier;
                     _engineLabel = KfrRdPreferredEngine.SessionLabel(message.Engine, message.EngineFallbackReason);
+                    if (message.Capabilities is not null || !string.IsNullOrWhiteSpace(message.Engine))
+                        ApplySessionCapabilities(KfrRdSessionCapabilities.Resolve(message.Capabilities, message.Engine));
                     PushHudState();
                     break;
 
                 case "quality":
+                    RecordPeerActivity();
                     if (!string.IsNullOrWhiteSpace(message.RouteTag)) _liveRouteTag = message.RouteTag;
                     if (!string.IsNullOrWhiteSpace(message.TransportTier)) _liveTransportTier = message.TransportTier;
                     _engineLabel = KfrRdPreferredEngine.SessionLabel(message.Engine, message.EngineFallbackReason);
+                    if (message.Capabilities is not null || !string.IsNullOrWhiteSpace(message.Engine))
+                        ApplySessionCapabilities(KfrRdSessionCapabilities.Resolve(message.Capabilities, message.Engine));
                     PushHudState();
                     break;
 
                 case "displays" when message.Displays is { } displays && message.ActiveIndex is { } active:
+                    RecordPeerActivity();
                     _displays = displays;
                     _activeDisplayIndex = active;
                     PushHudState();
                     break;
 
                 case "cursor_visibility" when message.Visible is { } visible:
+                    RecordPeerActivity();
                     UpdateRemoteCursor(_remoteCursor with { Visible = visible });
                     break;
 
                 case "cursor":
+                    RecordPeerActivity();
                     var cursor = _remoteCursor with { Visible = message.Visible ?? _remoteCursor.Visible };
                     if (message.Cursor is { } shape)
                         cursor = long.TryParse(shape, out long id)
@@ -509,10 +563,99 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         _window?.SetRemoteCursor(cursor);
     }
 
+    private void ApplySessionCapabilities(KfrRdSessionCapabilities next)
+    {
+        if (_capabilities == next) return;
+        _capabilities = next;
+        UpdateClipboardSync();
+        UpdateGamepadForwarding();
+    }
+
+    private void RecordPeerActivity()
+    {
+        long now = Environment.TickCount64;
+        Volatile.Write(ref _lastPeerActivityTickMs, now);
+        if (_inputPausedForStaleFrame)
+        {
+            _inputPausedForStaleFrame = false;
+            PushInputAvailability();
+            PushHudState(wake: true);
+        }
+    }
+
+    private void OnWindowMinimizedChanged(bool minimized)
+    {
+        _windowMinimized = minimized;
+        if (minimized)
+        {
+            _lastLivenessCheckTickMs = 0;
+            if (_inputPausedForStaleFrame)
+            {
+                _inputPausedForStaleFrame = false;
+                PushInputAvailability();
+                PushHudState();
+            }
+            return;
+        }
+
+        // 从最小化恢复时重置活跃时间戳，避免刚恢复就误触发 5 秒保护。
+        long now = Environment.TickCount64;
+        Volatile.Write(ref _lastVideoFrameTickMs, now);
+        Volatile.Write(ref _lastPeerActivityTickMs, now);
+        _lastLivenessCheckTickMs = now;
+        if (_inputPausedForStaleFrame)
+        {
+            _inputPausedForStaleFrame = false;
+            PushInputAvailability();
+            PushHudState(wake: true);
+        }
+    }
+
+    private void EvaluateStaleFrameGuard()
+    {
+        if (IsLocalPreview || !_mediaReady || _reconnecting || _windowMinimized || (_window?.IsMinimized ?? false))
+            return;
+        long now = Environment.TickCount64;
+        if (_lastLivenessCheckTickMs > 0 && now - _lastLivenessCheckTickMs > SleepJumpResetThresholdMs)
+        {
+            // 系统休眠唤醒或界面短暂停顿后重置活跃计时，避免误判远端失联。
+            Volatile.Write(ref _lastPeerActivityTickMs, now);
+            _lastLivenessCheckTickMs = now;
+            return;
+        }
+        _lastLivenessCheckTickMs = now;
+
+        long lastFrameTick = Volatile.Read(ref _lastVideoFrameTickMs);
+        long lastActivityTick = Volatile.Read(ref _lastPeerActivityTickMs);
+        long lastAliveTick = Math.Max(lastFrameTick, lastActivityTick);
+        if (lastAliveTick <= 0) return;
+        long elapsedMs = now - lastAliveTick;
+        if (elapsedMs > StaleFrameGuardThresholdMs)
+        {
+            if (!_inputPausedForStaleFrame)
+            {
+                _inputPausedForStaleFrame = true;
+                _window?.ReleaseAllHeldInputs();
+                PushInputAvailability();
+                PushHudState(wake: true);
+            }
+        }
+        else if (_inputPausedForStaleFrame)
+        {
+            _inputPausedForStaleFrame = false;
+            PushInputAvailability();
+            PushHudState(wake: true);
+        }
+    }
+
     private async void OnStatsTimerTick(object? sender, object e)
     {
         ulong handle = _rdSession;
-        if (handle == 0 || _pollingStats || !_mediaReady || _reconnecting) return;
+        if (handle == 0 || !_mediaReady || _reconnecting) return;
+
+        EvaluateStaleFrameGuard();
+
+        if (_pollingStats) return;
         _pollingStats = true;
         try
         {
@@ -521,8 +664,23 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             if (!string.IsNullOrWhiteSpace(stats.RouteTag)) _liveRouteTag = stats.RouteTag;
             if (!string.IsNullOrWhiteSpace(stats.TransportTier)) _liveTransportTier = stats.TransportTier;
             _engineLabel = stats.EngineLabel ?? _engineLabel;
+            ApplySessionCapabilities(stats.EffectiveCapabilities);
+            if (stats.LastPeerActivityAgeMs is { } peerAge && peerAge < (ulong)StaleFrameGuardThresholdMs)
+                RecordPeerActivity();
+            else if (stats.LastPeerActivityAgeMs is null && (stats.RttMs > 0 || stats.Fps > 0))
+                RecordPeerActivity();
+
+            var (renderedFps, renderMs) = _window?.ReadRenderTelemetry() ?? (0, 0);
+            _renderedFps = renderedFps;
+            _renderMs = renderMs;
+            double rxFps = stats.RxFps is int reportedRx and >= 0 ? reportedRx : stats.Fps;
+            _rxFps = stats.RxFps is int validRx and >= 0 ? validRx : (int)Math.Round(Math.Max(0, stats.Fps));
+
             string bitrate = StreamFormatting.FormatBitrate(stats);
-            _telemetryLine = $"{stats.Fps:F0} FPS · {stats.RttMs:F0} ms · {bitrate}";
+            string fpsLabel = renderedFps > 0
+                ? $"收帧 {rxFps:F0} / 渲染 {renderedFps:F0} FPS"
+                : $"{rxFps:F0} FPS";
+            _telemetryLine = $"{fpsLabel} · {stats.RttMs:F0} ms · {bitrate}";
             string fec = stats.FecRecoveryRate is { } rate ? $" · FEC {rate * 100:F0}%" : "";
             string ceiling = stats.EffectiveCeilingMbps is > 0 ? $"（上限 {stats.EffectiveCeilingMbps} Mbps）" : "";
             _qualityLine = $"{stats.Codec} · {stats.Width}×{stats.Height} · {bitrate}{ceiling}{fec}";
@@ -549,7 +707,8 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             if (_lastPerfSampleMs is not { } prev || now - prev >= 1000)
             {
                 _lastPerfSampleMs = now;
-                _ = Task.Run(() => _diagnostics.RecordPerfSample(stats.Fps, 0, 0, 0,
+                double sampleRenderFps = renderedFps > 0 ? renderedFps : rxFps;
+                _ = Task.Run(() => _diagnostics.RecordPerfSample(sampleRenderFps, rxFps, renderMs, 0,
                     (int)stats.Width, (int)stats.Height, stats.Codec, "remote",
                     rttMs: stats.RttMs, bitrateKbps: stats.BitrateKbps));
             }
@@ -565,9 +724,17 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     {
         try
         {
-            await ApplyPresetAsync(handle, _activePreset, _activeTargetFps);
+            var initialStats = await Task.Run(() => _shell.RustDesk.GetStats(handle));
             if (_rdSession != handle || _disconnectNotified) return;
-            await _shell.RustDesk.SetPreferredCodecAsync(_shell.PreferredCodec, RpcPeerId, handle);
+            _engineLabel = initialStats.EngineLabel ?? _engineLabel;
+            ApplySessionCapabilities(initialStats.EffectiveCapabilities);
+
+            if (_capabilities.LiveFpsSwitch)
+            {
+                await ApplyPresetAsync(handle, _activePreset, _activeTargetFps);
+                if (_rdSession != handle || _disconnectNotified) return;
+                await _shell.RustDesk.SetPreferredCodecAsync(_shell.PreferredCodec, RpcPeerId, handle);
+            }
             var bitrate = await _shell.RustDesk.GetStreamBitrateAsync();
             var transport = await _shell.RustDesk.GetTransportModeAsync();
             if (_rdSession == handle && !_disconnectNotified)
@@ -603,83 +770,202 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     {
         ulong handle = _rdSession;
         if (handle == 0 || !_mediaReady) return;
+        if (!_capabilities.LiveDisplaySwitch)
+        {
+            _window?.ShowNotice("当前串流模式不支持实时切换显示器。");
+            return;
+        }
+        uint prevDisplay = _activeDisplayIndex;
+        int seq = ++_displayChangeSeq;
+        _activeDisplayIndex = displayIndex;
+        PushHudState();
         try
         {
             await Task.Run(() => _shell.RustDesk.SwitchDisplay(handle, displayIndex));
-            _activeDisplayIndex = displayIndex;
+            if (_rdSession != handle || seq != _displayChangeSeq) return;
             PushHudState();
         }
-        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+        catch (KfrRdBridgeException error)
+        {
+            if (_rdSession == handle && seq == _displayChangeSeq)
+            {
+                _activeDisplayIndex = prevDisplay;
+                PushHudState();
+            }
+            _window?.ShowNotice(error.Message);
+        }
     }
 
     private async void SelectPreset(string preset)
     {
         int fps = AppShellController.PresetTargetFps(preset, _displayRefreshHz);
+        string prevPreset = _activePreset;
+        int prevTargetFps = _activeTargetFps;
+        string prevShellPreset = _shell.StreamPreset;
+        int prevShellTargetFps = _shell.TargetFps;
+        int seq = ++_presetChangeSeq;
+
         _activePreset = preset;
         _activeTargetFps = fps;
-        _shell.SetStreamPreference(preset, fps);
+        _shell.SetStreamPreference(preset, preset == "auto" ? 0 : fps);
         PushHudState();
         ulong handle = _rdSession;
         if (handle == 0 || !_mediaReady) return;
-        try { await ApplyPresetAsync(handle, preset, fps); }
-        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+
+        bool liveSwitch = _capabilities.LiveFpsSwitch;
+        try
+        {
+            if (liveSwitch)
+            {
+                await ApplyPresetAsync(handle, preset, fps);
+            }
+            else
+            {
+                string effective = AppShellController.ResolveEffectivePreset(preset, _displayRefreshHz);
+                var result = await _shell.RustDesk.SetStreamPresetAsync(effective, RpcPeerId, sessionHandle: null);
+                if (!result.Ok) throw new KfrRdBridgeException("串流预设未设置。");
+                if (_rdSession == handle && seq == _presetChangeSeq)
+                    _window?.ShowNotice("已保存帧率设置，将在重新连接后生效。");
+            }
+        }
+        catch (KfrRdBridgeException error)
+        {
+            if (_rdSession == handle && seq == _presetChangeSeq)
+            {
+                _activePreset = prevPreset;
+                _activeTargetFps = prevTargetFps;
+                _shell.SetStreamPreference(prevShellPreset, prevShellTargetFps);
+                PushHudState();
+            }
+            _window?.ShowNotice(error.Message);
+        }
     }
 
-    private async void SelectBitrate(int mbps)
+    private async void SelectBitrate(int mbps, string? noticeOnSuccess = null)
     {
         ulong handle = _rdSession;
         if (handle == 0 || !_mediaReady) return;
+        int prevBitrate = _activeBitrateMbps;
+        int seq = ++_bitrateChangeSeq;
+        bool liveSwitch = _capabilities.LiveFpsSwitch && _capabilities.LiveBitrateSwitch;
+        _activeBitrateMbps = mbps;
+        PushHudState();
         try
         {
             var cur = await _shell.RustDesk.GetStreamBitrateAsync();
-            var res = await _shell.RustDesk.SetStreamBitrateAsync(mbps, cur.Chroma444, RpcPeerId, handle);
-            if (res.Ok) { _activeBitrateMbps = res.BitrateMbps; PushHudState(); }
+            var res = await _shell.RustDesk.SetStreamBitrateAsync(
+                mbps, cur.Chroma444, RpcPeerId, liveSwitch ? handle : null);
+            if (_rdSession != handle || seq != _bitrateChangeSeq) return;
+            if (!res.Ok) throw new KfrRdBridgeException("串流码率未设置。");
+            _activeBitrateMbps = res.BitrateMbps;
+            PushHudState();
+            if (!string.IsNullOrWhiteSpace(noticeOnSuccess))
+                _window?.ShowNotice(noticeOnSuccess);
+            else if (!liveSwitch)
+                _window?.ShowNotice("已保存码率上限，将在重新连接后生效。");
         }
-        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+        catch (KfrRdBridgeException error)
+        {
+            if (_rdSession == handle && seq == _bitrateChangeSeq)
+            {
+                _activeBitrateMbps = prevBitrate;
+                PushHudState();
+            }
+            _window?.ShowNotice(error.Message);
+        }
     }
 
     private async void SelectTransport(string mode)
     {
         ulong handle = _rdSession;
         if (handle == 0 || !_mediaReady) return;
+        string prevMode = _activeTransportMode;
+        int seq = ++_transportChangeSeq;
+        _activeTransportMode = mode;
+        PushHudState();
         try
         {
             var res = await _shell.RustDesk.SetTransportModeAsync(mode, RpcPeerId, handle);
-            if (res.Ok) { _activeTransportMode = res.Mode; PushHudState(); }
+            if (_rdSession != handle || seq != _transportChangeSeq) return;
+            if (!res.Ok) throw new KfrRdBridgeException("传输协议未切换。");
+            _activeTransportMode = res.Mode;
+            PushHudState();
         }
-        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+        catch (KfrRdBridgeException error)
+        {
+            if (_rdSession == handle && seq == _transportChangeSeq)
+            {
+                _activeTransportMode = prevMode;
+                PushHudState();
+            }
+            _window?.ShowNotice(error.Message);
+        }
     }
 
     private async void TogglePrivacy()
     {
         ulong handle = _rdSession;
         if (handle == 0 || !_mediaReady) return;
-        bool next = !_privacyEnabled;
+        if (!_capabilities.LivePrivacyMode)
+        {
+            _window?.ShowNotice("当前串流模式不支持防窥隐私屏。");
+            return;
+        }
+        bool prev = _privacyEnabled;
+        bool next = !prev;
+        int seq = ++_privacyChangeSeq;
+        _privacyEnabled = next;
+        PushHudState();
         try
         {
             await Task.Run(() => _shell.RustDesk.SetPrivacyMode(handle, next));
-            _privacyEnabled = next;
+            if (_rdSession != handle || seq != _privacyChangeSeq) return;
             PushHudState();
         }
-        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+        catch (KfrRdBridgeException error)
+        {
+            if (_rdSession == handle && seq == _privacyChangeSeq)
+            {
+                _privacyEnabled = prev;
+                PushHudState();
+            }
+            _window?.ShowNotice(error.Message);
+        }
     }
 
     private async void ToggleMute()
     {
         ulong handle = _rdSession;
         if (handle == 0 || !_mediaReady) return;
-        bool next = !_audioMuted;
+        bool prev = _audioMuted;
+        bool next = !prev;
+        int seq = ++_muteChangeSeq;
+        _audioMuted = next;
+        PushHudState();
         try
         {
             await Task.Run(() => _shell.RustDesk.SetAudioMute(handle, next));
-            _audioMuted = next;
+            if (_rdSession != handle || seq != _muteChangeSeq) return;
             PushHudState();
         }
-        catch (KfrRdBridgeException error) { _window?.ShowNotice(error.Message); }
+        catch (KfrRdBridgeException error)
+        {
+            if (_rdSession == handle && seq == _muteChangeSeq)
+            {
+                _audioMuted = prev;
+                PushHudState();
+            }
+            _window?.ShowNotice(error.Message);
+        }
     }
 
     private void ToggleClipboard()
     {
+        if (!_capabilities.Clipboard)
+        {
+            _window?.ShowNotice("当前串流模式不支持剪贴板同步。");
+            return;
+        }
         _clipboardSyncEnabled = !_clipboardSyncEnabled;
         UpdateClipboardSync();
         PushHudState();
@@ -722,8 +1008,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             _ => 5,
         };
         _packetLossWarning = false;
-        SelectBitrate(next);
-        _window?.ShowNotice($"已降低码率上限至 {next} Mbps");
+        SelectBitrate(next, noticeOnSuccess: $"已降低码率上限至 {next} Mbps");
     }
 
     private void RetryConnection()
@@ -774,8 +1059,26 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         switch (chord)
         {
             case StreamKeyChord.Sas:
+                if (!_capabilities.Sas)
+                {
+                    _window?.ShowNotice("当前串流模式不支持发送 Ctrl + Alt + Del。");
+                    return;
+                }
                 ulong handle = _rdSession;
-                if (handle != 0) _ = Task.Run(() => _shell.RustDesk.SendSas(handle));
+                if (handle != 0)
+                {
+                    _ = Task.Run(() =>
+                    {
+                        try { _shell.RustDesk.SendSas(handle); }
+                        catch (KfrRdBridgeException error)
+                        {
+                            _dispatcher.TryEnqueue(() =>
+                            {
+                                if (_rdSession == handle) _window?.ShowNotice(error.Message);
+                            });
+                        }
+                    });
+                }
                 break;
             case StreamKeyChord.WinOrCmd:
                 input.SendKey(0xE05B, true, 0x08);
@@ -1023,14 +1326,14 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private void UpdateGamepadForwarding()
     {
         ulong handle = _rdSession;
-        if (AllowRemoteInput && MayControl && handle != 0)
+        if (AllowRemoteInput && MayControl && _capabilities.Gamepad && handle != 0)
             _gamepad.Start(handle);
         else
             _gamepad.Stop();
     }
 
     private void UpdateClipboardSync() =>
-        _clipboard?.SetEnabled(AllowRemoteInput && _clipboardSyncEnabled);
+        _clipboard?.SetEnabled(AllowRemoteInput && _clipboardSyncEnabled && _capabilities.Clipboard);
 
     private void PushHudState(string? status = null, bool? isHealthy = null, bool wake = false) =>
         _window?.UpdateHud(BuildHudState(status, isHealthy), wake);
@@ -1061,13 +1364,22 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         KeyboardMapping: _shell.KeyboardMapping,
         PacketLossWarning: _packetLossWarning,
         PacketLossHint: _packetLossWarning ? "丢帧·降码率" : null,
-        Hdr10Active: _hdr10Active);
+        Hdr10Active: _hdr10Active,
+        Capabilities: _capabilities,
+        StaleFrameWarning: _inputPausedForStaleFrame,
+        RenderedFps: _renderedFps,
+        RenderLatencyMs: _renderMs,
+        RxFps: _rxFps);
 
     private void StopRemoteSession()
     {
         _statsTimer.Stop();
         _mediaReady = false;
         _reconnecting = false;
+        _inputPausedForStaleFrame = false;
+        Volatile.Write(ref _lastVideoFrameTickMs, 0);
+        Volatile.Write(ref _lastPeerActivityTickMs, 0);
+        _lastLivenessCheckTickMs = 0;
         _lastPerfSampleMs = null;
         Task gamepadStop = _gamepad.StopAsync();
         _clipboard?.Dispose();

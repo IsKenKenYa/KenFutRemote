@@ -1169,10 +1169,7 @@ internal static class SettingsView
     private static string FormatEndpointProbe(KfrRdNetworkEndpointProbe? probe)
     {
         if (probe is null || !probe.Configured) return "未配置";
-        string status = probe.Reachable ? "可达" : "不可达";
-        string rtt = probe.RttMs is { } ms ? $" · {ms:F0} ms" : "";
-        string detail = string.IsNullOrWhiteSpace(probe.Detail) ? "" : $"（{probe.Detail.Trim()}）";
-        return $"{status}{rtt}{detail}";
+        return FormatProbeResult(probe.Reachable, probe.RttMs, probe.ProbeDepth, probe.Detail);
     }
 
     private static string FormatStunProbe(KfrRdStunProbe? probe)
@@ -1188,9 +1185,51 @@ internal static class SettingsView
     private static string FormatUdpRelayProbe(KfrRdUdpRelayProbe? probe)
     {
         if (probe is null || !probe.Configured) return "未配置";
-        string status = probe.Reachable ? "可达" : "不可达";
-        string detail = string.IsNullOrWhiteSpace(probe.Detail) ? "" : $"（{probe.Detail.Trim()}）";
-        return $"{status}{detail}";
+        return FormatProbeResult(probe.Reachable, probe.RttMs is { } ms ? (double)ms : null, probe.ProbeDepth, probe.Detail);
+    }
+
+    private static string FormatProbeResult(bool reachable, double? rttMs, string? probeDepth, string? detail)
+    {
+        string rtt = rttMs is { } ms ? $" · {ms:F0} ms" : "";
+        string trimmedDetail = detail?.Trim() ?? "";
+        string detailSuffix = trimmedDetail.Length > 0 ? $"（{trimmedDetail}）" : "";
+        string rawDepth = probeDepth?.Trim() ?? "";
+        string normalizedDepth = rawDepth.ToLowerInvariant();
+
+        if (!reachable)
+        {
+            if (trimmedDetail.Length > 0) return $"不可达{rtt}{detailSuffix}";
+            string reason = normalizedDepth switch
+            {
+                "handshake" or "udp_handshake" or "relay_handshake" or "tls_websocket" or "ws_handshake"
+                    or "wss_handshake" or "websocket_handshake" or "websocket" or "protocol_handshake" => "握手失败或无响应",
+                "tls_handshake" or "tls" => "TLS 握手失败",
+                "tcp_connect" or "tcp" => "TCP 连接失败",
+                "dns_only" or "dns" or "resolve" => "域名解析失败",
+                _ => "",
+            };
+            return reason.Length > 0 ? $"不可达（{reason}）" : "不可达";
+        }
+
+        string status = normalizedDepth switch
+        {
+            "" or "none" => "可达",
+            "handshake" or "udp_handshake" or "relay_handshake" or "tls_websocket" or "ws_handshake"
+                or "wss_handshake" or "websocket_handshake" or "websocket" or "protocol_handshake" => "握手正常",
+            "stun_binding" => "STUN 绑定正常",
+            "tls_handshake" or "tls" => "TLS 握手正常",
+            "http" or "http_get" or "http_bootstrap" => "接口响应正常",
+            "tcp_connect" or "tcp" => "TCP 连通（未验握手）",
+            "dns_only" or "dns" or "resolve" => "仅完成域名解析",
+            _ when normalizedDepth.Contains("handshake", StringComparison.Ordinal)
+                || normalizedDepth.Contains("websocket", StringComparison.Ordinal)
+                || normalizedDepth.Contains("echo", StringComparison.Ordinal)
+                || normalizedDepth.Contains("ping", StringComparison.Ordinal)
+                || normalizedDepth.Contains("pong", StringComparison.Ordinal)
+                || normalizedDepth.Contains("ack", StringComparison.Ordinal) => "握手正常",
+            _ => $"可达（{rawDepth}）",
+        };
+        return $"{status}{rtt}{detailSuffix}";
     }
 
     private static bool HasAnyDirectPath(KfrRdDirectPathsProbe? paths) =>

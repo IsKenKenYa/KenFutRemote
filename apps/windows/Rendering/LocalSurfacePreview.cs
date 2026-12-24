@@ -60,6 +60,9 @@ public sealed unsafe class LocalSurfacePreview : IDisposable
     public void RequestResize(uint w, uint h) =>
         Volatile.Read(ref _surface)?.RequestResize(w, h);
 
+    public void SetPaused(bool paused) =>
+        Volatile.Read(ref _surface)?.SetPaused(paused);
+
     public void Stop()
     {
         _running = false;
@@ -100,6 +103,11 @@ public sealed unsafe class LocalSurfacePreview : IDisposable
         {
             try
             {
+                if (_surface.IsPaused)
+                {
+                    Thread.Sleep(50);
+                    continue;
+                }
                 bool resized = _surface.ApplyPendingResize();
                 if (_dupl == IntPtr.Zero) { Thread.Sleep(60); EnsureDuplication(); continue; }
 

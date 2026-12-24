@@ -2,6 +2,7 @@
 // Single shared Hardware D3D11 + DXGI FLIP_DISCARD SwapChain + Aspect-Fit HLSL presenter.
 // Used by BOTH local DXGI loopback AND live remote D3D11VA hardware-decoded streams.
 
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -116,6 +117,8 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     private AutoResetEvent? _presentWake;
     private Thread? _presentThread;
     private volatile bool _disposed;
+    private volatile bool _paused;
+    private int _forceRedrawOnResume;
     private int _resizeErrorReported;
     private Action<Exception>? _onResizeError;
     private IntPtr _hwnd;
@@ -126,6 +129,9 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     private ulong _initialAdapterLuid, _copyAdapterLuid, _frameSequence;
     private long _presentedSize;
     private D3D11_TEXTURE2D_DESC _frameDescription;
+
+    public bool IsPaused => _paused;
+    internal event Action<double>? FramePresented;
 
     internal (uint Width, uint Height) PresentedVideoSize
     {
@@ -275,11 +281,25 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
     internal void EnableIdleRedraw(Action<Exception> onError) => _onResizeError = onError;
 
+    /// <summary>窗口最小化时暂停着色器绘制与交换链呈现，恢复后立即重绘最新帧。</summary>
+    public void SetPaused(bool paused)
+    {
+        bool wasPaused = _paused;
+        _paused = paused;
+        if (wasPaused && !paused && !_disposed)
+        {
+            Volatile.Write(ref _forceRedrawOnResume, 1);
+            bool hasFrame;
+            lock (_frameLock) hasFrame = _latestFrame is not null;
+            if (hasFrame) SignalPresent(startIfNeeded: true);
+        }
+    }
+
     public void RequestResize(uint width, uint height)
     {
         if (_disposed) return;
         Volatile.Write(ref _resizeRequest, new ResizeRequest(Math.Max(64u, width), Math.Max(64u, height)));
-        SignalPresent(startIfNeeded: false);
+        if (!_paused) SignalPresent(startIfNeeded: false);
     }
 
     private void SignalPresent(bool startIfNeeded)
@@ -318,11 +338,14 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
         bool redraw = false;
         while (wake.WaitOne() && !_disposed)
         {
+            if (_paused) continue;
             try
             {
                 lock (_renderLock)
                 {
                     if (_disposed) return;
+                    if (_paused) continue;
+                    if (Interlocked.Exchange(ref _forceRedrawOnResume, 0) != 0) redraw = true;
                     ulong luid;
                     lock (_frameLock) luid = _copyAdapterLuid;
                     if (luid != 0 && (Device == IntPtr.Zero || GetAdapterLuid() != luid))
@@ -334,6 +357,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
                         if (_latestFrame is null || (!redraw && presentedSequence == _frameSequence)) continue;
                     WaitFrameLatency(16);
                     if (_disposed) return;
+                    if (_paused) continue;
                     IntPtr srv, mutex;
                     uint width, height;
                     ulong sequence;
@@ -354,6 +378,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
                         Marshal.AddRef(mutex);
                         Marshal.AddRef(srv);
                     }
+                    long presentStart = Stopwatch.GetTimestamp();
                     try
                     {
                         Marshal.ThrowExceptionForHR(PresentSrv(srv, width, height, vsync: false, mutex: mutex));
@@ -363,9 +388,14 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
                         Marshal.Release(srv);
                         Marshal.Release(mutex);
                     }
-                    presentedSequence = sequence;
-                    Volatile.Write(ref _presentedSize, ((long)width << 32) | height);
-                    redraw = false;
+                    if (!_paused)
+                    {
+                        double presentMs = (Stopwatch.GetTimestamp() - presentStart) * 1000.0 / Stopwatch.Frequency;
+                        presentedSequence = sequence;
+                        Volatile.Write(ref _presentedSize, ((long)width << 32) | height);
+                        redraw = false;
+                        FramePresented?.Invoke(presentMs);
+                    }
                 }
                 Volatile.Write(ref _resizeErrorReported, 0);
             }
@@ -421,6 +451,11 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
     private int PresentSrv(IntPtr srv, uint srcW, uint srcH, bool vsync, IntPtr mutex)
     {
+        if (_paused)
+        {
+            if (mutex != IntPtr.Zero) ReleaseFrame(mutex);
+            return 0;
+        }
         try
         {
             if (_backBufferRtv == IntPtr.Zero || srv == IntPtr.Zero || _swapChain1 == IntPtr.Zero) return -1;
@@ -434,6 +469,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
                 ReleaseFrame(mutex);
             }
         }
+        if (_paused) return 0;
         uint syncInterval = (IsHwndMode && AllowTearing && !vsync) ? 0u : 1u;
         uint presentFlags = (syncInterval == 0u && AllowTearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
         var scVtbl = VTable(_swapChain1);
@@ -468,9 +504,12 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
 
     internal bool PresentRustDeskFrame(IntPtr sharedHandle, uint width, uint height, ulong adapterLuid)
     {
+        if (_disposed) return false;
+        if (_paused && Volatile.Read(ref _presentedSize) != 0) return true;
         lock (_frameLock)
         {
             if (_disposed) return false;
+            if (_paused && _latestFrame is not null) return true;
             if (width == 0 || height == 0) throw new InvalidOperationException("远端画面尺寸无效。");
             ulong luid = adapterLuid != 0 ? adapterLuid : _initialAdapterLuid;
             EnsureCopyDevice(luid);
@@ -478,7 +517,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
             try { if (!CacheFrame(borrowed, width, height)) return false; }
             finally { Marshal.Release(borrowed); }
         }
-        SignalPresent(startIfNeeded: true);
+        if (!_paused) SignalPresent(startIfNeeded: true);
         return true;
     }
 

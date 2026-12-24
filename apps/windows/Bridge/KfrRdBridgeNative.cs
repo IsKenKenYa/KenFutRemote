@@ -126,6 +126,32 @@ public sealed record KfrRdLocalIdentity(
     internal string DisplayDeviceId => FormattedId ?? KfrRdBridgeClient.FormatDeviceId(DeviceId);
 }
 
+public sealed record KfrRdSessionCapabilities(
+    [property: JsonPropertyName("live_fps_switch")] bool LiveFpsSwitch = true,
+    [property: JsonPropertyName("live_display_switch")] bool LiveDisplaySwitch = true,
+    [property: JsonPropertyName("live_privacy_mode")] bool LivePrivacyMode = true,
+    [property: JsonPropertyName("live_bitrate_switch")] bool LiveBitrateSwitch = true,
+    [property: JsonPropertyName("clipboard")] bool Clipboard = true,
+    [property: JsonPropertyName("sas")] bool Sas = true,
+    [property: JsonPropertyName("gamepad")] bool Gamepad = false)
+{
+    public static KfrRdSessionCapabilities DefaultRustDesk { get; } = new();
+
+    public static KfrRdSessionCapabilities DefaultMoonlight { get; } = new(
+        LiveFpsSwitch: false,
+        LiveDisplaySwitch: false,
+        LivePrivacyMode: false,
+        LiveBitrateSwitch: false,
+        Clipboard: false,
+        Sas: false,
+        Gamepad: true);
+
+    internal static KfrRdSessionCapabilities Resolve(KfrRdSessionCapabilities? reported, string? engine) =>
+        reported ?? (string.Equals(engine, KfrRdPreferredEngine.ApolloMoonlight, StringComparison.Ordinal)
+            ? DefaultMoonlight
+            : DefaultRustDesk);
+}
+
 public sealed record KfrRdSessionStats(
     [property: JsonPropertyName("fps")] double Fps,
     [property: JsonPropertyName("rtt_ms")] double RttMs,
@@ -143,9 +169,14 @@ public sealed record KfrRdSessionStats(
     [property: JsonPropertyName("ceiling_reason")] string? CeilingReason = null,
     [property: JsonPropertyName("engine")] string? Engine = null,
     [property: JsonPropertyName("engine_fallback_reason")] string? EngineFallbackReason = null,
-    [property: JsonPropertyName("udp_video_frames_dropped")] ulong? UdpVideoFramesDropped = null)
+    [property: JsonPropertyName("udp_video_frames_dropped")] ulong? UdpVideoFramesDropped = null,
+    [property: JsonPropertyName("capabilities")] KfrRdSessionCapabilities? Capabilities = null,
+    [property: JsonPropertyName("rx_fps")] int? RxFps = null,
+    [property: JsonPropertyName("last_frame_age_ms")] ulong? LastFrameAgeMs = null,
+    [property: JsonPropertyName("last_peer_activity_age_ms")] ulong? LastPeerActivityAgeMs = null)
 {
     internal string? EngineLabel => KfrRdPreferredEngine.SessionLabel(Engine, EngineFallbackReason);
+    internal KfrRdSessionCapabilities EffectiveCapabilities => KfrRdSessionCapabilities.Resolve(Capabilities, Engine);
 }
 
 internal sealed record KfrRdPreferredEngine([property: JsonPropertyName("engine")] string Engine)
@@ -261,6 +292,7 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("is_local")] bool? IsLocal = null,
     [property: JsonPropertyName("engine")] string? Engine = null,
     [property: JsonPropertyName("engine_fallback_reason")] string? EngineFallbackReason = null,
+    [property: JsonPropertyName("capabilities")] KfrRdSessionCapabilities? Capabilities = null,
     [property: JsonPropertyName("png_base64")] string? PngBase64 = null,
     [property: JsonPropertyName("enabled")] bool? Enabled = null,
     [property: JsonPropertyName("controller_number")] ushort? ControllerNumber = null,
@@ -341,7 +373,8 @@ public sealed record KfrRdNetworkEndpointProbe(
     [property: JsonPropertyName("configured")] bool Configured = false,
     [property: JsonPropertyName("reachable")] bool Reachable = false,
     [property: JsonPropertyName("rtt_ms")] double? RttMs = null,
-    [property: JsonPropertyName("detail")] string? Detail = null);
+    [property: JsonPropertyName("detail")] string? Detail = null,
+    [property: JsonPropertyName("probe_depth")] string? ProbeDepth = null);
 
 public sealed record KfrRdStunProbe(
     [property: JsonPropertyName("configured")] bool Configured = false,
@@ -353,7 +386,9 @@ public sealed record KfrRdStunProbe(
 public sealed record KfrRdUdpRelayProbe(
     [property: JsonPropertyName("configured")] bool Configured = false,
     [property: JsonPropertyName("reachable")] bool Reachable = false,
-    [property: JsonPropertyName("detail")] string? Detail = null);
+    [property: JsonPropertyName("detail")] string? Detail = null,
+    [property: JsonPropertyName("rtt_ms")] ulong? RttMs = null,
+    [property: JsonPropertyName("probe_depth")] string? ProbeDepth = null);
 
 public sealed record KfrRdDirectPathsProbe(
     [property: JsonPropertyName("usb_wired")] int UsbWired = 0,
