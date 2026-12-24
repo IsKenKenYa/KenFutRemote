@@ -12,6 +12,7 @@ internal enum SleepPreventionMode { Off, Always, AcPowerOnly }
 internal sealed class AppShellController : IDisposable
 {
     public const string LocalSelfId = "local-this-windows";
+    private readonly object _prefsGate = new();
     private WinUiPreferences _preferences;
     private Task _pendingSave = Task.CompletedTask;
     private readonly SemaphoreSlim _startupChange = new(1);
@@ -69,6 +70,7 @@ internal sealed class AppShellController : IDisposable
         set => SavePreferences(_preferences with { PreferredCodec = value });
     }
     public int TargetFps => _preferences.TargetFps;
+    public long LastUpdateCheckUnixMs => _preferences.LastUpdateCheckUnixMs;
     public string? StartupPreferenceError { get; }
     public event Action<KeyboardMapping>? KeyboardMappingChanged;
     public event Action<ElementTheme>? ThemeChanged;
@@ -113,21 +115,28 @@ internal sealed class AppShellController : IDisposable
         if (!_closing) _sleepAssertion.Update(SleepPreventionMode, _hasActiveSession);
     }
 
-    private Task SavePreferences(WinUiPreferences next, Action? apply = null)
+    private Task SavePreferences(WinUiPreferences next, Action? apply = null) =>
+        UpdatePreferences(_ => next, apply);
+
+    private Task UpdatePreferences(Func<WinUiPreferences, WinUiPreferences> transform, Action? apply = null)
     {
-        if (_preferences == next) return _pendingSave;
-        _preferences = next;
-        // 在后台按界面变更顺序保存完整设置。
-        _pendingSave = _pendingSave.ContinueWith(_ =>
+        lock (_prefsGate)
         {
-            apply?.Invoke();
-            try { next.Save(); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            var next = transform(_preferences);
+            if (_preferences == next) return _pendingSave;
+            _preferences = next;
+            // 在后台按界面变更顺序保存完整设置。
+            _pendingSave = _pendingSave.ContinueWith(_ =>
             {
-                PreferenceSaveFailed?.Invoke();
-            }
-        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
-        return _pendingSave;
+                apply?.Invoke();
+                try { next.Save(); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    PreferenceSaveFailed?.Invoke();
+                }
+            }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+            return _pendingSave;
+        }
     }
 
     public async Task SetAutoStartEnabledAsync(bool enabled)
@@ -179,6 +188,51 @@ internal sealed class AppShellController : IDisposable
         SavePreferences(_preferences with { AppTheme = theme });
         ThemeChanged?.Invoke(theme);
     }
+
+    public string? GetWakeOnLanMac(string deviceId) =>
+        !string.IsNullOrWhiteSpace(deviceId) &&
+        _preferences.DeviceWakeOnLanMacs.TryGetValue(deviceId, out var mac) &&
+        WakeOnLanAddress.Normalize(mac) is { } normalized
+            ? normalized
+            : null;
+
+    public bool SetWakeOnLanMac(string deviceId, string? rawMac)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return false;
+        string trimmed = (rawMac ?? "").Trim();
+        var nextMacs = new Dictionary<string, string>(_preferences.DeviceWakeOnLanMacs, StringComparer.Ordinal);
+        if (trimmed.Length == 0)
+        {
+            if (!nextMacs.Remove(deviceId)) return true;
+            SavePreferences(_preferences with { DeviceWakeOnLanMacs = nextMacs });
+            return true;
+        }
+        if (WakeOnLanAddress.Normalize(trimmed) is not { } normalized) return false;
+        if (nextMacs.TryGetValue(deviceId, out var existing) &&
+            string.Equals(existing, normalized, StringComparison.Ordinal))
+            return true;
+        nextMacs[deviceId] = normalized;
+        SavePreferences(_preferences with { DeviceWakeOnLanMacs = nextMacs });
+        return true;
+    }
+
+    public Task SendWakeOnLanAsync(string deviceId, string? broadcastIp = null, ushort port = 9)
+    {
+        string mac = GetWakeOnLanMac(deviceId)
+            ?? throw new KfrRdBridgeException("请先为该设备配置 MAC 地址后再发送远程唤醒。");
+        return Task.Run(() => RustDesk.SendWakeOnLan(mac, broadcastIp, port));
+    }
+
+    internal Task<AppUpdateCheckResult?> CheckForUpdatesIfDueAsync(CancellationToken cancellationToken = default) =>
+        AppUpdateChecker.CheckAutoIfDueAsync(
+            LastUpdateCheckUnixMs,
+            unixMs => UpdatePreferences(prefs => prefs with { LastUpdateCheckUnixMs = unixMs }),
+            cancellationToken);
+
+    internal Task<AppUpdateCheckResult> CheckForUpdatesManualAsync(CancellationToken cancellationToken = default) =>
+        AppUpdateChecker.CheckForUpdatesAsync(
+            unixMs => UpdatePreferences(prefs => prefs with { LastUpdateCheckUnixMs = unixMs }),
+            cancellationToken);
 
     public DeviceItem LocalDeviceItem => new()
     {

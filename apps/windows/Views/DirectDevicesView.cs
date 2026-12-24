@@ -27,7 +27,10 @@ internal static class DirectDevicesView
         Action<DeviceItem> onConnect,
         Action<DeviceItem> onRemove,
         Func<Task> onRefresh,
-        out Action<IEnumerable<DeviceItem>> update)
+        out Action<IEnumerable<DeviceItem>> update,
+        Func<string, string?>? getWakeOnLanMac = null,
+        Action<DeviceItem>? onEditDevice = null,
+        Action<DeviceItem>? onWakeOnLan = null)
     {
         // ===== 上半卡：添加直连或常用设备 =====
         var addHeader = new Border
@@ -186,13 +189,16 @@ internal static class DirectDevicesView
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
                 var badge = KfrIcons.PlatformBadge(device.Platform, 30);
                 badge.VerticalAlignment = VerticalAlignment.Center;
                 row.Children.Add(badge);
 
                 string idText = device.FormattedId ?? KfrRdBridgeClient.FormatDeviceId(device.Id);
+                string? savedMac = getWakeOnLanMac?.Invoke(device.Id);
+                string metaText = string.IsNullOrWhiteSpace(savedMac)
+                    ? $"{device.PlatformDisplayName} · {idText}"
+                    : $"{device.PlatformDisplayName} · {idText} · MAC {savedMac}";
                 var info = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
                 info.Children.Add(new TextBlock
                 {
@@ -202,7 +208,7 @@ internal static class DirectDevicesView
                     Foreground = UiFactory.SubtleText,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                 });
-                var meta = UiFactory.Caption($"{device.PlatformDisplayName} · {idText}", wrap: false);
+                var meta = UiFactory.Caption(metaText, wrap: false);
                 meta.FontFamily = UiFactory.MonoFont;
                 info.Children.Add(meta);
                 Grid.SetColumn(info, 1);
@@ -212,16 +218,31 @@ internal static class DirectDevicesView
                 Grid.SetColumn(status, 2);
                 row.Children.Add(status);
 
-                var connectItemBtn = UiFactory.SecondaryButton("连接", (_, _) => onConnect(device));
-                connectItemBtn.VerticalAlignment = VerticalAlignment.Center;
-                Grid.SetColumn(connectItemBtn, 3);
-                row.Children.Add(connectItemBtn);
+                var actionsStack = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 6,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                if (!device.IsOnline && onWakeOnLan is not null)
+                {
+                    var wolBtn = UiFactory.SecondaryButton("远程唤醒 (WOL)", (_, _) => onWakeOnLan(device));
+                    actionsStack.Children.Add(wolBtn);
+                }
+                if (onEditDevice is not null)
+                {
+                    var editBtn = UiFactory.SecondaryButton("编辑", (_, _) => onEditDevice(device));
+                    ToolTipService.SetToolTip(editBtn, "编辑设备别名与远程唤醒 MAC 地址");
+                    actionsStack.Children.Add(editBtn);
+                }
+                actionsStack.Children.Add(UiFactory.SecondaryButton("连接", (_, _) => onConnect(device)));
 
                 var removeItemBtn = UiFactory.SecondaryButton("移除", (_, _) => onRemove(device));
                 removeItemBtn.Foreground = UiFactory.DangerRed;
-                removeItemBtn.VerticalAlignment = VerticalAlignment.Center;
-                Grid.SetColumn(removeItemBtn, 4);
-                row.Children.Add(removeItemBtn);
+                actionsStack.Children.Add(removeItemBtn);
+
+                Grid.SetColumn(actionsStack, 3);
+                row.Children.Add(actionsStack);
 
                 rowsPanel.Children.Add(new Border
                 {

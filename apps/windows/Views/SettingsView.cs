@@ -1,6 +1,7 @@
 // KenFutRemote Windows Native Shell (AGPL-3.0-only)
 // WinUI 3 七页签设置页（SelectorBar 风格页签 + SettingsCard 卡片行）。
 
+using System.Diagnostics;
 using KenFutRemote.WinUI.Bridge;
 using KenFutRemote.WinUI.Models;
 using Microsoft.UI.Text;
@@ -45,9 +46,11 @@ internal static class SettingsView
         new("系统快捷键透传", "Alt+Tab Win 快捷键", 3, "快捷键"),
         new("服务器地址与接入码", "kfr:// 同步配置 bootstrap", 4, "服务器"),
         new("手动服务器与服务端公钥", "ID 中继 API 公钥 连通性自检", 4, "服务器"),
+        new("网络与链路体检", "网络 体检 STUN 中继 隧道 直连 diagnose", 5, "网络与链路体检"),
         new("详细诊断日志与性能记录", "日志 采样 帧率 诊断", 5, "记录（默认关闭）"),
         new("导出脱敏诊断包", "导出 排障 诊断包", 5, "导出"),
         new("硬件信息", "GPU 显存 显示器 D3D11", 5, "硬件信息"),
+        new("检查更新", "版本 更新 升级 release update", 6, ""),
         new("版本与第三方许可", "关于 版本 协议 license", 6, ""),
     ];
 
@@ -69,7 +72,7 @@ internal static class SettingsView
             3 => BuildKeyboardTab(shell),
             4 => BuildNetworkTab(shell.RustDesk, onServerConfigSaved),
             5 => BuildDiagnosticsTab(shell),
-            _ => BuildAboutTab(),
+            _ => BuildAboutTab(shell),
         };
 
         void SwitchTab(int tab, string? focusGroupTitle = null)
@@ -1026,7 +1029,10 @@ internal static class SettingsView
         var diag = shell.Diagnostics;
         var panel = new StackPanel { Spacing = 4 };
 
-        panel.Children.Add(UiFactory.SettingsGroupTitle("记录（默认关闭）", isFirst: true));
+        panel.Children.Add(UiFactory.SettingsGroupTitle("网络与链路体检", isFirst: true));
+        panel.Children.Add(BuildNetworkDoctorSection(shell.RustDesk));
+
+        panel.Children.Add(UiFactory.SettingsGroupTitle("记录（默认关闭）"));
         var verboseToggle = UiFactory.SettingsToggle(diag.VerboseLoggingEnabled);
         verboseToggle.Toggled += async (_, _) =>
         {
@@ -1083,10 +1089,136 @@ internal static class SettingsView
         return panel;
     }
 
-    private static FrameworkElement BuildAboutTab()
+    private static FrameworkElement BuildNetworkDoctorSection(KfrRdBridgeClient bridge)
+    {
+        var root = new StackPanel { Spacing = 8 };
+        var startButton = UiFactory.PrimaryButton("开始体检");
+        var feedback = UiFactory.Caption("");
+        feedback.Visibility = Visibility.Collapsed;
+        var detailsBody = new StackPanel { Spacing = 6 };
+        var detailsCard = UiFactory.Card(detailsBody, new Thickness(16, 12, 16, 12));
+        detailsCard.Visibility = Visibility.Collapsed;
+
+        bool busy = false;
+        startButton.Click += async (_, _) =>
+        {
+            if (busy) return;
+            busy = true;
+            startButton.IsEnabled = false;
+            startButton.Content = "体检中…";
+            feedback.Text = "正在检测服务器、STUN 反射地址、中继隧道与本地直连路径…";
+            feedback.Foreground = UiFactory.MutedText;
+            feedback.Visibility = Visibility.Visible;
+            try
+            {
+                var report = await bridge.DiagnoseNetworkAsync();
+                detailsBody.Children.Clear();
+                detailsBody.Children.Add(BuildProbeRow("API 服务", FormatEndpointProbe(report.Api), ProbeBrush(report.Api?.Configured, report.Api?.Reachable)));
+                detailsBody.Children.Add(BuildProbeRow("STUN 反射探测", FormatStunProbe(report.Stun), ProbeBrush(report.Stun?.Configured, report.Stun?.Reachable)));
+                detailsBody.Children.Add(BuildProbeRow("UDP 中继", FormatUdpRelayProbe(report.UdpRelay), ProbeBrush(report.UdpRelay?.Configured, report.UdpRelay?.Reachable)));
+                detailsBody.Children.Add(BuildProbeRow("HTTPS 隧道中继", FormatEndpointProbe(report.WsRelay), ProbeBrush(report.WsRelay?.Configured, report.WsRelay?.Reachable)));
+                detailsBody.Children.Add(BuildProbeRow("本地直连路径", FormatDirectPaths(report.DirectPaths), HasAnyDirectPath(report.DirectPaths) ? UiFactory.SuccessText : UiFactory.MutedText));
+                detailsBody.Children.Add(BuildProbeRow("本机宿主组件", FormatHostReady(report.HostReady), UiFactory.SubtleText));
+
+                string summaryText = string.IsNullOrWhiteSpace(report.Summary) ? "已完成网络与链路体检。" : report.Summary.Trim();
+                detailsBody.Children.Add(new Border { Height = 1, Background = UiFactory.CardBorder, Margin = new Thickness(0, 4, 0, 4) });
+                detailsBody.Children.Add(BuildProbeRow("诊断建议", summaryText, UiFactory.SubtleText));
+
+                if (report.CheckedAtUnixMs > 0)
+                {
+                    string checkedAt = DateTimeOffset.FromUnixTimeMilliseconds(report.CheckedAtUnixMs)
+                        .ToLocalTime()
+                        .ToString("yyyy-MM-dd HH:mm:ss");
+                    detailsBody.Children.Add(UiFactory.Caption($"体检时间：{checkedAt}"));
+                }
+
+                detailsCard.Visibility = Visibility.Visible;
+                feedback.Visibility = Visibility.Collapsed;
+                startButton.Content = "重新体检";
+            }
+            catch (KfrRdBridgeException error)
+            {
+                feedback.Text = error.Message;
+                feedback.Foreground = UiFactory.DangerRed;
+                feedback.Visibility = Visibility.Visible;
+                startButton.Content = "开始体检";
+            }
+            finally
+            {
+                busy = false;
+                startButton.IsEnabled = true;
+            }
+        };
+
+        root.Children.Add(UiFactory.SettingsCard(
+            "\uE968",
+            "网络与链路体检",
+            "一键检测 API、STUN 反射地址、UDP/HTTPS 中继、本地直连路径与宿主组件状态",
+            startButton));
+        root.Children.Add(feedback);
+        root.Children.Add(detailsCard);
+        return root;
+    }
+
+    private static Grid BuildProbeRow(string label, string value, Microsoft.UI.Xaml.Media.SolidColorBrush valueBrush) =>
+        UiFactory.KeyValueRow(label, value, valueBrush);
+
+    private static Microsoft.UI.Xaml.Media.SolidColorBrush ProbeBrush(bool? configured, bool? reachable) =>
+        configured != true ? UiFactory.MutedText : (reachable == true ? UiFactory.SuccessText : UiFactory.DangerRed);
+
+    private static string FormatEndpointProbe(KfrRdNetworkEndpointProbe? probe)
+    {
+        if (probe is null || !probe.Configured) return "未配置";
+        string status = probe.Reachable ? "可达" : "不可达";
+        string rtt = probe.RttMs is { } ms ? $" · {ms:F0} ms" : "";
+        string detail = string.IsNullOrWhiteSpace(probe.Detail) ? "" : $"（{probe.Detail.Trim()}）";
+        return $"{status}{rtt}{detail}";
+    }
+
+    private static string FormatStunProbe(KfrRdStunProbe? probe)
+    {
+        if (probe is null || !probe.Configured) return "未配置";
+        string status = probe.Reachable ? "可达" : "不可达";
+        string rtt = probe.RttMs is { } ms ? $" · {ms:F0} ms" : "";
+        string addr = string.IsNullOrWhiteSpace(probe.ReflexiveAddr) ? "" : $" · 反射地址 {probe.ReflexiveAddr.Trim()}";
+        string detail = string.IsNullOrWhiteSpace(probe.Detail) ? "" : $"（{probe.Detail.Trim()}）";
+        return $"{status}{rtt}{addr}{detail}";
+    }
+
+    private static string FormatUdpRelayProbe(KfrRdUdpRelayProbe? probe)
+    {
+        if (probe is null || !probe.Configured) return "未配置";
+        string status = probe.Reachable ? "可达" : "不可达";
+        string detail = string.IsNullOrWhiteSpace(probe.Detail) ? "" : $"（{probe.Detail.Trim()}）";
+        return $"{status}{detail}";
+    }
+
+    private static bool HasAnyDirectPath(KfrRdDirectPathsProbe? paths) =>
+        paths is not null && (paths.UsbWired > 0 || paths.LanV4 > 0 || paths.TailscaleVip > 0 || paths.GlobalIpv6 > 0);
+
+    private static string FormatDirectPaths(KfrRdDirectPathsProbe? paths)
+    {
+        if (paths is null) return "未检测到";
+        var available = new List<string>(4);
+        if (paths.UsbWired > 0) available.Add(paths.UsbWired > 1 ? $"USB 有线 ×{paths.UsbWired}" : "USB 有线");
+        if (paths.LanV4 > 0) available.Add(paths.LanV4 > 1 ? $"局域网 IPv4 ×{paths.LanV4}" : "局域网 IPv4");
+        if (paths.TailscaleVip > 0) available.Add(paths.TailscaleVip > 1 ? $"虚拟网 VIP ×{paths.TailscaleVip}" : "虚拟网 VIP");
+        if (paths.GlobalIpv6 > 0) available.Add(paths.GlobalIpv6 > 1 ? $"公网 IPv6 ×{paths.GlobalIpv6}" : "公网 IPv6");
+        return available.Count > 0 ? string.Join(" · ", available) : "未检测到直连路径";
+    }
+
+    private static string FormatHostReady(KfrRdHostReadyProbe? host)
+    {
+        if (host is null) return "未知";
+        string easyTier = host.EasyTierRunning ? "运行中" : (host.EasyTierAvailable ? "已安装未运行" : "未安装");
+        string apollo = host.ApolloRunning ? "运行中" : (host.ApolloAvailable ? "已安装未运行" : "未安装");
+        return $"智能组网：{easyTier} · 高清串流宿主：{apollo}";
+    }
+
+    private static FrameworkElement BuildAboutTab(AppShellController shell)
     {
         var panel = new StackPanel { Spacing = 4 };
-        string version = typeof(SettingsView).Assembly.GetName().Version?.ToString(3) ?? "0.1.0";
+        string version = AppUpdateChecker.CurrentVersion;
         var copyFeedback = UiFactory.Caption("");
 
         var copyButton = UiFactory.SecondaryButton("复制版本信息", (_, _) =>
@@ -1097,6 +1229,77 @@ internal static class SettingsView
         });
         panel.Children.Add(UiFactory.SettingsCard(
             "\uE71D", "KenFutRemote", $"版本 {version} · AGPL-3.0-only", copyButton));
+
+        var updateStatus = UiFactory.Caption($"当前版本 v{version}（自动每 24 小时检查一次）");
+        var checkUpdateButton = UiFactory.PrimaryButton("检查更新");
+        var downloadButton = UiFactory.SecondaryButton("前往下载");
+        downloadButton.Visibility = Visibility.Collapsed;
+        string? downloadUrl = null;
+        bool checkingUpdate = false;
+
+        void ApplyUpdateResult(AppUpdateCheckResult result)
+        {
+            updateStatus.Text = result.Message;
+            updateStatus.Foreground = result.Status switch
+            {
+                UpdateCheckStatus.UpdateAvailable => UiFactory.AccentText,
+                UpdateCheckStatus.UpToDate => UiFactory.SuccessText,
+                _ => UiFactory.DangerRed,
+            };
+            downloadUrl = result.DownloadUrl;
+            downloadButton.Visibility = result.Status == UpdateCheckStatus.UpdateAvailable &&
+                                        AppUpdateChecker.IsSafeHttpsUrl(downloadUrl)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+
+        if (AppUpdateChecker.LastResult is { } cachedResult)
+        {
+            ApplyUpdateResult(cachedResult);
+        }
+
+        checkUpdateButton.Click += async (_, _) =>
+        {
+            if (checkingUpdate) return;
+            checkingUpdate = true;
+            checkUpdateButton.IsEnabled = false;
+            checkUpdateButton.Content = "检查中…";
+            updateStatus.Text = "正在从 GitHub Release 检查最新版本…";
+            updateStatus.Foreground = UiFactory.MutedText;
+            try
+            {
+                var result = await shell.CheckForUpdatesManualAsync();
+                ApplyUpdateResult(result);
+            }
+            finally
+            {
+                checkingUpdate = false;
+                checkUpdateButton.Content = "检查更新";
+                checkUpdateButton.IsEnabled = true;
+            }
+        };
+
+        downloadButton.Click += (_, _) =>
+        {
+            if (!AppUpdateChecker.IsSafeHttpsUrl(downloadUrl)) return;
+            try
+            {
+                using var process = Process.Start(new ProcessStartInfo(downloadUrl!) { UseShellExecute = true });
+            }
+            catch (Exception error)
+            {
+                updateStatus.Text = $"无法打开下载链接：{error.Message}";
+                updateStatus.Foreground = UiFactory.DangerRed;
+            }
+        };
+
+        var updateButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        updateButtons.Children.Add(checkUpdateButton);
+        updateButtons.Children.Add(downloadButton);
+        panel.Children.Add(UiFactory.SettingsCard(
+            "\uE895", "软件更新", "检查 GitHub Releases 最新正式版本与安装包", updateButtons));
+        updateStatus.Margin = new Thickness(4, 2, 0, 6);
+        panel.Children.Add(updateStatus);
 
         var licenseButton = UiFactory.SecondaryButton("查看", async (sender, _) =>
         {

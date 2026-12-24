@@ -41,8 +41,7 @@ public sealed partial class MainWindow : Window
     private Action<KfrRdLocalIdentity>? _updateAssistIdentity;
     private bool _incomingPrivacyRequested;
     private bool _ownedExpanded = true, _assistExpanded = true;
-    private ActiveStreamSession? _activeSession;
-    private RemoteStreamSessionController? _streamWindow;
+    private readonly Dictionary<string, (ActiveStreamSession Session, RemoteStreamSessionController Controller)> _streamSessions = new(StringComparer.Ordinal);
 
     internal MainWindow(AppShellController controller)
     {
@@ -63,14 +62,20 @@ public sealed partial class MainWindow : Window
                 _exitRequested = true;
                 Close();
             }),
-            onPowerChanged: _ctrl.RefreshSleepPrevention);
+            onPowerChanged: _ctrl.RefreshSleepPrevention,
+            getQuickConnectDevices: GetTrayQuickConnectDevices,
+            onQuickConnect: deviceId => DispatcherQueue.TryEnqueue(() => QuickConnectFromTray(deviceId)));
         RefreshAll();
         RebuildOnboardingBanner();
         _ctrl.RustDesk.EventReceived += OnRustDeskEvent;
         _ctrl.ThemeChanged += ApplyRequestedTheme;
         _ctrl.PreferenceSaveFailed += OnPreferenceSaveFailed;
         _ctrl.IncomingPrivacyPreferenceChanged += UpdateIncomingPrivacy;
-        ShellRoot.Loaded += async (_, _) => await RefreshServerStateAsync(showPeerError: true);
+        ShellRoot.Loaded += async (_, _) =>
+        {
+            _ = _ctrl.CheckForUpdatesIfDueAsync();
+            await RefreshServerStateAsync(showPeerError: true);
+        };
         AppWindow.Closing += async (_, args) =>
         {
             if (_allowClose) return;
@@ -89,7 +94,7 @@ public sealed partial class MainWindow : Window
             _ctrl.ThemeChanged -= ApplyRequestedTheme;
             _ctrl.PreferenceSaveFailed -= OnPreferenceSaveFailed;
             _ctrl.IncomingPrivacyPreferenceChanged -= UpdateIncomingPrivacy;
-            _streamWindow = null;
+            _streamSessions.Clear();
             var windows = _sessions.ToArray();
             try
             {
@@ -186,10 +191,16 @@ public sealed partial class MainWindow : Window
     private void RebuildSidebar()
     {
         SidebarHostStatusHost.Children.Clear();
-        if (_activeSession is not null)
+        if (_streamSessions.Count > 0)
         {
-            SidebarHostStatusHost.Children.Add(SidebarRenderer.BuildSessionCard(
-                _activeSession.Device, () => _streamWindow?.Activate()));
+            var sessionsStack = new StackPanel { Spacing = 4 };
+            foreach (var (session, controller) in _streamSessions.Values)
+            {
+                var targetController = controller;
+                sessionsStack.Children.Add(SidebarRenderer.BuildSessionCard(
+                    session.Device, () => targetController.Activate()));
+            }
+            SidebarHostStatusHost.Children.Add(sessionsStack);
         }
 
         OwnedDevicesPanel.Children.Clear();
@@ -231,23 +242,32 @@ public sealed partial class MainWindow : Window
             case RouteKind.DeviceDetail:
                 var device = _ctrl.RustDeskPeers.FirstOrDefault(item => item.Id == _selectedDeviceId) ?? _ctrl.LocalDeviceItem;
                 bool local = device.Id == AppShellController.LocalSelfId;
+                ActiveStreamSession? openSession = _streamSessions.TryGetValue(device.Id, out var sessionEntry)
+                    ? sessionEntry.Session
+                    : null;
                 HeaderLeftHost.Children.Add(KfrIcons.PlatformBadge(device.Platform, 28));
                 HeaderLeftHost.Children.Add(DeviceStageView.BuildTitle(device, 16));
                 MainStageHost.Children.Add(DeviceStageView.BuildDetail(
-                    device, _activeSession?.Device.Id == device.Id ? _activeSession : null, local,
+                    device, openSession, local,
                     (item, mode) => _ = ConnectDeviceAsync(item, mode),
-                    () => _streamWindow?.Activate(), DisconnectActiveSession,
-                    item => _ = ChangeRustDeskPeerAsync("remove_peer", new { id = item.Id }),
+                    () => FocusDeviceSession(device.Id),
+                    () => DisconnectDeviceSession(device.Id),
+                    item => _ = RemoveRustDeskPeerAsync(item),
                     item => _ = ChangeRustDeskPeerAsync("set_peer_favorite",
                         new { id = item.Id, favorite = !item.IsFavorite }),
-                    item => _ = EditRustDeskAliasAsync(item)));
+                    item => _ = EditRustDeskAliasAsync(item),
+                    wakeOnLanMac: local ? null : _ctrl.GetWakeOnLanMac(device.Id),
+                    onWakeOnLan: local ? null : item => _ = SendWakeOnLanAsync(item)));
                 break;
             case RouteKind.AllDevices:
                 HeaderLeftHost.Children.Add(UiFactory.Title("全部设备", 16));
                 MainStageHost.Children.Add(DeviceStageView.BuildAllDevices(
                     _ctrl.RustDeskPeers.Prepend(_ctrl.LocalDeviceItem), SelectDevice,
                     (item, mode) => _ = ConnectDeviceAsync(item, mode),
-                    _allDevicesSearchQuery, query => _allDevicesSearchQuery = query, out _updateAllDevices));
+                    _allDevicesSearchQuery, query => _allDevicesSearchQuery = query, out _updateAllDevices,
+                    isSessionOpen: IsDeviceSessionOpen,
+                    onEditAddressBook: item => _ = EditRustDeskAliasAsync(item),
+                    onWakeOnLan: item => _ = SendWakeOnLanAsync(item)));
                 break;
             case RouteKind.DirectDevices:
                 HeaderLeftHost.Children.Add(UiFactory.Title("直连设备", 16));
@@ -279,9 +299,12 @@ public sealed partial class MainWindow : Window
                             _ = ChangeRustDeskPeerAsync("set_peer_alias", new { id = target, alias });
                     },
                     item => _ = ConnectDeviceAsync(item, KfrRdSessionMode.Control),
-                    item => _ = ChangeRustDeskPeerAsync("remove_peer", new { id = item.Id }),
+                    item => _ = RemoveRustDeskPeerAsync(item),
                     () => RefreshRustDeskPeersAsync(showError: true),
-                    out _updateDirectDevices));
+                    out _updateDirectDevices,
+                    getWakeOnLanMac: _ctrl.GetWakeOnLanMac,
+                    onEditDevice: item => _ = EditRustDeskAliasAsync(item),
+                    onWakeOnLan: item => _ = SendWakeOnLanAsync(item)));
                 break;
             case RouteKind.RemoteAssist:
                 HeaderLeftHost.Children.Add(UiFactory.Title("远程协助", 16));
@@ -313,20 +336,46 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private bool IsDeviceSessionOpen(string deviceId) => _streamSessions.ContainsKey(deviceId);
+
+    private IReadOnlyList<TrayQuickConnectDevice> GetTrayQuickConnectDevices() =>
+        _ctrl.RustDeskPeers
+            .Where(item => item.IsOnline || item.IsFavorite)
+            .OrderByDescending(item => item.IsOnline)
+            .ThenByDescending(item => item.IsFavorite)
+            .ThenBy(item => item.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+            .Take(6)
+            .Select(item => new TrayQuickConnectDevice(item.Id, item.DisplayName))
+            .ToArray();
+
+    private void QuickConnectFromTray(string deviceId)
+    {
+        if (_closed) return;
+        var device = _ctrl.RustDeskPeers.FirstOrDefault(item => item.Id == deviceId);
+        if (device is null) return;
+        if (_streamSessions.TryGetValue(device.Id, out var existing))
+        {
+            existing.Controller.Activate();
+            return;
+        }
+        OpenSession(_ctrl.CreateSession(device, "", KfrRdSessionMode.Control));
+    }
+
     private async Task ConnectDeviceAsync(DeviceItem device, KfrRdSessionMode mode)
     {
         if (device.Id == AppShellController.LocalSelfId)
         {
-            if (_activeSession?.Device.Id == device.Id) _streamWindow?.Activate();
+            if (_streamSessions.TryGetValue(device.Id, out var localEntry)) localEntry.Controller.Activate();
             else OpenSession(_ctrl.CreateLocalPreview());
             return;
         }
-        if (_activeSession is { RdTarget: { } target } active && active.Device.Id == device.Id &&
-            _streamWindow is { } live &&
+        if (mode is KfrRdSessionMode.Control or KfrRdSessionMode.ViewOnly &&
+            _streamSessions.TryGetValue(device.Id, out var existing) &&
+            existing.Session.RdTarget is { } target &&
             (mode == KfrRdSessionMode.ViewOnly || (mode == KfrRdSessionMode.Control && target.Mode == KfrRdSessionMode.Control)))
         {
-            live.SetViewOnly(mode == KfrRdSessionMode.ViewOnly);
-            live.Activate();
+            existing.Controller.SetViewOnly(mode == KfrRdSessionMode.ViewOnly);
+            existing.Controller.Activate();
             return;
         }
         if (!string.IsNullOrWhiteSpace(_ctrl.RustDesk.AccountName))
@@ -360,8 +409,11 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        DisconnectActiveSession();
         string deviceId = session.Device.Id;
+        // 若同一设备已有旧远控窗（如从仅观看升级为控制模式），仅替换该设备窗口，保留其它并行会话。
+        if (_streamSessions.Remove(deviceId, out var previous))
+            _ = previous.Controller.RequestCloseAsync();
+
         var controller = new RemoteStreamSessionController(
             session,
             _ctrl,
@@ -372,8 +424,7 @@ public sealed partial class MainWindow : Window
             OpenToolSession,
             hasOpenToolWindows: () => _openToolDeviceIds.Values.Any(id => id == deviceId));
         _sessions.Add(controller);
-        _streamWindow = controller;
-        _activeSession = session;
+        _streamSessions[deviceId] = (session, controller);
         UpdateSleepPrevention();
         RefreshAll();
     }
@@ -385,21 +436,33 @@ public sealed partial class MainWindow : Window
         _sessions.Remove(session);
         _openToolDeviceIds.TryRemove(session, out _);
         UpdateSleepPrevention();
-        if (!ReferenceEquals(_streamWindow, session)) return;
-        _streamWindow = null;
-        _activeSession = null;
+        string? closedDeviceId = null;
+        foreach (var (deviceId, entry) in _streamSessions)
+        {
+            if (ReferenceEquals(entry.Controller, session))
+            {
+                closedDeviceId = deviceId;
+                break;
+            }
+        }
+        if (closedDeviceId is null) return;
+        _streamSessions.Remove(closedDeviceId);
         RefreshAll();
     }
 
     private void UpdateSleepPrevention() =>
         _ctrl.SetActiveSessions(_sessions.Count != 0 || _incomingConnected.Count != 0);
 
-    private void DisconnectActiveSession()
+    private void FocusDeviceSession(string deviceId)
     {
-        var window = _streamWindow;
-        _streamWindow = null;
-        _activeSession = null;
-        if (window is not null) _ = window.RequestCloseAsync();
+        if (_streamSessions.TryGetValue(deviceId, out var entry))
+            entry.Controller.Activate();
+    }
+
+    private void DisconnectDeviceSession(string deviceId)
+    {
+        if (!_streamSessions.Remove(deviceId, out var entry)) return;
+        _ = entry.Controller.RequestCloseAsync();
         RefreshAll();
     }
 
@@ -691,19 +754,99 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task EditRustDeskAliasAsync(DeviceItem device)
+    private async Task RemoveRustDeskPeerAsync(DeviceItem device)
+    {
+        try
+        {
+            await _ctrl.ChangeRustDeskPeerAsync("remove_peer", new { id = device.Id });
+            _ctrl.SetWakeOnLanMac(device.Id, null);
+            RefreshAll();
+        }
+        catch (Exception error)
+        {
+            if (ShellRoot.XamlRoot is { } xamlRoot)
+                await UiFactory.ShowMessageAsync(xamlRoot, "移除设备失败", error.Message);
+        }
+    }
+
+    private async Task SendWakeOnLanAsync(DeviceItem device)
+    {
+        if (_closed || ShellRoot.XamlRoot is not { } xamlRoot) return;
+        string? mac = _ctrl.GetWakeOnLanMac(device.Id);
+        if (mac is null)
+        {
+            await EditRustDeskAliasAsync(device, promptForWol: true);
+            return;
+        }
+        try
+        {
+            await _ctrl.SendWakeOnLanAsync(device.Id);
+            if (!_closed && ShellRoot.XamlRoot is { } root)
+                await UiFactory.ShowMessageAsync(root, "远程唤醒 (WOL)", $"已向「{device.DisplayName}」（{mac}）发送远程唤醒信号（WOL）。");
+        }
+        catch (Exception error)
+        {
+            if (!_closed && ShellRoot.XamlRoot is { } root)
+                await UiFactory.ShowMessageAsync(root, "远程唤醒失败", error.Message);
+        }
+    }
+
+    private async Task EditRustDeskAliasAsync(DeviceItem device, bool promptForWol = false)
     {
         if (ShellRoot.XamlRoot is not { } xamlRoot) return;
-        string name = string.IsNullOrWhiteSpace(device.Alias) ? device.Id : device.Alias;
-        var alias = new TextBox { Header = "设备别名", Text = name };
+        string currentAlias = string.IsNullOrWhiteSpace(device.Alias) ? "" : device.Alias.Trim();
+        string initialName = string.IsNullOrWhiteSpace(device.Alias) ? device.Id : device.Alias;
+        var aliasBox = new TextBox { Header = "设备别名", Text = initialName };
+        var macBox = new TextBox
+        {
+            Header = "远程唤醒 MAC 地址（可选）",
+            PlaceholderText = "例如 AA:BB:CC:DD:EE:FF",
+            Text = _ctrl.GetWakeOnLanMac(device.Id) ?? "",
+        };
+        var errorText = UiFactory.Caption("", UiFactory.DangerRed);
+        errorText.Visibility = Visibility.Collapsed;
+
+        var body = new StackPanel { Spacing = 10 };
+        if (promptForWol)
+            body.Children.Add(UiFactory.Caption("请先填写该设备的网卡 MAC 地址，保存后即可发送远程唤醒（WOL）。"));
+        body.Children.Add(aliasBox);
+        body.Children.Add(macBox);
+        body.Children.Add(errorText);
+
         var dialog = new ContentDialog
         {
-            Title = "修改设备别名", XamlRoot = xamlRoot, Content = alias,
-            PrimaryButtonText = "保存", CloseButtonText = "取消",
+            Title = "编辑设备别名与 MAC",
+            XamlRoot = xamlRoot,
+            Content = body,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
         };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-            await ChangeRustDeskPeerAsync("set_peer_alias", new { id = device.Id, alias = alias.Text.Trim() });
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            string rawMac = macBox.Text.Trim();
+            if (rawMac.Length > 0 && !WakeOnLanAddress.IsValid(rawMac))
+            {
+                args.Cancel = true;
+                errorText.Text = "MAC 地址格式无效，请输入 12 位十六进制地址（例如 AA:BB:CC:DD:EE:FF）。";
+                errorText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                errorText.Visibility = Visibility.Collapsed;
+            }
+        };
+
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+
+        _ctrl.SetWakeOnLanMac(device.Id, macBox.Text);
+        string nextAlias = aliasBox.Text.Trim();
+        bool aliasChanged = !string.Equals(nextAlias, currentAlias, StringComparison.Ordinal) &&
+                            !(currentAlias.Length == 0 && string.Equals(nextAlias, device.Id, StringComparison.Ordinal));
+        if (aliasChanged && !device.Id.Contains(':'))
+            await ChangeRustDeskPeerAsync("set_peer_alias", new { id = device.Id, alias = nextAlias });
+        else
+            RefreshAll();
     }
 }
 

@@ -121,6 +121,7 @@ internal static class StreamFormatting
         "ipv6_direct" => "IPv6 直连",
         "kfr_udp_fec" => "UDP+FEC",
         "kfr_udp_relay" => "UDP 中继",
+        "ws_relay" => "HTTPS 隧道中继",
         "rustdesk_compat" => "RustDesk 兼容",
         "P2P" or "Direct" or "p2p" => "直连",
         "Relay" or "relay" => "中继",

@@ -18,7 +18,8 @@ internal static class DeviceStageView
     public static UIElement BuildDetail(
         DeviceItem device, ActiveStreamSession? activeSession, bool isSelfHost,
         Action<DeviceItem, KfrRdSessionMode> onConnect, Action onFocusWindow, Action onDisconnect,
-        Action<DeviceItem> onRemoveHost, Action<DeviceItem> onToggleFavorite, Action<DeviceItem> onEditAddressBook)
+        Action<DeviceItem> onRemoveHost, Action<DeviceItem> onToggleFavorite, Action<DeviceItem> onEditAddressBook,
+        string? wakeOnLanMac = null, Action<DeviceItem>? onWakeOnLan = null)
     {
         var heroGrid = new Grid { Height = 240 };
         heroGrid.Children.Add(new Border
@@ -48,6 +49,12 @@ internal static class DeviceStageView
             actions.Children.Add(UiFactory.PrimaryButton(
                 isSelfHost ? "本机画面自测" : "进入桌面",
                 (_, _) => onConnect(device, KfrRdSessionMode.Control)));
+            if (!isSelfHost && !device.IsOnline && onWakeOnLan is not null)
+            {
+                actions.Children.Add(UiFactory.SecondaryButton(
+                    "远程唤醒 (WOL)",
+                    (_, _) => onWakeOnLan(device)));
+            }
         }
         heroGrid.Children.Add(actions);
 
@@ -85,7 +92,9 @@ internal static class DeviceStageView
             Tool("\uE756", "终端", () => onConnect(device, KfrRdSessionMode.Terminal));
             var menu = new MenuFlyout();
             AddDeviceAction(menu, device.IsFavorite ? "取消收藏" : "收藏", () => onToggleFavorite(device));
-            AddDeviceAction(menu, "修改设备别名", () => onEditAddressBook(device));
+            AddDeviceAction(menu, "编辑别名与 MAC", () => onEditAddressBook(device));
+            if (!device.IsOnline && onWakeOnLan is not null)
+                AddDeviceAction(menu, "远程唤醒 (WOL)", () => onWakeOnLan(device));
             AddDeviceAction(menu, "移除设备", () => onRemoveHost(device));
             var more = Tool("\uE712", "");
             more.Flyout = menu;
@@ -102,6 +111,8 @@ internal static class DeviceStageView
             metadata.Children.Add(UiFactory.Caption(device.ResolutionHint, wrap: false));
         if (id is not null && id != title)
             metadata.Children.Add(IdCaption(id));
+        if (!isSelfHost && !string.IsNullOrWhiteSpace(wakeOnLanMac))
+            metadata.Children.Add(IdCaption($"MAC {wakeOnLanMac}"));
         var heroCard = new StackPanel
         {
             Children = { heroGrid, metadata },
@@ -119,7 +130,9 @@ internal static class DeviceStageView
 
     public static UIElement BuildAllDevices(
         IEnumerable<DeviceItem> devices, Action<string> onSelect, Action<DeviceItem, KfrRdSessionMode> onConnect,
-        string query, Action<string> onSearch, out Action<IEnumerable<DeviceItem>> update)
+        string query, Action<string> onSearch, out Action<IEnumerable<DeviceItem>> update,
+        Func<string, bool>? isSessionOpen = null, Action<DeviceItem>? onEditAddressBook = null,
+        Action<DeviceItem>? onWakeOnLan = null)
     {
         const double cardWidth = 220;
         const double gap = 16;
@@ -132,8 +145,8 @@ internal static class DeviceStageView
         var empty = UiFactory.Caption("没有符合条件的设备");
         var grid = new Grid { ColumnSpacing = gap, RowSpacing = gap };
         var root = new StackPanel { Spacing = gap, MaxWidth = 1120, Children = { search, grid, empty } };
-        (DeviceItem Device, Border Card)[] cards = [];
-        Border BuildCard(DeviceItem device)
+        (DeviceItem Device, bool IsOpen, Border Card)[] cards = [];
+        Border BuildCard(DeviceItem device, bool isOpen)
         {
             bool local = device.Id == AppShellController.LocalSelfId;
             var (title, id) = DeviceLabels(device);
@@ -166,7 +179,10 @@ internal static class DeviceStageView
                 metadata.Children.Add(UiFactory.Caption(device.ResolutionHint));
 
             var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            buttons.Children.Add(UiFactory.PrimaryButton(local ? "本机画面自测" : "进入桌面",
+            string primaryLabel = local
+                ? (isOpen ? "显示自测窗口" : "本机画面自测")
+                : (isOpen ? "显示会话窗口" : "进入桌面");
+            buttons.Children.Add(UiFactory.PrimaryButton(primaryLabel,
                 (_, _) => onConnect(device, KfrRdSessionMode.Control)));
             if (local) buttons.Children.Add(UiFactory.SecondaryButton("详情", (_, _) => onSelect(device.Id)));
             else
@@ -177,6 +193,10 @@ internal static class DeviceStageView
                 AddDeviceAction(menu, "观看模式", () => onConnect(device, KfrRdSessionMode.ViewOnly));
                 AddDeviceAction(menu, "文件传输", () => onConnect(device, KfrRdSessionMode.FileTransfer));
                 AddDeviceAction(menu, "终端", () => onConnect(device, KfrRdSessionMode.Terminal));
+                if (onEditAddressBook is not null)
+                    AddDeviceAction(menu, "编辑别名与 MAC", () => onEditAddressBook(device));
+                if (!device.IsOnline && onWakeOnLan is not null)
+                    AddDeviceAction(menu, "远程唤醒 (WOL)", () => onWakeOnLan(device));
                 more.Flyout = menu;
                 buttons.Children.Add(more);
             }
@@ -198,7 +218,7 @@ internal static class DeviceStageView
             string idFilter = filter.Replace(" ", "");
             var visible = new HashSet<Border>();
             int index = 0;
-            foreach (var (device, card) in cards)
+            foreach (var (device, _, card) in cards)
             {
                 string? rawId = device.Id == AppShellController.LocalSelfId ? null : device.Id;
                 if (!device.DisplayName.Contains(filter, StringComparison.CurrentCultureIgnoreCase) &&
@@ -235,12 +255,14 @@ internal static class DeviceStageView
             var previous = cards.ToDictionary(entry => entry.Device.Id);
             var updated = next.Select(device =>
             {
+                bool open = isSessionOpen?.Invoke(device.Id) == true;
                 if (previous.TryGetValue(device.Id, out var entry) &&
+                    entry.IsOpen == open &&
                     entry.Device.DisplayName == device.DisplayName && entry.Device.Platform == device.Platform &&
                     entry.Device.FormattedId == device.FormattedId && entry.Device.IsFavorite == device.IsFavorite &&
                     entry.Device.IsOnline == device.IsOnline && entry.Device.ResolutionHint == device.ResolutionHint)
                     return entry;
-                return (Device: device, Card: BuildCard(device));
+                return (Device: device, IsOpen: open, Card: BuildCard(device, open));
             }).ToArray();
             if (cards.SequenceEqual(updated)) return;
             cards = updated;

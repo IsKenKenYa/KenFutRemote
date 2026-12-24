@@ -24,6 +24,8 @@ internal sealed record WinUiPreferences
     public SleepPreventionMode SleepPreventionMode { get; init; } = SleepPreventionMode.Always;
     public bool VerboseLoggingEnabled { get; init; }
     public bool PerfRecordingEnabled { get; init; }
+    public Dictionary<string, string> DeviceWakeOnLanMacs { get; init; } = new(StringComparer.Ordinal);
+    public long LastUpdateCheckUnixMs { get; init; }
 
     internal static WinUiPreferences Load()
     {

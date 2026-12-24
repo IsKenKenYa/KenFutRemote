@@ -8,6 +8,8 @@ using Microsoft.UI.Dispatching;
 
 namespace KenFutRemote.WinUI.Bridge;
 
+internal sealed record TrayQuickConnectDevice(string DeviceId, string DisplayName);
+
 internal sealed class WindowsSystemTray : IDisposable
 {
     private const uint WmUser = 0x0400;
@@ -41,6 +43,8 @@ internal sealed class WindowsSystemTray : IDisposable
     private const uint CmdExitUiOnly = 1003;
     private const uint CmdExitAndStopService = 1004;
     private const uint CmdStartService = 1005;
+    private const uint CmdQuickConnectBase = 2000;
+    private const int MaxQuickConnectDevices = 6;
     private const string ServiceName = "KenFutRemote";
     private const int ErrorServiceDoesNotExist = 1060;
     private const int ErrorCancelled = 1223;
@@ -52,7 +56,10 @@ internal sealed class WindowsSystemTray : IDisposable
     private readonly Action _onShow;
     private readonly Action _onExit;
     private readonly Action _onPowerChanged;
+    private readonly Func<IReadOnlyList<TrayQuickConnectDevice>>? _getQuickConnectDevices;
+    private readonly Action<string>? _onQuickConnect;
     private readonly WndProcDelegate _wndProc;
+    private TrayQuickConnectDevice[] _menuQuickDevices = [];
     private IntPtr _hwnd;
     private IntPtr _hIcon;
     private bool _iconAdded;
@@ -62,11 +69,18 @@ internal sealed class WindowsSystemTray : IDisposable
 
     internal bool IsIconAdded => _iconAdded;
 
-    internal WindowsSystemTray(Action onShow, Action onExit, Action onPowerChanged)
+    internal WindowsSystemTray(
+        Action onShow,
+        Action onExit,
+        Action onPowerChanged,
+        Func<IReadOnlyList<TrayQuickConnectDevice>>? getQuickConnectDevices = null,
+        Action<string>? onQuickConnect = null)
     {
         _onShow = onShow;
         _onExit = onExit;
         _onPowerChanged = onPowerChanged;
+        _getQuickConnectDevices = getQuickConnectDevices;
+        _onQuickConnect = onQuickConnect;
         _wndProc = WindowProc;
         InitializeHiddenWindowAndIcon();
     }
@@ -247,6 +261,22 @@ internal sealed class WindowsSystemTray : IDisposable
         if (menu == IntPtr.Zero) return;
         try
         {
+            _menuQuickDevices = (_getQuickConnectDevices?.Invoke() ?? [])
+                .Take(MaxQuickConnectDevices)
+                .ToArray();
+            if (_menuQuickDevices.Length > 0)
+            {
+                for (int i = 0; i < _menuQuickDevices.Length; i++)
+                {
+                    AppendMenu(
+                        menu,
+                        MfString,
+                        (UIntPtr)(CmdQuickConnectBase + (uint)i),
+                        $"快速连接：{_menuQuickDevices[i].DisplayName}");
+                }
+                AppendMenu(menu, MfSeparator, UIntPtr.Zero, null);
+            }
+
             AppendMenu(menu, MfString, (UIntPtr)CmdShowWindow, "打开 KenFutRemote");
             uint actionFlags = _serviceActionPending ? MfGrayed : MfString;
             if (status.State == "not_installed" && installerPresent)
@@ -281,6 +311,13 @@ internal sealed class WindowsSystemTray : IDisposable
 
     private void HandleMenuCommand(uint cmd)
     {
+        if (cmd >= CmdQuickConnectBase && cmd < CmdQuickConnectBase + (uint)MaxQuickConnectDevices)
+        {
+            int index = (int)(cmd - CmdQuickConnectBase);
+            if (index < _menuQuickDevices.Length)
+                _onQuickConnect?.Invoke(_menuQuickDevices[index].DeviceId);
+            return;
+        }
         if (_serviceActionPending && cmd != CmdShowWindow) return;
         switch (cmd)
         {

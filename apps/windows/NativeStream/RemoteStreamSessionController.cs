@@ -34,6 +34,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private readonly DispatcherTimer _statsTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private readonly SemaphoreSlim _presetChange = new(1);
     private readonly RemoteHardwareCursorCache _cursorMetadataCache = new();
+    private readonly WindowsGamepadForwarder _gamepad;
 
     private KfrRdTarget? _target;
     private DirectFlipStreamWindow? _window;
@@ -109,6 +110,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         _openTool = openTool;
         _hasOpenToolWindows = hasOpenToolWindows;
         _target = session.RdTarget;
+        _gamepad = new WindowsGamepadForwarder(shell.RustDesk);
         _isViewOnly = _target?.Mode == KfrRdSessionMode.ViewOnly;
         _displayRefreshHz = Math.Max(60, shell.GpuReport.PrimaryDisplay.RefreshHz);
         _activePreset = shell.StreamPreset;
@@ -489,6 +491,12 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                 case "fs_job_progress":
                 case "fs_override_confirm":
                     _dropBatch?.ApplyEvent(message);
+                    break;
+
+                case "gamepad_rumble" when message.ControllerNumber is { } controllerNumber &&
+                    message.LowFreqMotor is { } lowMotor && message.HighFreqMotor is { } highMotor:
+                    if (AllowRemoteInput && MayControl)
+                        _gamepad.SetRumble(controllerNumber, lowMotor, highMotor);
                     break;
             }
         });
@@ -1009,6 +1017,16 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     {
         _window?.SetRemoteInputEnabled(AllowRemoteInput);
         UpdateClipboardSync();
+        UpdateGamepadForwarding();
+    }
+
+    private void UpdateGamepadForwarding()
+    {
+        ulong handle = _rdSession;
+        if (AllowRemoteInput && MayControl && handle != 0)
+            _gamepad.Start(handle);
+        else
+            _gamepad.Stop();
     }
 
     private void UpdateClipboardSync() =>
@@ -1051,6 +1069,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         _mediaReady = false;
         _reconnecting = false;
         _lastPerfSampleMs = null;
+        Task gamepadStop = _gamepad.StopAsync();
         _clipboard?.Dispose();
         _clipboard = null;
         _dropBatch?.ConnectionLost();
@@ -1070,6 +1089,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             _diagnostics.Log("INFO", "connection", "disconnect_requested");
             try
             {
+                await gamepadStop;
                 if (input is not null) await input.StopAsync();
             }
             finally
@@ -1095,6 +1115,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         StopRemoteSession();
         try { await Task.WhenAll(_startTask, _cleanupTask, win?.Completion ?? Task.CompletedTask); }
         catch (Exception ex) { System.Diagnostics.Trace.TraceError(ex.Message); }
+        _gamepad.Dispose();
         _cursorMetadataCache.Dispose();
         _onClosed(this);
     }

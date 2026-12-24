@@ -262,7 +262,10 @@ internal sealed record KfrRdEvent(
     [property: JsonPropertyName("engine")] string? Engine = null,
     [property: JsonPropertyName("engine_fallback_reason")] string? EngineFallbackReason = null,
     [property: JsonPropertyName("png_base64")] string? PngBase64 = null,
-    [property: JsonPropertyName("enabled")] bool? Enabled = null)
+    [property: JsonPropertyName("enabled")] bool? Enabled = null,
+    [property: JsonPropertyName("controller_number")] ushort? ControllerNumber = null,
+    [property: JsonPropertyName("low_freq_motor")] ushort? LowFreqMotor = null,
+    [property: JsonPropertyName("high_freq_motor")] ushort? HighFreqMotor = null)
 {
     internal ulong? Handle => FeatureHandle ?? SessionHandle;
     [JsonIgnore] internal string? PermissionName => Name;
@@ -333,6 +336,78 @@ internal sealed record KfrRdStreamBitrateResult(
     bool Ok, int BitrateMbps, [property: JsonPropertyName("chroma_444")] bool Chroma444);
 internal sealed record KfrRdAutoLock(bool Enabled);
 internal sealed record KfrRdAutoLockResult(bool Ok, bool Enabled);
+
+public sealed record KfrRdNetworkEndpointProbe(
+    [property: JsonPropertyName("configured")] bool Configured = false,
+    [property: JsonPropertyName("reachable")] bool Reachable = false,
+    [property: JsonPropertyName("rtt_ms")] double? RttMs = null,
+    [property: JsonPropertyName("detail")] string? Detail = null);
+
+public sealed record KfrRdStunProbe(
+    [property: JsonPropertyName("configured")] bool Configured = false,
+    [property: JsonPropertyName("reachable")] bool Reachable = false,
+    [property: JsonPropertyName("rtt_ms")] double? RttMs = null,
+    [property: JsonPropertyName("reflexive_addr")] string? ReflexiveAddr = null,
+    [property: JsonPropertyName("detail")] string? Detail = null);
+
+public sealed record KfrRdUdpRelayProbe(
+    [property: JsonPropertyName("configured")] bool Configured = false,
+    [property: JsonPropertyName("reachable")] bool Reachable = false,
+    [property: JsonPropertyName("detail")] string? Detail = null);
+
+public sealed record KfrRdDirectPathsProbe(
+    [property: JsonPropertyName("usb_wired")] int UsbWired = 0,
+    [property: JsonPropertyName("lan_v4")] int LanV4 = 0,
+    [property: JsonPropertyName("tailscale_vip")] int TailscaleVip = 0,
+    [property: JsonPropertyName("global_ipv6")] int GlobalIpv6 = 0);
+
+public sealed record KfrRdHostReadyProbe(
+    [property: JsonPropertyName("easytier_available")] bool EasyTierAvailable = false,
+    [property: JsonPropertyName("easytier_running")] bool EasyTierRunning = false,
+    [property: JsonPropertyName("apollo_available")] bool ApolloAvailable = false,
+    [property: JsonPropertyName("apollo_running")] bool ApolloRunning = false);
+
+public sealed record KfrRdNetworkDiagnosticReport(
+    [property: JsonPropertyName("checked_at_unix_ms")] long CheckedAtUnixMs = 0,
+    [property: JsonPropertyName("api")] KfrRdNetworkEndpointProbe? Api = null,
+    [property: JsonPropertyName("stun")] KfrRdStunProbe? Stun = null,
+    [property: JsonPropertyName("udp_relay")] KfrRdUdpRelayProbe? UdpRelay = null,
+    [property: JsonPropertyName("ws_relay")] KfrRdNetworkEndpointProbe? WsRelay = null,
+    [property: JsonPropertyName("direct_paths")] KfrRdDirectPathsProbe? DirectPaths = null,
+    [property: JsonPropertyName("host_ready")] KfrRdHostReadyProbe? HostReady = null,
+    [property: JsonPropertyName("summary")] string Summary = "");
+
+internal static class WakeOnLanAddress
+{
+    internal static string? Normalize(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string trimmed = raw.Trim();
+        if (trimmed.Contains('\0')) return null;
+
+        Span<char> hex = stackalloc char[12];
+        int count = 0;
+        foreach (char ch in trimmed)
+        {
+            if (ch is ':' or '-' or '.') continue;
+            if (!Uri.IsHexDigit(ch) || count >= 12) return null;
+            hex[count++] = char.ToUpperInvariant(ch);
+        }
+        if (count != 12) return null;
+
+        Span<char> formatted = stackalloc char[17];
+        int dst = 0;
+        for (int i = 0; i < 12; i += 2)
+        {
+            if (i > 0) formatted[dst++] = ':';
+            formatted[dst++] = hex[i];
+            formatted[dst++] = hex[i + 1];
+        }
+        return new string(formatted);
+    }
+
+    internal static bool IsValid(string? raw) => Normalize(raw) is not null;
+}
 
 internal sealed record KfrRdTransportModeRequest(
     [property: JsonPropertyName("mode")] string Mode,
@@ -458,6 +533,62 @@ public sealed class KfrRdBridgeClient : IDisposable
 
     internal Task<KfrRdApolloHostResult> SetApolloHostEnabledAsync(bool enabled) =>
         Task.Run(() => Call<KfrRdApolloHostResult>("set_apollo_host_enabled", "更新高清串流宿主", new { enabled }));
+
+    public KfrRdNetworkDiagnosticReport DiagnoseNetwork()
+    {
+        lock (_lifecycle) EnsureInitialized();
+        return Decode<KfrRdNetworkDiagnosticReport>(
+            KfrRdBridgeNative.RpcCall("diagnose_network", "{}"), "网络与链路体检");
+    }
+
+    public Task<KfrRdNetworkDiagnosticReport> DiagnoseNetworkAsync() =>
+        Task.Run(DiagnoseNetwork);
+
+    public void SendWakeOnLan(string mac, string? broadcastIp = null, ushort port = 9)
+    {
+        string normalizedMac = WakeOnLanAddress.Normalize(mac)
+            ?? throw new KfrRdBridgeException("MAC 地址格式无效，请输入如 AA:BB:CC:DD:EE:FF 的 6 字节地址。");
+        string? cleanedBroadcast = string.IsNullOrWhiteSpace(broadcastIp) ? null : broadcastIp.Trim();
+        if (cleanedBroadcast is not null && cleanedBroadcast.Contains('\0'))
+            throw new KfrRdBridgeException("广播地址含有无效字符。");
+        var result = Call<CommandResponse>("send_wol", "发送远程唤醒信号", new
+        {
+            mac = normalizedMac,
+            broadcast_ip = cleanedBroadcast,
+            port = port == 0 ? (ushort)9 : port,
+        });
+        if (!result.Ok) throw new KfrRdBridgeException("远程唤醒信号未发送，请检查网络后重试。");
+    }
+
+    public void SendGamepadEvent(
+        ulong session,
+        byte controllerNumber,
+        ushort activeMask,
+        uint buttonFlags,
+        byte leftTrigger,
+        byte rightTrigger,
+        short leftX,
+        short leftY,
+        short rightX,
+        short rightY) =>
+        WithSession(session, () =>
+        {
+            var result = Call<CommandResponse>("send_gamepad_event", "发送手柄输入", new
+            {
+                session_handle = session,
+                controller_number = controllerNumber,
+                active_gamepad_mask = activeMask,
+                button_flags = buttonFlags,
+                left_trigger = leftTrigger,
+                right_trigger = rightTrigger,
+                left_stick_x = leftX,
+                left_stick_y = leftY,
+                right_stick_x = rightX,
+                right_stick_y = rightY,
+            });
+            if (!result.Ok) throw new KfrRdBridgeException("手柄输入未发送。");
+            return true;
+        });
 
     public KfrRdLocalIdentity GetLocalIdentity()
     {
