@@ -18,8 +18,6 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private const uint MB_YESNO = 0x00000004;
     private const uint MB_ICONQUESTION = 0x00000020;
     private const int IDYES = 6;
-    private const long StaleFrameGuardThresholdMs = 5000;
-    private const long SleepJumpResetThresholdMs = 3000;
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int MessageBoxW(IntPtr hwnd, string text, string caption, uint type);
@@ -75,10 +73,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private bool _isFullscreen;
     private bool _capturePaused;
     private bool _windowMinimized;
-    private volatile bool _inputPausedForStaleFrame;
-    private long _lastVideoFrameTickMs;
-    private long _lastPeerActivityTickMs;
-    private long _lastLivenessCheckTickMs;
+    private readonly StreamLivenessGuard _liveness = new();
     private double _renderedFps;
     private double _renderMs;
     private int? _rxFps;
@@ -107,7 +102,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private bool IsLocalPreview => _session.Device.Id == AppShellController.LocalSelfId;
     private bool MayControl => !IsLocalPreview && _target?.Mode != KfrRdSessionMode.ViewOnly;
     private bool AllowRemoteInput =>
-        _mediaReady && !_reconnecting && _remoteAllowsInput && !_isViewOnly && !_inputPausedForStaleFrame;
+        _mediaReady && !_reconnecting && _remoteAllowsInput && !_isViewOnly && !_liveness.IsInputPaused;
     private string? RpcPeerId => _target?.PeerId is { Length: > 0 } id && !id.Contains(':') ? id : null;
 
     internal RemoteStreamSessionController(
@@ -208,10 +203,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         _renderMs = 0;
         _rxFps = null;
         _decodeFps = null;
-        _inputPausedForStaleFrame = false;
-        Volatile.Write(ref _lastVideoFrameTickMs, 0);
-        Volatile.Write(ref _lastPeerActivityTickMs, 0);
-        _lastLivenessCheckTickMs = 0;
+        _liveness.Reset();
         _packetLossWarning = false;
         _lastDroppedFrames = 0;
 
@@ -270,19 +262,17 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             {
                 int generation = Volatile.Read(ref _renderGeneration);
                 if (!frames.Present(data, width, height, luid)) return;
-                Volatile.Write(ref _lastVideoFrameTickMs, Environment.TickCount64);
+                bool staleActive = _liveness.RecordVideoFrame(Environment.TickCount64);
                 bool recovered = Interlocked.Exchange(ref frameError, 0) != 0;
                 if (_reconnecting || generation != Volatile.Read(ref _renderGeneration)) return;
                 bool firstFrame = Interlocked.Exchange(ref firstFrameGeneration, generation) != generation;
-                bool staleActive = _inputPausedForStaleFrame;
                 if (!firstFrame && !recovered && !staleActive) return;
                 _dispatcher.TryEnqueue(() =>
                 {
                     if (_disconnectNotified || attempt != _mediaAttempt || _reconnecting ||
                         generation != Volatile.Read(ref _renderGeneration)) return;
-                    bool clearedStale = _inputPausedForStaleFrame;
+                    bool clearedStale = _liveness.ClearPaused();
                     if (!firstFrame && !recovered && !clearedStale) return;
-                    _inputPausedForStaleFrame = false;
                     _mediaReady = true;
                     _window?.SetOverlayState(null);
                     PushInputAvailability();
@@ -419,8 +409,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     _dropBatch?.ConnectionLost();
                     _reconnecting = true;
                     _mediaReady = false;
-                    _inputPausedForStaleFrame = false;
-                    Volatile.Write(ref _lastVideoFrameTickMs, 0);
+                    _liveness.Reset();
                     PushInputAvailability();
                     string retryText = message.Attempt is { } attempt && message.MaxAttempts is { } max
                         ? $"正在重新连接（{attempt}/{max}）…"
@@ -433,11 +422,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     if (_reconnecting) Interlocked.Increment(ref _renderGeneration);
                     _reconnecting = false;
                     _remoteAllowsInput = true;
-                    _inputPausedForStaleFrame = false;
-                    long connectedNow = Environment.TickCount64;
-                    Volatile.Write(ref _lastVideoFrameTickMs, connectedNow);
-                    Volatile.Write(ref _lastPeerActivityTickMs, connectedNow);
-                    _lastLivenessCheckTickMs = connectedNow;
+                    _liveness.MarkConnected(Environment.TickCount64);
                     _window?.SetOverlayState(null);
                     PushInputAvailability();
                     PushHudState(_mediaReady ? "远端画面已连接" : "已连接，等待画面…", isHealthy: _mediaReady);
@@ -451,10 +436,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     _mediaReady = false;
                     _reconnecting = false;
                     _remoteAllowsInput = false;
-                    _inputPausedForStaleFrame = false;
-                    Volatile.Write(ref _lastVideoFrameTickMs, 0);
-                    Volatile.Write(ref _lastPeerActivityTickMs, 0);
-                    _lastLivenessCheckTickMs = 0;
+                    _liveness.Reset();
                     PushInputAvailability();
                     if (_activeDialog is { Tag: true } twoFaDialog)
                     {
@@ -483,10 +465,11 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     break;
 
                 case "quality":
-                    if (message.LastPeerActivityAgeMs is { } eventPeerAge)
-                        RecordPeerActivity(eventPeerAge > (ulong)long.MaxValue ? long.MaxValue : (long)eventPeerAge);
-                    else if ((message.Fps ?? 0) > 0 || (message.BitrateKbps ?? 0) > 0)
-                        RecordPeerActivity();
+                    if (_liveness.RecordQualityEvent(message, Environment.TickCount64))
+                    {
+                        PushInputAvailability();
+                        PushHudState(wake: true);
+                    }
                     if (message.DecodeFps is { } eventDecodeFps)
                         _decodeFps = eventDecodeFps > 0 ? eventDecodeFps : null;
                     if (!string.IsNullOrWhiteSpace(message.RouteTag)) _liveRouteTag = message.RouteTag;
@@ -581,31 +564,8 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
 
     private void RecordPeerActivity(long? ageMs = null)
     {
-        long now = Environment.TickCount64;
-        long observed;
-        if (ageMs is { } age)
+        if (_liveness.RecordPeerActivity(Environment.TickCount64, ageMs))
         {
-            if (age < 0 || age > StaleFrameGuardThresholdMs) return;
-            observed = Math.Max(1, now - age);
-        }
-        else
-        {
-            observed = now;
-        }
-
-        // 仅允许单调推进活跃时刻，防止周期轮询的陈旧快照反向覆盖或不断推迟 5 秒超时判定。
-        long current = Volatile.Read(ref _lastPeerActivityTickMs);
-        while (observed > current)
-        {
-            long prior = Interlocked.CompareExchange(ref _lastPeerActivityTickMs, observed, current);
-            if (prior == current) break;
-            current = prior;
-        }
-
-        if (_inputPausedForStaleFrame &&
-            now - Volatile.Read(ref _lastPeerActivityTickMs) <= StaleFrameGuardThresholdMs)
-        {
-            _inputPausedForStaleFrame = false;
             PushInputAvailability();
             PushHudState(wake: true);
         }
@@ -614,65 +574,28 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private void OnWindowMinimizedChanged(bool minimized)
     {
         _windowMinimized = minimized;
-        if (minimized)
+        if (_liveness.SetMinimized(minimized, Environment.TickCount64))
         {
-            _lastLivenessCheckTickMs = 0;
-            if (_inputPausedForStaleFrame)
-            {
-                _inputPausedForStaleFrame = false;
-                PushInputAvailability();
-                PushHudState();
-            }
-            return;
-        }
-
-        // 从最小化恢复时重置活跃时间戳，避免刚恢复就误触发 5 秒保护。
-        long now = Environment.TickCount64;
-        Volatile.Write(ref _lastVideoFrameTickMs, now);
-        Volatile.Write(ref _lastPeerActivityTickMs, now);
-        _lastLivenessCheckTickMs = now;
-        if (_inputPausedForStaleFrame)
-        {
-            _inputPausedForStaleFrame = false;
             PushInputAvailability();
-            PushHudState(wake: true);
+            PushHudState(wake: !minimized);
         }
     }
 
     private void EvaluateStaleFrameGuard()
     {
-        if (IsLocalPreview || !_mediaReady || _reconnecting || _windowMinimized || (_window?.IsMinimized ?? false))
-            return;
-        long now = Environment.TickCount64;
-        if (_lastLivenessCheckTickMs > 0 && now - _lastLivenessCheckTickMs > SleepJumpResetThresholdMs)
+        bool enabled = !IsLocalPreview && _mediaReady && !_reconnecting &&
+            !_windowMinimized && !(_window?.IsMinimized ?? false);
+        switch (_liveness.Evaluate(Environment.TickCount64, enabled))
         {
-            // 系统休眠唤醒或界面短暂停顿后重置活跃计时，避免误判远端失联。
-            Volatile.Write(ref _lastPeerActivityTickMs, now);
-            _lastLivenessCheckTickMs = now;
-            return;
-        }
-        _lastLivenessCheckTickMs = now;
-
-        long lastFrameTick = Volatile.Read(ref _lastVideoFrameTickMs);
-        long lastActivityTick = Volatile.Read(ref _lastPeerActivityTickMs);
-        long lastAliveTick = Math.Max(lastFrameTick, lastActivityTick);
-        if (lastAliveTick <= 0) return;
-        long elapsedMs = now - lastAliveTick;
-        if (elapsedMs > StaleFrameGuardThresholdMs)
-        {
-            if (!_inputPausedForStaleFrame)
-            {
-                _inputPausedForStaleFrame = true;
+            case LivenessTransition.Paused:
                 _window?.ReleaseAllHeldInputs();
                 PushInputAvailability();
                 PushHudState(wake: true);
-            }
-        }
-        else if (_inputPausedForStaleFrame)
-        {
-            _inputPausedForStaleFrame = false;
-            PushInputAvailability();
-            PushHudState(wake: true);
+                break;
+            case LivenessTransition.Resumed:
+                PushInputAvailability();
+                PushHudState(wake: true);
+                break;
         }
     }
 
@@ -693,10 +616,9 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             if (!string.IsNullOrWhiteSpace(stats.TransportTier)) _liveTransportTier = stats.TransportTier;
             _engineLabel = stats.EngineLabel ?? _engineLabel;
             ApplySessionCapabilities(stats.EffectiveCapabilities);
-            if (stats.LastPeerActivityAgeMs is { } peerAge)
-                RecordPeerActivity(peerAge > (ulong)long.MaxValue ? long.MaxValue : (long)peerAge);
-            else if (stats.Fps > 0 || stats.BitrateKbps > 0)
-                RecordPeerActivity();
+            bool resumedFromStale = _liveness.RecordStats(stats, Environment.TickCount64);
+            if (resumedFromStale)
+                PushInputAvailability();
 
             var (renderedFps, renderMs) = _window?.ReadRenderTelemetry() ?? (0, 0);
             _renderedFps = renderedFps;
@@ -707,13 +629,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             _decodeFps = decodeFps;
 
             string bitrate = StreamFormatting.FormatBitrate(stats);
-            string fpsLabel = renderedFps > 0
-                ? (decodeFps is int dec
-                    ? $"收帧 {rxFps:F0} / 解码 {dec} / 渲染 {renderedFps:F0} FPS"
-                    : $"收帧 {rxFps:F0} / 渲染 {renderedFps:F0} FPS")
-                : (decodeFps is int decOnly
-                    ? $"收帧 {rxFps:F0} / 解码 {decOnly} FPS"
-                    : $"{rxFps:F0} FPS");
+            string fpsLabel = StreamFormatting.FormatFpsLabel(rxFps, decodeFps, renderedFps);
             _telemetryLine = $"{fpsLabel} · {stats.RttMs:F0} ms · {bitrate}";
             string fec = stats.FecRecoveryRate is { } rate ? $" · FEC {rate * 100:F0}%" : "";
             string ceiling = stats.EffectiveCeilingMbps is > 0 ? $"（上限 {stats.EffectiveCeilingMbps} Mbps）" : "";
@@ -736,7 +652,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
             {
                 _packetLossWarning = false;
             }
-            PushHudState(wake: wakeForLoss);
+            PushHudState(wake: wakeForLoss || resumedFromStale);
 
             if (_lastPerfSampleMs is not { } prev || now - prev >= 1000)
             {
@@ -1410,7 +1326,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         PacketLossHint: _packetLossWarning ? "丢帧·降码率" : null,
         Hdr10Active: _hdr10Active,
         Capabilities: _capabilities,
-        StaleFrameWarning: _inputPausedForStaleFrame,
+        StaleFrameWarning: _liveness.IsInputPaused,
         RenderedFps: _renderedFps,
         RenderLatencyMs: _renderMs,
         RxFps: _rxFps,
@@ -1421,10 +1337,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         _statsTimer.Stop();
         _mediaReady = false;
         _reconnecting = false;
-        _inputPausedForStaleFrame = false;
-        Volatile.Write(ref _lastVideoFrameTickMs, 0);
-        Volatile.Write(ref _lastPeerActivityTickMs, 0);
-        _lastLivenessCheckTickMs = 0;
+        _liveness.Reset();
         _lastPerfSampleMs = null;
         Task gamepadStop = _gamepad.StopAsync();
         _clipboard?.Dispose();

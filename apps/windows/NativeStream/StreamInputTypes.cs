@@ -110,8 +110,170 @@ internal static class StreamPointerGeometry
     }
 }
 
+internal enum LivenessTransition
+{
+    None,
+    Paused,
+    Resumed,
+}
+
+internal sealed class StreamLivenessGuard
+{
+    internal const long StaleThresholdMs = 5000;
+    internal const long SleepJumpResetThresholdMs = 3000;
+
+    private volatile bool _inputPaused;
+    private long _lastVideoFrameTickMs;
+    private long _lastPeerActivityTickMs;
+    private long _lastCheckTickMs;
+
+    internal bool IsInputPaused => _inputPaused;
+
+    internal void Reset()
+    {
+        _inputPaused = false;
+        Volatile.Write(ref _lastVideoFrameTickMs, 0);
+        Volatile.Write(ref _lastPeerActivityTickMs, 0);
+        _lastCheckTickMs = 0;
+    }
+
+    internal void MarkConnected(long nowMs)
+    {
+        _inputPaused = false;
+        Volatile.Write(ref _lastVideoFrameTickMs, nowMs);
+        Volatile.Write(ref _lastPeerActivityTickMs, nowMs);
+        _lastCheckTickMs = nowMs;
+    }
+
+    internal bool RecordVideoFrame(long nowMs)
+    {
+        AdvanceMonotonic(ref _lastVideoFrameTickMs, nowMs);
+        return _inputPaused;
+    }
+
+    internal bool ClearPaused()
+    {
+        if (!_inputPaused) return false;
+        _inputPaused = false;
+        return true;
+    }
+
+    internal bool RecordPeerActivity(long nowMs, long? ageMs = null)
+    {
+        long observed;
+        if (ageMs is { } age)
+        {
+            if (age < 0 || age > StaleThresholdMs) return false;
+            observed = Math.Max(1, nowMs - age);
+        }
+        else
+        {
+            observed = nowMs;
+        }
+
+        // 仅允许单调推进活跃时刻，防止周期轮询的陈旧快照反向覆盖或不断推迟 5 秒超时判定。
+        AdvanceMonotonic(ref _lastPeerActivityTickMs, observed);
+
+        if (_inputPaused &&
+            nowMs - Volatile.Read(ref _lastPeerActivityTickMs) <= StaleThresholdMs)
+        {
+            _inputPaused = false;
+            return true;
+        }
+        return false;
+    }
+
+    internal bool RecordStats(KfrRdSessionStats stats, long nowMs)
+    {
+        if (stats.LastPeerActivityAgeMs is { } peerAge)
+            return RecordPeerActivity(nowMs, peerAge > (ulong)long.MaxValue ? long.MaxValue : (long)peerAge);
+        if (stats.Fps > 0 || stats.BitrateKbps > 0)
+            return RecordPeerActivity(nowMs);
+        return false;
+    }
+
+    internal bool RecordQualityEvent(KfrRdEvent message, long nowMs)
+    {
+        if (message.LastPeerActivityAgeMs is { } eventPeerAge)
+            return RecordPeerActivity(nowMs, eventPeerAge > (ulong)long.MaxValue ? long.MaxValue : (long)eventPeerAge);
+        if ((message.Fps ?? 0) > 0 || (message.BitrateKbps ?? 0) > 0)
+            return RecordPeerActivity(nowMs);
+        return false;
+    }
+
+    internal bool SetMinimized(bool minimized, long nowMs)
+    {
+        if (minimized)
+        {
+            _lastCheckTickMs = 0;
+            return ClearPaused();
+        }
+
+        // 从最小化恢复时重置活跃时间戳，避免刚恢复就误触发 5 秒保护。
+        Volatile.Write(ref _lastVideoFrameTickMs, nowMs);
+        Volatile.Write(ref _lastPeerActivityTickMs, nowMs);
+        _lastCheckTickMs = nowMs;
+        return ClearPaused();
+    }
+
+    internal LivenessTransition Evaluate(long nowMs, bool enabled)
+    {
+        if (!enabled) return LivenessTransition.None;
+        if (_lastCheckTickMs > 0 && nowMs - _lastCheckTickMs > SleepJumpResetThresholdMs)
+        {
+            // 系统休眠唤醒或界面短暂停顿后仅在健康状态下重置活跃计时，避免误判失联或误放行已失联会话。
+            if (!_inputPaused) Volatile.Write(ref _lastPeerActivityTickMs, nowMs);
+            _lastCheckTickMs = nowMs;
+            return LivenessTransition.None;
+        }
+        _lastCheckTickMs = nowMs;
+
+        long lastAlive = Math.Max(
+            Volatile.Read(ref _lastVideoFrameTickMs),
+            Volatile.Read(ref _lastPeerActivityTickMs));
+        if (lastAlive <= 0) return LivenessTransition.None;
+
+        if (nowMs - lastAlive > StaleThresholdMs)
+        {
+            if (!_inputPaused)
+            {
+                _inputPaused = true;
+                return LivenessTransition.Paused;
+            }
+            return LivenessTransition.None;
+        }
+
+        if (_inputPaused)
+        {
+            _inputPaused = false;
+            return LivenessTransition.Resumed;
+        }
+        return LivenessTransition.None;
+    }
+
+    private static void AdvanceMonotonic(ref long target, long observed)
+    {
+        long current = Volatile.Read(ref target);
+        while (observed > current)
+        {
+            long prior = Interlocked.CompareExchange(ref target, observed, current);
+            if (prior == current) break;
+            current = prior;
+        }
+    }
+}
+
 internal static class StreamFormatting
 {
+    internal static string FormatFpsLabel(double rxFps, int? decodeFps, double renderedFps) =>
+        renderedFps > 0
+            ? (decodeFps is int dec
+                ? $"收帧 {rxFps:F0} / 解码 {dec} / 渲染 {renderedFps:F0} FPS"
+                : $"收帧 {rxFps:F0} / 渲染 {renderedFps:F0} FPS")
+            : (decodeFps is int decOnly
+                ? $"收帧 {rxFps:F0} / 解码 {decOnly} FPS"
+                : $"{rxFps:F0} FPS");
+
     internal static string TransportLabel(string? tagOrTier) => tagOrTier?.Trim() switch
     {
         null or "" => "等待连接",

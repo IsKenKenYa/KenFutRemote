@@ -420,6 +420,104 @@ public sealed record KfrRdNetworkDiagnosticReport(
     [property: JsonPropertyName("host_ready")] KfrRdHostReadyProbe? HostReady = null,
     [property: JsonPropertyName("summary")] string Summary = "");
 
+internal static class NetworkDoctorFormatter
+{
+    internal static string FormatEndpointProbe(KfrRdNetworkEndpointProbe? probe)
+    {
+        if (probe is null || !probe.Configured) return "未配置";
+        return FormatProbeResult(probe.Reachable, probe.RttMs, probe.ProbeDepth, probe.Detail);
+    }
+
+    internal static string FormatStunProbe(KfrRdStunProbe? probe)
+    {
+        if (probe is null || !probe.Configured) return "未配置";
+        string status = probe.Reachable ? "可达" : "不可达";
+        string rtt = probe.RttMs is { } ms ? $" · {ms:F0} ms" : "";
+        string addr = string.IsNullOrWhiteSpace(probe.ReflexiveAddr) ? "" : $" · 反射地址 {probe.ReflexiveAddr.Trim()}";
+        string detail = string.IsNullOrWhiteSpace(probe.Detail) ? "" : $"（{probe.Detail.Trim()}）";
+        return $"{status}{rtt}{addr}{detail}";
+    }
+
+    internal static string FormatUdpRelayProbe(KfrRdUdpRelayProbe? probe)
+    {
+        if (probe is null || !probe.Configured) return "未配置";
+        return FormatProbeResult(probe.Reachable, probe.RttMs is { } ms ? (double)ms : null, probe.ProbeDepth, probe.Detail);
+    }
+
+    internal static string FormatProbeResult(bool reachable, double? rttMs, string? probeDepth, string? detail)
+    {
+        string rtt = rttMs is { } ms ? $" · {ms:F0} ms" : "";
+        string trimmedDetail = detail?.Trim() ?? "";
+        string detailSuffix = trimmedDetail.Length > 0 ? $"（{trimmedDetail}）" : "";
+        string rawDepth = probeDepth?.Trim() ?? "";
+        string normalizedDepth = rawDepth.ToLowerInvariant();
+
+        if (normalizedDepth == "http_auth_required")
+            return $"TLS 可达（需登录验权）{rtt}{detailSuffix}";
+        if (normalizedDepth == "http_rejected")
+            return trimmedDetail.Length > 0
+                ? $"不可达{rtt}{detailSuffix}"
+                : $"不可达{rtt}（入口拒绝）";
+
+        if (!reachable)
+        {
+            if (trimmedDetail.Length > 0) return $"不可达{rtt}{detailSuffix}";
+            string reason = normalizedDepth switch
+            {
+                "handshake" or "udp_handshake" or "relay_handshake" or "tls_websocket" or "ws_handshake"
+                    or "wss_handshake" or "websocket_handshake" or "websocket" or "protocol_handshake" => "握手失败或无响应",
+                "tls_handshake" or "tls" => "TLS 握手失败",
+                "tcp_connect" or "tcp" => "TCP 连接失败",
+                "dns_only" or "dns" or "resolve" => "域名解析失败",
+                _ => "",
+            };
+            return reason.Length > 0 ? $"不可达（{reason}）" : "不可达";
+        }
+
+        string status = normalizedDepth switch
+        {
+            "" or "none" => "可达",
+            "handshake" or "udp_handshake" or "relay_handshake" or "tls_websocket" or "ws_handshake"
+                or "wss_handshake" or "websocket_handshake" or "websocket" or "protocol_handshake" => "握手正常",
+            "stun_binding" => "STUN 绑定正常",
+            "tls_handshake" or "tls" => "TLS 握手正常",
+            "http" or "http_get" or "http_bootstrap" => "接口响应正常",
+            "tcp_connect" or "tcp" => "TCP 连通（未验握手）",
+            "dns_only" or "dns" or "resolve" => "仅完成域名解析",
+            _ when normalizedDepth.Contains("handshake", StringComparison.Ordinal)
+                || normalizedDepth.Contains("websocket", StringComparison.Ordinal)
+                || normalizedDepth.Contains("echo", StringComparison.Ordinal)
+                || normalizedDepth.Contains("ping", StringComparison.Ordinal)
+                || normalizedDepth.Contains("pong", StringComparison.Ordinal)
+                || normalizedDepth.Contains("ack", StringComparison.Ordinal) => "握手正常",
+            _ => $"可达（{rawDepth}）",
+        };
+        return $"{status}{rtt}{detailSuffix}";
+    }
+
+    internal static bool HasAnyDirectPath(KfrRdDirectPathsProbe? paths) =>
+        paths is not null && (paths.UsbWired > 0 || paths.LanV4 > 0 || paths.TailscaleVip > 0 || paths.GlobalIpv6 > 0);
+
+    internal static string FormatDirectPaths(KfrRdDirectPathsProbe? paths)
+    {
+        if (paths is null) return "未检测到";
+        var available = new List<string>(4);
+        if (paths.UsbWired > 0) available.Add(paths.UsbWired > 1 ? $"USB 有线 ×{paths.UsbWired}" : "USB 有线");
+        if (paths.LanV4 > 0) available.Add(paths.LanV4 > 1 ? $"局域网 IPv4 ×{paths.LanV4}" : "局域网 IPv4");
+        if (paths.TailscaleVip > 0) available.Add(paths.TailscaleVip > 1 ? $"虚拟网 VIP ×{paths.TailscaleVip}" : "虚拟网 VIP");
+        if (paths.GlobalIpv6 > 0) available.Add(paths.GlobalIpv6 > 1 ? $"公网 IPv6 ×{paths.GlobalIpv6}" : "公网 IPv6");
+        return available.Count > 0 ? string.Join(" · ", available) : "未检测到直连路径";
+    }
+
+    internal static string FormatHostReady(KfrRdHostReadyProbe? host)
+    {
+        if (host is null) return "未知";
+        string easyTier = host.EasyTierRunning ? "运行中" : (host.EasyTierAvailable ? "已安装未运行" : "未安装");
+        string apollo = host.ApolloRunning ? "运行中" : (host.ApolloAvailable ? "已安装未运行" : "未安装");
+        return $"智能组网：{easyTier} · 高清串流宿主：{apollo}";
+    }
+}
+
 internal static class WakeOnLanAddress
 {
     internal static string? Normalize(string? raw)

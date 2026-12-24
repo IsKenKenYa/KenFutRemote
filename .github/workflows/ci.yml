@@ -222,7 +222,10 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
-      - run: dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Debug -r win-x64
+      - name: Build Windows WinUI app
+        run: dotnet build apps/windows/KenFutRemote.WinUI.csproj -c Debug -r win-x64
+      - name: Run Windows native unit tests
+        run: dotnet test apps/windows/Tests/KenFutRemote.WinUI.Tests.csproj -c Debug --verbosity normal
 
   kfrs-server:
     strategy:
