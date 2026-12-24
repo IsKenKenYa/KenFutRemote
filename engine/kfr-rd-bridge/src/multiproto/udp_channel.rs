@@ -7,6 +7,10 @@ use std::{
 };
 
 use bytecodec::{DecodeExt, EncodeExt};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
 use hbb_common::{
     sodiumoxide::{
         self,
@@ -14,7 +18,7 @@ use hbb_common::{
     },
     tokio::{
         self,
-        net::UdpSocket,
+        net::{TcpStream, UdpSocket},
         sync::{broadcast, mpsc},
         task::JoinHandle,
         time::{Instant, timeout, timeout_at},
@@ -25,6 +29,15 @@ use stun_codec::{
     Message, MessageClass, MessageDecoder, MessageEncoder, TransactionId,
     rfc5389::{Attribute, attributes::XorMappedAddress, methods::BINDING},
 };
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    tungstenite::{
+        Message as WsMessage,
+        client::IntoClientRequest,
+        http::{HeaderValue, header::AUTHORIZATION},
+        protocol::WebSocketConfig,
+    },
+};
 
 use super::{
     TransportTier,
@@ -33,7 +46,7 @@ use super::{
         DatagramError, FecStats, FrameReassembler, HEADER_LEN, MAX_DATAGRAM_LEN, SessionToken,
         VideoFrame, packetize,
     },
-    ws_signal_client::{Candidate, PunchStart},
+    ws_signal_client::{Candidate, PunchStart, WsRelayEndpoint, tls_connector},
 };
 
 const SOCKET_BUFFER: usize = 8 * 1024 * 1024;
@@ -43,6 +56,9 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(12);
 const RELAY_WINDOW: Duration = Duration::from_secs(2);
 const RELAY_RETRY: Duration = Duration::from_millis(25);
 const RELAY_KEEPALIVE: Duration = Duration::from_secs(10);
+const UPGRADE_INTERVAL: Duration = Duration::from_secs(4);
+const MAX_UPGRADE_ATTEMPTS: u8 = 6;
+const WS_RELAY_MAX_FRAME_BYTES: usize = 256 * 1024;
 const RECEIVE_QUEUE: usize = 1024;
 const RELAY_HEADER: usize = 24;
 const REGISTER: u8 = 1;
@@ -175,6 +191,7 @@ impl MediaEndpoint {
         session_key: &[u8; 32],
         initiator: bool,
         relay: Option<SocketAddr>,
+        ws_relay: Option<WsRelayEndpoint>,
     ) -> io::Result<UdpMediaChannel> {
         let cipher = Cipher::new(session_key, &start.session_id, initiator)?;
         let route = Subscription::new(self.clone(), cipher.token)?;
@@ -183,26 +200,68 @@ impl MediaEndpoint {
             route,
             initiator,
         };
+        let direct_candidates: Vec<Candidate> = start
+            .candidates
+            .iter()
+            .copied()
+            .filter(Candidate::is_usable)
+            .take(32)
+            .collect();
         let delay = Duration::from_millis(local_start_at_unix_ms.saturating_sub(unix_ms()));
         tokio::time::sleep(delay.min(MAX_START_DELAY)).await;
-        let (destination, tier) = match timeout_at(
+        match timeout_at(
             Instant::now() + DIRECT_WINDOW,
-            punch.direct(&start.candidates),
+            punch.direct(&direct_candidates),
         )
         .await
         {
-            Ok(result) => result?,
-            Err(_) => {
-                let relay = relay.ok_or(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "No direct UDP reply",
-                ))?;
-                pair_relay(&mut punch.route, &punch.cipher.token, relay, RELAY_WINDOW).await?;
-                (relay, TransportTier::Relay)
+            Ok(Ok((destination, tier))) => {
+                let tier = super::media_tier(destination, tier);
+                Ok(UdpMediaChannel::new_udp(
+                    punch,
+                    destination,
+                    tier,
+                    relay,
+                    ws_relay,
+                    direct_candidates,
+                ))
             }
-        };
-        let tier = super::media_tier(destination, tier);
-        Ok(UdpMediaChannel::new(punch, destination, tier, relay))
+            Ok(Err(error)) => Err(error),
+            Err(_) => {
+                if let Some(udp_relay) = relay {
+                    if pair_relay(&mut punch.route, &punch.cipher.token, udp_relay, RELAY_WINDOW)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(UdpMediaChannel::new_udp(
+                            punch,
+                            udp_relay,
+                            TransportTier::Relay,
+                            relay,
+                            ws_relay,
+                            direct_candidates,
+                        ));
+                    }
+                }
+                if let Some(ref ws_endpoint) = ws_relay {
+                    let (write, read, placeholder) =
+                        connect_ws_relay(ws_endpoint, &punch.cipher.token, RELAY_WINDOW).await?;
+                    return Ok(UdpMediaChannel::new_ws(
+                        punch,
+                        write,
+                        read,
+                        placeholder,
+                        relay,
+                        ws_relay,
+                        direct_candidates,
+                    ));
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "No direct UDP reply and no reachable relay",
+                ))
+            }
+        }
     }
 }
 
@@ -212,10 +271,25 @@ impl Drop for MediaEndpoint {
     }
 }
 
+type WsRelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type WsRelaySink = SplitSink<WsRelaySocket, WsMessage>;
+type WsRelayStream = SplitStream<WsRelaySocket>;
+
+enum ChannelTransport {
+    Udp {
+        destination: SocketAddr,
+    },
+    Ws {
+        write: WsRelaySink,
+        read: WsRelayStream,
+        placeholder: SocketAddr,
+    },
+}
+
 pub struct UdpMediaChannel {
     cipher: Cipher,
     route: Subscription,
-    destination: SocketAddr,
+    transport: ChannelTransport,
     tier: TransportTier,
     pacer: Pacer,
     reassembler: FrameReassembler,
@@ -223,7 +297,13 @@ pub struct UdpMediaChannel {
     skipped_frames: u64,
     packets_received: u64,
     relay: Option<SocketAddr>,
+    ws_relay: Option<WsRelayEndpoint>,
     keepalive: Option<RelayKeepalive>,
+    initiator: bool,
+    direct_candidates: Vec<Candidate>,
+    upgrade_challenge: Vec<u8>,
+    upgrade_attempts: u8,
+    next_upgrade_at: Option<Instant>,
 }
 
 pub(crate) enum ReceiveEvent {
@@ -231,19 +311,30 @@ pub(crate) enum ReceiveEvent {
     Loss,
     Heartbeat,
     RelayRequested,
+    RouteChanged,
 }
 
 impl UdpMediaChannel {
-    fn new(punch: Punch, destination: SocketAddr, tier: TransportTier, relay: Option<SocketAddr>) -> Self {
+    fn new_udp(
+        punch: Punch,
+        destination: SocketAddr,
+        tier: TransportTier,
+        relay: Option<SocketAddr>,
+        ws_relay: Option<WsRelayEndpoint>,
+        direct_candidates: Vec<Candidate>,
+    ) -> Self {
         let token = punch.cipher.token;
         let keepalive = (tier == TransportTier::Relay)
             .then(|| RelayKeepalive::start(&punch.route, token, destination));
         let mut pacer = Pacer::default();
         pacer.set_unpaced(tier.unpaced());
+        let next_upgrade_at = (tier == TransportTier::Relay && !direct_candidates.is_empty())
+            .then(|| Instant::now() + UPGRADE_INTERVAL);
+        let upgrade_challenge = sodiumoxide::randombytes::randombytes(16);
         Self {
             cipher: punch.cipher,
             route: punch.route,
-            destination,
+            transport: ChannelTransport::Udp { destination },
             tier,
             pacer,
             reassembler: FrameReassembler::new(token, Duration::from_millis(100)),
@@ -251,12 +342,59 @@ impl UdpMediaChannel {
             skipped_frames: 0,
             packets_received: 0,
             relay,
+            ws_relay,
             keepalive,
+            initiator: punch.initiator,
+            direct_candidates,
+            upgrade_challenge,
+            upgrade_attempts: 0,
+            next_upgrade_at,
+        }
+    }
+
+    fn new_ws(
+        punch: Punch,
+        write: WsRelaySink,
+        read: WsRelayStream,
+        placeholder: SocketAddr,
+        relay: Option<SocketAddr>,
+        ws_relay: Option<WsRelayEndpoint>,
+        direct_candidates: Vec<Candidate>,
+    ) -> Self {
+        let token = punch.cipher.token;
+        let next_upgrade_at = (!direct_candidates.is_empty())
+            .then(|| Instant::now() + UPGRADE_INTERVAL);
+        let upgrade_challenge = sodiumoxide::randombytes::randombytes(16);
+        Self {
+            cipher: punch.cipher,
+            route: punch.route,
+            transport: ChannelTransport::Ws {
+                write,
+                read,
+                placeholder,
+            },
+            tier: TransportTier::WsRelay,
+            pacer: Pacer::default(),
+            reassembler: FrameReassembler::new(token, Duration::from_millis(100)),
+            last_completed: 0,
+            skipped_frames: 0,
+            packets_received: 0,
+            relay,
+            ws_relay,
+            keepalive: None,
+            initiator: punch.initiator,
+            direct_candidates,
+            upgrade_challenge,
+            upgrade_attempts: 0,
+            next_upgrade_at,
         }
     }
 
     pub fn destination(&self) -> SocketAddr {
-        self.destination
+        match &self.transport {
+            ChannelTransport::Udp { destination } => *destination,
+            ChannelTransport::Ws { placeholder, .. } => *placeholder,
+        }
     }
 
     pub fn tier(&self) -> TransportTier {
@@ -264,18 +402,64 @@ impl UdpMediaChannel {
     }
 
     pub(crate) fn can_fallback(&self) -> bool {
-        self.tier != TransportTier::Relay && self.relay.is_some()
+        !matches!(self.tier, TransportTier::Relay | TransportTier::WsRelay)
+            && (self.relay.is_some() || self.ws_relay.is_some())
+    }
+
+    pub(crate) fn can_upgrade_direct(&self) -> bool {
+        matches!(self.tier, TransportTier::Relay | TransportTier::WsRelay)
+            && !self.direct_candidates.is_empty()
+            && self.upgrade_attempts < MAX_UPGRADE_ATTEMPTS
     }
 
     pub(crate) async fn fallback_to_relay(&mut self, peer_timeout: Duration) -> io::Result<()> {
-        let relay = self.relay.filter(|_| self.can_fallback())
-            .ok_or(io::Error::new(io::ErrorKind::TimedOut, "UDP media timed out"))?;
-        pair_relay(&mut self.route, &self.cipher.token, relay, RELAY_WINDOW + peer_timeout).await?;
-        self.destination = relay;
-        self.tier = TransportTier::Relay;
-        self.pacer = Pacer::default();
-        self.keepalive = Some(RelayKeepalive::start(&self.route, self.cipher.token, relay));
-        Ok(())
+        if !self.can_fallback() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "UDP media timed out",
+            ));
+        }
+        if let Some(relay) = self.relay {
+            if pair_relay(
+                &mut self.route,
+                &self.cipher.token,
+                relay,
+                RELAY_WINDOW + peer_timeout,
+            )
+            .await
+            .is_ok()
+            {
+                self.transport = ChannelTransport::Udp { destination: relay };
+                self.tier = TransportTier::Relay;
+                self.pacer = Pacer::default();
+                self.keepalive = Some(RelayKeepalive::start(&self.route, self.cipher.token, relay));
+                if !self.direct_candidates.is_empty() {
+                    self.next_upgrade_at = Some(Instant::now() + UPGRADE_INTERVAL);
+                }
+                return Ok(());
+            }
+        }
+        if let Some(ref ws_endpoint) = self.ws_relay {
+            let (write, read, placeholder) =
+                connect_ws_relay(ws_endpoint, &self.cipher.token, RELAY_WINDOW + peer_timeout)
+                    .await?;
+            self.transport = ChannelTransport::Ws {
+                write,
+                read,
+                placeholder,
+            };
+            self.tier = TransportTier::WsRelay;
+            self.pacer = Pacer::default();
+            self.keepalive = None;
+            if !self.direct_candidates.is_empty() {
+                self.next_upgrade_at = Some(Instant::now() + UPGRADE_INTERVAL);
+            }
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "No relay path succeeded",
+        ))
     }
 
     pub fn stats(&self) -> FecStats {
@@ -290,14 +474,42 @@ impl UdpMediaChannel {
         self.packets_received
     }
 
-    pub(crate) async fn heartbeat(&self) -> io::Result<()> {
+    pub(crate) async fn heartbeat(&mut self) -> io::Result<()> {
         let packet = self.cipher.seal(MEDIA_HEARTBEAT, &[]);
-        self.route.send(&self.wrap(packet), self.destination).await
+        self.send_wire(packet).await?;
+        self.maybe_probe_direct_upgrade().await;
+        Ok(())
+    }
+
+    async fn maybe_probe_direct_upgrade(&mut self) {
+        if !self.can_upgrade_direct() {
+            return;
+        }
+        let Some(next) = self.next_upgrade_at else {
+            return;
+        };
+        if Instant::now() < next {
+            return;
+        }
+        self.upgrade_attempts = self.upgrade_attempts.saturating_add(1);
+        self.next_upgrade_at = if self.upgrade_attempts < MAX_UPGRADE_ATTEMPTS {
+            Some(Instant::now() + UPGRADE_INTERVAL)
+        } else {
+            None
+        };
+        for (index, candidate) in self.direct_candidates.iter().enumerate() {
+            let mut body = self.upgrade_challenge.clone();
+            body.push(index as u8);
+            let probe = self.cipher.seal(PROBE, &body);
+            self.route.probe(&probe, candidate.addr).await;
+        }
     }
 
     pub(crate) async fn request_relay(&self) {
-        let packet = self.cipher.seal(MEDIA_RELAY_REQUEST, &[]);
-        self.route.probe(&packet, self.destination).await;
+        if let ChannelTransport::Udp { destination } = &self.transport {
+            let packet = self.cipher.seal(MEDIA_RELAY_REQUEST, &[]);
+            self.route.probe(&packet, *destination).await;
+        }
     }
 
     fn wrap(&self, packet: Vec<u8>) -> Vec<u8> {
@@ -308,6 +520,20 @@ impl UdpMediaChannel {
         wrapped.extend_from_slice(&relay_header(DATA, &self.cipher.token));
         wrapped.extend(packet);
         wrapped
+    }
+
+    async fn send_wire(&mut self, packet: Vec<u8>) -> io::Result<()> {
+        match &mut self.transport {
+            ChannelTransport::Udp { destination } => {
+                let destination = *destination;
+                let wire = self.wrap(packet);
+                self.route.send(&wire, destination).await
+            }
+            ChannelTransport::Ws { write, .. } => write
+                .send(WsMessage::Binary(packet.into()))
+                .await
+                .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error.to_string())),
+        }
     }
 
     pub async fn send_frame(
@@ -341,20 +567,20 @@ impl UdpMediaChannel {
         .map_err(fec_error)?;
         let packets = packets
             .into_iter()
-            .map(|packet| self.wrap(self.cipher.seal(VIDEO, &packet)))
+            .map(|packet| self.cipher.seal(VIDEO, &packet))
             .collect();
         self.pacer
             .push_frame(FrameTime::now(), packets, target_bps, frame_interval);
         if self.tier.unpaced() {
             while let Some(packet) = self.pacer.poll(FrameTime::now()) {
-                self.route.send(&packet, self.destination).await?;
+                self.send_wire(packet).await?;
             }
             return Ok(());
         }
         while let Some(deadline) = self.pacer.poll_timeout() {
             tokio::time::sleep_until(deadline.into()).await;
             while let Some(packet) = self.pacer.poll(FrameTime::now()) {
-                self.route.send(&packet, self.destination).await?;
+                self.send_wire(packet).await?;
             }
         }
         Ok(())
@@ -368,34 +594,140 @@ impl UdpMediaChannel {
         }
     }
 
+    async fn handle_upgrade_packet(&mut self, packet: Packet) -> io::Result<bool> {
+        let Some(message) = self.cipher.open(&packet.bytes) else {
+            return Ok(false);
+        };
+        let [kind, proof @ .., index] = message.as_slice() else {
+            return Ok(false);
+        };
+        if proof.len() != self.upgrade_challenge.len() {
+            return Ok(false);
+        }
+        let body = &message[1..];
+        match *kind {
+            PROBE => {
+                self.route
+                    .probe(&self.cipher.seal(PROBE_ACK, body), packet.from)
+                    .await;
+                Ok(false)
+            }
+            PROBE_ACK if self.initiator && proof == self.upgrade_challenge.as_slice() => {
+                let Some(candidate) = self.direct_candidates.get(usize::from(*index)) else {
+                    return Ok(false);
+                };
+                let confirm = self
+                    .cipher
+                    .seal(CONFIRM, &[proof, &[candidate.kind as u8]].concat());
+                for _ in 0..3 {
+                    let _ = self.route.send(&confirm, packet.from).await;
+                }
+                let upgraded_tier = super::media_tier(packet.from, candidate.kind.tier());
+                self.switch_to_direct(packet.from, upgraded_tier);
+                Ok(true)
+            }
+            CONFIRM if !self.initiator => {
+                let Some(tier) = Candidate::tier_from_wire(*index) else {
+                    return Ok(false);
+                };
+                let upgraded_tier = super::media_tier(packet.from, tier);
+                self.switch_to_direct(packet.from, upgraded_tier);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn switch_to_direct(&mut self, destination: SocketAddr, tier: TransportTier) {
+        self.transport = ChannelTransport::Udp { destination };
+        self.tier = tier;
+        self.keepalive = None;
+        self.next_upgrade_at = None;
+        self.pacer = Pacer::default();
+        self.pacer.set_unpaced(tier.unpaced());
+    }
+
     pub(crate) async fn receive_event(&mut self) -> io::Result<ReceiveEvent> {
         loop {
-            let packet = if let Some(deadline) = self.reassembler.next_expiry() {
-                match timeout_at(deadline.into(), self.route.recv()).await {
-                    Ok(packet) => packet?,
-                    Err(_) => {
-                        self.reassembler.expire(FrameTime::now());
-                        return Ok(ReceiveEvent::Loss);
+            let expiry = self.reassembler.next_expiry();
+            let raw_plaintext = match &mut self.transport {
+                ChannelTransport::Udp { destination } => {
+                    let destination = *destination;
+                    let packet = if let Some(deadline) = expiry {
+                        match timeout_at(deadline.into(), self.route.recv()).await {
+                            Ok(packet) => packet?,
+                            Err(_) => {
+                                self.reassembler.expire(FrameTime::now());
+                                return Ok(ReceiveEvent::Loss);
+                            }
+                        }
+                    } else {
+                        self.route.recv().await?
+                    };
+                    if packet.from != destination {
+                        if self.tier == TransportTier::Relay
+                            && self.handle_upgrade_packet(packet).await?
+                        {
+                            return Ok(ReceiveEvent::RouteChanged);
+                        }
+                        continue;
+                    }
+                    let bytes = if self.tier == TransportTier::Relay {
+                        let Some(bytes) = packet
+                            .bytes
+                            .strip_prefix(&relay_header(DATA, &self.cipher.token))
+                        else {
+                            continue;
+                        };
+                        bytes
+                    } else {
+                        &packet.bytes
+                    };
+                    self.cipher.open(bytes)
+                }
+                ChannelTransport::Ws { read, .. } => {
+                    let listen_udp = !self.direct_candidates.is_empty();
+                    let next = tokio::select! {
+                        biased;
+                        packet = self.route.recv(), if listen_udp => {
+                            let packet = packet?;
+                            if self.handle_upgrade_packet(packet).await? {
+                                return Ok(ReceiveEvent::RouteChanged);
+                            }
+                            continue;
+                        }
+                        _ = async {
+                            match expiry {
+                                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        }, if expiry.is_some() => {
+                            self.reassembler.expire(FrameTime::now());
+                            return Ok(ReceiveEvent::Loss);
+                        }
+                        msg = read.next() => msg,
+                    };
+                    let Some(msg) = next else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "WebSocket relay closed",
+                        ));
+                    };
+                    match msg
+                        .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error.to_string()))?
+                    {
+                        WsMessage::Binary(bytes) => self.cipher.open(&bytes),
+                        WsMessage::Close(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "WebSocket relay closed by peer",
+                            ));
+                        }
+                        _ => continue,
                     }
                 }
-            } else {
-                self.route.recv().await?
             };
-            if packet.from != self.destination {
-                continue;
-            }
-            let bytes = if self.tier == TransportTier::Relay {
-                let Some(bytes) = packet
-                    .bytes
-                    .strip_prefix(&relay_header(DATA, &self.cipher.token))
-                else {
-                    continue;
-                };
-                bytes
-            } else {
-                &packet.bytes
-            };
-            let Some(plaintext) = self.cipher.open(bytes) else {
+            let Some(plaintext) = raw_plaintext else {
                 continue;
             };
             match plaintext.split_first() {
@@ -423,6 +755,44 @@ impl UdpMediaChannel {
             }
         }
     }
+}
+
+async fn connect_ws_relay(
+    endpoint: &WsRelayEndpoint,
+    token: &SessionToken,
+    window: Duration,
+) -> io::Result<(WsRelaySink, WsRelayStream, SocketAddr)> {
+    let mut url = endpoint.url.clone();
+    let uuid: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("uuid", &uuid);
+        if !endpoint.peer_id.is_empty() {
+            pairs.append_pair("peer_id", &endpoint.peer_id);
+        }
+    }
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid WS relay URL"))?;
+    let mut auth = HeaderValue::from_str(&format!("Bearer {}", endpoint.token))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid WS relay token"))?;
+    auth.set_sensitive(true);
+    request.headers_mut().insert(AUTHORIZATION, auth);
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(WS_RELAY_MAX_FRAME_BYTES))
+        .max_frame_size(Some(WS_RELAY_MAX_FRAME_BYTES));
+    let (socket, _) = timeout(
+        window,
+        connect_async_tls_with_config(request, Some(limits), true, tls_connector(&url)),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WS relay connect timed out"))?
+    .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string()))?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let placeholder = SocketAddr::from(([127, 0, 0, 1], port));
+    let (write, read) = socket.split();
+    Ok((write, read, placeholder))
 }
 
 struct RelayKeepalive(JoinHandle<()>);

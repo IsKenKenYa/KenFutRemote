@@ -201,7 +201,14 @@ async fn serve(
                                 local.saturating_add(start.start_at_unix_ms.saturating_sub(server))
                                     .saturating_sub(server.saturating_sub(start.start_at_unix_ms))
                             });
-                            let punch = NegotiatedPunch { start, local_start_at_unix_ms, endpoint:endpoint.clone(), relay, initiator:reply.is_some() };
+                            let punch = NegotiatedPunch {
+                                start,
+                                local_start_at_unix_ms,
+                                endpoint: endpoint.clone(),
+                                relay,
+                                ws_relay: config.ws_relay_endpoint(),
+                                initiator: reply.is_some(),
+                            };
                             if let Some((peer, reply)) = reply {
                                 let result = if peer == punch.start.from_peer_id { Ok(punch) } else { Err("signal_peer_mismatch") };
                                 reply.send(result).ok();
@@ -265,7 +272,7 @@ async fn send(
     .map_err(|_| "signal_write_timeout")?
     .map_err(|_| "signal_write_failed")
 }
-fn tls_connector(url: &Url) -> Option<Connector> {
+pub(crate) fn tls_connector(url: &Url) -> Option<Connector> {
     if url.scheme() != "wss"
         || !url
             .host_str()

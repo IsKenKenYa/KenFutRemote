@@ -162,6 +162,7 @@ pub(super) fn verify_bootstrap_rpc() {
         "signal_ws_url": "wss://api.example.test/api/v1/signal/ws",
         "udp_relay_addr": "relay.example.test:21118",
         "stun_addr": "stun.example.test:3478",
+        "derp_ws_url": "wss://relay.example.test/derp",
         "access_code": "kfr://TEST_CODE",
     });
     let mut response = saved.clone();

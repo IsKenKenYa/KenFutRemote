@@ -30,6 +30,7 @@ mod connection;
 pub use assembly::AssemblyCaps;
 use assembly::{PairRequest, PeerCaps, SharedAssembly};
 pub use candidates::{Candidate, CandidateKind};
+pub(crate) use connection::tls_connector;
 use connection::connection;
 
 const MAX_CANDIDATES: usize = 32;
@@ -45,12 +46,20 @@ pub struct PunchStart {
     pub start_at_unix_ms: u64,
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct WsRelayEndpoint {
+    pub(crate) url: Url,
+    pub(crate) token: String,
+    pub(crate) peer_id: String,
+}
+
 #[derive(Clone)]
 pub struct NegotiatedPunch {
     pub start: PunchStart,
     local_start_at_unix_ms: u64,
     endpoint: Arc<MediaEndpoint>,
     relay: Option<SocketAddr>,
+    ws_relay: Option<WsRelayEndpoint>,
     initiator: bool,
 }
 
@@ -64,6 +73,7 @@ impl NegotiatedPunch {
                 session_key,
                 self.initiator,
                 self.relay,
+                self.ws_relay.clone(),
             )
             .await
     }
@@ -78,6 +88,7 @@ pub struct SignalConfig {
     host: bool,
     stun: String,
     relay: String,
+    derp_ws_url: Option<Url>,
 }
 
 impl SignalConfig {
@@ -117,6 +128,39 @@ impl SignalConfig {
             host,
             stun,
             relay,
+            derp_ws_url: None,
+        })
+    }
+
+    pub fn with_derp_ws_url(mut self, raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return self;
+        }
+        let expected_scheme = if self.api_url.scheme() == "https" {
+            "wss"
+        } else {
+            "ws"
+        };
+        if let Ok(parsed) = Url::parse(trimmed)
+            && parsed.scheme() == expected_scheme
+            && parsed.host() == self.api_url.host()
+            && parsed.port_or_known_default() == self.api_url.port_or_known_default()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+        {
+            self.derp_ws_url = Some(parsed);
+        }
+        self
+    }
+
+    pub(crate) fn ws_relay_endpoint(&self) -> Option<WsRelayEndpoint> {
+        self.derp_ws_url.clone().map(|url| WsRelayEndpoint {
+            url,
+            token: self.token.clone(),
+            peer_id: self.peer_id.clone(),
         })
     }
 }
@@ -427,7 +471,7 @@ pub(crate) fn refresh() {
             config.stun_addr,
             config.udp_relay_addr,
         ) {
-            Ok(config) => Some(config),
+            Ok(signal) => Some(signal.with_derp_ws_url(&config.derp_ws_url)),
             Err(reason) => {
                 hbb_common::log::warn!("media signaling configuration rejected: {reason}");
                 None

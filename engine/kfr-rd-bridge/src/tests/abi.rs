@@ -148,6 +148,10 @@ fn bridge_lifecycle_through_public_abi() {
     assert_eq!(rpc("set_clipboard_image", json!({"session_handle": 0, "png_base64": "%%%"}))["error"], "Invalid PNG base64 payload");
     assert_eq!(rpc("send_wol", json!({"mac": "AA:BB:CC:DD:EE:FF", "broadcast_ip": "127.0.0.1", "port": 9}))["ok"], true);
     assert!(rpc("send_wol", json!({"mac": "bad-mac"}))["error"].is_string());
+    let diagnosis = rpc("diagnose_network", json!({}));
+    assert!(diagnosis["api"]["configured"].is_boolean());
+    assert!(diagnosis["direct_paths"]["lan_v4"].is_u64());
+    assert!(diagnosis["summary"].as_str().is_some_and(|s| !s.is_empty()));
 
     let mut local_peer = PeerConfig::default();
     local_peer.info.platform = "Linux".into();

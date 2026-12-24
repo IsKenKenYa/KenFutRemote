@@ -22,7 +22,6 @@ pub(crate) struct BootstrapResponse {
     pub(crate) signal_ws_url: Option<String>,
     pub(crate) udp_relay_addr: Option<String>,
     pub(crate) access_code: Option<String>,
-    #[allow(dead_code)]
     pub(crate) derp_ws_url: Option<String>,
     pub(crate) allow_register: Option<bool>,
     pub(crate) server_version: Option<String>,
@@ -70,6 +69,7 @@ pub(crate) fn bootstrap_server(server_url: &str) -> Result<Value, String> {
         signal_ws_url: response.signal_ws_url.unwrap_or_default(),
         udp_relay_addr: response.udp_relay_addr.unwrap_or_default(),
         stun_addr: response.stun_addr.unwrap_or_default(),
+        derp_ws_url: response.derp_ws_url.unwrap_or_default(),
         access_code: response.access_code.unwrap_or_else(|| {
             if server_url.trim_start().starts_with("kfr://") {
                 server_url.trim().into()

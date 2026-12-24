@@ -18,8 +18,11 @@ use serde_json::{Value, json};
 use crate::{
     api,
     assembly::{Assembly, PreferredEngine, installer},
-    config::{self, RPC, STATE, ServerConfig},
-    multiproto::{TransportMode, settings::parse_bitrate, usb_wired},
+    config::{
+        self, OPTION_KFR_APOLLO_ENABLED, OPTION_KFR_APOLLO_VIRTUAL_DISPLAY, RPC, STATE,
+        ServerConfig,
+    },
+    multiproto::{TransportMode, doctor, settings::parse_bitrate, usb_wired},
     service::{self, Action},
     session,
 };
@@ -173,6 +176,10 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
     }
     match method {
         "list_peers" => return peers::list_peers(),
+        "diagnose_network" => {
+            parse::<EmptyRequest>(parameters)?;
+            return doctor::run();
+        }
         "install_assembly_components" => {
             parse::<EmptyRequest>(parameters)?;
             return install_assembly_components();
@@ -228,6 +235,14 @@ pub(crate) fn call(method: &str, parameters: &str) -> Response {
                 .ok_or("Bridge is not initialized")?.assembly.clone();
             let mut assembly = assembly.lock().unwrap();
             assembly.apollo.set_enabled(enabled, virtual_display).map_err(|error| error.to_string())?;
+            Config::update_options(&[
+                (OPTION_KFR_APOLLO_ENABLED, if enabled { "Y" } else { "N" }),
+                (
+                    OPTION_KFR_APOLLO_VIRTUAL_DISPLAY,
+                    if virtual_display { "Y" } else { "N" },
+                ),
+            ])
+            .map_err(|_| "Could not persist Apollo host preference")?;
             Ok(json!({"ok": true, "apollo": assembly.apollo.status()}))
         }
         "get_service_status" => {

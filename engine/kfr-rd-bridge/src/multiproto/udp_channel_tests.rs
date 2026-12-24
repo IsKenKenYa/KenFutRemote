@@ -426,8 +426,8 @@ async fn udp_loss_requests_refresh_without_waiting_for_the_missing_frame_and_rep
     let controller_start = start(candidate(&tx));
     let key = [0x55; 32];
     let (tx, mut rx) = tokio::try_join!(
-        tx.punch(&host_start, unix_ms(), &key, false, None),
-        rx.punch(&controller_start, unix_ms(), &key, true, None),
+        tx.punch(&host_start, unix_ms(), &key, false, None, None),
+        rx.punch(&controller_start, unix_ms(), &key, true, None, None),
     ).unwrap();
     let payload = encoded_frame().write_to_bytes().unwrap();
     let (events, mut received) = mpsc::channel(3);
@@ -484,6 +484,103 @@ fn link_local_media_route_activates_usb_bitrate_ceiling() {
     assert_eq!(quality["effective_ceiling_mbps"], 500);
     assert_eq!(quality["ceiling_reason"], "usb_wired");
     println!("USB: transport_tier={}, effective_ceiling_mbps={}, ceiling_reason={}", stats["transport_tier"], stats["effective_ceiling_mbps"], stats["ceiling_reason"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ws_relay_fallback_carries_encrypted_fec_frames_when_udp_is_blocked() {
+    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stun = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ports = kfr_server::Ports {
+        http: tcp.local_addr().unwrap().port(),
+        id: stun.local_addr().unwrap().port(),
+        nat: 21115,
+        relay: 21117,
+        udp_relay: 21118,
+    };
+    let state = kfr_server::State::open(directory.path(), "127.0.0.1", ports, true, 200, ADMIN_TOKEN)
+        .await
+        .unwrap();
+    let info = state.info().clone();
+    let router = state.router(None);
+    let server = tokio::spawn(async move {
+        axum::serve(TlsListener::new(tcp), router).await.unwrap();
+    });
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let credentials = json!({"username":"ws-relay-user", "password":"TEST_PASSWORD"});
+    http.post(format!("{}/api/v1/admin/users", info.api_url))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&credentials)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let login: Value = http
+        .post(format!("{}/api/v1/auth/login", info.api_url))
+        .json(&credentials)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = login["token"].as_str().unwrap().to_owned();
+    let ws_url = Url::parse(&info.derp_ws_url).unwrap();
+    let tx_ep = MediaEndpoint::open().unwrap();
+    let rx_ep = MediaEndpoint::open().unwrap();
+    let start_a = PunchStart {
+        from_peer_id: "host".into(),
+        session_id: "ws-fallback-session".into(),
+        candidates: Vec::new(),
+        start_at_unix_ms: unix_ms(),
+    };
+    let start_b = PunchStart {
+        from_peer_id: "controller".into(),
+        session_id: "ws-fallback-session".into(),
+        candidates: Vec::new(),
+        start_at_unix_ms: unix_ms(),
+    };
+    let key = [0x42; 32];
+    let ws_a = WsRelayEndpoint {
+        url: ws_url.clone(),
+        token: token.clone(),
+        peer_id: "host".into(),
+    };
+    let ws_b = WsRelayEndpoint {
+        url: ws_url,
+        token,
+        peer_id: "controller".into(),
+    };
+    let (mut tx, mut rx) = tokio::try_join!(
+        tx_ep.punch(&start_a, unix_ms(), &key, false, None, Some(ws_a)),
+        rx_ep.punch(&start_b, unix_ms(), &key, true, None, Some(ws_b)),
+    )
+    .unwrap();
+    assert_eq!(tx.tier(), TransportTier::WsRelay);
+    assert_eq!(rx.tier(), TransportTier::WsRelay);
+
+    let payload = encoded_frame().write_to_bytes().unwrap();
+    let frame = VideoFrame {
+        frame_id: 1,
+        keyframe: true,
+        payload: payload.clone(),
+    };
+    let send = tx.send_frame(&frame, 2, 1_200, 10_000_000, Duration::from_millis(16));
+    let recv = timeout(Duration::from_secs(3), rx.receive_frame());
+    let (sent, received) = tokio::join!(send, recv);
+    sent.unwrap();
+    let received = received.unwrap().unwrap();
+    assert_eq!(received.frame_id, 1);
+    assert!(received.keyframe);
+    assert_eq!(received.payload, payload);
+    server.abort();
 }
 
 fn encoded_frame() -> EncodedFrame {

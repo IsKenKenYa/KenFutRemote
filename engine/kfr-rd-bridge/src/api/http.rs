@@ -18,7 +18,7 @@ pub(super) fn is_ip_https_server(server: &Url) -> bool {
             .is_some_and(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok())
 }
 
-pub(super) fn http_client_for(server: &Url) -> Result<Client, String> {
+pub(crate) fn http_client_for(server: &Url) -> Result<Client, String> {
     let mut builder = Client::builder()
         .use_rustls_tls()
         .redirect(Policy::none())

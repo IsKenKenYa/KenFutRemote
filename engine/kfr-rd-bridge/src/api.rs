@@ -11,7 +11,7 @@ use crate::{assembly::easytier::MeshConfig, config::ServerConfig};
 
 mod address_book;
 mod bootstrap;
-mod http;
+pub(crate) mod http;
 mod trust_ticket;
 
 pub(crate) use address_book::address_book;

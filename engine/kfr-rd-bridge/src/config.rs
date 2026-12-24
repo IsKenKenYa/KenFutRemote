@@ -30,6 +30,9 @@ pub(crate) static STATE: Mutex<Option<Bridge>> = Mutex::new(None);
 pub(crate) const OPTION_KFR_SIGNAL_WS_URL: &str = "kfr-signal-ws-url";
 pub(crate) const OPTION_KFR_UDP_RELAY_ADDR: &str = "kfr-udp-relay-addr";
 pub(crate) const OPTION_KFR_STUN_ADDR: &str = "kfr-stun-addr";
+pub(crate) const OPTION_KFR_DERP_WS_URL: &str = "kfr-derp-ws-url";
+pub(crate) const OPTION_KFR_APOLLO_ENABLED: &str = "kfr-apollo-host-enabled";
+pub(crate) const OPTION_KFR_APOLLO_VIRTUAL_DISPLAY: &str = "kfr-apollo-virtual-display";
 const OPTION_KFR_ACCESS_CODE: &str = "kfr-access-code";
 
 pub(crate) type Callback<T> = RwLock<Option<(T, usize)>>;
@@ -81,6 +84,8 @@ pub(crate) struct ServerConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) stun_addr: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) derp_ws_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) access_code: String,
 }
 
@@ -97,6 +102,7 @@ impl ServerConfig {
             signal_ws_url: options.remove(OPTION_KFR_SIGNAL_WS_URL).unwrap_or_default(),
             udp_relay_addr: options.remove(OPTION_KFR_UDP_RELAY_ADDR).unwrap_or_default(),
             stun_addr: options.remove(OPTION_KFR_STUN_ADDR).unwrap_or_default(),
+            derp_ws_url: options.remove(OPTION_KFR_DERP_WS_URL).unwrap_or_default(),
             access_code: options.remove(OPTION_KFR_ACCESS_CODE).unwrap_or_default(),
         }
     }
@@ -108,7 +114,7 @@ impl ServerConfig {
             && self.api_server.trim() == previous.api_server
             && self.key.trim() == previous.key;
         let transport = if same_server && self.signal_ws_url.is_empty() && self.udp_relay_addr.is_empty()
-            && self.stun_addr.is_empty() && self.access_code.is_empty()
+            && self.stun_addr.is_empty() && self.derp_ws_url.is_empty() && self.access_code.is_empty()
         {
             &previous
         } else {
@@ -122,6 +128,7 @@ impl ServerConfig {
             (OPTION_KFR_SIGNAL_WS_URL, transport.signal_ws_url.trim()),
             (OPTION_KFR_UDP_RELAY_ADDR, transport.udp_relay_addr.trim()),
             (OPTION_KFR_STUN_ADDR, transport.stun_addr.trim()),
+            (OPTION_KFR_DERP_WS_URL, transport.derp_ws_url.trim()),
             (OPTION_KFR_ACCESS_CODE, transport.access_code.trim()),
         ];
         if options
@@ -213,6 +220,17 @@ pub(crate) fn init(path: &str) -> Result<(), i32> {
     #[cfg(not(windows))]
     let assembly_dir = PathBuf::from(path);
     let assembly = Arc::new(Mutex::new(Assembly::new(assembly_dir)));
+    if Config::get_option(OPTION_KFR_APOLLO_ENABLED) == "Y" {
+        let virtual_display = Config::get_option(OPTION_KFR_APOLLO_VIRTUAL_DISPLAY) == "Y";
+        let startup_assembly = assembly.clone();
+        runtime.spawn_blocking(move || {
+            if let Ok(mut guard) = startup_assembly.lock()
+                && let Err(error) = guard.apollo.set_enabled(true, virtual_display)
+            {
+                hbb_common::log::warn!("Could not auto-start managed Apollo host: {error}");
+            }
+        });
+    }
     crate::multiproto::ws_signal_client::start_process(
         runtime.handle(), !service_running, Some(assembly.clone()),
     );

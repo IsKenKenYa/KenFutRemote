@@ -167,12 +167,25 @@ async fn send_video(
     loop {
         let watch_direct = channel.can_fallback();
         let switch = tokio::select! {
-            _ = heartbeat.tick() => channel.heartbeat().await.map(|()| false),
-            event = channel.receive_event(), if watch_direct => {
-                if matches!(event.as_ref(), Ok(ReceiveEvent::Heartbeat)) {
-                    direct_alive_until = Some(Instant::now() + MEDIA_TIMEOUT);
+            _ = heartbeat.tick() => {
+                channel.heartbeat().await?;
+                Ok(false)
+            }
+            event = channel.receive_event(), if watch_direct || channel.can_upgrade_direct() => {
+                match event {
+                    Ok(ReceiveEvent::Heartbeat) => {
+                        direct_alive_until = Some(Instant::now() + MEDIA_TIMEOUT);
+                        Ok(false)
+                    }
+                    Ok(ReceiveEvent::RouteChanged) => {
+                        publish_route(channel, events).await?;
+                        direct_alive_until = None;
+                        Ok(false)
+                    }
+                    Ok(ReceiveEvent::RelayRequested) => Ok(true),
+                    Ok(_) => Ok(false),
+                    Err(error) => Err(error),
                 }
-                event.map(|event| matches!(event, ReceiveEvent::RelayRequested))
             }
             _ = time::sleep_until(direct_alive_until.unwrap_or_else(Instant::now)), if watch_direct && direct_alive_until.is_some() => Ok(true),
             frame = frames.recv() => {
@@ -247,6 +260,10 @@ pub(super) async fn receive_video(
         match event {
             ReceiveEvent::Heartbeat => alive_until = Instant::now() + MEDIA_TIMEOUT,
             ReceiveEvent::RelayRequested => {},
+            ReceiveEvent::RouteChanged => {
+                alive_until = Instant::now() + MEDIA_TIMEOUT;
+                publish_route(channel, events).await?;
+            }
             ReceiveEvent::Loss => refresh_pending = true,
             ReceiveEvent::Frame(frame, skipped) => {
                 alive_until = Instant::now() + MEDIA_TIMEOUT;

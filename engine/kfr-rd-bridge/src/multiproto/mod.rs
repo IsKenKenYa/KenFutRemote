@@ -3,6 +3,7 @@ pub mod rs_fec;
 pub mod udp_fec;
 pub mod usb_wired;
 pub mod ws_signal_client;
+pub(crate) mod doctor;
 mod udp_channel;
 mod video_session;
 
@@ -61,6 +62,7 @@ pub enum TransportTier {
     #[default]
     RustdeskCompat,
     Relay,
+    WsRelay,
 }
 
 impl TransportTier {
@@ -74,6 +76,7 @@ impl TransportTier {
             Self::KfrUdpFec => "kfr_udp_fec",
             Self::RustdeskCompat => "rustdesk_compat",
             Self::Relay => "relay",
+            Self::WsRelay => "ws_relay",
         }
     }
 
@@ -93,7 +96,7 @@ impl TransportTier {
         match self {
             Self::UsbWired => "usb_wired",
             Self::LanDirect => "lan_direct",
-            Self::Relay => "public_relay_cap",
+            Self::Relay | Self::WsRelay => "public_relay_cap",
             _ => "direct_cap",
         }
     }
@@ -197,7 +200,7 @@ fn is_link_local(ip: IpAddr) -> bool {
 }
 
 fn media_tier(peer: SocketAddr, nominated: TransportTier) -> TransportTier {
-    if nominated == TransportTier::Relay {
+    if matches!(nominated, TransportTier::Relay | TransportTier::WsRelay) {
         return nominated;
     }
     let ip = peer.ip().to_canonical();
@@ -225,6 +228,7 @@ pub(crate) fn active_media_tier(route: librustdesk::kfr_video::MediaRoute) -> Tr
     use TransportTier::*;
     match route.tier {
         "relay" => Relay,
+        "ws_relay" => WsRelay,
         "usb_wired" => UsbWired,
         _ if is_link_local(route.peer.ip().to_canonical()) => UsbWired,
         "lan_direct" => LanDirect,
@@ -326,7 +330,7 @@ mod tests {
                 Tier::Ipv4Punched => unreachable!("Selects from the existing RustDesk transport tiers"),
                 Tier::KfrUdpFec => routes.kfr_udp_fec = false,
                 Tier::RustdeskCompat => routes.rustdesk_compat = false,
-                Tier::Relay => routes.relay = false,
+                Tier::Relay | Tier::WsRelay => routes.relay = false,
             }
         }
         assert_eq!(routes.select(Mode::Auto), None);
