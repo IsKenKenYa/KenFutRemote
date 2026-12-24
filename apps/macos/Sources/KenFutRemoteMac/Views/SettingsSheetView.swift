@@ -33,6 +33,7 @@ enum SettingsSearchIndex {
         SettingsSearchItem(id: "stream.engine", tab: .stream, group: "连接引擎", title: "优先引擎与高清串流宿主", keywords: "引擎 高刷直连模式 智能组网 高清串流宿主 组件初始化"),
         SettingsSearchItem(id: "stream.resolution", tab: .stream, group: "画面", title: "采集分辨率", keywords: "分辨率 带宽 画面"),
         SettingsSearchItem(id: "stream.preset", tab: .stream, group: "画面", title: "帧率与画质档位", keywords: "帧率 画质 码率 60 144 240"),
+        SettingsSearchItem(id: "stream.virtualDisplay", tab: .stream, group: "虚拟显示器", title: "虚拟显示器", keywords: "虚拟屏 虚拟显示器 无头 假显示器 分辨率 Retina 4K 1080p 2K"),
         SettingsSearchItem(id: "stream.codec", tab: .stream, group: "高级", title: "优先视频编码器", keywords: "编码器 H.264 H.265 HEVC AV1"),
         SettingsSearchItem(id: "stream.audio", tab: .stream, group: "音频", title: "音频设备", keywords: "声音 扬声器 麦克风 音频"),
         SettingsSearchItem(id: "stream.hardware", tab: .stream, group: "硬件", title: "硬件编解码", keywords: "VideoToolbox GPU 硬件"),
@@ -40,8 +41,10 @@ enum SettingsSearchIndex {
         SettingsSearchItem(id: "keyboard.passthrough", tab: .keyboard, group: "快捷键", title: "向远端透传系统快捷键", keywords: "快捷键 Alt+Tab Cmd+Tab 透传"),
         SettingsSearchItem(id: "network.bootstrap", tab: .network, group: "服务器", title: "服务器地址 / 接入码", keywords: "服务器 接入码 同步 kfr://"),
         SettingsSearchItem(id: "network.manual", tab: .network, group: "高级手动配置", title: "ID 服务器、中继服务器与服务端公钥", keywords: "ID 中继 API 公钥 Key 剪贴板导入"),
+        SettingsSearchItem(id: "diagnostics.networkDoctor", tab: .diagnostics, group: "网络与链路体检", title: "网络与链路体检", keywords: "体检 网络 链路 延迟 中继 直连 IPv6 USB 虚拟组网"),
         SettingsSearchItem(id: "diagnostics.logs", tab: .diagnostics, group: "记录", title: "详细诊断日志与串流性能记录", keywords: "日志 性能 采样 卡顿"),
         SettingsSearchItem(id: "diagnostics.export", tab: .diagnostics, group: "导出", title: "导出脱敏诊断包", keywords: "诊断包 导出 清空缓冲"),
+        SettingsSearchItem(id: "about.update", tab: .about, group: "软件更新", title: "检查软件更新", keywords: "更新 新版本 下载 升级 Release"),
         SettingsSearchItem(id: "about.version", tab: .about, group: "关于", title: "KenFutRemote 版本与第三方许可", keywords: "版本 许可 开源 AGPL"),
     ]
 
@@ -517,6 +520,8 @@ struct SettingsSheetView: View {
                 }
             }
 
+            VirtualDisplaySettingsGroup(controller: store.virtualDisplay)
+
             MacSettingsGroup {
                 DisclosureGroup(isExpanded: $showAdvancedStream) {
                     MacFormDivider()
@@ -742,6 +747,8 @@ struct SettingsSheetView: View {
     private var diagnosticsTab: some View {
         @Bindable var diag = store.diagnostics
         return VStack(alignment: .leading, spacing: CcSpace.s4) {
+            NetworkDoctorSettingsGroup(service: store.rdService)
+
             MacSettingsGroup(title: "记录（默认关闭）") {
                 MacSettingsRow(
                     title: "详细诊断日志",
@@ -816,6 +823,8 @@ struct SettingsSheetView: View {
 
     private var aboutTab: some View {
         VStack(alignment: .leading, spacing: CcSpace.s4) {
+            AppUpdateSettingsGroup(checker: store.updateChecker)
+
             MacSettingsGroup {
                 MacSettingsRow(
                     title: "KenFutRemote",
@@ -856,6 +865,7 @@ struct SettingsSheetView: View {
                 • Font Awesome Free (CC BY 4.0 / MIT) — 平台品牌矢量图标
                 • Lucide Icons (ISC License) — 界面语义图标参考
                 • RustDesk 核心协议桥接组件 (AGPL-3.0-only)
+                • ClawTank (Apache-2.0) 与 DeskPad (MIT) — macOS 虚拟显示器适配参考
                 • Apple SwiftUI / Metal / VideoToolbox 系统框架
 
                 完整清单与许可证全文请参阅仓库根目录 THIRD_PARTY_NOTICES.md 与 LICENSE 文件。
@@ -1077,6 +1087,302 @@ struct StreamKeyboardControls: View {
         Picker(title, selection: selection) {
             ForEach(StreamModifier.allCases) { modifier in
                 Text(modifier.rawValue).tag(modifier)
+            }
+        }
+    }
+}
+
+private struct VirtualDisplaySettingsGroup: View {
+    @Bindable var controller: MacVirtualDisplayController
+
+    private var statusSubtitle: String {
+        if !controller.isAvailable {
+            return "当前 macOS 版本不支持原生虚拟显示器"
+        }
+        if controller.isUpdating {
+            return "正在调整虚拟显示器…"
+        }
+        if controller.isActive, let preset = controller.activePreset {
+            return "已启用 · \(preset.displayName)"
+        }
+        return "无外接显示器或锁屏时提供独立虚拟桌面"
+    }
+
+    var body: some View {
+        MacSettingsGroup(title: "虚拟显示器") {
+            MacSettingsRow(title: "启用虚拟显示器", subtitle: statusSubtitle) {
+                HStack(spacing: CcSpace.s2) {
+                    if controller.isUpdating {
+                        ProgressView().controlSize(.small)
+                    }
+                    Toggle("启用虚拟显示器", isOn: Binding(
+                        get: { controller.isActive },
+                        set: { enabled in
+                            if enabled {
+                                Task { await controller.createOrResize(preset: controller.preferredPreset) }
+                            } else {
+                                controller.destroy()
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!controller.isAvailable || controller.isUpdating)
+                }
+            }
+
+            MacFormDivider()
+
+            MacSettingsRow(title: "分辨率预设", subtitle: "开启状态下切换预设会立即生效") {
+                Picker("分辨率预设", selection: Binding(
+                    get: { controller.activePreset ?? controller.preferredPreset },
+                    set: { preset in
+                        controller.preferredPreset = preset
+                        if controller.isActive {
+                            Task { await controller.createOrResize(preset: preset) }
+                        }
+                    }
+                )) {
+                    ForEach(VirtualDisplayPreset.allCases) { preset in
+                        Text(preset.displayName).monospacedDigit().tag(preset)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 205)
+                .disabled(!controller.isAvailable || controller.isUpdating)
+            }
+
+            if let error = controller.lastError {
+                MacFormDivider()
+                Label(error, systemImage: KfrIcon.warning.rawValue)
+                    .font(CcType.footnote)
+                    .foregroundStyle(CcPalette.danger)
+                    .padding(.horizontal, CcSpace.s3)
+                    .padding(.vertical, CcSpace.s2)
+            }
+        }
+    }
+}
+
+private struct NetworkDoctorSettingsGroup: View {
+    let service: KfrRdService
+    @State private var report: NetworkDiagnosisReport?
+    @State private var running = false
+    @State private var errorMessage: String?
+
+    private var headerSubtitle: String {
+        if running { return "正在检测控制服务、穿透链路与中继延迟…" }
+        if let report, report.checkedAtUnixMs > 0 {
+            let date = Date(timeIntervalSince1970: Double(report.checkedAtUnixMs) / 1000.0)
+            let formatted = date.formatted(date: .omitted, time: .shortened)
+            return "最近体检：\(formatted)"
+        }
+        return "一键检查控制服务、网络穿透、中继延迟与可用直连路径"
+    }
+
+    var body: some View {
+        MacSettingsGroup(title: "网络与链路体检") {
+            MacSettingsRow(title: "一键网络体检", subtitle: headerSubtitle) {
+                HStack(spacing: CcSpace.s2) {
+                    if running {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button(running ? "体检中…" : (report == nil ? "开始体检" : "重新体检")) {
+                        Task { await runDoctor() }
+                    }
+                    .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                    .disabled(running)
+                }
+            }
+
+            if let errorMessage {
+                MacFormDivider()
+                Label(errorMessage, systemImage: KfrIcon.warning.rawValue)
+                    .font(CcType.footnote)
+                    .foregroundStyle(CcPalette.danger)
+                    .padding(.horizontal, CcSpace.s3)
+                    .padding(.vertical, CcSpace.s2)
+            }
+
+            if let report {
+                MacFormDivider()
+                probeRow(title: "控制服务", probe: report.api)
+                MacFormDivider()
+                probeRow(title: "网络穿透", probe: report.stun)
+                MacFormDivider()
+                probeRow(title: "高速中继", probe: report.udpRelay)
+                MacFormDivider()
+                probeRow(title: "HTTPS 隧道中继", probe: report.wsRelay)
+                MacFormDivider()
+                directPathsRow(report.directPaths, hostReady: report.hostReady)
+
+                if !report.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    MacFormDivider()
+                    HStack(alignment: .top, spacing: CcSpace.s2) {
+                        Image(systemName: KfrIcon.info.rawValue)
+                            .font(.system(size: 13))
+                            .foregroundStyle(CcPalette.accentText)
+                            .accessibilityHidden(true)
+                        Text(report.summary)
+                            .font(CcType.footnote)
+                            .foregroundStyle(CcPalette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, CcSpace.s3)
+                    .padding(.vertical, CcSpace.s2)
+                }
+            }
+        }
+    }
+
+    private func probeRow(title: String, probe: NetworkDiagnosisReport.ProbeResult) -> some View {
+        let dotColor: Color = if !probe.configured {
+            CcPalette.textTertiary
+        } else if probe.reachable {
+            CcPalette.success
+        } else {
+            CcPalette.danger
+        }
+        let statusLabel: String = if !probe.configured {
+            "未配置"
+        } else if probe.reachable {
+            probe.rttMs.map { "已连通 · \($0) ms" } ?? "已连通"
+        } else {
+            "不可达"
+        }
+        let subtitleParts: [String] = [
+            probe.reflexiveAddr.map { "公网映射：\($0)" },
+            probe.detail.isEmpty ? nil : probe.detail,
+        ].compactMap { $0 }
+
+        return MacSettingsRow(title: title, subtitle: subtitleParts.isEmpty ? nil : subtitleParts.joined(separator: " · ")) {
+            HStack(spacing: 6) {
+                CcStatusDot(color: dotColor)
+                Text(statusLabel)
+                    .font(CcType.footnoteMedium.monospacedDigit())
+                    .foregroundStyle(probe.reachable ? CcPalette.successText : CcPalette.textSecondary)
+            }
+        }
+    }
+
+    private func directPathsRow(
+        _ paths: NetworkDiagnosisReport.DirectPaths,
+        hostReady: NetworkDiagnosisReport.HostReady
+    ) -> some View {
+        let meshActive = paths.tailscaleVip > 0 || hostReady.easytierRunning
+        return MacSettingsRow(title: "可用直连路径") {
+            HStack(spacing: 6) {
+                pathBadge(label: "USB", count: paths.usbWired, active: paths.usbWired > 0)
+                pathBadge(label: "LAN", count: paths.lanV4, active: paths.lanV4 > 0)
+                pathBadge(label: "IPv6", count: paths.globalIpv6, active: paths.globalIpv6 > 0)
+                pathBadge(label: "虚拟组网", count: paths.tailscaleVip, active: meshActive)
+            }
+        }
+    }
+
+    private func pathBadge(label: String, count: Int, active: Bool) -> some View {
+        let text = count > 0 ? "\(label) \(count)" : label
+        return HStack(spacing: 4) {
+            CcStatusDot(color: active ? CcPalette.success : CcPalette.textTertiary)
+            Text(text)
+                .font(CcType.caption.monospacedDigit())
+                .foregroundStyle(active ? CcPalette.successText : CcPalette.textTertiary)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 22)
+        .background(active ? CcPalette.successBg : CcPalette.bgSubtle, in: Capsule())
+    }
+
+    private func runDoctor() async {
+        guard !running else { return }
+        running = true
+        errorMessage = nil
+        defer { running = false }
+        do {
+            report = try await service.diagnoseNetwork()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct AppUpdateSettingsGroup: View {
+    let checker: AppUpdateChecker
+
+    private var formattedCurrentVersion: String {
+        checker.currentVersion.hasPrefix("v") || checker.currentVersion.hasPrefix("V")
+            ? checker.currentVersion
+            : "v\(checker.currentVersion)"
+    }
+
+    private var statusSubtitle: String {
+        switch checker.status {
+        case .idle:
+            if let last = checker.lastCheckedAt {
+                return "当前版本 \(formattedCurrentVersion) · 上次检查：\(last.formatted(date: .abbreviated, time: .shortened))"
+            }
+            return "当前版本 \(formattedCurrentVersion) · 每 24 小时自动静默检查"
+        case .checking:
+            return "正在检查最新版本…"
+        case .upToDate(let latest):
+            return "当前版本 \(formattedCurrentVersion) 已是最新（最新：\(latest)）"
+        case .updateAvailable(let info):
+            return "当前版本 \(formattedCurrentVersion) → 发现新版本 \(info.version)"
+        case .failed:
+            return "当前版本 \(formattedCurrentVersion)"
+        }
+    }
+
+    var body: some View {
+        MacSettingsGroup(title: "软件更新") {
+            MacSettingsRow(title: "版本更新", subtitle: statusSubtitle) {
+                HStack(spacing: CcSpace.s2) {
+                    if checker.isChecking {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button(checker.isChecking ? "检查中…" : "检查更新") {
+                        Task { await checker.checkNow() }
+                    }
+                    .buttonStyle(KfrActionButtonStyle(variant: .secondary))
+                    .disabled(checker.isChecking)
+                }
+            }
+
+            if case .updateAvailable(let info) = checker.status {
+                MacFormDivider()
+                VStack(alignment: .leading, spacing: CcSpace.s2) {
+                    HStack {
+                        Label("新版本 \(info.version) 可用", systemImage: KfrIcon.checkCircle.rawValue)
+                            .font(CcType.bodyMedium)
+                            .foregroundStyle(CcPalette.successText)
+                        Spacer()
+                        Button("前往下载") {
+                            checker.openDownloadPage()
+                        }
+                        .buttonStyle(KfrActionButtonStyle(variant: .primary))
+                    }
+
+                    if !info.releaseNotes.isEmpty {
+                        ScrollView {
+                            Text(info.releaseNotes)
+                                .font(CcType.footnote)
+                                .foregroundStyle(CcPalette.textSecondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 110)
+                    }
+                }
+                .padding(.horizontal, CcSpace.s3)
+                .padding(.vertical, CcSpace.s2)
+            } else if case .failed(let message) = checker.status {
+                MacFormDivider()
+                Label(message, systemImage: KfrIcon.warning.rawValue)
+                    .font(CcType.footnote)
+                    .foregroundStyle(CcPalette.danger)
+                    .padding(.horizontal, CcSpace.s3)
+                    .padding(.vertical, CcSpace.s2)
             }
         }
     }

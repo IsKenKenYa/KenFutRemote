@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Task { await store.bootstrap() }
         Task { await serviceHost.refreshServiceStatus() }
+        Task { await store.updateChecker.checkIfDue() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -52,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         store.onSleepPreventionChanged = nil
+        store.virtualDisplay.destroy()
         serviceHost.stopPowerMonitoring()
         Task {
             await store.shutdownForExit()
@@ -131,9 +133,42 @@ private struct MenuBarStatusContent: View {
     var body: some View {
         let store = appDelegate.store
         let serviceHost = appDelegate.systemServiceHost
+        let virtualDisplay = store.virtualDisplay
+        let quickDevices = store.menuBarQuickConnectDevices
         let localId = store.rdIdentity.flatMap { $0.deviceId.isEmpty ? nil : $0.displayDeviceId } ?? "正在初始化…"
         Text("本机 ID：\(localId)")
         Text(store.incomingControllers.isEmpty ? "状态：后台在线待命" : "状态：正在被 \(store.incomingControllers.count) 台设备控制")
+
+        Divider()
+        Section("快速连接") {
+            if quickDevices.isEmpty {
+                Text("暂无在线或收藏设备")
+            } else {
+                ForEach(quickDevices) { device in
+                    Button(Self.quickConnectTitle(for: device)) {
+                        let session = store.connect(device: device, mode: .control)
+                        openWindow(id: "stream-session", value: session.id)
+                        NSApp.activate()
+                    }
+                }
+            }
+        }
+
+        if virtualDisplay.isAvailable {
+            Divider()
+            if virtualDisplay.isActive, let preset = virtualDisplay.activePreset {
+                Button("关闭虚拟显示器（\(preset.shortLabel)）") {
+                    virtualDisplay.destroy()
+                }
+                .disabled(virtualDisplay.isUpdating)
+            } else {
+                Button("开启虚拟显示器（\(virtualDisplay.preferredPreset.shortLabel)）") {
+                    Task { await virtualDisplay.createOrResize(preset: virtualDisplay.preferredPreset) }
+                }
+                .disabled(virtualDisplay.isUpdating)
+            }
+        }
+
         Divider()
         Button("打开主界面") {
             appDelegate.showMainWindow(using: openWindow)
@@ -185,6 +220,16 @@ private struct MenuBarStatusContent: View {
             NSApp.terminate(nil)
         }
         .keyboardShortcut("q")
+    }
+
+    private static func quickConnectTitle(for device: DeviceItem) -> String {
+        let prefix = device.favorite == true ? "★ " : ""
+        let status = device.isOnline ? "在线" : "离线"
+        let rawName = device.cleanDisplayTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = rawName.isEmpty ? (device.displayDeviceID ?? device.id) : rawName
+        let limit = 18
+        let displayName = baseName.count > limit ? String(baseName.prefix(limit - 1)) + "…" : baseName
+        return "\(prefix)\(displayName) · \(status)"
     }
 }
 

@@ -53,6 +53,8 @@ The unified `kfrs` server implements the rendezvous protobuf subset, TCP frame f
 | **socket2** | `https://github.com/rust-lang/socket2` | `4104b6ab46442f9de31bb8452b2d78143b0cb3ee` | MIT OR Apache-2.0 | Dual-stack media UDP sockets and socket buffers |
 | **stun_codec** | `https://github.com/sile/stun_codec` | `0f05f42dbd513851e98f0bcd44942c5c9787b45a` | MIT | STUN address discovery and binding responses |
 | **bytecodec** | `https://github.com/sile/bytecodec` | `6f71222f535118571160bd2695e323bec78fd158` | MIT | Encoding and decoding STUN messages |
+| **ClawTank** | `https://github.com/HMAKT99/ClawTank` | `73a8a2d` | Apache-2.0 | Reference for macOS `CGVirtualDisplay` virtual display lifecycle and HiDPI sizing (`apps/macos/Sources/CGVirtualDisplayShim/`, `apps/macos/Sources/KenFutRemoteMac/Host/MacVirtualDisplayController.swift`) |
+| **DeskPad** | `https://github.com/Stengo/DeskPad` | `main` | MIT | Reference for private `CGVirtualDisplay` Objective-C interface declarations (`apps/macos/Sources/CGVirtualDisplayShim/include/CGVirtualDisplay.h`) |
 
 On Windows, component installation includes `Packet.dll` from the same verified EasyTier release archive. EasyTier loads this companion file at startup. The pinned upstream releases and their checksums are recorded in `config/kfr-assembly-releases.tsv`.
 

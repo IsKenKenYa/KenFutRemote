@@ -216,6 +216,10 @@ final class KfrRdBridge: @unchecked Sendable {
         try call("get_assembly_status")
     }
 
+    func diagnoseNetwork() throws -> NetworkDiagnosisReport {
+        try call("diagnose_network")
+    }
+
     func setApolloHostEnabled(_ enabled: Bool) throws -> AssemblyStatus.Sidecar {
         struct Request: Encodable { let enabled: Bool }
         struct Reply: Decodable { let apollo: AssemblyStatus.Sidecar }
@@ -405,6 +409,7 @@ final class KfrRdBridge: @unchecked Sendable {
         case "get_preferred_engine": "读取优先引擎"
         case "set_preferred_engine": "更新优先引擎"
         case "get_assembly_status": "读取连接引擎状态"
+        case "diagnose_network": "执行网络与链路体检"
         case "install_assembly_components": "下载并初始化组件"
         case "set_apollo_host_enabled": "更新高清串流宿主"
         case "get_auto_lock_on_disconnect": "读取断开连接时自动锁屏设置"
@@ -541,7 +546,9 @@ final class KfrRdBridge: @unchecked Sendable {
         do {
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
-            if T.self == RustDeskServerConfig.self || T.self == KfrRdSessionStats.self {
+            if T.self == RustDeskServerConfig.self
+                || T.self == KfrRdSessionStats.self
+                || T.self == NetworkDiagnosisReport.self {
                 decoder.keyDecodingStrategy = .useDefaultKeys
             }
             return try decoder.decode(T.self, from: data)

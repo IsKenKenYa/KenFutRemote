@@ -553,9 +553,7 @@ struct MainSidebarView: View {
     }
 
     private func launchSession(device: DeviceItem, mode: KfrRdSessionMode) {
-        let session = device.id == "local-this-mac"
-            ? store.openLocalPreview()
-            : store.openRustDeskSession(peerId: device.id, password: "", platform: device.platform, mode: mode)
+        let session = store.connect(device: device, mode: mode)
         openWindow(id: "stream-session", value: session.id)
     }
 

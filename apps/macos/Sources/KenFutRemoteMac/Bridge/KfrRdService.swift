@@ -123,6 +123,15 @@ actor KfrRdService {
         try connection().sendWakeOnLan(mac: mac, broadcastIp: broadcastIp, port: port)
     }
 
+    func diagnoseNetwork() async throws -> NetworkDiagnosisReport {
+        let bridge = try connection()
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result { try bridge.diagnoseNetwork() })
+            }
+        }
+    }
+
     func perform<T: Sendable>(_ command: @Sendable (KfrRdBridge) throws -> T) throws -> T {
         try command(connection())
     }

@@ -135,6 +135,183 @@ struct AssemblyInstallProgress: Decodable, Sendable {
     let message: String
 }
 
+struct NetworkDiagnosisReport: Decodable, Equatable, Sendable {
+    struct ProbeResult: Decodable, Equatable, Sendable {
+        let configured: Bool
+        let reachable: Bool
+        let rttMs: Int?
+        let reflexiveAddr: String?
+        let detail: String
+
+        static let unconfigured = ProbeResult(
+            configured: false,
+            reachable: false,
+            rttMs: nil,
+            reflexiveAddr: nil,
+            detail: ""
+        )
+
+        init(
+            configured: Bool = false,
+            reachable: Bool = false,
+            rttMs: Int? = nil,
+            reflexiveAddr: String? = nil,
+            detail: String = ""
+        ) {
+            self.configured = configured
+            self.reachable = reachable
+            self.rttMs = rttMs
+            self.reflexiveAddr = reflexiveAddr
+            self.detail = detail
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case configured, reachable, detail
+            case rttMs = "rtt_ms"
+            case reflexiveAddr = "reflexive_addr"
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            configured = (try? container.decodeIfPresent(Bool.self, forKey: .configured)) ?? false
+            reachable = (try? container.decodeIfPresent(Bool.self, forKey: .reachable)) ?? false
+            if let exactInt = try? container.decodeIfPresent(Int.self, forKey: .rttMs) {
+                rttMs = exactInt
+            } else if let floatVal = try? container.decodeIfPresent(Double.self, forKey: .rttMs) {
+                rttMs = Int(floatVal.rounded())
+            } else {
+                rttMs = nil
+            }
+            let rawAddr = (try? container.decodeIfPresent(String.self, forKey: .reflexiveAddr))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            reflexiveAddr = rawAddr?.isEmpty == false ? rawAddr : nil
+            detail = (try? container.decodeIfPresent(String.self, forKey: .detail)) ?? ""
+        }
+    }
+
+    struct DirectPaths: Decodable, Equatable, Sendable {
+        let usbWired: Int
+        let lanV4: Int
+        let tailscaleVip: Int
+        let globalIpv6: Int
+
+        static let empty = DirectPaths(usbWired: 0, lanV4: 0, tailscaleVip: 0, globalIpv6: 0)
+
+        init(usbWired: Int = 0, lanV4: Int = 0, tailscaleVip: Int = 0, globalIpv6: Int = 0) {
+            self.usbWired = usbWired
+            self.lanV4 = lanV4
+            self.tailscaleVip = tailscaleVip
+            self.globalIpv6 = globalIpv6
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case usbWired = "usb_wired"
+            case lanV4 = "lan_v4"
+            case tailscaleVip = "tailscale_vip"
+            case globalIpv6 = "global_ipv6"
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            usbWired = (try? container.decodeIfPresent(Int.self, forKey: .usbWired)) ?? 0
+            lanV4 = (try? container.decodeIfPresent(Int.self, forKey: .lanV4)) ?? 0
+            tailscaleVip = (try? container.decodeIfPresent(Int.self, forKey: .tailscaleVip)) ?? 0
+            globalIpv6 = (try? container.decodeIfPresent(Int.self, forKey: .globalIpv6)) ?? 0
+        }
+    }
+
+    struct HostReady: Decodable, Equatable, Sendable {
+        let easytierAvailable: Bool
+        let easytierRunning: Bool
+        let apolloAvailable: Bool
+        let apolloRunning: Bool
+
+        static let empty = HostReady(
+            easytierAvailable: false,
+            easytierRunning: false,
+            apolloAvailable: false,
+            apolloRunning: false
+        )
+
+        init(
+            easytierAvailable: Bool = false,
+            easytierRunning: Bool = false,
+            apolloAvailable: Bool = false,
+            apolloRunning: Bool = false
+        ) {
+            self.easytierAvailable = easytierAvailable
+            self.easytierRunning = easytierRunning
+            self.apolloAvailable = apolloAvailable
+            self.apolloRunning = apolloRunning
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case easytierAvailable = "easytier_available"
+            case easytierRunning = "easytier_running"
+            case apolloAvailable = "apollo_available"
+            case apolloRunning = "apollo_running"
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            easytierAvailable = (try? container.decodeIfPresent(Bool.self, forKey: .easytierAvailable)) ?? false
+            easytierRunning = (try? container.decodeIfPresent(Bool.self, forKey: .easytierRunning)) ?? false
+            apolloAvailable = (try? container.decodeIfPresent(Bool.self, forKey: .apolloAvailable)) ?? false
+            apolloRunning = (try? container.decodeIfPresent(Bool.self, forKey: .apolloRunning)) ?? false
+        }
+    }
+
+    let checkedAtUnixMs: Int64
+    let api: ProbeResult
+    let stun: ProbeResult
+    let udpRelay: ProbeResult
+    let wsRelay: ProbeResult
+    let directPaths: DirectPaths
+    let hostReady: HostReady
+    let summary: String
+
+    init(
+        checkedAtUnixMs: Int64 = 0,
+        api: ProbeResult = .unconfigured,
+        stun: ProbeResult = .unconfigured,
+        udpRelay: ProbeResult = .unconfigured,
+        wsRelay: ProbeResult = .unconfigured,
+        directPaths: DirectPaths = .empty,
+        hostReady: HostReady = .empty,
+        summary: String = ""
+    ) {
+        self.checkedAtUnixMs = checkedAtUnixMs
+        self.api = api
+        self.stun = stun
+        self.udpRelay = udpRelay
+        self.wsRelay = wsRelay
+        self.directPaths = directPaths
+        self.hostReady = hostReady
+        self.summary = summary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case checkedAtUnixMs = "checked_at_unix_ms"
+        case api, stun, summary
+        case udpRelay = "udp_relay"
+        case wsRelay = "ws_relay"
+        case directPaths = "direct_paths"
+        case hostReady = "host_ready"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        checkedAtUnixMs = (try? container.decodeIfPresent(Int64.self, forKey: .checkedAtUnixMs)) ?? 0
+        api = (try? container.decodeIfPresent(ProbeResult.self, forKey: .api)) ?? .unconfigured
+        stun = (try? container.decodeIfPresent(ProbeResult.self, forKey: .stun)) ?? .unconfigured
+        udpRelay = (try? container.decodeIfPresent(ProbeResult.self, forKey: .udpRelay)) ?? .unconfigured
+        wsRelay = (try? container.decodeIfPresent(ProbeResult.self, forKey: .wsRelay)) ?? .unconfigured
+        directPaths = (try? container.decodeIfPresent(DirectPaths.self, forKey: .directPaths)) ?? .empty
+        hostReady = (try? container.decodeIfPresent(HostReady.self, forKey: .hostReady)) ?? .empty
+        summary = (try? container.decodeIfPresent(String.self, forKey: .summary)) ?? ""
+    }
+}
+
 enum KfrRdSessionMode: Int32, CaseIterable, Sendable {
     case control = 0, viewOnly, fileTransfer, terminal, portForward
 }

@@ -17,6 +17,8 @@ final class AppStore {
     private let screenRecordingGrantedAtLaunch: Bool
     let diagnostics: MacDiagnosticsManager
     let privacyScreen = MacPrivacyScreenController()
+    let virtualDisplay: MacVirtualDisplayController
+    let updateChecker: AppUpdateChecker
     let rdService = KfrRdService()
     let ownedDevices: [DeviceItem]
     private let defaults: UserDefaults
@@ -93,6 +95,8 @@ final class AppStore {
         self.defaults = defaults
         let diagnostics = MacDiagnosticsManager(defaults: defaults)
         self.diagnostics = diagnostics
+        virtualDisplay = MacVirtualDisplayController(defaults: defaults)
+        updateChecker = AppUpdateChecker(defaults: defaults)
         settings = Self.loadPreference(StreamSettings.default, defaults: defaults,
                                        key: Self.streamSettingsKey, diagnostics: diagnostics)
         streamKeyboardSettings = Self.loadPreference(StreamKeyboardSettings(), defaults: defaults,
@@ -127,6 +131,32 @@ final class AppStore {
                 favorite: peer.favorite
             )
         }
+    }
+
+    var menuBarQuickConnectDevices: [DeviceItem] {
+        Self.quickConnectDevices(from: rustDeskDevices)
+    }
+
+    /// 菜单栏快速连接列表：筛选在线或已收藏设备，按「收藏且在线 → 在线 → 已收藏」排序并截取前 N 项。
+    nonisolated static func quickConnectDevices(from devices: [DeviceItem], limit: Int = 6) -> [DeviceItem] {
+        guard limit > 0 else { return [] }
+        let eligible = devices.filter { !$0.isLocalPreview && ($0.isOnline || $0.favorite == true) }
+        let sorted = eligible.sorted { lhs, rhs in
+            let lRank = quickConnectRank(lhs)
+            let rRank = quickConnectRank(rhs)
+            if lRank != rRank { return lRank < rRank }
+            let nameOrder = lhs.cleanDisplayTitle.localizedStandardCompare(rhs.cleanDisplayTitle)
+            if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+            return lhs.id < rhs.id
+        }
+        return Array(sorted.prefix(limit))
+    }
+
+    private nonisolated static func quickConnectRank(_ device: DeviceItem) -> Int {
+        let fav = device.favorite == true
+        if fav && device.isOnline { return 0 }
+        if device.isOnline { return 1 }
+        return 2
     }
 
     func updateRemoteResolution(peerId: String, width: Int, height: Int) {
@@ -367,6 +397,13 @@ final class AppStore {
         }
     }
 
+    func connect(device: DeviceItem, mode: KfrRdSessionMode = .control) -> ActiveStreamSession {
+        if device.isLocalPreview {
+            return openLocalPreview()
+        }
+        return openRustDeskSession(peerId: device.id, password: "", platform: device.platform, mode: mode)
+    }
+
     func openLocalPreview() -> ActiveStreamSession {
         registerSession(device: ownedDevices[0], target: nil, viewOnly: true)
     }
@@ -421,7 +458,9 @@ final class AppStore {
         eventTask?.cancel()
         eventTask = nil
         privacyScreen.deactivate()
+        virtualDisplay.destroy()
         for input in streamInputs.values { input.detach() }
+        await virtualDisplay.waitForPendingOperations()
         await rdService.shutdownForExit()
     }
 

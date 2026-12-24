@@ -18,15 +18,30 @@ let package = Package(
         .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.11.2")
     ],
     targets: [
+        .target(
+            name: "CGVirtualDisplayShim",
+            path: "Sources/CGVirtualDisplayShim",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("Foundation"),
+            ]
+        ),
         .executableTarget(
             name: "KenFutRemoteMac",
-            dependencies: [.product(name: "SwiftTerm", package: "SwiftTerm")],
+            dependencies: [
+                "CGVirtualDisplayShim",
+                .product(name: "SwiftTerm", package: "SwiftTerm"),
+            ],
             path: "Sources/KenFutRemoteMac",
             resources: [
                 .copy("Resources/Brands")
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
+            ],
+            linkerSettings: [
+                .linkedFramework("CoreGraphics")
             ]
         ),
         .testTarget(

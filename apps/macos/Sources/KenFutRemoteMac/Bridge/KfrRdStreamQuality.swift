@@ -28,6 +28,7 @@ enum StreamTransportMode: String, Codable, CaseIterable, Sendable {
         case "kfr_udp_fec", "udp-fec": return "UDP-FEC"
         case "tailscale_vip": return "Tailscale"
         case "rustdesk_compat": return "RustDesk 兼容"
+        case "ws_relay", "ws-relay": return "HTTPS 隧道中继"
         case "derp-relay-pq", "derp-relay", "quic-relay-pq", "quic-relay", "relay": return "中继"
         case "wg-p2p-cone-pq", "wg-p2p-cone", "wg-p2p-nat4-pq", "wg-p2p-nat4", "wg", "p2p", "direct":
             return "直连"

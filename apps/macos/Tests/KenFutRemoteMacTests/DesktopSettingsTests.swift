@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import KenFutRemoteMac
 
@@ -221,5 +222,231 @@ struct DesktopSettingsTests {
         #expect(GamepadInputState.activeMask(for: []) == 0)
         #expect(GamepadInputState.activeMask(for: [0]) == 0x0001)
         #expect(GamepadInputState.activeMask(for: [0, 2]) == 0x0005)
+    }
+
+    @Test func appUpdateCheckerComparesSemVerAndPreReleases() {
+        #expect(AppUpdateChecker.compareSemVer("0.1.0", "0.2.0") == .orderedAscending)
+        #expect(AppUpdateChecker.compareSemVer("v1.2.3", "1.2.3") == .orderedSame)
+        #expect(AppUpdateChecker.compareSemVer("V1.10.0", "v1.2.9") == .orderedDescending)
+        #expect(AppUpdateChecker.compareSemVer("1.2", "1.2.0") == .orderedSame)
+        #expect(AppUpdateChecker.compareSemVer("1.2.3+build.1", "1.2.3+build.99") == .orderedSame)
+
+        // SemVer 2.0.0 预发布优先级：正式版 > rc > beta.10 > beta.2 > alpha > 纯数字预发布。
+        #expect(AppUpdateChecker.compareSemVer("1.2.0-rc.1", "1.2.0") == .orderedAscending)
+        #expect(AppUpdateChecker.compareSemVer("1.2.0", "1.2.0-rc.1") == .orderedDescending)
+        #expect(AppUpdateChecker.compareSemVer("1.2.0-alpha", "1.2.0-beta") == .orderedAscending)
+        #expect(AppUpdateChecker.compareSemVer("1.2.0-beta.2", "1.2.0-beta.10") == .orderedAscending)
+        #expect(AppUpdateChecker.compareSemVer("1.0.0-1", "1.0.0-alpha") == .orderedAscending)
+        #expect(AppUpdateChecker.compareSemVer("1.0.0-alpha", "1.0.0-alpha.1") == .orderedAscending)
+    }
+
+    @Test @MainActor func appUpdateCheckerParsesReleaseAndThrottlesAutoCheck() async throws {
+        let suite = "KenFutRemote.UpdateChecker.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let releaseJSON = Data("""
+        {
+          "tag_name": "v1.4.0",
+          "name": "KenFutRemote 1.4.0",
+          "body": "新增原生虚拟显示器与网络体检。",
+          "html_url": "https://github.com/IsKenKenYa/KenFutRemote/releases/tag/v1.4.0",
+          "assets": [
+            {
+              "name": "KenFutRemote-1.4.0-x86_64.dmg",
+              "browser_download_url": "https://github.com/IsKenKenYa/KenFutRemote/releases/download/v1.4.0/KenFutRemote-1.4.0-x86_64.dmg"
+            },
+            {
+              "name": "KenFutRemote-1.4.0-arm64.dmg",
+              "browser_download_url": "https://github.com/IsKenKenYa/KenFutRemote/releases/download/v1.4.0/KenFutRemote-1.4.0-arm64.dmg"
+            }
+          ]
+        }
+        """.utf8)
+
+        let parsedArm = try #require(AppUpdateChecker.parseRelease(from: releaseJSON, preferredArch: "arm64"))
+        #expect(parsedArm.version == "v1.4.0")
+        #expect(parsedArm.isDmgAsset)
+        #expect(parsedArm.downloadURL.lastPathComponent == "KenFutRemote-1.4.0-arm64.dmg")
+        #expect(parsedArm.releaseNotes == "新增原生虚拟显示器与网络体检。")
+
+        // 无 .dmg 附件时回退到 Release 页面。
+        let noDmgJSON = Data("""
+        {
+          "tag_name": "v1.4.0",
+          "html_url": "https://github.com/IsKenKenYa/KenFutRemote/releases/tag/v1.4.0",
+          "assets": []
+        }
+        """.utf8)
+        let parsedPage = try #require(AppUpdateChecker.parseRelease(from: noDmgJSON))
+        #expect(!parsedPage.isDmgAsset)
+        #expect(parsedPage.downloadURL == parsedPage.releasePageURL)
+
+        // 拒绝非 HTTPS 下载链接。
+        let insecureJSON = Data(#"{"tag_name":"v1.4.0","html_url":"http://example.test/release"}"#.utf8)
+        #expect(AppUpdateChecker.parseRelease(from: insecureJSON) == nil)
+
+        let requestCount = OSAllocatedUnfairLock(initialState: 0)
+        let checker = AppUpdateChecker(currentVersion: "0.1.0", defaults: defaults) { request in
+            requestCount.withLock { $0 += 1 }
+            #expect(request.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json")
+            #expect(request.timeoutInterval == 8)
+            let response = HTTPURLResponse(
+                url: AppUpdateChecker.latestReleaseEndpoint,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (releaseJSON, response)
+        }
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(checker.shouldAutoCheck(now: t0))
+        await checker.checkIfDue(now: t0)
+        #expect(requestCount.withLock { $0 } == 1)
+        #expect(checker.availableUpdate?.version == "v1.4.0")
+        #expect(defaults.double(forKey: AppUpdateChecker.lastUpdateCheckAtKey) == t0.timeIntervalSince1970)
+
+        // 24 小时内不再重复自动检查。
+        let within24h = t0.addingTimeInterval(60 * 60 * 12)
+        #expect(!checker.shouldAutoCheck(now: within24h))
+        await checker.checkIfDue(now: within24h)
+        #expect(requestCount.withLock { $0 } == 1)
+
+        // 满 24 小时后再次自动检查。
+        let after24h = t0.addingTimeInterval(60 * 60 * 24)
+        #expect(checker.shouldAutoCheck(now: after24h))
+        await checker.checkIfDue(now: after24h)
+        #expect(requestCount.withLock { $0 } == 2)
+    }
+
+    @Test @MainActor func virtualDisplayPresetsAndUnavailableGuard() async throws {
+        #expect(VirtualDisplayPreset.allCases.count == 4)
+
+        #expect(VirtualDisplayPreset.hd1080.pixelWidth == 1920)
+        #expect(VirtualDisplayPreset.hd1080.pixelHeight == 1080)
+        #expect(!VirtualDisplayPreset.hd1080.isHiDPI)
+        #expect(VirtualDisplayPreset.hd1080.scaleFactor == 1)
+        #expect(VirtualDisplayPreset.hd1080.modeWidth == 1920)
+        #expect(VirtualDisplayPreset.hd1080.modeHeight == 1080)
+        #expect(VirtualDisplayPreset.hd1080.hiDPIFlag == 0)
+
+        #expect(VirtualDisplayPreset.qhd1440Retina.pixelWidth == 2560)
+        #expect(VirtualDisplayPreset.qhd1440Retina.pixelHeight == 1440)
+        #expect(VirtualDisplayPreset.qhd1440Retina.isHiDPI)
+        #expect(VirtualDisplayPreset.qhd1440Retina.scaleFactor == 2)
+        #expect(VirtualDisplayPreset.qhd1440Retina.modeWidth == 1280)
+        #expect(VirtualDisplayPreset.qhd1440Retina.modeHeight == 720)
+        #expect(VirtualDisplayPreset.qhd1440Retina.hiDPIFlag == 1)
+
+        #expect(VirtualDisplayPreset.wqxga1600Retina.modeWidth == 1280)
+        #expect(VirtualDisplayPreset.wqxga1600Retina.modeHeight == 800)
+        #expect(VirtualDisplayPreset.wqxga1600Retina.isHiDPI)
+
+        #expect(VirtualDisplayPreset.uhd4kRetina.pixelWidth == 3840)
+        #expect(VirtualDisplayPreset.uhd4kRetina.pixelHeight == 2160)
+        #expect(VirtualDisplayPreset.uhd4kRetina.modeWidth == 1920)
+        #expect(VirtualDisplayPreset.uhd4kRetina.modeHeight == 1080)
+        #expect(VirtualDisplayPreset.uhd4kRetina.isHiDPI)
+
+        // Retina 面板与标准面板毫米尺寸均应合理为正值。
+        for preset in VirtualDisplayPreset.allCases {
+            #expect(preset.sizeInMillimeters.width > 200)
+            #expect(preset.sizeInMillimeters.height > 120)
+        }
+
+        // Retina -> 1x 禁止原地切换，其余方向允许原地 apply。
+        #expect(!VirtualDisplayPreset.canResizeInPlace(from: .qhd1440Retina, to: .hd1080))
+        #expect(VirtualDisplayPreset.canResizeInPlace(from: .hd1080, to: .qhd1440Retina))
+        #expect(VirtualDisplayPreset.canResizeInPlace(from: .qhd1440Retina, to: .uhd4kRetina))
+
+        // 运行时缺少 CGVirtualDisplay 类时安全失败并持久化所选预设。
+        let suite = "KenFutRemote.VirtualDisplay.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let controller = MacVirtualDisplayController(defaults: defaults, availabilityProbe: { false })
+        #expect(!controller.isAvailable)
+        let ok = await controller.createOrResize(preset: .uhd4kRetina)
+        #expect(!ok)
+        #expect(!controller.isActive)
+        #expect(controller.activeDisplayID == nil)
+        #expect(controller.lastError != nil)
+        #expect(MacVirtualDisplayController(defaults: defaults).preferredPreset == .uhd4kRetina)
+    }
+
+    @Test func networkDiagnosisReportDecodingAndWsRelayRouteLabel() throws {
+        let fullPayload = Data("""
+        {
+          "checked_at_unix_ms": 1700000000000,
+          "api": { "configured": true, "reachable": true, "rtt_ms": 24, "detail": "https://api.example.test" },
+          "stun": { "configured": true, "reachable": true, "rtt_ms": 18, "reflexive_addr": "1.2.3.4:54321", "detail": "" },
+          "udp_relay": { "configured": true, "reachable": true, "detail": "1.2.3.4:21118" },
+          "ws_relay": { "configured": true, "reachable": true, "rtt_ms": 26, "detail": "wss://relay.example.test/api/v1/relay/ws" },
+          "direct_paths": { "usb_wired": 0, "lan_v4": 1, "tailscale_vip": 0, "global_ipv6": 1 },
+          "host_ready": { "easytier_available": true, "easytier_running": true, "apollo_available": false, "apollo_running": false },
+          "summary": "直连与 HTTPS 隧道中继均正常"
+        }
+        """.utf8)
+
+        let report = try JSONDecoder().decode(NetworkDiagnosisReport.self, from: fullPayload)
+        #expect(report.checkedAtUnixMs == 1_700_000_000_000)
+        #expect(report.api.configured && report.api.reachable && report.api.rttMs == 24)
+        #expect(report.api.detail == "https://api.example.test")
+        #expect(report.stun.reflexiveAddr == "1.2.3.4:54321")
+        #expect(report.stun.rttMs == 18)
+        #expect(report.udpRelay.reachable && report.udpRelay.rttMs == nil)
+        #expect(report.wsRelay.reachable && report.wsRelay.rttMs == 26)
+        #expect(report.directPaths.usbWired == 0 && report.directPaths.lanV4 == 1 && report.directPaths.globalIpv6 == 1)
+        #expect(report.hostReady.easytierAvailable && report.hostReady.easytierRunning && !report.hostReady.apolloAvailable)
+        #expect(report.summary == "直连与 HTTPS 隧道中继均正常")
+
+        // 兼容旧版桥接返回空对象或缺失/浮点字段。
+        let minimal = try JSONDecoder().decode(NetworkDiagnosisReport.self, from: Data("{}".utf8))
+        #expect(minimal.checkedAtUnixMs == 0)
+        #expect(!minimal.api.configured && !minimal.api.reachable)
+        #expect(minimal.directPaths == .empty)
+        #expect(minimal.hostReady == .empty)
+        #expect(minimal.summary.isEmpty)
+
+        let partial = try JSONDecoder().decode(
+            NetworkDiagnosisReport.self,
+            from: Data(#"{"stun":{"configured":true,"reachable":true,"rtt_ms":18.6,"reflexive_addr":"  "}}"#.utf8)
+        )
+        #expect(partial.stun.rttMs == 19)
+        #expect(partial.stun.reflexiveAddr == nil)
+
+        // ws_relay 路由标签映射。
+        #expect(StreamTransportMode.routeLabel(transportTier: "ws_relay", routeTag: nil) == "HTTPS 隧道中继")
+        #expect(StreamTransportMode.routeLabel(transportTier: nil, routeTag: "ws_relay") == "HTTPS 隧道中继")
+        #expect(StreamTransportMode.routeLabel(transportTier: "WS_RELAY", routeTag: "relay") == "HTTPS 隧道中继")
+        #expect(StreamTransportMode.routeLabel(transportTier: "ws-relay", routeTag: nil) == "HTTPS 隧道中继")
+    }
+
+    @Test func menuBarQuickConnectSortsFavoritesAndOnlineAndCapsAtSix() {
+        let devices = [
+            DeviceItem(id: "local-this-mac", displayName: "This Mac", platform: .macos, isOnline: true, route: .l1DirectUdp, favorite: true),
+            DeviceItem(id: "off-normal", displayName: "Offline PC", platform: .windows, isOnline: false, route: .l1DirectUdp, favorite: false),
+            DeviceItem(id: "off-fav", displayName: "★ NAS", platform: .linux, isOnline: false, route: .l1DirectUdp, favorite: true),
+            DeviceItem(id: "on-b", displayName: "Bravo", platform: .windows, isOnline: true, route: .l1DirectUdp, favorite: false),
+            DeviceItem(id: "on-fav-2", displayName: "★ Studio", platform: .macos, isOnline: true, route: .l1DirectUdp, favorite: true),
+            DeviceItem(id: "on-fav-1", displayName: "★ Desk", platform: .windows, isOnline: true, route: .l1DirectUdp, favorite: true),
+            DeviceItem(id: "on-a", displayName: "Alpha", platform: .windows, isOnline: true, route: .l1DirectUdp, favorite: false),
+            DeviceItem(id: "on-c", displayName: "Charlie", platform: .linux, isOnline: true, route: .l1DirectUdp, favorite: false),
+            DeviceItem(id: "on-d", displayName: "Delta", platform: .windows, isOnline: true, route: .l1DirectUdp, favorite: false),
+        ]
+
+        let result = AppStore.quickConnectDevices(from: devices)
+        #expect(result.count == 6)
+        #expect(result.map(\.id) == ["on-fav-1", "on-fav-2", "on-a", "on-b", "on-c", "on-d"])
+
+        // 仅当在线设备不足 6 台时才补充收藏离线设备，普通离线设备永不出现。
+        let fewer = [devices[1], devices[2], devices[3], devices[5]]
+        #expect(AppStore.quickConnectDevices(from: fewer).map(\.id) == ["on-fav-1", "on-b", "off-fav"])
+
+        // 新增设置项可被搜索索引命中。
+        #expect(SettingsSearchIndex.search("虚拟显示器").contains { $0.id == "stream.virtualDisplay" && $0.tab == .stream })
+        #expect(SettingsSearchIndex.search("体检").contains { $0.id == "diagnostics.networkDoctor" && $0.tab == .diagnostics })
+        #expect(SettingsSearchIndex.search("更新").contains { $0.id == "about.update" && $0.tab == .about })
     }
 }
