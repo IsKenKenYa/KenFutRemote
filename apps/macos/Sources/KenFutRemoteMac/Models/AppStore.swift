@@ -364,7 +364,7 @@ final class AppStore {
             return try await rdService.setPreferredCodec(codec)
         } catch {
             if settings.preferredCodec == codec {
-                settings = previous
+                settings.preferredCodec = previous.preferredCodec
             }
             throw error
         }

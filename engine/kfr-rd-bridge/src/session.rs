@@ -2,7 +2,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -158,10 +158,21 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
                 runtime.block_on(async {
                     if matches!(mode, Mode::Control | Mode::ViewOnly) && engine != PreferredEngine::Rustdesk {
                         const MAX_MOONLIGHT_RECOVERIES: u32 = 2;
+                        let moonlight_muted = Arc::new(AtomicBool::new(
+                            active.get_toggle_option("disable-audio".to_owned()),
+                        ));
                         let mut attempt = 0u32;
                         let mut fallback_to_rustdesk = false;
                         loop {
-                            let Err(error) = moonlight::run(&active, &id, assembly.clone(), &moonlight_worker, &stop_connect).await else {
+                            let Err(error) = moonlight::run(
+                                &active,
+                                &id,
+                                assembly.clone(),
+                                &moonlight_worker,
+                                moonlight_muted.clone(),
+                                &stop_connect,
+                            )
+                            .await else {
                                 return;
                             };
                             if stop_connect.is_cancelled() || ui.ended() {

@@ -58,6 +58,15 @@ fn quality_events_and_stats_use_the_active_displays_refresh_and_measured_bitrate
     ui.set_current_display(1);
     ui.kfr_stream_profile("192.168.1.2".parse().unwrap(), false, "Relay");
     ui.set_connection_type(true, false, "Relay");
+    // 本地零字节定时统计不得误刷新远端活性。
+    ui.update_quality_status(QualityStatus {
+        speed: Some("0.00kB/s".into()),
+        fps: [(1, 0)].into(),
+        delay: None,
+        ..Default::default()
+    });
+    assert!(ui.stats()["last_peer_activity_age_ms"].is_null());
+    while receiver.try_recv().is_ok() {}
     ui.update_quality_status(QualityStatus {
         speed: Some("5000kB/s".into()),
         fps: [(1, 120)].into(),

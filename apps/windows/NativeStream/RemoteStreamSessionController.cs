@@ -87,6 +87,7 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
     private int _transportChangeSeq;
     private int _privacyChangeSeq;
     private int _muteChangeSeq;
+    private readonly SemaphoreSlim _muteGate = new(1, 1);
     private int _displayChangeSeq;
     private bool _pollingStats;
     private volatile bool _dropUploading;
@@ -480,7 +481,8 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                     break;
 
                 case "quality":
-                    RecordPeerActivity();
+                    if ((message.RttMs ?? 0) > 0 || (message.Fps ?? 0) > 0 || (message.BitrateKbps ?? 0) > 0)
+                        RecordPeerActivity();
                     if (!string.IsNullOrWhiteSpace(message.RouteTag)) _liveRouteTag = message.RouteTag;
                     if (!string.IsNullOrWhiteSpace(message.TransportTier)) _liveTransportTier = message.TransportTier;
                     _engineLabel = KfrRdPreferredEngine.SessionLabel(message.Engine, message.EngineFallbackReason);
@@ -942,8 +944,10 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
         int seq = ++_muteChangeSeq;
         _audioMuted = next;
         PushHudState();
+        await _muteGate.WaitAsync();
         try
         {
+            if (_disconnectNotified || _rdSession != handle || seq != _muteChangeSeq) return;
             await Task.Run(() => _shell.RustDesk.SetAudioMute(handle, next));
             if (_rdSession != handle || seq != _muteChangeSeq) return;
             PushHudState();
@@ -956,6 +960,10 @@ internal sealed class RemoteStreamSessionController : ISessionHandle
                 PushHudState();
             }
             _window?.ShowNotice(error.Message);
+        }
+        finally
+        {
+            _muteGate.Release();
         }
     }
 

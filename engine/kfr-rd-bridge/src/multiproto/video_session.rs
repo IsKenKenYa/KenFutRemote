@@ -173,7 +173,7 @@ async fn send_video(
                 channel.heartbeat().await?;
                 Ok(false)
             }
-            event = channel.receive_event(), if watch_direct || channel.can_upgrade_direct() => {
+            event = channel.receive_event() => {
                 match event {
                     Ok(ReceiveEvent::Heartbeat) => {
                         direct_alive_until = Some(Instant::now() + MEDIA_TIMEOUT);
@@ -273,6 +273,7 @@ pub(super) async fn receive_video(
                 continue;
             }
             _ = time::sleep_until(refresh_at), if refresh_pending => {
+                channel.notify_loss().await;
                 publish(events, MediaEvent::Refresh(stats(channel))).await?;
                 refresh_pending = false;
                 refresh_at = Instant::now() + REFRESH_INTERVAL;
@@ -293,6 +294,7 @@ pub(super) async fn receive_video(
                 if skipped {
                     refresh_pending = true;
                     if Instant::now() >= refresh_at {
+                        channel.notify_loss().await;
                         publish(events, MediaEvent::Refresh(snapshot)).await?;
                         refresh_pending = false;
                         refresh_at = Instant::now() + REFRESH_INTERVAL;

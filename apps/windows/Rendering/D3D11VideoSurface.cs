@@ -505,11 +505,9 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
     internal bool PresentRustDeskFrame(IntPtr sharedHandle, uint width, uint height, ulong adapterLuid)
     {
         if (_disposed) return false;
-        if (_paused && Volatile.Read(ref _presentedSize) != 0) return true;
         lock (_frameLock)
         {
             if (_disposed) return false;
-            if (_paused && _latestFrame is not null) return true;
             if (width == 0 || height == 0) throw new InvalidOperationException("远端画面尺寸无效。");
             ulong luid = adapterLuid != 0 ? adapterLuid : _initialAdapterLuid;
             EnsureCopyDevice(luid);
@@ -517,6 +515,7 @@ public sealed unsafe class D3D11VideoSurface : IDisposable
             try { if (!CacheFrame(borrowed, width, height)) return false; }
             finally { Marshal.Release(borrowed); }
         }
+        // 最小化期间持续保留最新帧，但跳过着色器绘制与交换链呈现，恢复时立刻呈现最新桌面画面。
         if (!_paused) SignalPresent(startIfNeeded: true);
         return true;
     }

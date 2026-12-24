@@ -161,7 +161,16 @@ impl InvokeUiSession for SessionUi {
     }
 
     fn update_quality_status(&self, quality: QualityStatus) {
-        if quality.delay.is_some() || !quality.fps.is_empty() || quality.speed.is_some() {
+        let speed_kb = quality
+            .speed
+            .as_deref()
+            .and_then(|speed| speed.strip_suffix("kB/s"))
+            .and_then(|speed| speed.parse::<f64>().ok());
+        // 仅在收到真实 RTT 往返、非零帧率或非零速率时刷新远端活性，避免本地 0 kB/s 定时统计掩盖失联。
+        if quality.delay.is_some()
+            || quality.fps.values().any(|&fps| fps > 0)
+            || speed_kb.is_some_and(|kb| kb > 0.0)
+        {
             self.note_peer_activity();
         }
         let mut data = self.telemetry.write().unwrap();
@@ -179,12 +188,7 @@ impl InvokeUiSession for SessionUi {
         if let Some(codec) = quality.codec_format {
             data.codec = format!("{codec:?}");
         }
-        if let Some(speed) = quality
-            .speed
-            .as_deref()
-            .and_then(|speed| speed.strip_suffix("kB/s"))
-            .and_then(|speed| speed.parse::<f64>().ok())
-        {
+        if let Some(speed) = speed_kb {
             data.bitrate_kbps = speed * 8.192;
         }
         let quality = data.json(self.last_frame_age_ms(), self.last_peer_activity_age_ms());

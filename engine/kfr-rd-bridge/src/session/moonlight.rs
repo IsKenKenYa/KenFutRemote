@@ -141,6 +141,7 @@ pub(super) async fn run(
     id: &str,
     assembly: Arc<Mutex<Assembly>>,
     active: &SharedSession,
+    audio_muted: Arc<AtomicBool>,
     cancel: &CancellationToken,
 ) -> Result<(), StartError> {
     let signal = process_client().ok_or("Assembly signaling is unavailable")?;
@@ -159,9 +160,6 @@ pub(super) async fn run(
     let config = stream_config(session, caps, target.route == "direct")?;
     let ui = &session.ui_handler;
     let frames = Arc::new(Mutex::new(Frames::default()));
-    let audio_muted = Arc::new(AtomicBool::new(
-        session.get_toggle_option("disable-audio".to_owned()),
-    ));
     let session_id = session.lc.read().unwrap().session_id;
     let callbacks = callbacks(ui, session_id, frames.clone(), audio_muted.clone());
     if cancel.is_cancelled() {

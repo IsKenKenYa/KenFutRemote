@@ -1011,10 +1011,14 @@ public sealed class DirectFlipStreamWindow : IDisposable
 
     private void UpdateMinimizedState(IntPtr hwnd, bool minimized)
     {
-        if (_minimized == minimized) return;
-        _minimized = minimized;
-        _remoteSurface?.SetPaused(minimized);
-        _loopback?.SetPaused(minimized);
+        // 与 ReattachFrames 共享 _surfaceAttachLock，避免重连线程用旧的最小化状态覆盖最新恢复态。
+        lock (_surfaceAttachLock)
+        {
+            if (_minimized == minimized) return;
+            _minimized = minimized;
+            _remoteSurface?.SetPaused(minimized);
+            _loopback?.SetPaused(minimized);
+        }
         ResetRenderTelemetry();
         if (minimized)
         {

@@ -1230,7 +1230,7 @@ struct StreamSessionView: View {
             } else if fromLiveQualityEvent {
                 if let frameAgeMs = stats.lastFrameAgeMs, stats.rttMs <= 0 {
                     recordLivenessPeerActivity(at: now, ageMs: frameAgeMs)
-                } else if stats.rttMs >= 0 {
+                } else if stats.rttMs > 0 || stats.fps > 0 || stats.bitrateKbps > 0 {
                     recordLivenessPeerActivity(at: now)
                 }
             } else if let frameAgeMs = stats.lastFrameAgeMs {

@@ -76,6 +76,7 @@ const VIDEO: u8 = 5;
 const CONFIRM: u8 = 6;
 const MEDIA_HEARTBEAT: u8 = 7;
 const MEDIA_RELAY_REQUEST: u8 = 8;
+const MEDIA_LOSS_NOTIFY: u8 = 9;
 
 type Packets = HashMap<SessionToken, mpsc::Sender<Packet>>;
 #[cfg(test)]
@@ -512,6 +513,13 @@ impl UdpMediaChannel {
         }
     }
 
+    pub(crate) async fn notify_loss(&mut self) {
+        let packet = self.cipher.seal(MEDIA_LOSS_NOTIFY, &[]);
+        if let Err(error) = self.send_wire(packet).await {
+            hbb_common::log::trace!("UDP loss notify failed: {}", error.kind());
+        }
+    }
+
     fn wrap(&self, packet: Vec<u8>) -> Vec<u8> {
         if self.tier != TransportTier::Relay {
             return packet;
@@ -751,6 +759,7 @@ impl UdpMediaChannel {
                 }
                 Some((&MEDIA_HEARTBEAT, [])) => return Ok(ReceiveEvent::Heartbeat),
                 Some((&MEDIA_RELAY_REQUEST, [])) => return Ok(ReceiveEvent::RelayRequested),
+                Some((&MEDIA_LOSS_NOTIFY, [])) => return Ok(ReceiveEvent::Loss),
                 _ => {}
             }
         }

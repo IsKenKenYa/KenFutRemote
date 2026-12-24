@@ -518,11 +518,15 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
 
             // Abort immediately if `stop()` or a newer `start()` superseded this generation
             // before the worker thread even published its RunLoop.
+            // Re-read the latest visibility/rate state under `threadLifecycleLock` so a resume
+            // that arrived before `displayLink` was published cannot be lost.
             threadLifecycleLock.lock()
-            let stillCurrent = (activeWorkerGeneration == generation) && stateLock.withLock {
-                $0.isActive && $0.activeGeneration == generation
+            let currentState = stateLock.withLock { st -> (Int, Int, Bool)? in
+                guard st.isActive, st.activeGeneration == generation else { return nil }
+                return (st.configuration.targetFps, st.screenMaxFps, st.effectiveIsPaused)
             }
-            guard stillCurrent else {
+            guard activeWorkerGeneration == generation,
+                  let (currentTargetFps, currentScreenMax, currentPaused) = currentState else {
                 threadLifecycleLock.unlock()
                 return
             }
@@ -531,10 +535,10 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
             link.delegate = self
             link.preferredFrameLatency = 1.0
             link.preferredFrameRateRange = Self.frameRateRange(
-                targetFps: initialTargetFps,
-                screenMaxFps: screenMaxFps
+                targetFps: currentTargetFps,
+                screenMaxFps: currentScreenMax
             )
-            link.isPaused = initialPaused
+            link.isPaused = currentPaused
             link.add(to: runLoop, forMode: .common)
 
             displayLinkRunLoop = cfRunLoop
