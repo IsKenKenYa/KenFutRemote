@@ -22,6 +22,7 @@ struct StreamFloatingCapsuleBar: View {
     let rustDeskRttMs: Double?
     let rustDeskBitrateKbps: Double?
     let rustDeskReady: Bool
+    var capabilities: KfrRdSessionCapabilities = .rustdeskDefault
     let canSendRustDeskFiles: Bool
     let canOpenTerminal: Bool
     let remoteDisplays: [RemoteDisplayDescriptor]
@@ -374,15 +375,15 @@ struct StreamFloatingCapsuleBar: View {
                             Text(title)
                         }
                     }
-                    .disabled(disp.index == activeDisplayIndex)
+                    .disabled(disp.index == activeDisplayIndex || !capabilities.liveDisplaySwitch)
                 }
             } label: {
                 capsuleMenuLabel(title: "屏 \(activeDisplayIndex + 1)", icon: .monitor)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .disabled(!rustDeskReady)
-            .help("切换远端显示器")
+            .disabled(!rustDeskReady || !capabilities.liveDisplaySwitch)
+            .help(capabilities.liveDisplaySwitch ? "切换远端显示器" : "当前串流引擎不支持实时切换显示器")
         }
 
     }
@@ -402,28 +403,30 @@ struct StreamFloatingCapsuleBar: View {
                             .background(selected ? CcPalette.accent : CcPalette.overlayBtn, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .disabled(selected)
-                    .help(display.label)
+                    .disabled(selected || !capabilities.liveDisplaySwitch)
+                    .help(capabilities.liveDisplaySwitch ? display.label : "当前串流引擎不支持实时切换显示器")
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
         }
         .scrollIndicators(.hidden)
-        .disabled(!rustDeskReady)
+        .disabled(!rustDeskReady || !capabilities.liveDisplaySwitch)
         .frame(width: min(174, CGFloat(remoteDisplays.count) * 44 - 2), height: 24)
-        .accessibilityLabel("切换远端显示器")
+        .accessibilityLabel(capabilities.liveDisplaySwitch ? "切换远端显示器" : "切换远端显示器（当前引擎不支持）")
     }
 
     private var streamPresetMenu: some View {
-        Menu {
+        let suffix = capabilities.liveFpsSwitch ? "" : "（重连生效）"
+        return Menu {
             ForEach(StreamPreset.allCases) { preset in
+                let label = "\(preset.displayName)\(suffix)"
                 Button {
                     onSelectStreamPreset(preset)
                 } label: {
                     if activeStreamPreset == preset {
-                        Label(preset.displayName, systemImage: KfrIcon.check.rawValue)
+                        Label(label, systemImage: KfrIcon.check.rawValue)
                     } else {
-                        Text(preset.displayName)
+                        Text(label)
                     }
                 }
             }
@@ -433,7 +436,7 @@ struct StreamFloatingCapsuleBar: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .disabled(!rustDeskReady)
-        .help("切换帧率与画质档位")
+        .help(capabilities.liveFpsSwitch ? "切换帧率与画质档位" : "切换帧率与画质档位（当前引擎需重连生效）")
     }
 
     @ViewBuilder
@@ -461,13 +464,20 @@ struct StreamFloatingCapsuleBar: View {
         .accessibilityLabel("键盘映射")
 
         // 剪贴板同步
+        let clipboardLabel = if !capabilities.clipboard {
+            "剪贴板同步（当前引擎不支持）"
+        } else if clipboardSyncEnabled {
+            "剪贴板同步已开启"
+        } else {
+            "剪贴板同步已关闭"
+        }
         capsuleIconButton(
             icon: .clipboard,
-            label: clipboardSyncEnabled ? "剪贴板同步已开启" : "剪贴板同步已关闭",
-            active: clipboardSyncEnabled,
+            label: clipboardLabel,
+            active: capabilities.clipboard && clipboardSyncEnabled,
             action: onToggleClipboardSync
         )
-        .disabled(!rustDeskReady || !input.acceptsInput)
+        .disabled(!rustDeskReady || !input.acceptsInput || !capabilities.clipboard)
 
         // 文件传输
         capsuleIconButton(
@@ -490,10 +500,16 @@ struct StreamFloatingCapsuleBar: View {
         // 更多
         Menu {
             if devicePlatform == .windows || devicePlatform == .macos {
-                Button(action: onTogglePrivacy) {
-                    Label(remotePrivacyEnabled ? "关闭远端隐私屏" : "开启远端隐私屏", systemImage: KfrIcon.viewHidden.rawValue)
+                let privacyTitle = if !capabilities.livePrivacyMode {
+                    "远端隐私屏（当前引擎不支持）"
+                } else {
+                    remotePrivacyEnabled ? "关闭远端隐私屏" : "开启远端隐私屏"
                 }
-                .disabled(!(rustDeskReady && input.acceptsInput))
+                Button(action: onTogglePrivacy) {
+                    Label(privacyTitle, systemImage: KfrIcon.viewHidden.rawValue)
+                }
+                .disabled(!(rustDeskReady && input.acceptsInput && capabilities.livePrivacyMode))
+                .help(capabilities.livePrivacyMode ? "遮挡远端物理屏幕并静音" : "当前串流引擎不支持实时切换远端隐私屏")
             }
 
             Button(action: onToggleRemoteAudio) {
@@ -512,7 +528,11 @@ struct StreamFloatingCapsuleBar: View {
 
             Menu("系统快捷键") {
                 if devicePlatform == .windows {
-                    Button("发送 Ctrl+Alt+Del (SAS)") { onSendKeyChord(.sas) }
+                    Button(capabilities.sas ? "发送 Ctrl+Alt+Del (SAS)" : "发送 Ctrl+Alt+Del（当前引擎不支持）") {
+                        onSendKeyChord(.sas)
+                    }
+                    .disabled(!capabilities.sas)
+                    .help(capabilities.sas ? "向远端 Windows 发送 Ctrl+Alt+Del" : "当前串流引擎不支持发送 Ctrl+Alt+Del")
                 }
                 Button("发送 Win / Command") { onSendKeyChord(.winOrCmd) }
                 Button("发送 Alt+Tab") { onSendKeyChord(.altTab) }

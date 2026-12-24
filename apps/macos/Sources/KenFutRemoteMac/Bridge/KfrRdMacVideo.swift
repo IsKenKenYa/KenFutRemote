@@ -1,4 +1,5 @@
 import CoreVideo
+import Dispatch
 import Foundation
 
 final class KfrRdMacVideo: Sendable {
@@ -6,11 +7,20 @@ final class KfrRdMacVideo: Sendable {
     private let decoder: VideoToolboxAnnexBDecoder
     private let reportError: @Sendable (String) -> Void
 
+    private static func monotonicMicros() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds / 1_000
+    }
+
     init(renderer: StreamRenderController, reportError: @escaping @Sendable (String) -> Void) {
         self.renderer = renderer
         self.reportError = reportError
-        decoder = VideoToolboxAnnexBDecoder(onSetupError: reportError) { buffer, _, _, _, _ in
-            renderer.submitPixelBuffer(buffer)
+        decoder = VideoToolboxAnnexBDecoder(onSetupError: reportError) { buffer, _, _, decodeStartUs, decodeDoneUs in
+            let decodeMs: Double = if decodeStartUs > 0, decodeDoneUs >= decodeStartUs {
+                Double(decodeDoneUs - decodeStartUs) / 1_000.0
+            } else {
+                0
+            }
+            renderer.submitPixelBuffer(buffer, decodeMs: decodeMs)
         }
     }
 
@@ -27,7 +37,9 @@ final class KfrRdMacVideo: Sendable {
                 let code = rawKind == KfrRdVideoFrameKind.h264.rawValue ? KfrStreamCodecCode.h264 : KfrStreamCodecCode.hevc
                 sink.decoder.decode(
                     annexB: UnsafeBufferPointer(start: data, count: byteCount), codecCode: code,
-                    ptsUs: pts, frameWidth: width, frameHeight: height
+                    ptsUs: pts, decodeStartUs: KfrRdMacVideo.monotonicMicros(),
+                    timingNowUs: KfrRdMacVideo.monotonicMicros,
+                    frameWidth: width, frameHeight: height
                 )
             default:
                 sink.reportError("远端发送了当前 Mac 无法显示的画面格式。")

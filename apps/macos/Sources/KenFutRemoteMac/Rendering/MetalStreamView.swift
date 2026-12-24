@@ -31,10 +31,36 @@ public struct MetalRenderStats: Sendable, Equatable {
     public let width: Int
     public let height: Int
     public let totalPresentedFrames: Int
+    public let decodeMs: Double
     public let encodeMs: Double
     public let gpuMs: Double
     public let coalescedDrops: Int
     public let pixelFormatLabel: String
+
+    public init(
+        fps: Double,
+        width: Int,
+        height: Int,
+        totalPresentedFrames: Int,
+        decodeMs: Double = 0,
+        encodeMs: Double,
+        gpuMs: Double,
+        coalescedDrops: Int,
+        pixelFormatLabel: String
+    ) {
+        self.fps = fps
+        self.width = width
+        self.height = height
+        self.totalPresentedFrames = totalPresentedFrames
+        self.decodeMs = decodeMs
+        self.encodeMs = encodeMs
+        self.gpuMs = gpuMs
+        self.coalescedDrops = coalescedDrops
+        self.pixelFormatLabel = pixelFormatLabel
+    }
+
+    public var renderedFps: Double { fps }
+    public var renderMs: Double { decodeMs + encodeMs + gpuMs }
 }
 
 public enum MetalRendererError: Error, LocalizedError, Sendable {
@@ -189,6 +215,7 @@ struct YCbCrUniforms {
 
 private struct SendablePixelBuffer: @unchecked Sendable {
     let buffer: CVPixelBuffer
+    let decodeMs: Double
     let onPresented: (@Sendable () -> Void)?
 }
 
@@ -200,6 +227,8 @@ public final class StreamRenderController: @unchecked Sendable {
         var renderer: MetalStreamRenderer?
         var preAttachBuffer: SendablePixelBuffer?
         var submittedFrameCount: Int = 0
+        var lastFrameSubmittedAt: ContinuousClock.Instant?
+        var nextFrameWake: (@Sendable () -> Void)?
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -214,7 +243,7 @@ public final class StreamRenderController: @unchecked Sendable {
             return pending
         }
         if let buffered {
-            renderer.submitPixelBuffer(buffered.buffer, onPresented: buffered.onPresented)
+            renderer.submitPixelBuffer(buffered.buffer, decodeMs: buffered.decodeMs, onPresented: buffered.onPresented)
         }
     }
 
@@ -228,27 +257,52 @@ public final class StreamRenderController: @unchecked Sendable {
 
     public func submitPixelBuffer(
         _ pixelBuffer: CVPixelBuffer,
+        decodeMs: Double = 0,
         onPresented: (@Sendable () -> Void)? = nil
     ) {
-        let wrapped = SendablePixelBuffer(buffer: pixelBuffer, onPresented: onPresented)
-        let target = lock.withLock { state -> MetalStreamRenderer? in
+        let wrapped = SendablePixelBuffer(buffer: pixelBuffer, decodeMs: decodeMs, onPresented: onPresented)
+        let now = ContinuousClock.now
+        let (target, wakeHandler) = lock.withLock { state -> (MetalStreamRenderer?, (@Sendable () -> Void)?) in
             state.submittedFrameCount += 1
+            state.lastFrameSubmittedAt = now
+            let wake = state.nextFrameWake
+            state.nextFrameWake = nil
             if let renderer = state.renderer {
-                return renderer
+                return (renderer, wake)
             }
             state.preAttachBuffer = wrapped
-            return nil
+            return (nil, wake)
         }
-        target?.submitPixelBuffer(wrapped.buffer, onPresented: wrapped.onPresented)
+        target?.submitPixelBuffer(wrapped.buffer, decodeMs: wrapped.decodeMs, onPresented: wrapped.onPresented)
+        wakeHandler?()
     }
 
     public var submittedFrameCount: Int {
         lock.withLock { $0.submittedFrameCount }
     }
 
+    public var lastFrameSubmittedAt: ContinuousClock.Instant? {
+        lock.withLock { $0.lastFrameSubmittedAt }
+    }
+
+    /// 一次性注册下一帧到达唤醒回调（仅在进入 5 秒无帧保护后挂接，正常 240 FPS 热路径零额外开销）。
+    public func armNextFrameWake(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { state in
+            state.nextFrameWake = handler
+        }
+    }
+
+    public func clearNextFrameWake() {
+        lock.withLock { state in
+            state.nextFrameWake = nil
+        }
+    }
+
     public func clearPendingFrame() {
         lock.withLock { state in
             state.preAttachBuffer = nil
+            state.lastFrameSubmittedAt = nil
+            state.nextFrameWake = nil
         }
     }
 }
@@ -267,12 +321,20 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
         var latestBuffer: SendablePixelBuffer?
         var coalescedDropsInWindow: Int = 0
         var configuration: MetalRenderConfiguration
+        var isWindowVisibilityPaused: Bool = false
+        var resetStatsWindow: Bool = false
         var screenMaxFps: Int = 144
         var drawableSize: CGSize = .zero
         var isActive: Bool = false
         var activeGeneration: UInt64 = 0
         var gpuMsAccum: Double = 0
         var gpuSamplesInWindow: Int = 0
+        var decodeMsAccum: Double = 0
+        var decodeSamplesInWindow: Int = 0
+
+        var effectiveIsPaused: Bool {
+            configuration.isPaused || isWindowVisibilityPaused
+        }
     }
 
     private let stateLock: OSAllocatedUnfairLock<SharedState>
@@ -408,10 +470,10 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
             return
         }
 
-        let (gen, targetFps, screenMax) = stateLock.withLock { st -> (UInt64, Int, Int) in
+        let (gen, targetFps, screenMax, initialPaused) = stateLock.withLock { st -> (UInt64, Int, Int, Bool) in
             st.isActive = true
             st.activeGeneration &+= 1
-            return (st.activeGeneration, st.configuration.targetFps, st.screenMaxFps)
+            return (st.activeGeneration, st.configuration.targetFps, st.screenMaxFps, st.effectiveIsPaused)
         }
 
         threadLifecycleLock.lock()
@@ -432,14 +494,24 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
 
         let thread = Thread { [weak self] in
             guard let self else { return }
-            self.runDisplayLinkThread(generation: gen, initialTargetFps: targetFps, screenMaxFps: screenMax)
+            self.runDisplayLinkThread(
+                generation: gen,
+                initialTargetFps: targetFps,
+                screenMaxFps: screenMax,
+                initialPaused: initialPaused
+            )
         }
         thread.name = "com.iskenkenya.kfremote.metal.displaylink.\(gen)"
         thread.qualityOfService = .userInteractive
         thread.start()
     }
 
-    private func runDisplayLinkThread(generation: UInt64, initialTargetFps: Int, screenMaxFps: Int) {
+    private func runDisplayLinkThread(
+        generation: UInt64,
+        initialTargetFps: Int,
+        screenMaxFps: Int,
+        initialPaused: Bool
+    ) {
         autoreleasepool {
             let runLoop = RunLoop.current
             let cfRunLoop = CFRunLoopGetCurrent()
@@ -462,7 +534,7 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
                 targetFps: initialTargetFps,
                 screenMaxFps: screenMaxFps
             )
-            link.isPaused = false
+            link.isPaused = initialPaused
             link.add(to: runLoop, forMode: .common)
 
             displayLinkRunLoop = cfRunLoop
@@ -486,26 +558,56 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
     }
 
     func updateConfiguration(_ newConfiguration: MetalRenderConfiguration) {
-        let screenMax = stateLock.withLock { st -> Int in
+        let (screenMax, effectivePaused) = stateLock.withLock { st -> (Int, Bool) in
             st.configuration = newConfiguration
-            return st.screenMaxFps
+            return (st.screenMaxFps, st.effectiveIsPaused)
         }
-        applyDisplayLinkRange(targetFps: newConfiguration.targetFps, screenMaxFps: screenMax, isPaused: newConfiguration.isPaused)
+        applyDisplayLinkRange(targetFps: newConfiguration.targetFps, screenMaxFps: screenMax, isPaused: effectivePaused)
     }
 
     func updateScreenMaxRefreshRate(_ maxFps: Int) {
         let clampedScreen = max(60, min(240, maxFps))
-        let cfg = stateLock.withLock { st -> MetalRenderConfiguration? in
+        let update = stateLock.withLock { st -> (MetalRenderConfiguration, Bool)? in
             guard st.screenMaxFps != clampedScreen else { return nil }
             st.screenMaxFps = clampedScreen
-            return st.configuration
+            return (st.configuration, st.effectiveIsPaused)
         }
-        if let cfg {
-            applyDisplayLinkRange(targetFps: cfg.targetFps, screenMaxFps: clampedScreen, isPaused: cfg.isPaused)
+        if let (cfg, effectivePaused) = update {
+            applyDisplayLinkRange(targetFps: cfg.targetFps, screenMaxFps: clampedScreen, isPaused: effectivePaused)
         }
     }
 
-    private func applyDisplayLinkRange(targetFps: Int, screenMaxFps: Int, isPaused: Bool) {
+    /// 窗口最小化或被完全遮挡时暂停 CAMetalDisplayLink 与 drawable 获取，降低后台 GPU 占用；
+    /// 恢复可见时重置统计窗口并立刻恢复渲染，解码侧仍持续保留最新帧以秒级恢复画面。
+    func setWindowVisibilityPaused(_ paused: Bool) {
+        let update = stateLock.withLock { st -> (Int, Int, Bool, Bool)? in
+            guard st.isWindowVisibilityPaused != paused else { return nil }
+            st.isWindowVisibilityPaused = paused
+            if !paused {
+                st.resetStatsWindow = true
+                st.coalescedDropsInWindow = 0
+                st.gpuMsAccum = 0
+                st.gpuSamplesInWindow = 0
+                st.decodeMsAccum = 0
+                st.decodeSamplesInWindow = 0
+            }
+            return (st.configuration.targetFps, st.screenMaxFps, st.effectiveIsPaused, paused)
+        }
+        guard let (targetFps, screenMax, effectivePaused, flushCache) = update else { return }
+        applyDisplayLinkRange(
+            targetFps: targetFps,
+            screenMaxFps: screenMax,
+            isPaused: effectivePaused,
+            flushTextureCache: flushCache
+        )
+    }
+
+    private func applyDisplayLinkRange(
+        targetFps: Int,
+        screenMaxFps: Int,
+        isPaused: Bool,
+        flushTextureCache: Bool = false
+    ) {
         threadLifecycleLock.lock()
         let cfLoop = displayLinkRunLoop
         let link = displayLink
@@ -513,9 +615,12 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
 
         if let cfLoop, let link {
             let range = Self.frameRateRange(targetFps: targetFps, screenMaxFps: screenMaxFps)
-            CFRunLoopPerformBlock(cfLoop, CFRunLoopMode.commonModes.rawValue) {
+            CFRunLoopPerformBlock(cfLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
                 link.preferredFrameRateRange = range
                 link.isPaused = isPaused
+                if flushTextureCache, let cache = self?.textureCache {
+                    CVMetalTextureCacheFlush(cache, 0)
+                }
             }
             CFRunLoopWakeUp(cfLoop)
         }
@@ -541,12 +646,17 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
     /// so `CAMetalDisplayLink` always draws the freshest IOSurface with minimum latency.
     func submitPixelBuffer(
         _ pixelBuffer: CVPixelBuffer,
+        decodeMs: Double = 0,
         onPresented: (@Sendable () -> Void)? = nil
     ) {
-        let wrapped = SendablePixelBuffer(buffer: pixelBuffer, onPresented: onPresented)
+        let wrapped = SendablePixelBuffer(buffer: pixelBuffer, decodeMs: decodeMs, onPresented: onPresented)
         stateLock.withLock { st in
-            if st.latestBuffer != nil {
+            if st.latestBuffer != nil && !st.effectiveIsPaused {
                 st.coalescedDropsInWindow += 1
+            }
+            if !st.effectiveIsPaused && decodeMs > 0 && decodeMs < 1000 {
+                st.decodeMsAccum += decodeMs
+                st.decodeSamplesInWindow += 1
             }
             st.latestBuffer = wrapped
         }
@@ -583,22 +693,31 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
     // MARK: - CAMetalDisplayLinkDelegate (runs strictly on dedicated display-link thread)
 
     func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
-        let taken = stateLock.withLock { st -> (SendablePixelBuffer?, CGSize, Bool) in
-            guard st.isActive, !st.configuration.isPaused, st.drawableSize.width >= 1, st.drawableSize.height >= 1 else {
-                return (nil, st.drawableSize, false)
+        let taken = stateLock.withLock { st -> (SendablePixelBuffer?, CGSize, Bool, Bool) in
+            let shouldReset = st.resetStatsWindow
+            if shouldReset { st.resetStatsWindow = false }
+            guard st.isActive, !st.effectiveIsPaused, st.drawableSize.width >= 1, st.drawableSize.height >= 1 else {
+                return (nil, st.drawableSize, false, shouldReset)
             }
             let buf = st.latestBuffer
             st.latestBuffer = nil
-            return (buf, st.drawableSize, true)
+            return (buf, st.drawableSize, true, shouldReset)
         }
 
-        // Low-power idle skip: when no new frame arrived since the last tick, don't wake the GPU.
+        if taken.3 {
+            windowStartTime = CFAbsoluteTimeGetCurrent()
+            framesInWindow = 0
+            encodeMsAccum = 0
+        }
+
+        // Low-power idle skip: when hidden/paused or no new frame arrived since the last tick, don't wake the GPU.
         guard taken.2, let wrapped = taken.0 else {
             return
         }
 
         presentPixelBuffer(
             wrapped.buffer,
+            decodeMs: wrapped.decodeMs,
             onPresented: wrapped.onPresented,
             drawable: update.drawable,
             drawableSize: taken.1
@@ -607,6 +726,7 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
 
     private func presentPixelBuffer(
         _ pixelBuffer: CVPixelBuffer,
+        decodeMs: Double,
         onPresented: (@Sendable () -> Void)?,
         drawable: CAMetalDrawable,
         drawableSize: CGSize
@@ -765,6 +885,7 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
                     width: srcW,
                     height: srcH,
                     totalPresentedFrames: totalPresentedFrames,
+                    decodeMs: decodeMs,
                     encodeMs: encodeMs,
                     gpuMs: 0,
                     coalescedDrops: 0,
@@ -774,13 +895,16 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
         } else if elapsed >= 0.5 {
             let fps = Double(framesInWindow) / elapsed
             let avgEncodeMs = encodeMsAccum / Double(max(1, framesInWindow))
-            let (avgGpuMs, drops) = stateLock.withLock { st -> (Double, Int) in
+            let (avgGpuMs, avgDecodeMs, drops) = stateLock.withLock { st -> (Double, Double, Int) in
                 let gpu = st.gpuSamplesInWindow > 0 ? st.gpuMsAccum / Double(st.gpuSamplesInWindow) : 0
+                let dec = st.decodeSamplesInWindow > 0 ? st.decodeMsAccum / Double(st.decodeSamplesInWindow) : 0
                 let d = st.coalescedDropsInWindow
                 st.gpuMsAccum = 0
                 st.gpuSamplesInWindow = 0
+                st.decodeMsAccum = 0
+                st.decodeSamplesInWindow = 0
                 st.coalescedDropsInWindow = 0
-                return (gpu, d)
+                return (gpu, dec, d)
             }
             framesInWindow = 0
             encodeMsAccum = 0
@@ -791,6 +915,7 @@ final class MetalStreamRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecke
                     width: srcW,
                     height: srcH,
                     totalPresentedFrames: totalPresentedFrames,
+                    decodeMs: avgDecodeMs,
                     encodeMs: avgEncodeMs,
                     gpuMs: avgGpuMs,
                     coalescedDrops: drops,
@@ -879,14 +1004,27 @@ public final class MetalStreamHostView: NSView {
     private let metalLayer = CAMetalLayer()
     let renderer: MetalStreamRenderer
     private weak var controller: StreamRenderController?
+    private var windowObservers: [NSObjectProtocol] = []
+    private var lastReportedVisibility: Bool?
+    var onWindowVisibilityChanged: (@MainActor @Sendable (Bool) -> Void)?
+
+    nonisolated static func shouldPauseRendering(
+        isMiniaturized: Bool,
+        isVisible: Bool,
+        occlusionState: NSWindow.OcclusionState
+    ) -> Bool {
+        isMiniaturized || !isVisible || !occlusionState.contains(.visible)
+    }
 
     init(
         configuration: MetalRenderConfiguration,
         controller: StreamRenderController,
         onStatsUpdate: (@Sendable (MetalRenderStats) -> Void)?,
-        onError: (@Sendable (String) -> Void)?
+        onError: (@Sendable (String) -> Void)?,
+        onWindowVisibilityChanged: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
         self.controller = controller
+        self.onWindowVisibilityChanged = onWindowVisibilityChanged
         self.renderer = MetalStreamRenderer(
             metalLayer: metalLayer,
             configuration: configuration,
@@ -908,13 +1046,23 @@ public final class MetalStreamHostView: NSView {
         metalLayer
     }
 
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow !== window {
+            removeWindowObservers()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        removeWindowObservers()
         if let window {
             // Keep default `.readOnly` sharing type: setting `.none` on large visible windows
             // forces WindowServer into a slow 60Hz dual-tree exclusion pass during window dragging.
             window.sharingType = .readOnly
+            installWindowObservers(for: window)
             syncDisplayRefreshAndGeometry()
+            syncWindowVisibility(for: window)
             renderer.start()
         } else {
             renderer.stop()
@@ -936,8 +1084,54 @@ public final class MetalStreamHostView: NSView {
     }
 
     func shutdown() {
+        removeWindowObservers()
         controller?.detach(renderer: renderer)
         renderer.stop()
+    }
+
+    private func installWindowObservers(for window: NSWindow) {
+        let nc = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didChangeOcclusionStateNotification,
+        ]
+        for name in names {
+            windowObservers.append(
+                nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let currentWindow = self.window else { return }
+                        self.syncWindowVisibility(for: currentWindow)
+                    }
+                }
+            )
+        }
+        windowObservers.append(
+            nc.addObserver(forName: NSWindow.didChangeScreenNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.syncDisplayRefreshAndGeometry() }
+            }
+        )
+    }
+
+    private func removeWindowObservers() {
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        windowObservers.removeAll()
+    }
+
+    private func syncWindowVisibility(for window: NSWindow) {
+        let shouldPause = Self.shouldPauseRendering(
+            isMiniaturized: window.isMiniaturized,
+            isVisible: window.isVisible,
+            occlusionState: window.occlusionState
+        )
+        renderer.setWindowVisibilityPaused(shouldPause)
+        let isVisible = !shouldPause
+        if lastReportedVisibility != isVisible {
+            lastReportedVisibility = isVisible
+            onWindowVisibilityChanged?(isVisible)
+        }
     }
 
     private func syncDisplayRefreshAndGeometry() {
@@ -958,17 +1152,20 @@ public struct MetalStreamView: NSViewRepresentable {
     public let controller: StreamRenderController
     let onStatsUpdate: (@Sendable (MetalRenderStats) -> Void)?
     let onError: (@Sendable (String) -> Void)?
+    let onWindowVisibilityChanged: (@MainActor @Sendable (Bool) -> Void)?
 
     public init(
         configuration: MetalRenderConfiguration,
         controller: StreamRenderController,
         onStatsUpdate: (@Sendable (MetalRenderStats) -> Void)? = nil,
-        onError: (@Sendable (String) -> Void)? = nil
+        onError: (@Sendable (String) -> Void)? = nil,
+        onWindowVisibilityChanged: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
         self.configuration = configuration
         self.controller = controller
         self.onStatsUpdate = onStatsUpdate
         self.onError = onError
+        self.onWindowVisibilityChanged = onWindowVisibilityChanged
     }
 
     public func makeNSView(context: Context) -> MetalStreamHostView {
@@ -976,11 +1173,13 @@ public struct MetalStreamView: NSViewRepresentable {
             configuration: configuration,
             controller: controller,
             onStatsUpdate: onStatsUpdate,
-            onError: onError
+            onError: onError,
+            onWindowVisibilityChanged: onWindowVisibilityChanged
         )
     }
 
     public func updateNSView(_ nsView: MetalStreamHostView, context: Context) {
+        nsView.onWindowVisibilityChanged = onWindowVisibilityChanged
         nsView.update(configuration: configuration)
     }
 

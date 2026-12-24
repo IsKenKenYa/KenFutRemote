@@ -10,6 +10,7 @@ struct StreamConnectionQualityPanel: View {
     let measuredCaptureFps: Double
     let displayRefreshHz: Double
     let measuredGpuMs: Double
+    var measuredRenderMs: Double = 0
     let coalescedDrops: Int
     let captureWidth: Int
     let captureHeight: Int
@@ -25,6 +26,22 @@ struct StreamConnectionQualityPanel: View {
     @State private var isSaving = false
     @State private var transportError: String?
     @State private var bitrateError: String?
+    @State private var bitrateNotice: String?
+
+    private var capabilities: KfrRdSessionCapabilities {
+        rdStats?.capabilities ?? .rustdeskDefault
+    }
+
+    private var receivedFps: Double? {
+        if !isLocalMacLoopback, let rx = rdStats?.rxFps, rx > 0 {
+            return Double(rx)
+        }
+        return positive(rdStats?.fps ?? measuredCaptureFps)
+    }
+
+    private var effectiveRenderMs: Double? {
+        positive(measuredRenderMs > 0 ? measuredRenderMs : measuredGpuMs)
+    }
 
     private var resolutionLabel: String {
         let width = rdStats.flatMap { $0.width > 0 ? Int($0.width) : nil } ?? captureWidth
@@ -53,20 +70,21 @@ struct StreamConnectionQualityPanel: View {
                     metric("串流引擎", engine)
                 }
                 metric("RTT", format(rdStats?.rttMs ?? (isLocalMacLoopback ? 0 : nil), "%.0f ms"))
-                metric("帧率", format(positive(rdStats?.fps ?? measuredCaptureFps) ?? positive(measuredRenderFps), "%.0f FPS"))
+                metric("接收帧率", format(receivedFps, "%.0f FPS"))
+                metric("渲染帧率", format(positive(measuredRenderFps), "%.0f FPS"))
+                metric("渲染耗时", format(effectiveRenderMs, "%.2f ms"))
+                metric("目标码率", format(rdStats?.targetBitrateMbps ?? legacyBitrate, "%.1f Mbps"))
+                metric("实际码率", format(rdStats?.actualBitrateMbps ?? legacyBitrate, "%.1f Mbps"))
+                if !isLocalMacLoopback {
+                    metric("码率上限", Self.formatCeiling(rdStats?.effectiveCeilingMbps, reason: rdStats?.ceilingReason))
+                }
                 metric("分辨率", resolutionLabel)
                 metric("编码", rdStats.flatMap { $0.codec.isEmpty ? nil : $0.codec }
                        ?? (isLocalMacLoopback ? "\(pixelFormatLabel) · ScreenCaptureKit" : pixelFormatLabel))
                 if !isLocalMacLoopback {
                     metric("FEC 恢复率", Self.formatFecRecoveryRate(rdStats?.fecRecoveryRate, locale: locale))
                 }
-                metric("目标码率", format(rdStats?.targetBitrateMbps ?? legacyBitrate, "%.1f Mbps"))
-                metric("实际码率", format(rdStats?.actualBitrateMbps ?? legacyBitrate, "%.1f Mbps"))
-                if !isLocalMacLoopback {
-                    metric("码率上限", Self.formatCeiling(rdStats?.effectiveCeilingMbps, reason: rdStats?.ceilingReason))
-                }
                 metric("显示刷新率", format(rdStats?.displayRefreshHz.map(Double.init) ?? positive(displayRefreshHz), "%.0f Hz"))
-                metric("GPU 渲染", format(positive(measuredGpuMs), "%.2f ms"))
                 metric("合并丢帧", "\(coalescedDrops)")
             }
             if let sessionHandle {
@@ -132,21 +150,33 @@ struct StreamConnectionQualityPanel: View {
             .disabled(transport == nil || isSaving)
             if let transportError { Text(transportError).font(.caption).foregroundStyle(.secondary) }
 
+            let reconnectSuffix = capabilities.liveBitrateSwitch ? "" : "（重连生效）"
             Picker("目标码率", selection: Binding(get: { bitrate?.bitrateMbps }, set: { value in
                 if let value { changeBitrate(value, handle: handle) }
             })) {
                 if let current = bitrate?.bitrateMbps {
                     if StreamBitratePreset(rawValue: current) == nil {
-                        Text(StreamBitratePreset.label(for: current)).tag(Optional(current))
+                        Text("\(StreamBitratePreset.label(for: current))\(reconnectSuffix)").tag(Optional(current))
                     }
                 } else {
                     Text("—").tag(nil as UInt32?)
                 }
                 ForEach(StreamBitratePreset.allCases, id: \.self) { preset in
-                    Text(preset.displayName).tag(Optional(preset.rawValue))
+                    Text("\(preset.displayName)\(reconnectSuffix)").tag(Optional(preset.rawValue))
                 }
             }
             .disabled(bitrate == nil || isSaving)
+            .help(capabilities.liveBitrateSwitch ? "调整当前会话目标码率" : "当前引擎修改码率将保存并在下次重连后生效")
+            if !capabilities.liveBitrateSwitch && bitrateNotice == nil {
+                Text("当前高刷引擎调整码率将在下次重连后生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let bitrateNotice {
+                Text(bitrateNotice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if let hint = Self.bitrateClampHint(
                 requested: bitrate?.bitrateMbps,
                 ceiling: rdStats?.effectiveCeilingMbps,
@@ -154,7 +184,7 @@ struct StreamConnectionQualityPanel: View {
             ) {
                 Text(hint).font(.caption).foregroundStyle(.secondary)
             }
-            if let bitrateError { Text(bitrateError).font(.caption).foregroundStyle(.secondary) }
+            if let bitrateError { Text(bitrateError).font(.caption).foregroundStyle(CcPalette.danger) }
         }
         .pickerStyle(.menu)
     }
@@ -165,6 +195,7 @@ struct StreamConnectionQualityPanel: View {
         bitrate = nil
         transportError = nil
         bitrateError = nil
+        bitrateNotice = nil
         do {
             let setting = try await service.getTransportMode()
             guard !Task.isCancelled else { return }
@@ -185,6 +216,8 @@ struct StreamConnectionQualityPanel: View {
 
     private func changeTransport(_ mode: StreamTransportMode, handle: UInt64) {
         guard mode != transport, !isSaving else { return }
+        let previous = transport
+        transport = mode
         isSaving = true
         transportError = nil
         Task {
@@ -192,23 +225,35 @@ struct StreamConnectionQualityPanel: View {
             do {
                 transport = try await service.setTransportMode(mode, peerId: peerId, sessionHandle: handle).mode
             } catch {
-                transportError = "无法切换传输协议，请检查连接后重试。"
+                transport = previous
+                transportError = "无法切换传输协议，已恢复原设置。"
             }
         }
     }
 
     private func changeBitrate(_ value: UInt32, handle: UInt64) {
-        guard let bitrate, value != bitrate.bitrateMbps, !isSaving else { return }
+        guard let previous = bitrate, value != previous.bitrateMbps, !isSaving else { return }
+        let liveSwitch = capabilities.liveBitrateSwitch
+        bitrate = KfrRdStreamBitrateSetting(bitrateMbps: value, chroma444: previous.chroma444, ok: nil)
         isSaving = true
         bitrateError = nil
+        bitrateNotice = nil
         Task {
             defer { isSaving = false }
             do {
+                // 不支持实时切码率的引擎（如 Moonlight）只持久化偏好，避免对当前会话发起无效实时控制。
                 self.bitrate = try await service.setStreamBitrate(
-                    value, chroma444: bitrate.chroma444, peerId: peerId, sessionHandle: handle
+                    value,
+                    chroma444: previous.chroma444,
+                    peerId: peerId,
+                    sessionHandle: liveSwitch ? handle : nil
                 )
+                if !liveSwitch {
+                    bitrateNotice = "已保存码率偏好（\(StreamBitratePreset.label(for: value))），重连后生效。"
+                }
             } catch {
-                bitrateError = "无法调整码率，请检查连接后重试。"
+                self.bitrate = previous
+                bitrateError = "无法调整码率，已恢复原设置。"
             }
         }
     }

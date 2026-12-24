@@ -263,6 +263,12 @@ private struct StreamSessionWindowHost: View {
             onRemoteResolution: { width, height in
                 guard store.activeSessionsById[session.id] != nil else { return }
                 store.updateRemoteResolution(peerId: session.device.id, width: width, height: height)
+            },
+            onPersistStreamPreset: { preset in
+                var updated = store.settings
+                updated.streamPreset = preset
+                updated.targetFps = preset.targetFps
+                store.settings = updated
             }
         ) {
             store.disconnect(sessionId: session.id)

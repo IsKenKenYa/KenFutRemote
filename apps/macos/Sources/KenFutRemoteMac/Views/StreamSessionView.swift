@@ -93,6 +93,144 @@ struct StreamDropHintTracker: Sendable {
     }
 }
 
+/// 5 秒无响应输入保护（对齐 CrossDesk `stream_liveness`）：同时追踪视频帧与对端控制/遥测活性，
+/// 避免桌面完全静止（DXGI/SCK/Apollo 停发画面但对端心跳/质量包仍活跃）时误锁键鼠；
+/// 仅当视频帧与对端活性均超过 5 秒未更新且未发生本地休眠/定时跳变（>3 秒重置计时）时暂停输入并释放全部按键。
+struct StreamLivenessGuard: Sendable, Equatable {
+    static let staleThreshold: Duration = .seconds(5)
+    static let timerStallThreshold: Duration = .seconds(3)
+
+    enum Transition: Equatable, Sendable {
+        case unchanged
+        case becameStale
+        case recovered
+    }
+
+    private(set) var isStale = false
+    private(set) var lastFrameAt: ContinuousClock.Instant?
+    private(set) var lastPeerActivityAt: ContinuousClock.Instant?
+    private var lastTickAt: ContinuousClock.Instant?
+    private var hasReceivedFirstFrame = false
+
+    private var latestActivityAt: ContinuousClock.Instant? {
+        switch (lastFrameAt, lastPeerActivityAt) {
+        case let (frame?, peer?): frame > peer ? frame : peer
+        case let (frame?, nil): frame
+        case let (nil, peer?): peer
+        case (nil, nil): nil
+        }
+    }
+
+    @discardableResult
+    mutating func recordFrame(at now: ContinuousClock.Instant) -> Bool {
+        hasReceivedFirstFrame = true
+        lastFrameAt = now
+        let recovered = isStale
+        isStale = false
+        return recovered
+    }
+
+    /// 记录对端控制或遥测活性（实时 quality/cursor/displays/clipboard 事件，或引擎上报的 `last_peer_activity_age_ms`）。
+    /// 传入 `ageMs` 时反推真实发生时刻并取较大值，避免陈旧快照反复推迟 5 秒超时判定。
+    @discardableResult
+    mutating func recordPeerActivity(at now: ContinuousClock.Instant, ageMs: UInt64? = nil) -> Bool {
+        let observedAt: ContinuousClock.Instant
+        if let ageMs {
+            let age = Duration.milliseconds(Int64(min(ageMs, UInt64(Int64.max))))
+            guard age <= Self.staleThreshold else { return false }
+            observedAt = now.advanced(by: .milliseconds(-Int64(ageMs)))
+        } else {
+            observedAt = now
+        }
+        if let existing = lastPeerActivityAt {
+            if observedAt > existing { lastPeerActivityAt = observedAt }
+        } else {
+            lastPeerActivityAt = observedAt
+        }
+        let recovered = isStale
+        isStale = false
+        return recovered
+    }
+
+    /// 窗口取消最小化或系统从休眠唤醒时刷新计时起点，并解除因挂起导致的瞬时超时保护。
+    @discardableResult
+    mutating func handleWake(at now: ContinuousClock.Instant) -> Bool {
+        lastFrameAt = now
+        lastPeerActivityAt = now
+        lastTickAt = now
+        let recovered = isStale
+        isStale = false
+        return recovered
+    }
+
+    mutating func resetActivityTimer(at now: ContinuousClock.Instant) {
+        lastFrameAt = now
+        lastPeerActivityAt = now
+        lastTickAt = now
+    }
+
+    mutating func reset() {
+        isStale = false
+        lastFrameAt = nil
+        lastPeerActivityAt = nil
+        lastTickAt = nil
+        hasReceivedFirstFrame = false
+    }
+
+    @discardableResult
+    mutating func evaluate(
+        now: ContinuousClock.Instant,
+        isConnected: Bool,
+        isReconnecting: Bool,
+        isWindowVisible: Bool
+    ) -> Transition {
+        guard isConnected, !isReconnecting else {
+            let wasStale = isStale
+            isStale = false
+            lastFrameAt = nil
+            lastPeerActivityAt = nil
+            lastTickAt = nil
+            return wasStale ? .recovered : .unchanged
+        }
+        guard isWindowVisible else {
+            // 窗口最小化或被完全遮挡时不触发输入保护，持续刷新基准时间，恢复可见后重新计 5 秒。
+            lastFrameAt = now
+            lastPeerActivityAt = now
+            lastTickAt = now
+            return .unchanged
+        }
+        guard hasReceivedFirstFrame else {
+            lastTickAt = now
+            return .unchanged
+        }
+        if let prevTick = lastTickAt, prevTick.duration(to: now) > Self.timerStallThreshold {
+            // 本地休眠或调度卡顿导致两次检查间隔跳变超过 3 秒：重置计时，避免误判远端失联。
+            lastFrameAt = now
+            lastPeerActivityAt = now
+            lastTickAt = now
+            if isStale {
+                isStale = false
+                return .recovered
+            }
+            return .unchanged
+        }
+        lastTickAt = now
+
+        guard let anchor = latestActivityAt else {
+            lastFrameAt = now
+            lastPeerActivityAt = now
+            return .unchanged
+        }
+        if anchor.duration(to: now) > Self.staleThreshold {
+            if !isStale {
+                isStale = true
+                return .becameStale
+            }
+        }
+        return .unchanged
+    }
+}
+
 struct StreamSessionView: View {
     let session: ActiveStreamSession
     let input: StreamInputRouter
@@ -101,6 +239,7 @@ struct StreamSessionView: View {
     let diagnostics: MacDiagnosticsManager
     let rdService: KfrRdService
     let onRemoteResolution: (Int, Int) -> Void
+    let onPersistStreamPreset: ((StreamPreset) -> Void)?
     let onDisconnect: () -> Void
 
     @State private var renderController = StreamRenderController()
@@ -124,6 +263,7 @@ struct StreamSessionView: View {
     @State private var measuredCaptureFps: Double = 0
     @State private var displayRefreshHz: Double = 0
     @State private var measuredGpuMs: Double = 0
+    @State private var measuredRenderMs: Double = 0
     @State private var coalescedDrops: Int = 0
     @State private var pixelFormatLabel: String = "NV12"
     @State private var captureWidth: Int = 0
@@ -143,12 +283,19 @@ struct StreamSessionView: View {
     @State private var localKeyMonitor: Any?
     @State private var streamWindowRef = StreamWindowRef()
     @State private var isFullScreen = false
+    @State private var isStreamWindowVisible = true
     @State private var isConfirmingQuit = false
     @State private var isConfirmingDisconnect = false
     @State private var pendingDisconnectReason = ""
     @State private var activeFileJobIds: Set<Int32> = []
     @State private var hasDragDropUpload = false
     @State private var dropHint = StreamDropHintTracker()
+    @State private var livenessGuard = StreamLivenessGuard()
+    @State private var lastObservedSubmittedFrameAt: ContinuousClock.Instant?
+    @State private var presetMutationToken: UInt64 = 0
+    @State private var fpsMutationToken: UInt64 = 0
+    @State private var displayMutationToken: UInt64 = 0
+    @State private var privacyMutationToken: UInt64 = 0
     @State private var didNotifyDisconnect = false
     @State private var liveRouteTag: String?
     @State private var clipboardSync = MacClipboardSyncController()
@@ -176,6 +323,7 @@ struct StreamSessionView: View {
         diagnostics: MacDiagnosticsManager,
         rdService: KfrRdService,
         onRemoteResolution: @escaping (Int, Int) -> Void,
+        onPersistStreamPreset: ((StreamPreset) -> Void)? = nil,
         onDisconnect: @escaping () -> Void
     ) {
         self.session = session
@@ -185,6 +333,7 @@ struct StreamSessionView: View {
         self.diagnostics = diagnostics
         self.rdService = rdService
         self.onRemoteResolution = onRemoteResolution
+        self.onPersistStreamPreset = onPersistStreamPreset
         self.onDisconnect = onDisconnect
         _activeResolution = State(initialValue: session.settings.captureResolution)
         _activeTargetFps = State(initialValue: session.settings.targetFps)
@@ -193,6 +342,10 @@ struct StreamSessionView: View {
 
     private var isLocalMacLoopback: Bool {
         session.device.id == "local-this-mac"
+    }
+
+    private var sessionCapabilities: KfrRdSessionCapabilities {
+        rdStats?.capabilities ?? .rustdeskDefault
     }
 
     private var activeRemoteDisplay: RemoteDisplayDescriptor? {
@@ -244,6 +397,9 @@ struct StreamSessionView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
             if notification.object as? NSWindow === streamWindowRef.window { triggerDisconnect() }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            handleSystemWake()
         }
         .alert("结束远控会话？", isPresented: $isConfirmingQuit) {
             Button("仅断开当前会话", action: triggerDisconnect)
@@ -305,8 +461,9 @@ struct StreamSessionView: View {
                 controller: renderController,
                 onStatsUpdate: { stats in
                     Task { @MainActor in
-                        measuredRenderFps = stats.fps
+                        measuredRenderFps = stats.renderedFps
                         measuredGpuMs = stats.gpuMs
+                        measuredRenderMs = stats.renderMs
                         coalescedDrops = stats.coalescedDrops
                         pixelFormatLabel = stats.pixelFormatLabel
                         if stats.width != captureWidth || stats.height != captureHeight {
@@ -319,11 +476,12 @@ struct StreamSessionView: View {
                         presentedFrames = stats.totalPresentedFrames
                         showNoFrameTimeoutHint = false
                         if !isLocalMacLoopback && rdReady {
+                            recordLivenessFrame(at: .now)
                             dropHint.record(coalescedDrops: stats.coalescedDrops, now: .now)
                         }
                         let cause = stats.coalescedDrops > 4 ? "frame_loss" : (stats.gpuMs > 6.5 ? "render" : "healthy")
                         diagnostics.recordPerfSample(
-                            renderFps: stats.fps,
+                            renderFps: stats.renderedFps,
                             captureFps: measuredCaptureFps,
                             gpuMs: stats.gpuMs,
                             encodeMs: stats.encodeMs,
@@ -339,6 +497,9 @@ struct StreamSessionView: View {
                         captureError = err
                         diagnostics.log(level: "ERROR", category: "metal", err)
                     }
+                },
+                onWindowVisibilityChanged: { visible in
+                    handleWindowVisibilityChanged(visible)
                 }
             )
 
@@ -402,7 +563,11 @@ struct StreamSessionView: View {
 
             if isFullScreen { streamControls }
 
-            if streamWindowRef.relativeMouseLocked {
+            if livenessGuard.isStale && !isLocalMacLoopback && rdReady && !isReconnecting {
+                staleFrameBanner
+                    .padding(.top, isFullScreen ? 56 : 8)
+                    .transition(.opacity)
+            } else if streamWindowRef.relativeMouseLocked {
                 Text("相对鼠标已锁定 · 按 Option+Esc 释放")
                     .font(CcType.footnoteMedium)
                     .foregroundStyle(.white)
@@ -463,6 +628,7 @@ struct StreamSessionView: View {
                 rustDeskRttMs: rdStats?.rttMs,
                 rustDeskBitrateKbps: rdStats?.bitrateKbps,
                 rustDeskReady: isLocalMacLoopback || rdReady,
+                capabilities: sessionCapabilities,
                 canSendRustDeskFiles: fileTransferHandle != nil && input.acceptsInput,
                 canOpenTerminal: rdReady && rdLink?.supportsTerminal == true && input.acceptsInput,
                 remoteDisplays: remoteDisplays,
@@ -488,12 +654,7 @@ struct StreamSessionView: View {
                 onSelectDisplay: { idx in sendLiveReconfigure(displayIndex: idx) },
                 onSelectPreset: { fps in sendLiveReconfigure(fps: fps) },
                 onSelectStreamPreset: { preset in applyStreamPreset(preset) },
-                onTogglePrivacy: {
-                    let enabled = !remotePrivacyEnabled
-                    runRustDeskCommand({ try $0.setPrivacyMode($1, enabled) }) {
-                        remotePrivacyEnabled = enabled
-                    }
-                },
+                onTogglePrivacy: { togglePrivacyMode() },
                 onToggleRemoteAudio: { toggleAudioMute(\.remoteAudioEnabled) },
                 onToggleLocalMute: { toggleAudioMute(\.localAudioMuted) },
                 onToggleClipboardSync: {
@@ -561,6 +722,7 @@ struct StreamSessionView: View {
             measuredCaptureFps: measuredCaptureFps,
             displayRefreshHz: displayRefreshHz,
             measuredGpuMs: measuredGpuMs,
+            measuredRenderMs: measuredRenderMs,
             coalescedDrops: coalescedDrops,
             captureWidth: captureWidth,
             captureHeight: captureHeight,
@@ -656,13 +818,43 @@ struct StreamSessionView: View {
         ))
     }
 
+    private var staleFrameBanner: some View {
+        HStack(spacing: CcSpace.s2) {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(CcPalette.overlayText)
+            Text("等待远端画面响应…")
+                .font(CcType.footnoteMedium)
+                .foregroundStyle(CcPalette.overlayText)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, CcSpace.s3)
+        .padding(.vertical, 6)
+        .modifier(CcGlassSurface(
+            shape: Capsule(),
+            tint: CcPalette.overlayBg,
+            dark: true
+        ))
+        .allowsHitTesting(false)
+    }
+
     private func lowerBitrateForPacketLoss(to targetMbps: UInt32) {
         dropHint.markBitrateLowered(now: .now)
         let peerId = session.device.id.contains(":") ? nil : session.device.id
+        let liveBitrate = sessionCapabilities.liveBitrateSwitch
         runRustDeskCommand({ bridge, handle in
-            _ = try bridge.setStreamBitrate(targetMbps, chroma444: false, peerId: peerId, sessionHandle: handle)
+            _ = try bridge.setStreamBitrate(
+                targetMbps,
+                chroma444: false,
+                peerId: peerId,
+                sessionHandle: liveBitrate ? handle : nil
+            )
         }) {
-            showCommandToast("已将码率降至 \(targetMbps) Mbps")
+            if liveBitrate {
+                showCommandToast("已将码率降至 \(targetMbps) Mbps")
+            } else {
+                showCommandToast("已保存码率偏好（\(targetMbps) Mbps），重连后生效")
+            }
         }
     }
 
@@ -696,17 +888,37 @@ struct StreamSessionView: View {
     }
 
     private func applyStreamPreset(_ preset: StreamPreset) {
+        let previousPreset = activeStreamPreset
+        let previousFps = activeTargetFps
+        presetMutationToken &+= 1
+        let token = presetMutationToken
         activeStreamPreset = preset
         activeTargetFps = preset.targetFps
         dismissedLoadWarning = nil
         guard !isLocalMacLoopback else { return }
         let peerId = session.device.id.contains(":") ? nil : session.device.id
-        runRustDeskCommand({ bridge, handle in
-            _ = try bridge.setStreamPreset(preset, peerId: peerId, sessionHandle: handle)
-        }) {
-            activeStreamPreset = preset
-            activeTargetFps = preset.targetFps
-        }
+        let liveSwitch = sessionCapabilities.liveFpsSwitch
+        runRustDeskCommand(
+            { bridge, handle in
+                _ = try bridge.setStreamPreset(
+                    preset,
+                    peerId: peerId,
+                    sessionHandle: liveSwitch ? handle : nil
+                )
+            },
+            onSuccess: {
+                onPersistStreamPreset?(preset)
+                if !liveSwitch {
+                    showCommandToast("已保存「\(preset.shortLabel)」，重连后生效")
+                }
+            },
+            onFailure: { _ in
+                if presetMutationToken == token {
+                    activeStreamPreset = previousPreset
+                    activeTargetFps = previousFps
+                }
+            }
+        )
     }
 
     private func sendLiveReconfigure(fps: Int? = nil, displayIndex: UInt32? = nil) {
@@ -714,19 +926,104 @@ struct StreamSessionView: View {
             if let fps { activeTargetFps = fps }
             return
         }
-        runRustDeskCommand({ bridge, handle in
-            if let fps { try bridge.setFps(handle, UInt32(fps)) }
-            if let displayIndex { try bridge.switchDisplay(handle, displayIndex) }
-        }) {
-            if let fps { activeTargetFps = fps }
-            if let displayIndex { activeDisplayIndex = displayIndex }
+        if let fps {
+            let previousFps = activeTargetFps
+            let previousPreset = activeStreamPreset
+            fpsMutationToken &+= 1
+            let token = fpsMutationToken
+            activeTargetFps = fps
+            let liveSwitch = sessionCapabilities.liveFpsSwitch
+            if liveSwitch {
+                runRustDeskCommand(
+                    { bridge, handle in
+                        try bridge.setFps(handle, UInt32(fps))
+                    },
+                    onSuccess: {
+                        activeTargetFps = fps
+                    },
+                    onFailure: { _ in
+                        if fpsMutationToken == token {
+                            activeTargetFps = previousFps
+                        }
+                    }
+                )
+            } else {
+                let targetPreset = StreamPreset.from(targetFps: fps)
+                activeStreamPreset = targetPreset
+                let peerId = session.device.id.contains(":") ? nil : session.device.id
+                runRustDeskCommand(
+                    { bridge, _ in
+                        _ = try bridge.setStreamPreset(targetPreset, peerId: peerId, sessionHandle: nil)
+                    },
+                    onSuccess: {
+                        onPersistStreamPreset?(targetPreset)
+                        showCommandToast("已保存帧率偏好（\(fps) FPS），重连后生效")
+                    },
+                    onFailure: { _ in
+                        if fpsMutationToken == token {
+                            activeTargetFps = previousFps
+                            activeStreamPreset = previousPreset
+                        }
+                    }
+                )
+            }
         }
+        if let displayIndex {
+            guard sessionCapabilities.liveDisplaySwitch else {
+                showCommandToast("当前串流引擎不支持实时切换显示器。")
+                return
+            }
+            let previousDisplay = activeDisplayIndex
+            displayMutationToken &+= 1
+            let token = displayMutationToken
+            activeDisplayIndex = displayIndex
+            runRustDeskCommand(
+                { bridge, handle in
+                    try bridge.switchDisplay(handle, displayIndex)
+                },
+                onSuccess: {
+                    activeDisplayIndex = displayIndex
+                },
+                onFailure: { _ in
+                    if displayMutationToken == token {
+                        activeDisplayIndex = previousDisplay
+                    }
+                }
+            )
+        }
+    }
+
+    private func togglePrivacyMode() {
+        guard sessionCapabilities.livePrivacyMode else {
+            showCommandToast("当前串流引擎不支持实时切换远端隐私屏。")
+            return
+        }
+        let previous = remotePrivacyEnabled
+        let next = !previous
+        privacyMutationToken &+= 1
+        let token = privacyMutationToken
+        remotePrivacyEnabled = next
+        runRustDeskCommand(
+            { try $0.setPrivacyMode($1, next) },
+            onSuccess: {
+                remotePrivacyEnabled = next
+            },
+            onFailure: { _ in
+                if privacyMutationToken == token {
+                    remotePrivacyEnabled = previous
+                }
+            }
+        )
     }
 
     private func sendSystemKeyChord(_ chord: StreamKeyChord) {
         guard input.acceptsInput else { return }
         switch chord {
         case .sas:
+            guard sessionCapabilities.sas else {
+                showCommandToast("当前串流引擎不支持发送 Ctrl+Alt+Del。")
+                return
+            }
             input.send(.sas)
         case .winOrCmd:
             input.send(.key(MacKeycodeMapper.set1LeftWin, true, 0x08))
@@ -777,6 +1074,7 @@ struct StreamSessionView: View {
         }
         var link: KfrRdSessionLink?
         var statsTask: Task<Void, Never>?
+        var livenessTask: Task<Void, Never>?
         do {
             let connected = try await rdService.openSession(peerId: session.device.id, password: password, mode: mode, video: video)
             link = connected
@@ -784,6 +1082,7 @@ struct StreamSessionView: View {
                 rdLink = connected
                 setupInput(connected, attempt: current)
                 statsTask = pollStats(handle: connected.handle, attempt: current)
+                livenessTask = monitorFrameLiveness(attempt: current)
                 for await event in connected.events where event.sessionHandle == connected.handle {
                     guard attempt == current, !didNotifyDisconnect, !Task.isCancelled else { break }
                     if event.type == .sessionState, event.state == "connected", terminalPassword == nil {
@@ -801,6 +1100,7 @@ struct StreamSessionView: View {
             }
         }
         statsTask?.cancel()
+        livenessTask?.cancel()
         if current == attempt { pauseRemoteSession() }
         if let link { await rdService.closeSession(link.handle) }
     }
@@ -864,9 +1164,7 @@ struct StreamSessionView: View {
                     guard current == attempt, rdReady else { continue }
                     let stats = try await rdService.perform { try $0.stats(handle) }
                     guard current == attempt, rdReady else { return }
-                    rdStats = stats
-                    liveRouteTag = stats.routeTag
-                    if stats.fps > 0 { measuredCaptureFps = stats.fps }
+                    applySessionStats(stats, fromLiveQualityEvent: false)
                 } catch is CancellationError {
                     return
                 } catch {
@@ -877,12 +1175,130 @@ struct StreamSessionView: View {
         }
     }
 
+    private func monitorFrameLiveness(attempt current: UUID) -> Task<Void, Never> {
+        Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, current == attempt else { return }
+                if let submittedAt = renderController.lastFrameSubmittedAt,
+                   lastObservedSubmittedFrameAt.map({ submittedAt > $0 }) ?? true {
+                    lastObservedSubmittedFrameAt = submittedAt
+                    recordLivenessFrame(at: submittedAt)
+                }
+                let transition = livenessGuard.evaluate(
+                    now: .now,
+                    isConnected: rdReady,
+                    isReconnecting: isReconnecting,
+                    isWindowVisible: isStreamWindowVisible
+                )
+                switch transition {
+                case .becameStale:
+                    streamWindowRef.pointerView?.releaseHeldInput()
+                    input.setStaleFramePaused(true)
+                    updateClipboardSync()
+                    updateGamepadForwarder()
+                    renderController.armNextFrameWake {
+                        Task { @MainActor in
+                            guard current == attempt, rdReady, !isReconnecting else { return }
+                            let now = ContinuousClock.now
+                            lastObservedSubmittedFrameAt = renderController.lastFrameSubmittedAt ?? now
+                            recordLivenessFrame(at: now)
+                        }
+                    }
+                case .recovered:
+                    restoreInputFromStaleFrame()
+                case .unchanged:
+                    break
+                }
+            }
+        }
+    }
+
+    private func applySessionStats(_ stats: KfrRdSessionStats, fromLiveQualityEvent: Bool) {
+        let previousCaps = rdStats?.capabilities
+        rdStats = stats
+        liveRouteTag = stats.routeTag
+        if let rx = stats.rxFps, rx > 0 {
+            measuredCaptureFps = Double(rx)
+        } else if stats.fps > 0 {
+            measuredCaptureFps = stats.fps
+        }
+        if rdReady && !isReconnecting {
+            let now = ContinuousClock.now
+            if let peerAgeMs = stats.lastPeerActivityAgeMs {
+                recordLivenessPeerActivity(at: now, ageMs: peerAgeMs)
+            } else if fromLiveQualityEvent {
+                if let frameAgeMs = stats.lastFrameAgeMs, stats.rttMs <= 0 {
+                    recordLivenessPeerActivity(at: now, ageMs: frameAgeMs)
+                } else if stats.rttMs >= 0 {
+                    recordLivenessPeerActivity(at: now)
+                }
+            } else if let frameAgeMs = stats.lastFrameAgeMs {
+                recordLivenessPeerActivity(at: now, ageMs: frameAgeMs)
+            }
+        }
+        if previousCaps != stats.capabilities {
+            updateClipboardSync()
+            updateGamepadForwarder()
+        }
+    }
+
+    private func recordLivenessFrame(at timestamp: ContinuousClock.Instant) {
+        if livenessGuard.recordFrame(at: timestamp) {
+            restoreInputFromStaleFrame()
+        }
+    }
+
+    private func recordLivenessPeerActivity(at timestamp: ContinuousClock.Instant, ageMs: UInt64? = nil) {
+        if livenessGuard.recordPeerActivity(at: timestamp, ageMs: ageMs) {
+            restoreInputFromStaleFrame()
+        }
+    }
+
+    private func restoreInputFromStaleFrame() {
+        renderController.clearNextFrameWake()
+        input.setStaleFramePaused(false)
+        updateClipboardSync()
+        updateGamepadForwarder()
+    }
+
+    private func handleWindowVisibilityChanged(_ visible: Bool) {
+        isStreamWindowVisible = visible
+        guard !isLocalMacLoopback else { return }
+        if visible {
+            if let submittedAt = renderController.lastFrameSubmittedAt,
+               lastObservedSubmittedFrameAt.map({ submittedAt > $0 }) ?? true {
+                lastObservedSubmittedFrameAt = submittedAt
+                recordLivenessFrame(at: submittedAt)
+            }
+            if livenessGuard.handleWake(at: .now) {
+                restoreInputFromStaleFrame()
+            }
+        } else {
+            livenessGuard.evaluate(
+                now: .now,
+                isConnected: rdReady,
+                isReconnecting: isReconnecting,
+                isWindowVisible: false
+            )
+        }
+    }
+
+    private func handleSystemWake() {
+        guard !isLocalMacLoopback else { return }
+        if livenessGuard.handleWake(at: .now) {
+            restoreInputFromStaleFrame()
+        }
+    }
+
     private func applyRustDeskEvent(_ event: KfrRdEvent) async -> Bool {
         if case .authentication(let challenge) = event.payload {
             clearCaptureError()
             streamWindowRef.pointerView?.releaseRelativeMouseLock()
             rdReady = false
             isReconnecting = false
+            livenessGuard.reset()
+            renderController.clearNextFrameWake()
             input.grantInput(false)
             updateClipboardSync()
             updateGamepadForwarder()
@@ -903,8 +1319,11 @@ struct StreamSessionView: View {
                 rdReady = false
                 isReconnecting = true
                 authentication = nil
+                livenessGuard.reset()
+                renderController.clearNextFrameWake()
                 input.grantInput(false)
                 updateClipboardSync()
+                updateGamepadForwarder()
                 activeSheet = nil
                 if let attempt = event.reconnectAttempt, let maxAttempts = event.reconnectMaxAttempts {
                     statusText = "正在重新连接远端设备…（\(attempt)/\(maxAttempts)）"
@@ -915,6 +1334,9 @@ struct StreamSessionView: View {
                 authentication = nil
                 isReconnecting = false
                 rdReady = true
+                livenessGuard.reset()
+                livenessGuard.resetActivityTimer(at: .now)
+                lastObservedSubmittedFrameAt = renderController.lastFrameSubmittedAt
                 statusText = "已连接，正在等待远端画面…"
                 input.grantInput(session.effectivePermission != .viewOnly)
                 updateClipboardSync()
@@ -962,8 +1384,7 @@ struct StreamSessionView: View {
             liveRouteTag = event.routeTag
         case .quality:
             if case .quality(let stats) = event.payload {
-                rdStats = stats
-                if stats.fps > 0 { measuredCaptureFps = stats.fps }
+                applySessionStats(stats, fromLiveQualityEvent: true)
                 dropHint.recordPacketLoss(fecRecoveryRate: stats.fecRecoveryRate, now: .now)
             }
         case .fsJobProgress:
@@ -975,6 +1396,7 @@ struct StreamSessionView: View {
                 }
             }
         case .displays:
+            if rdReady { recordLivenessPeerActivity(at: .now) }
             if let displays = event.displays, let index = event.activeIndex {
                 remoteDisplays = displays
                 activeDisplayIndex = index
@@ -983,8 +1405,10 @@ struct StreamSessionView: View {
                 }
             }
         case .cursorVisibility:
+            if rdReady { recordLivenessPeerActivity(at: .now) }
             if let visible = event.visible { remoteCursorVisible = visible }
         case .cursor:
+            if rdReady { recordLivenessPeerActivity(at: .now) }
             if let visible = event.visible { remoteCursorVisible = visible }
             if let shape = event.shape {
                 if let cursorId = UInt64(shape) {
@@ -997,17 +1421,20 @@ struct StreamSessionView: View {
                 }
             }
         case .cursorShape:
+            if rdReady { recordLivenessPeerActivity(at: .now) }
             if case .cursorShape(let cursorShape) = event.payload,
                let cursor = cursorCache.cursor(for: cursorShape) {
                 remoteHardwareCursor = cursor
             }
         case .clipboard:
+            if rdReady { recordLivenessPeerActivity(at: .now) }
             if !Task.isCancelled, clipboardPollingHandle != nil, let text = event.text {
                 let task = Task { await clipboardSync.applyRemoteText(text) }
                 clipboardWriteTask = task
                 await task.value
             }
         case .clipboardImage:
+            if rdReady { recordLivenessPeerActivity(at: .now) }
             if !Task.isCancelled, clipboardPollingHandle != nil,
                let pngBase64 = event.pngBase64,
                let pngData = Data(base64Encoded: pngBase64),
@@ -1054,7 +1481,7 @@ struct StreamSessionView: View {
     }
 
     private var clipboardPollingHandle: UInt64? {
-        guard rdReady, clipboardSyncEnabled, input.acceptsInput else { return nil }
+        guard rdReady, clipboardSyncEnabled, sessionCapabilities.clipboard, input.acceptsInput else { return nil }
         return rdLink?.handle
     }
 
@@ -1068,7 +1495,7 @@ struct StreamSessionView: View {
     }
 
     private func updateGamepadForwarder() {
-        if !isLocalMacLoopback, rdReady, input.acceptsInput, let link = rdLink {
+        if !isLocalMacLoopback, rdReady, sessionCapabilities.gamepad, input.acceptsInput, let link = rdLink {
             gamepadForwarder.start(link: link)
         } else {
             gamepadForwarder.stop()
@@ -1102,16 +1529,23 @@ struct StreamSessionView: View {
 
     private func runRustDeskCommand(
         _ command: @escaping @Sendable (KfrRdBridge, UInt64) throws -> Void,
-        onSuccess: @escaping () -> Void
+        onSuccess: @escaping () -> Void,
+        onFailure: ((Error) -> Void)? = nil
     ) {
-        guard rdReady, let handle = rdLink?.handle else { return }
+        guard rdReady, let handle = rdLink?.handle else {
+            onFailure?(KfrRdBridgeError.connectionFailed)
+            return
+        }
         Task {
             do {
                 try await rdService.perform { try command($0, handle) }
                 if handle == rdLink?.handle { onSuccess() }
             } catch {
                 diagnostics.log(level: "WARN", category: "session-command", error.localizedDescription)
-                if rdReady, handle == rdLink?.handle { showCommandToast("远端操作失败，请重试。") }
+                if handle == rdLink?.handle {
+                    onFailure?(error)
+                    if rdReady { showCommandToast("远端操作失败，已恢复原设置。") }
+                }
             }
         }
     }
@@ -1216,6 +1650,8 @@ struct StreamSessionView: View {
         activeFileJobIds.removeAll()
         hasDragDropUpload = false
         dropHint.reset()
+        livenessGuard.reset()
+        lastObservedSubmittedFrameAt = nil
         showQualityPanel = false
         input.detach()
         removeRemoteKeyboardMonitor()
@@ -1224,6 +1660,11 @@ struct StreamSessionView: View {
         remoteDisplays = []
         captureWidth = 0
         captureHeight = 0
+        measuredRenderFps = 0
+        measuredCaptureFps = 0
+        measuredGpuMs = 0
+        measuredRenderMs = 0
+        coalescedDrops = 0
         remoteCursorVisible = true
         remoteCursorShape = "arrow"
         remoteHardwareCursor = nil

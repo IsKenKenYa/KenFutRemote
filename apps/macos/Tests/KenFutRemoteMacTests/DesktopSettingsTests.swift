@@ -1,3 +1,5 @@
+import AppKit
+import CoreVideo
 import Foundation
 import os
 import Testing
@@ -448,5 +450,358 @@ struct DesktopSettingsTests {
         #expect(SettingsSearchIndex.search("虚拟显示器").contains { $0.id == "stream.virtualDisplay" && $0.tab == .stream })
         #expect(SettingsSearchIndex.search("体检").contains { $0.id == "diagnostics.networkDoctor" && $0.tab == .diagnostics })
         #expect(SettingsSearchIndex.search("更新").contains { $0.id == "about.update" && $0.tab == .about })
+    }
+
+    @Test func sessionCapabilitiesDecodeMoonlightRustDeskAndLegacyPayloads() throws {
+        let moonlightJSON = Data("""
+        {
+          "engine": "apollo_moonlight",
+          "fps": 144,
+          "rx_fps": 142,
+          "last_frame_age_ms": 14,
+          "last_peer_activity_age_ms": 12,
+          "rtt_ms": 5.5,
+          "route_tag": "lan",
+          "codec": "HEVC",
+          "width": 2560,
+          "height": 1440,
+          "bitrate_kbps": 80000,
+          "capabilities": {
+            "live_fps_switch": false,
+            "live_display_switch": false,
+            "live_privacy_mode": false,
+            "live_bitrate_switch": false,
+            "clipboard": false,
+            "sas": false,
+            "gamepad": true
+          }
+        }
+        """.utf8)
+        let moonlight = try JSONDecoder().decode(KfrRdSessionStats.self, from: moonlightJSON)
+        #expect(moonlight.capabilities == .moonlightDefault)
+        #expect(!moonlight.capabilities.liveFpsSwitch)
+        #expect(!moonlight.capabilities.liveDisplaySwitch)
+        #expect(!moonlight.capabilities.livePrivacyMode)
+        #expect(!moonlight.capabilities.liveBitrateSwitch)
+        #expect(!moonlight.capabilities.clipboard)
+        #expect(!moonlight.capabilities.sas)
+        #expect(moonlight.capabilities.gamepad)
+        #expect(moonlight.rxFps == 142)
+        #expect(moonlight.lastFrameAgeMs == 14)
+        #expect(moonlight.lastPeerActivityAgeMs == 12)
+
+        let rustdeskJSON = Data("""
+        {
+          "type": "quality",
+          "session_handle": 42,
+          "engine": "rustdesk",
+          "fps": 60,
+          "rx_fps": 59.6,
+          "last_frame_age_ms": 22.4,
+          "rtt_ms": 11,
+          "route_tag": "direct",
+          "codec": "H264",
+          "width": 1920,
+          "height": 1080,
+          "bitrate_kbps": 12000,
+          "capabilities": {
+            "live_fps_switch": true,
+            "live_display_switch": true,
+            "live_privacy_mode": true,
+            "live_bitrate_switch": true,
+            "clipboard": true,
+            "sas": true,
+            "gamepad": false
+          }
+        }
+        """.utf8)
+        let event = try JSONDecoder().decode(KfrRdEvent.self, from: rustdeskJSON)
+        guard case .quality(let rustdesk) = event.payload else {
+            Issue.record("Expected quality event payload")
+            return
+        }
+        #expect(rustdesk.capabilities == .rustdeskDefault)
+        #expect(rustdesk.capabilities.liveFpsSwitch)
+        #expect(rustdesk.capabilities.liveDisplaySwitch)
+        #expect(rustdesk.capabilities.livePrivacyMode)
+        #expect(rustdesk.capabilities.liveBitrateSwitch)
+        #expect(rustdesk.capabilities.clipboard)
+        #expect(rustdesk.capabilities.sas)
+        #expect(!rustdesk.capabilities.gamepad)
+        #expect(rustdesk.rxFps == 60)
+        #expect(rustdesk.lastFrameAgeMs == 22)
+
+        // 旧桥接缺失 capabilities / rx_fps / last_frame_age_ms 时应回落到标准 RustDesk 能力。
+        let legacyJSON = Data("""
+        {
+          "fps": 60,
+          "rtt_ms": 9,
+          "route_tag": "direct",
+          "codec": "H264",
+          "width": 1920,
+          "height": 1080,
+          "bitrate_kbps": 5000
+        }
+        """.utf8)
+        let legacy = try JSONDecoder().decode(KfrRdSessionStats.self, from: legacyJSON)
+        #expect(legacy.capabilities == .rustdeskDefault)
+        #expect(legacy.rxFps == nil)
+        #expect(legacy.lastFrameAgeMs == nil)
+        #expect(legacy.lastPeerActivityAgeMs == nil)
+
+        // 部分字段对象按缺省规则补齐。
+        let partialCapsJSON = Data("""
+        {
+          "fps": 60,
+          "rtt_ms": 9,
+          "route_tag": "direct",
+          "codec": "H264",
+          "width": 1920,
+          "height": 1080,
+          "bitrate_kbps": 5000,
+          "capabilities": { "live_privacy_mode": false }
+        }
+        """.utf8)
+        let partialCaps = try JSONDecoder().decode(KfrRdSessionStats.self, from: partialCapsJSON)
+        #expect(!partialCaps.capabilities.livePrivacyMode)
+        #expect(partialCaps.capabilities.liveFpsSwitch)
+        #expect(!partialCaps.capabilities.gamepad)
+    }
+
+    @Test func streamLivenessGuardFiveSecondStaleAndRecovery() {
+        var guardState = StreamLivenessGuard()
+        let tStart = ContinuousClock.now
+
+        // 收到首帧前不触发超时保护。
+        let beforeFirstFrame = guardState.evaluate(now: tStart.advanced(by: .seconds(10)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+        #expect(beforeFirstFrame == .unchanged)
+        #expect(!guardState.isStale)
+
+        // 收到首帧后正常 1s 节拍检查：<= 5.0 秒不触发，> 5.0 秒（无新帧且无对端活性）触发。
+        let t0 = tStart.advanced(by: .seconds(10))
+        let firstRecovered = guardState.recordFrame(at: t0)
+        #expect(!firstRecovered)
+        for sec in 1...5 {
+            let tick = guardState.evaluate(now: t0.advanced(by: .seconds(sec)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+            #expect(tick == .unchanged)
+            #expect(!guardState.isStale)
+        }
+        // 陈旧的 ageMs (>5000ms) 不得伪造活跃状态。
+        let ignoredStaleAge = guardState.recordPeerActivity(at: t0.advanced(by: .milliseconds(5050)), ageMs: 5200)
+        #expect(!ignoredStaleAge)
+
+        let afterBoundary = guardState.evaluate(now: t0.advanced(by: .milliseconds(5100)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+        #expect(afterBoundary == .becameStale)
+        #expect(guardState.isStale)
+        // 已处于 stale 时重复评估不重复发送 becameStale。
+        let repeatedStale = guardState.evaluate(now: t0.advanced(by: .seconds(6)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+        #expect(repeatedStale == .unchanged)
+
+        // 下一帧到达立即恢复。
+        let tFrame = t0.advanced(by: .seconds(7))
+        let frameRecovered = guardState.recordFrame(at: tFrame)
+        #expect(frameRecovered)
+        #expect(!guardState.isStale)
+        let afterRecovery = guardState.evaluate(now: tFrame.advanced(by: .seconds(2)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+        #expect(afterRecovery == .unchanged)
+
+        // 窗口最小化或被遮挡期间持续刷新基准时间，恢复可见后重新计满 5 秒。
+        let tMinEnd = tFrame.advanced(by: .seconds(60))
+        let whileMinimized = guardState.evaluate(now: tMinEnd, isConnected: true, isReconnecting: false, isWindowVisible: false)
+        #expect(whileMinimized == .unchanged)
+        #expect(!guardState.isStale)
+        for sec in 1...4 {
+            let visibleTick = guardState.evaluate(now: tMinEnd.advanced(by: .seconds(sec)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+            #expect(visibleTick == .unchanged)
+        }
+        let staleAfterDeminiaturize = guardState.evaluate(now: tMinEnd.advanced(by: .milliseconds(5100)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+        #expect(staleAfterDeminiaturize == .becameStale)
+
+        // 对端控制/遥测响应到达同样立即恢复输入。
+        let tPeerReply = tMinEnd.advanced(by: .seconds(6))
+        let peerRecovered = guardState.recordPeerActivity(at: tPeerReply, ageMs: 120)
+        #expect(peerRecovered)
+        #expect(!guardState.isStale)
+
+        // 系统唤醒 / 取消最小化应重置计时并立即解除瞬时卡顿态。
+        for sec in 7...11 {
+            _ = guardState.evaluate(now: tMinEnd.advanced(by: .seconds(sec)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+        }
+        #expect(guardState.isStale)
+        let tWake = tMinEnd.advanced(by: .seconds(20))
+        let wakeRecovered = guardState.handleWake(at: tWake)
+        #expect(wakeRecovered)
+        #expect(!guardState.isStale)
+        let afterWake = guardState.evaluate(now: tWake.advanced(by: .seconds(2)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+        #expect(afterWake == .unchanged)
+
+        // 重连或断开立即清除卡顿态。
+        for sec in 3...6 {
+            _ = guardState.evaluate(now: tWake.advanced(by: .seconds(sec)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+        }
+        #expect(guardState.isStale)
+        let duringReconnect = guardState.evaluate(now: tWake.advanced(by: .seconds(7)), isConnected: true, isReconnecting: true, isWindowVisible: true)
+        #expect(duringReconnect == .recovered)
+        #expect(!guardState.isStale)
+    }
+
+    @Test func streamLivenessGuardStaticDesktopAndTimerStallProtection() {
+        var guardState = StreamLivenessGuard()
+        let t0 = ContinuousClock.now
+        _ = guardState.recordFrame(at: t0)
+
+        // 静态桌面：超过 10 秒没有新视频帧，但对端质量/RTT/心跳活性持续刷新，绝不暂停键鼠输入。
+        for sec in 1...10 {
+            let now = t0.advanced(by: .seconds(sec))
+            if sec % 2 == 0 {
+                let recovered = guardState.recordPeerActivity(at: now, ageMs: 200)
+                #expect(!recovered)
+            }
+            let transition = guardState.evaluate(now: now, isConnected: true, isReconnecting: false, isWindowVisible: true)
+            #expect(transition == .unchanged)
+            #expect(!guardState.isStale)
+        }
+
+        // 随后对端失联：无视频帧且无对端活性（即使上报越来越旧的 ageMs 也不得延长超时窗口），满 5 秒后进入 stale。
+        // 最近一次真实对端活性在 t0 + 10s - 0.2s = t0 + 9.8s，因此在 t0 + 14.9s（间隔 5.1s）应触发。
+        let t12 = t0.advanced(by: .seconds(12))
+        _ = guardState.recordPeerActivity(at: t12, ageMs: 2200) // 反推真实时刻仍为 t0 + 9.8s
+        #expect(guardState.evaluate(now: t12, isConnected: true, isReconnecting: false, isWindowVisible: true) == .unchanged)
+        let t14 = t0.advanced(by: .seconds(14))
+        _ = guardState.recordPeerActivity(at: t14, ageMs: 4200) // 反推真实时刻仍为 t0 + 9.8s
+        #expect(guardState.evaluate(now: t14, isConnected: true, isReconnecting: false, isWindowVisible: true) == .unchanged)
+        let t15 = t0.advanced(by: .seconds(15))
+        let becameStale = guardState.evaluate(now: t15, isConnected: true, isReconnecting: false, isWindowVisible: true)
+        #expect(becameStale == .becameStale)
+        #expect(guardState.isStale)
+
+        // 对端下一条实时遥测/控制事件到达后立即恢复。
+        let peerReplyRecovered = guardState.recordPeerActivity(at: t15.advanced(by: .seconds(1)))
+        #expect(peerReplyRecovered)
+        #expect(!guardState.isStale)
+
+        // 本地休眠或调度卡顿（>3 秒定时跳变）：重置计时器，不立即误报 stale。
+        let tBeforeStall = t15.advanced(by: .seconds(2))
+        #expect(guardState.evaluate(now: tBeforeStall, isConnected: true, isReconnecting: false, isWindowVisible: true) == .unchanged)
+        let tAfterStall = tBeforeStall.advanced(by: .seconds(8)) // 跳变 8s > 3s
+        let stallTick = guardState.evaluate(now: tAfterStall, isConnected: true, isReconnecting: false, isWindowVisible: true)
+        #expect(stallTick == .unchanged)
+        #expect(!guardState.isStale)
+        // 跳变重置后满 5 秒仍无任何帧与对端活性时才进入 stale。
+        for sec in 1...4 {
+            let tick = guardState.evaluate(now: tAfterStall.advanced(by: .seconds(sec)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+            #expect(tick == .unchanged)
+        }
+        let staleAfterStall = guardState.evaluate(now: tAfterStall.advanced(by: .milliseconds(5100)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+        #expect(staleAfterStall == .becameStale)
+    }
+
+    @Test @MainActor func streamInputRouterPausesReleasesHeldKeysAndRestoresOnStaleFrame() {
+        var sent: [StreamInputEvent] = []
+        let router = StreamInputRouter(isViewOnly: false, mayControl: true)
+        router.attach(supportsReleaseAll: true) { sent.append($0) }
+        router.grantInput(true)
+        #expect(router.acceptsInput)
+
+        router.send(.key(0x001D, true, 0x02)) // Left Ctrl pressed
+        #expect(sent == [.key(0x001D, true, 0x02)])
+
+        // 进入 5 秒无帧保护：必须先发 releaseAll 释放按住的修饰键，再禁用输入。
+        router.setStaleFramePaused(true)
+        #expect(!router.acceptsInput)
+        #expect(sent.last == .releaseAll)
+
+        // 暂停期间的新输入被拦截。
+        router.send(.key(0x001E, true, 0))
+        #expect(sent.count == 2)
+
+        // 新帧恢复后立即可重新输入。
+        router.setStaleFramePaused(false)
+        #expect(router.acceptsInput)
+        router.send(.key(0x001E, true, 0))
+        #expect(sent.last == .key(0x001E, true, 0))
+    }
+
+    @Test func networkDiagnosisReportDecodesProbeDepthAndRttMs() throws {
+        let payload = Data("""
+        {
+          "checked_at_unix_ms": 1700000123456,
+          "api": { "configured": true, "reachable": true, "rtt_ms": 12, "probe_depth": "http", "detail": "https://api.example.test" },
+          "stun": { "configured": true, "reachable": true, "rtt_ms": 15, "reflexive_addr": "1.2.3.4:40000", "detail": "stun.example.test" },
+          "udp_relay": { "configured": true, "reachable": true, "rtt_ms": 18, "probe_depth": "handshake", "detail": "1.2.3.4:21118" },
+          "ws_relay": { "configured": true, "reachable": true, "rtt_ms": 26, "probe_depth": "tls_websocket", "detail": "wss://relay.example.test/api/v1/relay/ws" },
+          "direct_paths": { "usb_wired": 1, "lan_v4": 1, "tailscale_vip": 0, "global_ipv6": 0 },
+          "host_ready": { "easytier_available": true, "easytier_running": true, "apollo_available": true, "apollo_running": true },
+          "summary": "所有探测通过"
+        }
+        """.utf8)
+
+        let report = try JSONDecoder().decode(NetworkDiagnosisReport.self, from: payload)
+        #expect(report.udpRelay.rttMs == 18)
+        #expect(report.udpRelay.probeDepth == "handshake")
+        #expect(report.udpRelay.statusLabel == "握手正常 · 18 ms")
+        #expect(report.wsRelay.rttMs == 26)
+        #expect(report.wsRelay.probeDepth == "tls_websocket")
+        #expect(report.wsRelay.statusLabel == "握手正常 · 26 ms")
+        #expect(report.api.statusLabel == "已连通 · 12 ms")
+
+        let failedAndShallowPayload = Data("""
+        {
+          "udp_relay": { "configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "handshake", "detail": "UDP 握手超时" },
+          "ws_relay": { "configured": true, "reachable": true, "rtt_ms": 9, "probe_depth": "tcp_only", "detail": "仅 TCP 连通" },
+          "api": { "configured": true, "reachable": true, "probe_depth": "dns_only", "detail": "仅解析域名" },
+          "stun": { "configured": false, "reachable": false, "probe_depth": "  ", "detail": "" }
+        }
+        """.utf8)
+        let failedReport = try JSONDecoder().decode(NetworkDiagnosisReport.self, from: failedAndShallowPayload)
+        #expect(failedReport.udpRelay.statusLabel == "握手失败")
+        #expect(failedReport.udpRelay.detail == "UDP 握手超时")
+        #expect(failedReport.wsRelay.statusLabel == "仅 TCP 连通 · 9 ms")
+        #expect(failedReport.wsRelay.isShallowProbeOnly)
+        #expect(failedReport.api.statusLabel == "仅域名解析")
+        #expect(failedReport.api.isShallowProbeOnly)
+        #expect(failedReport.stun.probeDepth == nil)
+        #expect(failedReport.stun.statusLabel == "未配置")
+    }
+
+    @Test func metalWindowVisibilityPauseAndRenderTelemetryHelpers() throws {
+        #expect(MetalStreamHostView.shouldPauseRendering(isMiniaturized: true, isVisible: true, occlusionState: .visible))
+        #expect(MetalStreamHostView.shouldPauseRendering(isMiniaturized: false, isVisible: false, occlusionState: .visible))
+        #expect(MetalStreamHostView.shouldPauseRendering(isMiniaturized: false, isVisible: true, occlusionState: []))
+        #expect(!MetalStreamHostView.shouldPauseRendering(isMiniaturized: false, isVisible: true, occlusionState: .visible))
+
+        let stats = MetalRenderStats(
+            fps: 119.8,
+            width: 1920,
+            height: 1080,
+            totalPresentedFrames: 120,
+            decodeMs: 1.25,
+            encodeMs: 0.35,
+            gpuMs: 0.90,
+            coalescedDrops: 0,
+            pixelFormatLabel: "NV12"
+        )
+        #expect(stats.renderedFps == 119.8)
+        #expect(abs(stats.renderMs - 2.50) < 0.0001)
+
+        // 验证 StreamRenderController 的一次性下一帧唤醒回调仅触发一次并记录收帧时间戳。
+        let controller = StreamRenderController()
+        let wokeCount = OSAllocatedUnfairLock(initialState: 0)
+        controller.armNextFrameWake { wokeCount.withLock { $0 += 1 } }
+
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, nil, &pixelBuffer
+        )
+        #expect(status == kCVReturnSuccess)
+        let buffer = try #require(pixelBuffer)
+
+        controller.submitPixelBuffer(buffer, decodeMs: 1.1)
+        #expect(controller.lastFrameSubmittedAt != nil)
+        #expect(wokeCount.withLock { $0 } == 1)
+
+        // 后续帧不重复触发，确保 240 FPS 热路径无冗余唤醒。
+        controller.submitPixelBuffer(buffer, decodeMs: 1.0)
+        #expect(wokeCount.withLock { $0 } == 1)
     }
 }

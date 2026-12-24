@@ -342,16 +342,32 @@ final class AppStore {
     }
 
     func applyStreamPreset(_ preset: StreamPreset) async throws -> KfrRdStreamPresetReply {
+        let previous = settings
         var updated = settings
         updated.streamPreset = preset
         updated.targetFps = preset.targetFps
         settings = updated
-        return try await rdService.setStreamPreset(preset)
+        do {
+            return try await rdService.setStreamPreset(preset)
+        } catch {
+            if settings == updated {
+                settings = previous
+            }
+            throw error
+        }
     }
 
     func applyPreferredCodec(_ codec: PreferredVideoCodec) async throws -> KfrRdPreferredCodecReply {
+        let previous = settings
         settings.preferredCodec = codec
-        return try await rdService.setPreferredCodec(codec)
+        do {
+            return try await rdService.setPreferredCodec(codec)
+        } catch {
+            if settings.preferredCodec == codec {
+                settings = previous
+            }
+            throw error
+        }
     }
 
     func changeRustDeskPeer(_ method: String, id: String, alias: String? = nil, favorite: Bool? = nil) async {
@@ -508,6 +524,7 @@ enum StreamInputEvent: Equatable, Sendable {
 @Observable
 final class StreamInputRouter {
     private(set) var isViewOnly: Bool
+    private(set) var isPausedForStaleFrame = false
     private let mayControl: Bool
     private var hostAllowsInput = false
     private var deliver: ((StreamInputEvent) -> Void)?
@@ -524,7 +541,7 @@ final class StreamInputRouter {
     }
 
     var canControl: Bool { mayControl && hostAllowsInput && deliver != nil }
-    var acceptsInput: Bool { canControl && !isViewOnly }
+    var acceptsInput: Bool { canControl && !isViewOnly && !isPausedForStaleFrame }
 
     func attach(supportsReleaseAll: Bool = false, _ deliver: @escaping (StreamInputEvent) -> Void) {
         self.supportsReleaseAll = supportsReleaseAll
@@ -535,11 +552,21 @@ final class StreamInputRouter {
         releaseHeldInput()
         deliver = nil
         hostAllowsInput = false
+        isPausedForStaleFrame = false
     }
 
     func grantInput(_ allowed: Bool) {
-        if !allowed { releaseHeldInput() }
+        if !allowed {
+            releaseHeldInput()
+            isPausedForStaleFrame = false
+        }
         hostAllowsInput = allowed
+    }
+
+    func setStaleFramePaused(_ paused: Bool) {
+        guard isPausedForStaleFrame != paused else { return }
+        if paused { releaseHeldInput() }
+        isPausedForStaleFrame = paused
     }
 
     func setViewOnly(_ enabled: Bool) {

@@ -1240,16 +1240,16 @@ private struct NetworkDoctorSettingsGroup: View {
         let dotColor: Color = if !probe.configured {
             CcPalette.textTertiary
         } else if probe.reachable {
-            CcPalette.success
+            probe.isShallowProbeOnly ? CcPalette.warning : CcPalette.success
         } else {
             CcPalette.danger
         }
-        let statusLabel: String = if !probe.configured {
-            "未配置"
+        let statusColor: Color = if !probe.configured {
+            CcPalette.textSecondary
         } else if probe.reachable {
-            probe.rttMs.map { "已连通 · \($0) ms" } ?? "已连通"
+            probe.isShallowProbeOnly ? CcPalette.warning : CcPalette.successText
         } else {
-            "不可达"
+            CcPalette.danger
         }
         let subtitleParts: [String] = [
             probe.reflexiveAddr.map { "公网映射：\($0)" },
@@ -1259,9 +1259,9 @@ private struct NetworkDoctorSettingsGroup: View {
         return MacSettingsRow(title: title, subtitle: subtitleParts.isEmpty ? nil : subtitleParts.joined(separator: " · ")) {
             HStack(spacing: 6) {
                 CcStatusDot(color: dotColor)
-                Text(statusLabel)
+                Text(probe.statusLabel)
                     .font(CcType.footnoteMedium.monospacedDigit())
-                    .foregroundStyle(probe.reachable ? CcPalette.successText : CcPalette.textSecondary)
+                    .foregroundStyle(statusColor)
             }
         }
     }

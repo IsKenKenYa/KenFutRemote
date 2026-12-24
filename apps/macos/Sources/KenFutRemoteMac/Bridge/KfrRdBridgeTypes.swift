@@ -55,6 +55,73 @@ struct KfrRdPassword: Decodable, Sendable {
     let oneTimePassword: String
 }
 
+struct KfrRdSessionCapabilities: Decodable, Equatable, Sendable {
+    let liveFpsSwitch: Bool
+    let liveDisplaySwitch: Bool
+    let livePrivacyMode: Bool
+    let liveBitrateSwitch: Bool
+    let clipboard: Bool
+    let sas: Bool
+    let gamepad: Bool
+
+    static let rustdeskDefault = KfrRdSessionCapabilities(
+        liveFpsSwitch: true,
+        liveDisplaySwitch: true,
+        livePrivacyMode: true,
+        liveBitrateSwitch: true,
+        clipboard: true,
+        sas: true,
+        gamepad: false
+    )
+
+    static let moonlightDefault = KfrRdSessionCapabilities(
+        liveFpsSwitch: false,
+        liveDisplaySwitch: false,
+        livePrivacyMode: false,
+        liveBitrateSwitch: false,
+        clipboard: false,
+        sas: false,
+        gamepad: true
+    )
+
+    init(
+        liveFpsSwitch: Bool = true,
+        liveDisplaySwitch: Bool = true,
+        livePrivacyMode: Bool = true,
+        liveBitrateSwitch: Bool = true,
+        clipboard: Bool = true,
+        sas: Bool = true,
+        gamepad: Bool = false
+    ) {
+        self.liveFpsSwitch = liveFpsSwitch
+        self.liveDisplaySwitch = liveDisplaySwitch
+        self.livePrivacyMode = livePrivacyMode
+        self.liveBitrateSwitch = liveBitrateSwitch
+        self.clipboard = clipboard
+        self.sas = sas
+        self.gamepad = gamepad
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case liveFpsSwitch = "live_fps_switch"
+        case liveDisplaySwitch = "live_display_switch"
+        case livePrivacyMode = "live_privacy_mode"
+        case liveBitrateSwitch = "live_bitrate_switch"
+        case clipboard, sas, gamepad
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        liveFpsSwitch = (try? container.decodeIfPresent(Bool.self, forKey: .liveFpsSwitch)) ?? true
+        liveDisplaySwitch = (try? container.decodeIfPresent(Bool.self, forKey: .liveDisplaySwitch)) ?? true
+        livePrivacyMode = (try? container.decodeIfPresent(Bool.self, forKey: .livePrivacyMode)) ?? true
+        liveBitrateSwitch = (try? container.decodeIfPresent(Bool.self, forKey: .liveBitrateSwitch)) ?? true
+        clipboard = (try? container.decodeIfPresent(Bool.self, forKey: .clipboard)) ?? true
+        sas = (try? container.decodeIfPresent(Bool.self, forKey: .sas)) ?? true
+        gamepad = (try? container.decodeIfPresent(Bool.self, forKey: .gamepad)) ?? false
+    }
+}
+
 struct KfrRdSessionStats: Decodable, Sendable {
     let fps: Double
     let rttMs: Double
@@ -72,19 +139,68 @@ struct KfrRdSessionStats: Decodable, Sendable {
     let ceilingReason: String?
     let engine: String?
     let engineFallbackReason: String?
+    let rxFps: Int?
+    let lastFrameAgeMs: UInt64?
+    let lastPeerActivityAgeMs: UInt64?
+    let capabilities: KfrRdSessionCapabilities
 
     var engineLabel: String? {
         engine.map { PreferredStreamEngine.sessionLabel($0, fallbackReason: engineFallbackReason) }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case fps, codec, width, height, engine
+        case fps, codec, width, height, engine, capabilities
         case rttMs = "rtt_ms", routeTag = "route_tag", bitrateKbps = "bitrate_kbps"
         case transportTier = "transport_tier", fecRecoveryRate = "fec_recovery_rate"
         case targetBitrateMbps = "target_bitrate_mbps", actualBitrateMbps = "actual_bitrate_mbps"
         case displayRefreshHz = "display_refresh_hz"
         case effectiveCeilingMbps = "effective_ceiling_mbps", ceilingReason = "ceiling_reason"
         case engineFallbackReason = "engine_fallback_reason"
+        case rxFps = "rx_fps", lastFrameAgeMs = "last_frame_age_ms"
+        case lastPeerActivityAgeMs = "last_peer_activity_age_ms"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        fps = try container.decode(Double.self, forKey: .fps)
+        rttMs = try container.decode(Double.self, forKey: .rttMs)
+        routeTag = try container.decode(String.self, forKey: .routeTag)
+        codec = try container.decode(String.self, forKey: .codec)
+        width = try container.decode(UInt32.self, forKey: .width)
+        height = try container.decode(UInt32.self, forKey: .height)
+        bitrateKbps = try container.decode(Double.self, forKey: .bitrateKbps)
+        transportTier = try container.decodeIfPresent(String.self, forKey: .transportTier)
+        fecRecoveryRate = try container.decodeIfPresent(Double.self, forKey: .fecRecoveryRate)
+        targetBitrateMbps = try container.decodeIfPresent(Double.self, forKey: .targetBitrateMbps)
+        actualBitrateMbps = try container.decodeIfPresent(Double.self, forKey: .actualBitrateMbps)
+        displayRefreshHz = try container.decodeIfPresent(UInt32.self, forKey: .displayRefreshHz)
+        effectiveCeilingMbps = try container.decodeIfPresent(UInt32.self, forKey: .effectiveCeilingMbps)
+        ceilingReason = try container.decodeIfPresent(String.self, forKey: .ceilingReason)
+        engine = try container.decodeIfPresent(String.self, forKey: .engine)
+        engineFallbackReason = try container.decodeIfPresent(String.self, forKey: .engineFallbackReason)
+        if let exactRx = try? container.decodeIfPresent(Int.self, forKey: .rxFps) {
+            rxFps = exactRx
+        } else if let floatRx = try? container.decodeIfPresent(Double.self, forKey: .rxFps) {
+            rxFps = Int(floatRx.rounded())
+        } else {
+            rxFps = nil
+        }
+        if let exactAge = try? container.decodeIfPresent(UInt64.self, forKey: .lastFrameAgeMs) {
+            lastFrameAgeMs = exactAge
+        } else if let floatAge = try? container.decodeIfPresent(Double.self, forKey: .lastFrameAgeMs), floatAge >= 0 {
+            lastFrameAgeMs = UInt64(floatAge.rounded())
+        } else {
+            lastFrameAgeMs = nil
+        }
+        if let exactPeerAge = try? container.decodeIfPresent(UInt64.self, forKey: .lastPeerActivityAgeMs) {
+            lastPeerActivityAgeMs = exactPeerAge
+        } else if let floatPeerAge = try? container.decodeIfPresent(Double.self, forKey: .lastPeerActivityAgeMs), floatPeerAge >= 0 {
+            lastPeerActivityAgeMs = UInt64(floatPeerAge.rounded())
+        } else {
+            lastPeerActivityAgeMs = nil
+        }
+        capabilities = (try? container.decodeIfPresent(KfrRdSessionCapabilities.self, forKey: .capabilities))
+            ?? .rustdeskDefault
     }
 }
 
@@ -139,8 +255,9 @@ struct NetworkDiagnosisReport: Decodable, Equatable, Sendable {
     struct ProbeResult: Decodable, Equatable, Sendable {
         let configured: Bool
         let reachable: Bool
-        let rttMs: Int?
+        let rttMs: UInt64?
         let reflexiveAddr: String?
+        let probeDepth: String?
         let detail: String
 
         static let unconfigured = ProbeResult(
@@ -148,20 +265,23 @@ struct NetworkDiagnosisReport: Decodable, Equatable, Sendable {
             reachable: false,
             rttMs: nil,
             reflexiveAddr: nil,
+            probeDepth: nil,
             detail: ""
         )
 
         init(
             configured: Bool = false,
             reachable: Bool = false,
-            rttMs: Int? = nil,
+            rttMs: UInt64? = nil,
             reflexiveAddr: String? = nil,
+            probeDepth: String? = nil,
             detail: String = ""
         ) {
             self.configured = configured
             self.reachable = reachable
             self.rttMs = rttMs
             self.reflexiveAddr = reflexiveAddr
+            self.probeDepth = probeDepth
             self.detail = detail
         }
 
@@ -169,23 +289,70 @@ struct NetworkDiagnosisReport: Decodable, Equatable, Sendable {
             case configured, reachable, detail
             case rttMs = "rtt_ms"
             case reflexiveAddr = "reflexive_addr"
+            case probeDepth = "probe_depth"
         }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             configured = (try? container.decodeIfPresent(Bool.self, forKey: .configured)) ?? false
             reachable = (try? container.decodeIfPresent(Bool.self, forKey: .reachable)) ?? false
-            if let exactInt = try? container.decodeIfPresent(Int.self, forKey: .rttMs) {
-                rttMs = exactInt
-            } else if let floatVal = try? container.decodeIfPresent(Double.self, forKey: .rttMs) {
-                rttMs = Int(floatVal.rounded())
+            if let exactUInt = try? container.decodeIfPresent(UInt64.self, forKey: .rttMs) {
+                rttMs = exactUInt
+            } else if let floatVal = try? container.decodeIfPresent(Double.self, forKey: .rttMs), floatVal >= 0 {
+                rttMs = UInt64(floatVal.rounded())
             } else {
                 rttMs = nil
             }
             let rawAddr = (try? container.decodeIfPresent(String.self, forKey: .reflexiveAddr))?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             reflexiveAddr = rawAddr?.isEmpty == false ? rawAddr : nil
+            let rawDepth = (try? container.decodeIfPresent(String.self, forKey: .probeDepth))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            probeDepth = rawDepth?.isEmpty == false ? rawDepth : nil
             detail = (try? container.decodeIfPresent(String.self, forKey: .detail)) ?? ""
+        }
+
+        var normalizedProbeDepth: String? {
+            probeDepth?.lowercased()
+        }
+
+        var isHandshakeProbe: Bool {
+            switch normalizedProbeDepth {
+            case "handshake", "udp_handshake", "quic_handshake", "tls_websocket", "wss_handshake", "websocket":
+                true
+            default:
+                false
+            }
+        }
+
+        var isShallowProbeOnly: Bool {
+            switch normalizedProbeDepth {
+            case "dns_only", "dns", "tcp_only", "tcp":
+                true
+            default:
+                false
+            }
+        }
+
+        var statusLabel: String {
+            guard configured else { return "未配置" }
+            if reachable {
+                let prefix: String = switch normalizedProbeDepth {
+                case "handshake", "udp_handshake", "quic_handshake", "tls_websocket", "wss_handshake", "websocket":
+                    "握手正常"
+                case "dns_only", "dns":
+                    "仅域名解析"
+                case "tcp_only", "tcp":
+                    "仅 TCP 连通"
+                default:
+                    "已连通"
+                }
+                if let rttMs {
+                    return "\(prefix) · \(rttMs) ms"
+                }
+                return prefix
+            }
+            return isHandshakeProbe ? "握手失败" : "不可达"
         }
     }
 
