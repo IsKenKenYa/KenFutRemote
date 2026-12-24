@@ -453,12 +453,22 @@ impl<T: InvokeUiSession> Remote<T> {
                             fps_instant = Instant::now();
                             let mut speed = self.data_count.swap(0, Ordering::Relaxed);
                             speed = speed * 1000 / elapsed as usize;
+                            let video_kbps = ((speed as u64) * 8 / 1_000).min(u32::MAX as u64) as u32;
                             let speed = format!("{:.2}kB/s", speed as f32 / 1024 as f32);
 
                             let fps = self.video_threads.iter().map(|(k, v)| {
                                 // Correcting the inaccuracy of status_timer
                                 (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
                             }).collect::<HashMap<usize, i32>>();
+                            let active_video_kbps = if fps.values().any(|&v| v > 0) {
+                                video_kbps
+                            } else {
+                                0
+                            };
+                            base::fs::report_interactive_media_load(
+                                active_video_kbps,
+                                peer_gone || webrtc_suspect_since.is_some(),
+                            );
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.frame_count.write().unwrap() = 0;
                             });

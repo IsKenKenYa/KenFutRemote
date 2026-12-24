@@ -17,7 +17,7 @@ use base::{
 };
 use hbb_common::{
     bytes::Bytes,
-    config::LanPeers,
+    config::{Config, LanPeers, PeerConfig},
     rendezvous_proto::ConnType,
     tokio::{self, net, task::spawn_blocking},
     tokio_util::sync::CancellationToken,
@@ -111,6 +111,19 @@ struct Frames {
     bytes: usize,
     count: usize,
     decode_error: Option<String>,
+}
+
+pub(crate) fn next_recovery_attempt(
+    midstream: bool,
+    already_recovering: bool,
+    attempt: u32,
+    max_attempts: u32,
+) -> Option<u32> {
+    if (midstream || already_recovering) && attempt < max_attempts {
+        Some(attempt + 1)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn rustdesk_after_moonlight_failure(
@@ -222,7 +235,7 @@ pub(super) async fn run(
         let now = Instant::now();
         let elapsed = now.duration_since(sampled).as_secs_f64();
         sampled = now;
-        let (frames, bytes, codec, rtt) = {
+        let (frames, bytes, codec, rtt, control_silence_ms) = {
             let mut active = active.lock().unwrap();
             let Some(active) = active.as_mut() else { break };
             if active.stream.terminated() {
@@ -237,6 +250,7 @@ pub(super) async fn run(
                 std::mem::take(&mut video.bytes),
                 video.codec,
                 active.stream.estimated_rtt_ms(),
+                active.stream.control_silence_ms(),
             )
         };
         ui.moonlight_quality(
@@ -244,6 +258,7 @@ pub(super) async fn run(
             bytes as f64 * 8.0 / elapsed / 1000.0,
             codec,
             rtt,
+            control_silence_ms,
         );
     }
     let ended = active.lock().unwrap().take();
@@ -410,16 +425,34 @@ fn preferred_dimensions() -> (i32, i32) {
     }
 }
 
-fn stream_config(
+fn read_fresh_stream_option(
+    peer_config: &PeerConfig,
+    fallback: impl Fn(&str) -> String,
+    key: &str,
+) -> String {
+    if let Some(value) = peer_config.options.get(key).filter(|v| !v.is_empty()) {
+        return value.clone();
+    }
+    let global = Config::get_option(key);
+    if !global.is_empty() {
+        return global;
+    }
+    fallback(key)
+}
+
+pub(crate) fn stream_config(
     session: &Session<SessionUi>,
     caps: AssemblyCaps,
     lan_direct: bool,
 ) -> Result<StreamConfig, String> {
     let login = session.lc.read().unwrap();
-    let settings = StreamSettings::read(|key| login.get_option(key))?;
+    // 每次启动或自动重连时重新读取持久化设备与全局配置，确保会话内调整的“重连生效”档位立即生效。
+    let peer_config = PeerConfig::load(&login.get_id());
+    let settings = StreamSettings::read(|key| {
+        read_fresh_stream_option(&peer_config, |k| login.get_option(k), key)
+    })?;
     let (width, height) = preferred_dimensions();
-    let fps = login
-        .get_option(OPTION_CUSTOM_FPS)
+    let fps = read_fresh_stream_option(&peer_config, |k| login.get_option(k), OPTION_CUSTOM_FPS)
         .parse::<i32>()
         .ok()
         .filter(|fps| *fps > 0)
@@ -434,7 +467,7 @@ fn stream_config(
         .map_err(|error| error.to_string())?;
     config.chroma_444 = settings.bitrate.chroma_444;
     config.virtual_display = caps.supports_virtual_display;
-    let codec = login.get_option(OPTION_CODEC_PREFERENCE);
+    let codec = read_fresh_stream_option(&peer_config, |k| login.get_option(k), OPTION_CODEC_PREFERENCE);
     if codec == "av1" && !cfg!(windows) {
         return Err("The video callback supports H.264 and HEVC Moonlight streams".into());
     }
@@ -518,9 +551,9 @@ fn callbacks(
                 frame.height as i16,
                 frame.annex_b.len(),
             );
+            video_ui.note_rx_frame();
             match present(frame) {
                 Ok(true) => {
-                    video_ui.note_video_frame();
                     let mut frames = frames.lock().unwrap();
                     frames.codec = codec;
                     frames.dimensions = (width, height);

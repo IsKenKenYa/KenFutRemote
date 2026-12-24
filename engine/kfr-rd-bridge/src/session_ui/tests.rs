@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     assembly::PreferredEngine,
-    session::{StartError, rustdesk_after_moonlight_failure},
+    session::{StartError, next_recovery_attempt, rustdesk_after_moonlight_failure},
 };
 
 #[test]
@@ -78,7 +78,7 @@ fn quality_events_and_stats_use_the_active_displays_refresh_and_measured_bitrate
     let mut stats = ui.stats();
     assert!(stats.as_object_mut().unwrap().remove("last_peer_activity_age_ms").and_then(|v| v.as_u64()).is_some());
     assert_eq!(stats, json!({
-        "engine":"rustdesk", "engine_fallback_reason":null, "fps":120, "rx_fps":120, "rtt_ms":11, "route_tag":"relay", "codec":"",
+        "engine":"rustdesk", "engine_fallback_reason":null, "fps":120, "rx_fps":120, "decode_fps":0, "rtt_ms":11, "route_tag":"relay", "codec":"",
         "width":2560, "height":1440, "bitrate_kbps":40_960.0,
         "transport_tier":"relay", "target_bitrate_mbps":50.0,
         "effective_ceiling_mbps":120, "ceiling_reason":"public_relay_cap",
@@ -93,6 +93,7 @@ fn quality_events_and_stats_use_the_active_displays_refresh_and_measured_bitrate
             "live_display_switch": true,
             "live_privacy_mode": true,
             "live_bitrate_switch": true,
+            "live_transport_switch": true,
             "clipboard": true,
             "sas": true,
             "gamepad": false,
@@ -106,6 +107,7 @@ fn quality_events_and_stats_use_the_active_displays_refresh_and_measured_bitrate
         "live_display_switch": false,
         "live_privacy_mode": false,
         "live_bitrate_switch": false,
+        "live_transport_switch": false,
         "clipboard": false,
         "sas": false,
         "gamepad": true,
@@ -233,4 +235,56 @@ fn auth_prompts_stop_automatic_reconnect_without_emitting_error() {
     assert_eq!(states[2]["state"], "auth_required");
     assert_eq!(states[3]["state"], "two_factor_required");
     assert_eq!(states.len(), 4);
+}
+
+#[test]
+fn moonlight_cached_rtt_does_not_refresh_peer_activity_without_real_traffic() {
+    let (events, _) = Events::channel();
+    let ui = SessionUi::new(19, "example.test".into(), events);
+    // 仅有缓存 RTT 而无视频帧与实时 ENet 收包时，不得伪造活跃时间。
+    ui.moonlight_quality(0.0, 0.0, 0, Some(15), None);
+    assert!(ui.stats()["last_peer_activity_age_ms"].is_null());
+
+    // ENet 真实收包静默时长 1800ms 时，活跃年龄应反推为约 1800ms 而非 0ms。
+    ui.moonlight_quality(0.0, 0.0, 0, Some(15), Some(1_800));
+    let age = ui.stats()["last_peer_activity_age_ms"].as_u64().unwrap();
+    assert!(age >= 1_700 && age <= 2_500, "unexpected peer age: {age}");
+
+    // 真实视频流量到达后立即刷新到接近 0ms。
+    ui.moonlight_quality(60.0, 15_000.0, 0, Some(15), Some(2_000));
+    let refreshed = ui.stats()["last_peer_activity_age_ms"].as_u64().unwrap();
+    assert!(refreshed < 500, "expected fresh peer age, got {refreshed}");
+}
+
+#[test]
+fn moonlight_recovery_keeps_retrying_across_first_frame_failures_and_reports_max_two() {
+    // 首次建连直接失败不重试，立即交由外层决定是否回退 RustDesk。
+    assert_eq!(next_recovery_attempt(false, false, 0, 2), None);
+    // 出画后中途断线：触发第 1 次重连。
+    assert_eq!(next_recovery_attempt(true, false, 0, 2), Some(1));
+    // 第 1 次重连在首帧前失败（midstream=false），但处于恢复态，仍应继续第 2 次重连。
+    assert_eq!(next_recovery_attempt(false, true, 1, 2), Some(2));
+    // 达到 2 次上限后停止。
+    assert_eq!(next_recovery_attempt(false, true, 2, 2), None);
+
+    let (events, mut messages) = Events::channel();
+    let ui = SessionUi::new(21, "example.test".into(), events);
+    assert!(ui.reconnecting_with_max(1, 2, "The Apollo host ended the stream"));
+    let event = messages.try_recv().unwrap();
+    assert_eq!(event["attempt"], 1);
+    assert_eq!(event["max_attempts"], 2);
+}
+
+#[test]
+fn separate_rx_and_decode_rate_counters_track_distinct_pipeline_stages() {
+    let (events, _) = Events::channel();
+    let ui = SessionUi::new(23, "example.test".into(), events);
+    // 仅收到网络视频帧（尚未解码交付）时，rx_fps 与 decode_fps 独立计数。
+    ui.note_rx_frame();
+    assert!(ui.stats()["decode_fps"].as_i64() == Some(0));
+    assert!(ui.stats()["last_peer_activity_age_ms"].as_u64().is_some());
+    assert!(ui.stats()["last_frame_age_ms"].is_null());
+    // 解码交付一帧后记录 last_frame_age_ms。
+    ui.note_video_frame();
+    assert!(ui.stats()["last_frame_age_ms"].as_u64().is_some());
 }

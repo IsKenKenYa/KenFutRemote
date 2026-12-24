@@ -44,6 +44,63 @@ mod moonlight_av1;
 mod rustdesk;
 mod transfer;
 
+#[derive(Default)]
+struct RateCounter {
+    window_start_ms: AtomicU64,
+    window_frames: AtomicU64,
+    last_fps: AtomicU64,
+}
+
+impl RateCounter {
+    fn record(&self, now_ms: u64) {
+        let start = self.window_start_ms.load(Ordering::Relaxed);
+        if start == 0 {
+            self.window_start_ms.store(now_ms, Ordering::Relaxed);
+            self.window_frames.store(1, Ordering::Relaxed);
+            return;
+        }
+        let count = self.window_frames.fetch_add(1, Ordering::Relaxed) + 1;
+        let elapsed = now_ms.saturating_sub(start);
+        if elapsed >= 1_000
+            && self
+                .window_start_ms
+                .compare_exchange(start, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.window_frames.store(0, Ordering::Relaxed);
+            let fps = (count.saturating_mul(1_000) + elapsed / 2) / elapsed;
+            self.last_fps.store(fps, Ordering::Relaxed);
+        }
+    }
+
+    fn fps(&self, now_ms: u64) -> Option<i32> {
+        let start = self.window_start_ms.load(Ordering::Relaxed);
+        if start == 0 {
+            return None;
+        }
+        let elapsed = now_ms.saturating_sub(start);
+        if elapsed > 2_500 {
+            return Some(0);
+        }
+        let last = self.last_fps.load(Ordering::Relaxed);
+        if last > 0 {
+            return Some(last.min(i32::MAX as u64) as i32);
+        }
+        let count = self.window_frames.load(Ordering::Relaxed);
+        if elapsed >= 200 && count > 0 {
+            let fps = (count.saturating_mul(1_000) + elapsed / 2) / elapsed;
+            return Some(fps.min(i32::MAX as u64) as i32);
+        }
+        Some(0)
+    }
+
+    fn reset(&self) {
+        self.window_start_ms.store(0, Ordering::Relaxed);
+        self.window_frames.store(0, Ordering::Relaxed);
+        self.last_fps.store(0, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct SessionUi {
     handle: u64,
@@ -56,6 +113,8 @@ pub(crate) struct SessionUi {
     video: Arc<Callback<VideoCallback>>,
     last_frame_unix_ms: Arc<AtomicU64>,
     last_peer_activity_unix_ms: Arc<AtomicU64>,
+    rx_rate: Arc<RateCounter>,
+    decode_rate: Arc<RateCounter>,
     telemetry: Arc<RwLock<Telemetry>>,
     jobs: Arc<AtomicI32>,
     transfers: Arc<Mutex<HashMap<i32, FileProgress>>>,
@@ -101,14 +160,23 @@ impl Telemetry {
         self.stream_settings.profile(self.bitrate_tier())
     }
 
-    fn json(&self, last_frame_age_ms: Option<u64>, last_peer_activity_age_ms: Option<u64>) -> Value {
+    fn json(
+        &self,
+        last_frame_age_ms: Option<u64>,
+        last_peer_activity_age_ms: Option<u64>,
+        rx_fps: Option<i32>,
+        decode_fps: Option<i32>,
+    ) -> Value {
         let display = self.displays.get(self.active);
         let (width, height) = display.map(dimensions).unwrap_or_default();
+        let rx_fps = rx_fps.unwrap_or(self.fps);
+        let decode_fps = decode_fps.unwrap_or(0);
         let capabilities = json!({
             "live_fps_switch": !self.moonlight,
             "live_display_switch": !self.moonlight,
             "live_privacy_mode": !self.moonlight,
             "live_bitrate_switch": !self.moonlight,
+            "live_transport_switch": !self.moonlight,
             "clipboard": !self.moonlight,
             "sas": !self.moonlight,
             "gamepad": self.moonlight,
@@ -116,7 +184,8 @@ impl Telemetry {
         if self.moonlight {
             return json!({
                 "engine": "apollo_moonlight", "route_tag": self.route,
-                "fps": self.fps, "rx_fps": self.fps, "rtt_ms": self.rtt_ms, "codec": self.codec,
+                "fps": self.fps, "rx_fps": rx_fps, "decode_fps": decode_fps,
+                "rtt_ms": self.rtt_ms, "codec": self.codec,
                 "width": width, "height": height, "bitrate_kbps": self.bitrate_kbps,
                 "target_bitrate_mbps": self.target_bitrate_mbps,
                 "actual_bitrate_mbps": self.bitrate_kbps / 1000.0,
@@ -137,7 +206,8 @@ impl Telemetry {
         json!({
             "engine": "rustdesk",
             "engine_fallback_reason": self.engine_fallback_reason,
-            "fps": self.fps, "rx_fps": self.fps, "rtt_ms": self.rtt_ms, "route_tag": self.route, "codec": self.codec,
+            "fps": self.fps, "rx_fps": rx_fps, "decode_fps": decode_fps,
+            "rtt_ms": self.rtt_ms, "route_tag": self.route, "codec": self.codec,
             "width": width, "height": height, "bitrate_kbps": self.bitrate_kbps,
             "transport_tier": tier,
             "effective_ceiling_mbps": bitrate_tier.bitrate_ceiling_mbps(),
@@ -238,6 +308,10 @@ impl SessionUi {
     }
 
     pub(crate) fn reconnecting(&self, attempt: u32, reason: &str) -> bool {
+        self.reconnecting_with_max(attempt, MAX_RECONNECT_ATTEMPTS, reason)
+    }
+
+    pub(crate) fn reconnecting_with_max(&self, attempt: u32, max_attempts: u32, reason: &str) -> bool {
         if self.phase.fetch_update(Ordering::AcqRel, Ordering::Acquire, |phase| {
             (!matches!(phase, ENDED | AWAITING_AUTH)).then_some(RECONNECTING)
         }).is_err() {
@@ -247,7 +321,7 @@ impl SessionUi {
         *self.cursor_shapes.lock().unwrap() = CursorShapes::default();
         self.events.emit(json!({
             "type": "session_state", "session_handle": self.handle, "state": "reconnecting",
-            "attempt": attempt, "max_attempts": MAX_RECONNECT_ATTEMPTS, "reason": reason,
+            "attempt": attempt, "max_attempts": max_attempts, "reason": reason,
         }));
         true
     }
@@ -287,10 +361,13 @@ impl SessionUi {
     }
 
     pub(crate) fn stats(&self) -> Value {
-        self.telemetry
-            .read()
-            .unwrap()
-            .json(self.last_frame_age_ms(), self.last_peer_activity_age_ms())
+        let now_ms = Self::now_unix_ms();
+        self.telemetry.read().unwrap().json(
+            self.last_frame_age_ms(),
+            self.last_peer_activity_age_ms(),
+            self.rx_rate.fps(now_ms),
+            self.decode_rate.fps(now_ms),
+        )
     }
 
     pub(crate) fn engine_fallback(&self, reason: &'static str) {
@@ -363,19 +440,36 @@ impl SessionUi {
         self.set_video(None, 0);
     }
 
-    pub(crate) fn note_peer_activity(&self) {
-        let now_ms = SystemTime::now()
+    fn now_unix_ms() -> u64 {
+        SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        self.last_peer_activity_unix_ms.store(now_ms, Ordering::Relaxed);
+            .map_or(0, |d| d.as_millis() as u64)
+    }
+
+    pub(crate) fn note_peer_activity(&self) {
+        let now_ms = Self::now_unix_ms();
+        self.last_peer_activity_unix_ms.fetch_max(now_ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_peer_activity_with_age(&self, age_ms: u64) {
+        let now_ms = Self::now_unix_ms();
+        let observed = now_ms.saturating_sub(age_ms);
+        if observed > 0 {
+            self.last_peer_activity_unix_ms.fetch_max(observed, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn note_rx_frame(&self) {
+        let now_ms = Self::now_unix_ms();
+        self.rx_rate.record(now_ms);
+        self.last_peer_activity_unix_ms.fetch_max(now_ms, Ordering::Relaxed);
     }
 
     pub(crate) fn note_video_frame(&self) {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        self.last_frame_unix_ms.store(now_ms, Ordering::Relaxed);
-        self.last_peer_activity_unix_ms.store(now_ms, Ordering::Relaxed);
+        let now_ms = Self::now_unix_ms();
+        self.decode_rate.record(now_ms);
+        self.last_frame_unix_ms.fetch_max(now_ms, Ordering::Relaxed);
+        self.last_peer_activity_unix_ms.fetch_max(now_ms, Ordering::Relaxed);
     }
 
     pub(crate) fn last_frame_age_ms(&self) -> Option<u64> {
@@ -383,9 +477,7 @@ impl SessionUi {
         if last == 0 {
             return None;
         }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(last, |d| d.as_millis() as u64);
+        let now_ms = Self::now_unix_ms().max(last);
         Some(now_ms.saturating_sub(last))
     }
 
@@ -394,16 +486,24 @@ impl SessionUi {
         if last == 0 {
             return None;
         }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(last, |d| d.as_millis() as u64);
+        let now_ms = Self::now_unix_ms().max(last);
         Some(now_ms.saturating_sub(last))
+    }
+
+    pub(crate) fn measured_rx_fps(&self) -> Option<i32> {
+        self.rx_rate.fps(Self::now_unix_ms())
+    }
+
+    pub(crate) fn measured_decode_fps(&self) -> Option<i32> {
+        self.decode_rate.fps(Self::now_unix_ms())
     }
 
     pub(crate) fn clear_moonlight_state(&self) {
         self.telemetry.write().unwrap().moonlight = false;
         self.last_frame_unix_ms.store(0, Ordering::Relaxed);
         self.last_peer_activity_unix_ms.store(0, Ordering::Relaxed);
+        self.rx_rate.reset();
+        self.decode_rate.reset();
     }
 
     pub(crate) fn video_frame(&self, display: usize, frame: VideoEgressFrame<'_>) -> bool {

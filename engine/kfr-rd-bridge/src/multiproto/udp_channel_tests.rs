@@ -621,16 +621,61 @@ async fn network_doctor_probes_distinguish_live_handshakes_from_dead_ports() {
     assert_eq!(dead_udp["reachable"], false);
     assert_eq!(dead_udp["probe_depth"], "handshake");
 
-    let live_ws = crate::multiproto::doctor::probe_ws_relay(info.derp_ws_url.clone()).await;
-    assert_eq!(live_ws["reachable"], true);
-    assert_eq!(live_ws["probe_depth"], "tls_websocket");
-    assert!(live_ws["rtt_ms"].is_u64());
+    // 1. 未登录（无 Bearer token）收到 401：仅标注 http_auth_required，不冒充 WebSocket 握手成功。
+    let unauth_ws = crate::multiproto::doctor::probe_ws_relay(info.derp_ws_url.clone(), None).await;
+    assert_eq!(unauth_ws["reachable"], true);
+    assert_eq!(unauth_ws["probe_depth"], "http_auth_required");
+    assert!(unauth_ws["rtt_ms"].is_u64());
 
+    // 2. 无效凭据收到 401：必须判定为不可达（http_rejected）。
+    let bad_token_ws = crate::multiproto::doctor::probe_ws_relay(
+        info.derp_ws_url.clone(),
+        Some("INVALID_TEST_TOKEN".into()),
+    )
+    .await;
+    assert_eq!(bad_token_ws["reachable"], false);
+    assert_eq!(bad_token_ws["probe_depth"], "http_rejected");
+
+    // 3. 携带有效登录 token 完成真实 101 WebSocket 升级：才判定 tls_websocket 握手正常。
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let creds = json!({"username": "doctor-user", "password": "TEST_PASSWORD"});
+    http.post(format!("{}/api/v1/admin/users", info.api_url))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&creds)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let login: Value = http
+        .post(format!("{}/api/v1/auth/login", info.api_url))
+        .json(&creds)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = login["token"].as_str().unwrap().to_owned();
+    let auth_ws = crate::multiproto::doctor::probe_ws_relay(info.derp_ws_url.clone(), Some(token)).await;
+    assert_eq!(auth_ws["reachable"], true);
+    assert_eq!(auth_ws["probe_depth"], "tls_websocket");
+    assert!(auth_ws["rtt_ms"].is_u64());
+
+    // 4. 错误路径 / 404 / 403 均判定不可达。
     let bad_path_ws = crate::multiproto::doctor::probe_ws_relay(
         info.derp_ws_url.replace("/api/v1/relay/ws", "/api/v1/does-not-exist"),
+        None,
     )
     .await;
     assert_eq!(bad_path_ws["reachable"], false);
+    assert_eq!(bad_path_ws["probe_depth"], "http_rejected");
 
     server.abort();
     udp_task.abort();

@@ -4,6 +4,7 @@ use std::{
 };
 
 use hbb_common::{
+    config::LocalConfig,
     sodiumoxide,
     tokio::{
         self,
@@ -15,7 +16,12 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use tokio_tungstenite::{
     connect_async_tls_with_config,
-    tungstenite::{Error as WsError, client::IntoClientRequest, protocol::WebSocketConfig},
+    tungstenite::{
+        Error as WsError,
+        client::IntoClientRequest,
+        http::{HeaderValue, header::AUTHORIZATION},
+        protocol::WebSocketConfig,
+    },
 };
 
 use super::{udp_channel::MediaEndpoint, usb_wired, ws_signal_client::tls_connector};
@@ -49,12 +55,16 @@ pub(crate) fn run() -> Result<Value, String> {
         })
     };
 
+    let auth_token = {
+        let token = LocalConfig::get_option("access_token");
+        (!token.trim().is_empty()).then_some(token)
+    };
     let (api, stun, udp_relay, ws_relay) = runtime.block_on(async {
         tokio::join!(
             probe_api(server.api_server.clone()),
             probe_stun(server.stun_addr.clone(), server.id_server.clone()),
             probe_udp_relay(server.udp_relay_addr.clone()),
-            probe_ws_relay(server.derp_ws_url.clone()),
+            probe_ws_relay(server.derp_ws_url.clone(), auth_token),
         )
     });
 
@@ -231,8 +241,11 @@ pub(crate) async fn probe_udp_relay(udp_relay_addr: String) -> Value {
     }
 }
 
-/// 发起真实 TLS + WebSocket 升级探测，仅当握手到达 /api/v1/relay/ws（101/401/400）才判定可达。
-pub(crate) async fn probe_ws_relay(derp_ws_url: String) -> Value {
+/// 发起真实 TLS + WebSocket 升级探测：
+/// - 携带已登录 Bearer token 且服务端返回 101 才判定为 `tls_websocket` 握手正常；
+/// - 未登录收到 401 如实标注 `http_auth_required`（仅确认 TLS 与路由存在，不冒充握手成功）；
+/// - 收到 403/400/404/5xx 一律判定 `reachable: false`（`http_rejected`），不把反代拦截或报错当作可用。
+pub(crate) async fn probe_ws_relay(derp_ws_url: String, auth_token: Option<String>) -> Value {
     let target = derp_ws_url.trim().to_owned();
     if target.is_empty() {
         return json!({"configured": false, "reachable": false, "rtt_ms": null, "probe_depth": "none", "detail": "未配置 HTTPS 隧道中继地址"});
@@ -243,10 +256,24 @@ pub(crate) async fn probe_ws_relay(derp_ws_url: String) -> Value {
     if !matches!(url.scheme(), "ws" | "wss") {
         return json!({"configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "none", "detail": "仅支持 ws/wss 隧道地址"});
     }
-    url.query_pairs_mut().append_pair("uuid", "kfr-doctor-probe");
-    let Ok(request) = url.as_str().into_client_request() else {
+    let probe_uuid: String = sodiumoxide::randombytes::randombytes(16)
+        .into_iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    url.query_pairs_mut().append_pair("uuid", &probe_uuid);
+    let Ok(mut request) = url.as_str().into_client_request() else {
         return json!({"configured": true, "reachable": false, "rtt_ms": null, "probe_depth": "tls_websocket", "detail": "无法构建 WebSocket 探测请求"});
     };
+    let has_token = auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .is_some();
+    if let Some(token) = auth_token.as_deref().map(str::trim).filter(|t| !t.is_empty())
+        && let Ok(header) = HeaderValue::from_str(&format!("Bearer {token}"))
+    {
+        request.headers_mut().insert(AUTHORIZATION, header);
+    }
     let limits = WebSocketConfig::default().max_message_size(Some(4096));
     let started = Instant::now();
     let result = timeout(
@@ -266,23 +293,31 @@ pub(crate) async fn probe_ws_relay(derp_ws_url: String) -> Value {
                 "detail": target,
             })
         }
-        Ok(Err(WsError::Http(response))) if matches!(response.status().as_u16(), 400 | 401 | 403) => {
-            // /api/v1/relay/ws 需鉴权或参数校验，返回 401/400 说明 TLS 与 WS 路由本身已正常响应。
+        Ok(Err(WsError::Http(response))) if response.status().as_u16() == 401 && !has_token => {
+            // 未登录时 /api/v1/relay/ws 返回 401 属于预期鉴权挑战，如实标注需登录后验证，不得伪报握手正常。
             json!({
                 "configured": true,
                 "reachable": true,
                 "rtt_ms": rtt_ms,
-                "probe_depth": "tls_websocket",
-                "detail": target,
+                "probe_depth": "http_auth_required",
+                "detail": "TLS 已连通，请先登录账号后再验证隧道握手（HTTP 401）",
             })
         }
-        Ok(Err(WsError::Http(response))) => json!({
-            "configured": true,
-            "reachable": false,
-            "rtt_ms": null,
-            "probe_depth": "tls_websocket",
-            "detail": format!("隧道端点返回 HTTP {}，请确认服务端版本", response.status().as_u16()),
-        }),
+        Ok(Err(WsError::Http(response))) => {
+            let code = response.status().as_u16();
+            let detail = match code {
+                401 => "中继鉴权失败（HTTP 401），当前登录凭据已失效，请重新登录".to_owned(),
+                403 => "中继入口拒绝访问（HTTP 403），可能被反向代理或安全策略拦截".to_owned(),
+                _ => format!("隧道端点拒绝连接（HTTP {code}），请确认服务端版本与反代 WebSocket 配置"),
+            };
+            json!({
+                "configured": true,
+                "reachable": false,
+                "rtt_ms": null,
+                "probe_depth": "http_rejected",
+                "detail": detail,
+            })
+        }
         Ok(Err(error)) => json!({
             "configured": true,
             "reachable": false,

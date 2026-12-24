@@ -154,9 +154,20 @@ impl SessionUi {
         Ok(true)
     }
 
-    pub(crate) fn moonlight_quality(&self, fps: f64, kbps: f64, format: i32, rtt: Option<u32>) {
-        if rtt.is_some() || fps > 0.0 {
+    pub(crate) fn moonlight_quality(
+        &self,
+        fps: f64,
+        kbps: f64,
+        format: i32,
+        rtt: Option<u32>,
+        control_silence_ms: Option<u32>,
+    ) {
+        // Moonlight 的 estimated_rtt_ms 读取的是 ENet 缓存值，严禁据此刷新活性；
+        // 仅依据实际收到视频流量或真实 ENet 收包静默时长更新远端活跃时间戳。
+        if fps > 0.0 || kbps > 0.0 {
             self.note_peer_activity();
+        } else if let Some(silence) = control_silence_ms {
+            self.note_peer_activity_with_age(u64::from(silence));
         }
         let quality = {
             let mut telemetry = self.telemetry.write().unwrap();
@@ -168,7 +179,12 @@ impl SessionUi {
             if let Some(rtt) = rtt {
                 telemetry.rtt_ms = rtt as i32;
             }
-            telemetry.json(self.last_frame_age_ms(), self.last_peer_activity_age_ms())
+            telemetry.json(
+                self.last_frame_age_ms(),
+                self.last_peer_activity_age_ms(),
+                self.measured_rx_fps(),
+                self.measured_decode_fps(),
+            )
         };
         self.emit_quality(quality);
     }

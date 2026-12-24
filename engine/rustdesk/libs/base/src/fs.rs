@@ -1472,6 +1472,107 @@ async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut hbb_common::Stream)
     Ok(())
 }
 
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+
+const MEDIA_LOAD_STALE_MS: u64 = 1_500;
+const CONGESTED_FILE_CAP_BPS: u64 = 512 * 1024;
+const HIGH_VIDEO_FILE_CAP_BPS: u64 = 4 * 1024 * 1024;
+const MEDIUM_VIDEO_FILE_CAP_BPS: u64 = 8 * 1024 * 1024;
+const LIGHT_VIDEO_FILE_CAP_BPS: u64 = 16 * 1024 * 1024;
+const MAX_PACE_SLEEP_US: u64 = 2_000_000;
+
+static INTERACTIVE_VIDEO_KBPS: AtomicU32 = AtomicU32::new(0);
+static INTERACTIVE_CONGESTED: AtomicBool = AtomicBool::new(false);
+static INTERACTIVE_UPDATED_MS: AtomicU64 = AtomicU64::new(0);
+static SHARED_FILE_PACER_DEADLINE_US: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// 音视频引擎周期上报实时码率与拥塞状态，供并发文件传输共享带宽预算。
+pub fn report_interactive_media_load(video_kbps: u32, congested: bool) {
+    INTERACTIVE_VIDEO_KBPS.store(video_kbps, AtomicOrdering::Relaxed);
+    INTERACTIVE_CONGESTED.store(congested, AtomicOrdering::Relaxed);
+    INTERACTIVE_UPDATED_MS.store(monotonic_us() / 1_000, AtomicOrdering::Release);
+}
+
+/// 按当前音视频活跃度与拥塞程度计算全部并发文件任务共享的总带宽上限（字节/秒）。
+/// 静止桌面或纯文件会话（无活跃视频流）返回 None，不施加任何限速。
+pub fn compute_file_transfer_cap_bps(
+    video_kbps: u32,
+    congested: bool,
+    media_age_ms: u64,
+) -> Option<u64> {
+    if media_age_ms > MEDIA_LOAD_STALE_MS || (video_kbps == 0 && !congested) {
+        return None;
+    }
+    if congested {
+        return Some(CONGESTED_FILE_CAP_BPS);
+    }
+    if video_kbps >= 40_000 {
+        Some(HIGH_VIDEO_FILE_CAP_BPS)
+    } else if video_kbps >= 10_000 {
+        Some(MEDIUM_VIDEO_FILE_CAP_BPS)
+    } else {
+        Some(LIGHT_VIDEO_FILE_CAP_BPS)
+    }
+}
+
+fn reserve_file_pace_delay_us(chunk_bytes: usize, now_us: u64, cap_bps: u64, deadline: &AtomicU64) -> u64 {
+    if chunk_bytes == 0 || cap_bps == 0 {
+        return 0;
+    }
+    let chunk_us = ((chunk_bytes as u128 * 1_000_000) / cap_bps as u128).max(1) as u64;
+    let mut current = deadline.load(AtomicOrdering::Acquire);
+    loop {
+        let start = current.max(now_us);
+        let next = start
+            .saturating_add(chunk_us)
+            .min(now_us.saturating_add(MAX_PACE_SLEEP_US));
+        match deadline.compare_exchange_weak(
+            current,
+            next,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => return next.saturating_sub(now_us),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+pub async fn pace_file_chunk(chunk_bytes: usize) {
+    let now_us = monotonic_us();
+    let updated_ms = INTERACTIVE_UPDATED_MS.load(AtomicOrdering::Acquire);
+    let media_age_ms = if updated_ms == 0 {
+        u64::MAX
+    } else {
+        (now_us / 1_000).saturating_sub(updated_ms)
+    };
+    let cap_bps = compute_file_transfer_cap_bps(
+        INTERACTIVE_VIDEO_KBPS.load(AtomicOrdering::Relaxed),
+        INTERACTIVE_CONGESTED.load(AtomicOrdering::Relaxed),
+        media_age_ms,
+    );
+    if let Some(cap_bps) = cap_bps {
+        let wait_us = reserve_file_pace_delay_us(
+            chunk_bytes,
+            now_us,
+            cap_bps,
+            &SHARED_FILE_PACER_DEADLINE_US,
+        );
+        if wait_us > 0 {
+            hbb_common::tokio::time::sleep(std::time::Duration::from_micros(wait_us)).await;
+            return;
+        }
+    }
+    if chunk_bytes >= 64 * 1024 {
+        hbb_common::tokio::task::yield_now().await;
+    }
+}
+
 pub async fn handle_read_jobs(
     jobs: &mut Vec<TransferJob>,
     stream: &mut hbb_common::Stream,
@@ -1491,12 +1592,9 @@ pub async fn handle_read_jobs(
                     .await?;
             }
             Ok(Some(block)) => {
-                let large_chunk = block.data.len() >= 64 * 1024;
+                let chunk_bytes = block.data.len();
                 stream.send(&new_block(block)).await?;
-                // 让出执行权，避免大文件连续发包饿死同连接上的键鼠与视频帧任务。
-                if large_chunk {
-                    hbb_common::tokio::task::yield_now().await;
-                }
+                pace_file_chunk(chunk_bytes).await;
             }
             Ok(None) => {
                 if job.job_completed() {
@@ -1948,5 +2046,26 @@ mod tests {
         // Cameras and phones name their photos IMG_0001.JPG.
         assert!(is_compressed_file("IMG_0001.JPG"));
         assert!(is_compressed_file("Backup.ZIP"));
+    }
+
+    #[test]
+    fn file_transfer_budget_adapts_to_video_load_and_shares_across_jobs() {
+        // 静止桌面或纯文件会话（无活跃视频流）不限速。
+        assert_eq!(compute_file_transfer_cap_bps(0, false, 100), None);
+        assert_eq!(compute_file_transfer_cap_bps(50_000, false, MEDIA_LOAD_STALE_MS + 1), None);
+        // 活跃高码率视频与网络拥塞分级限速。
+        let light = compute_file_transfer_cap_bps(5_000, false, 100).unwrap();
+        let medium = compute_file_transfer_cap_bps(20_000, false, 100).unwrap();
+        let high = compute_file_transfer_cap_bps(60_000, false, 100).unwrap();
+        let congested = compute_file_transfer_cap_bps(60_000, true, 100).unwrap();
+        assert!(light > medium && medium > high && high > congested);
+        assert_eq!(congested, CONGESTED_FILE_CAP_BPS);
+
+        // 两个并发文件任务共享同一原子截止时间，累计间隔翻倍而非各占满上限。
+        let shared = AtomicU64::new(0);
+        let first = reserve_file_pace_delay_us(64 * 1024, 1_000_000, 1_024 * 1024, &shared);
+        let second = reserve_file_pace_delay_us(64 * 1024, 1_000_000, 1_024 * 1024, &shared);
+        assert_eq!(first, 62_500);
+        assert_eq!(second, 125_000);
     }
 }

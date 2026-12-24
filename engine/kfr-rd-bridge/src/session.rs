@@ -36,7 +36,7 @@ mod commands;
 mod moonlight;
 mod settings;
 #[cfg(test)]
-pub(crate) use moonlight::{StartError, rustdesk_after_moonlight_failure};
+pub(crate) use moonlight::{StartError, next_recovery_attempt, rustdesk_after_moonlight_failure, stream_config as moonlight_stream_config};
 pub(crate) use settings::{set_preferred_codec, set_stream_preset, update_stream_settings};
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -162,6 +162,7 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
                             active.get_toggle_option("disable-audio".to_owned()),
                         ));
                         let mut attempt = 0u32;
+                        let mut recovering = false;
                         let mut fallback_to_rustdesk = false;
                         loop {
                             let Err(error) = moonlight::run(
@@ -178,9 +179,15 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
                             if stop_connect.is_cancelled() || ui.ended() {
                                 return;
                             }
-                            if error.midstream && attempt < MAX_MOONLIGHT_RECOVERIES {
-                                attempt += 1;
-                                if !ui.reconnecting(attempt, &error.detail) {
+                            if let Some(next_attempt) = moonlight::next_recovery_attempt(
+                                error.midstream,
+                                recovering,
+                                attempt,
+                                MAX_MOONLIGHT_RECOVERIES,
+                            ) {
+                                recovering = true;
+                                attempt = next_attempt;
+                                if !ui.reconnecting_with_max(attempt, MAX_MOONLIGHT_RECOVERIES, &error.detail) {
                                     return;
                                 }
                                 tokio::select! {
@@ -191,6 +198,9 @@ pub(crate) fn connect(id: &str, password: &str, mode: i32) -> Result<u64, i32> {
                                 continue;
                             }
                             if moonlight::rustdesk_after_moonlight_failure(&ui, engine, error) {
+                                // 回退至 RustDesk 前把 Moonlight 会话内静音状态同步进 LoginConfig，避免解除静音。
+                                let muted = moonlight_muted.load(Ordering::Relaxed);
+                                sync_rustdesk_mute(&active, muted);
                                 fallback_to_rustdesk = true;
                             }
                             break;
@@ -386,6 +396,7 @@ impl Connection {
         if let Some(active) = self.moonlight.lock().unwrap().as_ref() {
             self.require_video()?;
             active.set_audio_mute(muted);
+            sync_rustdesk_mute(&self.session, muted);
             return Ok(());
         }
         self.command(|| {
@@ -516,6 +527,13 @@ impl Connection {
         } else {
             Err(UNAVAILABLE)
         }
+    }
+}
+
+pub(crate) fn sync_rustdesk_mute(session: &Session<SessionUi>, muted: bool) {
+    const DISABLE_AUDIO: &str = "disable-audio";
+    if session.get_toggle_option(DISABLE_AUDIO.to_owned()) != muted {
+        let _ = session.lc.write().unwrap().toggle_option(DISABLE_AUDIO.to_owned());
     }
 }
 

@@ -395,6 +395,8 @@ impl VideoQoS {
     // Store bitrate for later use
     pub fn store_bitrate(&mut self, bitrate: u32) {
         self.bitrate_store = bitrate;
+        let congested = self.in_vbr_state() && self.ratio < 0.85;
+        base::fs::report_interactive_media_load(bitrate, congested);
     }
 
     // Get stored bitrate

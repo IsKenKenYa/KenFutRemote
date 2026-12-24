@@ -140,7 +140,12 @@ impl InvokeUiSession for SessionUi {
         }
         let profile = data.profile();
         if previous != tier {
-            let quality = data.json(self.last_frame_age_ms(), self.last_peer_activity_age_ms());
+            let quality = data.json(
+                self.last_frame_age_ms(),
+                self.last_peer_activity_age_ms(),
+                self.measured_rx_fps(),
+                self.measured_decode_fps(),
+            );
             drop(data);
             self.emit_quality(quality);
         }
@@ -149,13 +154,13 @@ impl InvokeUiSession for SessionUi {
 
     fn kfr_video_stats(&self, stats: MediaStats, frame_received: bool) {
         if frame_received {
-            self.note_peer_activity();
+            self.note_rx_frame();
         }
         self.telemetry.write().unwrap().udp_stats = stats;
     }
 
     fn kfr_tcp_video_frame(&self) {
-        self.note_peer_activity();
+        self.note_rx_frame();
         let mut data = self.telemetry.write().unwrap();
         data.tcp_video_frames_received += 1;
     }
@@ -191,7 +196,12 @@ impl InvokeUiSession for SessionUi {
         if let Some(speed) = speed_kb {
             data.bitrate_kbps = speed * 8.192;
         }
-        let quality = data.json(self.last_frame_age_ms(), self.last_peer_activity_age_ms());
+        let quality = data.json(
+            self.last_frame_age_ms(),
+            self.last_peer_activity_age_ms(),
+            self.measured_rx_fps(),
+            self.measured_decode_fps(),
+        );
         drop(data);
         self.emit_quality(quality);
     }

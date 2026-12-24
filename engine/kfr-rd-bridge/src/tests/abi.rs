@@ -157,6 +157,7 @@ fn bridge_lifecycle_through_public_abi() {
     local_peer.info.platform = "Linux".into();
     local_peer.store("123456789");
     verify_stream_preferences();
+    verify_moonlight_mute_sync_and_persisted_stream_config();
     crate::rpc::verify_multi_protocol_rpcs();
     crate::rpc::verify_auto_lock_rpcs();
     let config_dir = Config::file().parent().unwrap().canonicalize().unwrap();
@@ -398,6 +399,52 @@ unsafe extern "C" fn record_event(event: *const c_char, data: *mut c_void) {
     if let Ok(value) = serde_json::from_slice(unsafe { CStr::from_ptr(event) }.to_bytes()) {
         events.lock().unwrap().push(value);
     }
+}
+
+fn verify_moonlight_mute_sync_and_persisted_stream_config() {
+    use base::config::keys::{
+        OPTION_CODEC_PREFERENCE, OPTION_CUSTOM_FPS, OPTION_KFR_STREAM_BITRATE_MBPS,
+    };
+    use hbb_common::rendezvous_proto::ConnType;
+
+    let session = librustdesk::Session::<session_ui::SessionUi>::default();
+    session.lc.write().unwrap().initialize(
+        "kfr-test-reload-peer".into(),
+        ConnType::DEFAULT_CONN,
+        None,
+        false,
+        None,
+        None,
+        None,
+        "",
+    );
+    crate::session::sync_rustdesk_mute(&session, true);
+    assert!(session.lc.read().unwrap().disable_audio.v);
+    assert!(session.get_toggle_option("disable-audio".into()));
+    crate::session::sync_rustdesk_mute(&session, false);
+    assert!(!session.lc.read().unwrap().disable_audio.v);
+    assert!(!session.get_toggle_option("disable-audio".into()));
+
+    // 会话建立后再持久化更新设备档位，模拟 Moonlight 会话内修改“重连生效”设置后的自动重连。
+    let mut peer = PeerConfig::default();
+    peer.options.insert(OPTION_CUSTOM_FPS.into(), "144".into());
+    peer.options.insert(OPTION_KFR_STREAM_BITRATE_MBPS.into(), "50".into());
+    peer.options.insert(OPTION_CODEC_PREFERENCE.into(), "h265".into());
+    peer.store("kfr-test-reload-peer");
+    let config = crate::session::moonlight_stream_config(
+        &session,
+        crate::multiproto::ws_signal_client::AssemblyCaps {
+            apollo_ready: true,
+            mesh_ipv4: None,
+            supports_virtual_display: false,
+            supports_hdr: false,
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(config.fps, 144);
+    assert_eq!(config.bitrate_kbps, 50_000);
+    PeerConfig::remove("kfr-test-reload-peer");
 }
 
 #[test]

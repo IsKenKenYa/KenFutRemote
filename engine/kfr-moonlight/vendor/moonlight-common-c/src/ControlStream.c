@@ -118,6 +118,7 @@ static uint64_t firstFrameTimeMs;
 
 static atomic_uint lastEnetRtt;
 static atomic_uint lastEnetRttVariance;
+static atomic_uint lastControlSilenceMs;
 
 static LINKED_BLOCKING_QUEUE referenceFrameControlQueue;
 static LINKED_BLOCKING_QUEUE frameFecStatusQueue;
@@ -166,6 +167,7 @@ int initializeControlStream(void) {
 
     atomic_store_explicit(&lastEnetRtt, 0, memory_order_relaxed);
     atomic_store_explicit(&lastEnetRttVariance, 0, memory_order_relaxed);
+    atomic_store_explicit(&lastControlSilenceMs, UINT32_MAX, memory_order_relaxed);
 
     atomic_store_explicit(&lastSeenFrame, 0, memory_order_relaxed);
     atomic_store_explicit(&disconnectPending, false, memory_order_relaxed);
@@ -998,6 +1000,7 @@ static void controlReceiveThreadFunc(void* context) {
                 enet_uint32 timeSinceLastRecv = ENET_TIME_DIFFERENCE(client->serviceTime, peer->lastReceiveTime);
                 enet_uint32 timeSinceLastSend = ENET_TIME_DIFFERENCE(client->serviceTime, peer->lastSendTime);
                 enet_uint32 timeSinceLastComm = MIN(timeSinceLastSend, timeSinceLastRecv);
+                atomic_store_explicit(&lastControlSilenceMs, timeSinceLastRecv, memory_order_release);
 
                 if (timeSinceLastComm >= peer->pingInterval) {
                     // Ping is due now for this peer
@@ -1481,6 +1484,7 @@ int stopControlStream(void) {
         enet_host_destroy(client);
         client = NULL;
     }
+    atomic_store_explicit(&lastControlSilenceMs, UINT32_MAX, memory_order_release);
 
     return 0;
 }
@@ -1544,6 +1548,30 @@ bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVarianc
         *estimatedRttVariance = atomic_load_explicit(&lastEnetRttVariance, memory_order_relaxed);
     }
 
+    return true;
+}
+
+bool LiGetControlSilenceMs(uint32_t* silenceMs) {
+    if (silenceMs == NULL) {
+        return false;
+    }
+
+    if (PltTryLockMutex(&enetMutex)) {
+        if (peer != NULL && peer->state == ENET_PEER_STATE_CONNECTED && peer->lastReceiveTime != 0) {
+            uint32_t elapsed = ENET_TIME_DIFFERENCE(enet_time_get(), peer->lastReceiveTime);
+            atomic_store_explicit(&lastControlSilenceMs, elapsed, memory_order_release);
+        }
+        else {
+            atomic_store_explicit(&lastControlSilenceMs, UINT32_MAX, memory_order_release);
+        }
+        PltUnlockMutex(&enetMutex);
+    }
+
+    uint32_t silence = atomic_load_explicit(&lastControlSilenceMs, memory_order_acquire);
+    if (silence == UINT32_MAX) {
+        return false;
+    }
+    *silenceMs = silence;
     return true;
 }
 

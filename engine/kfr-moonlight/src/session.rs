@@ -191,6 +191,12 @@ impl MoonlightSession {
         unsafe { LiGetEstimatedRttInfo(&mut rtt, &mut variance) }.then_some(rtt)
     }
 
+    /// 返回自上次真实收到 ENet 控制包以来经过的毫秒数（不依赖缓存 RTT）。
+    pub fn control_silence_ms(&self) -> Option<u32> {
+        let mut silence = 0;
+        unsafe { LiGetControlSilenceMs(&mut silence) }.then_some(silence)
+    }
+
     pub fn send_mouse_absolute(&self, x: i16, y: i16, width: i16, height: i16) -> Result<()> {
         self.send(|| unsafe { LiSendMousePositionEvent(x, y, width, height) })
     }
@@ -426,6 +432,7 @@ unsafe extern "C" {
     fn LiStopConnection();
     fn LiInterruptConnection();
     fn LiGetEstimatedRttInfo(rtt: *mut u32, variance: *mut u32) -> bool;
+    fn LiGetControlSilenceMs(silence_ms: *mut u32) -> bool;
     fn LiSendMousePositionEvent(x: i16, y: i16, width: i16, height: i16) -> i32;
     fn LiSendMouseMoveEvent(x: i16, y: i16) -> i32;
     fn LiSendMouseButtonEvent(action: c_char, button: i32) -> i32;

@@ -618,6 +618,10 @@ const char* LiGetStageName(int stage);
 // This function may only be called between LiStartConnection() and LiStopConnection().
 bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVariance);
 
+// Returns milliseconds elapsed since the last actual ENet packet received from the host.
+// Fails if the ENet peer is not connected or has not received any packet yet.
+bool LiGetControlSilenceMs(uint32_t* silenceMs);
+
 // This function queues a relative mouse move event to be sent to the remote server.
 int LiSendMouseMoveEvent(short deltaX, short deltaY);
 

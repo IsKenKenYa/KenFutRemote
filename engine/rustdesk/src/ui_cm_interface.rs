@@ -1500,6 +1500,7 @@ pub(crate) async fn handle_read_jobs_tick(
                 finished.push(job.id);
             }
             Ok(Some(block)) => {
+                let chunk_bytes = block.data.len();
                 if let Err(e) = tx.send(Data::FileBlockFromCM {
                     id: block.id,
                     file_num: block.file_num,
@@ -1508,6 +1509,8 @@ pub(crate) async fn handle_read_jobs_tick(
                     conn_id,
                 }) {
                     log::error!("error sending FileBlockFromCM via IPC: {}", e);
+                } else {
+                    fs::pace_file_chunk(chunk_bytes).await;
                 }
             }
             Ok(None) => {
