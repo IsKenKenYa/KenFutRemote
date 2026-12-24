@@ -1,4 +1,4 @@
-enum StreamTransportMode: String, Codable, CaseIterable, Sendable {
+public enum StreamTransportMode: String, Codable, CaseIterable, Sendable {
     case auto
     case usbWired = "usb_wired"
     case lanDirect = "lan_direct"
@@ -6,7 +6,7 @@ enum StreamTransportMode: String, Codable, CaseIterable, Sendable {
     case kfrUdpFec = "kfr_udp_fec"
     case rustDeskCompat = "rustdesk_compat"
 
-    var displayName: String {
+    public var displayName: String {
         switch self {
         case .auto: "自动"
         case .usbWired: "USB 有线"
@@ -17,7 +17,7 @@ enum StreamTransportMode: String, Codable, CaseIterable, Sendable {
         }
     }
 
-    static func routeLabel(transportTier: String?, routeTag: String?) -> String {
+    public static func routeLabel(transportTier: String?, routeTag: String?) -> String {
         guard let route = [transportTier, routeTag].compactMap({ $0 }).first(where: { !$0.isEmpty }) else {
             return "等待连接"
         }

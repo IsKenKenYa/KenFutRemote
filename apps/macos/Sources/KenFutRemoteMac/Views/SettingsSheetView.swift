@@ -1237,19 +1237,17 @@ private struct NetworkDoctorSettingsGroup: View {
     }
 
     private func probeRow(title: String, probe: NetworkDiagnosisReport.ProbeResult) -> some View {
-        let dotColor: Color = if !probe.configured {
-            CcPalette.textTertiary
-        } else if probe.reachable {
-            probe.isShallowProbeOnly ? CcPalette.warning : CcPalette.success
-        } else {
-            CcPalette.danger
+        let dotColor: Color = switch probe.statusTone {
+        case .unconfigured: CcPalette.textTertiary
+        case .healthy: CcPalette.success
+        case .warning: CcPalette.warning
+        case .error: CcPalette.danger
         }
-        let statusColor: Color = if !probe.configured {
-            CcPalette.textSecondary
-        } else if probe.reachable {
-            probe.isShallowProbeOnly ? CcPalette.warning : CcPalette.successText
-        } else {
-            CcPalette.danger
+        let statusColor: Color = switch probe.statusTone {
+        case .unconfigured: CcPalette.textSecondary
+        case .healthy: CcPalette.successText
+        case .warning: CcPalette.warning
+        case .error: CcPalette.danger
         }
         let subtitleParts: [String] = [
             probe.reflexiveAddr.map { "公网映射：\($0)" },

@@ -19,14 +19,18 @@ struct StreamConnectionQualityPanel: View {
     let service: KfrRdService
     let peerId: String?
     let sessionHandle: UInt64?
+    var onPersistTransportMode: ((StreamTransportMode) -> Void)? = nil
 
     @Environment(\.locale) private var locale
     @State private var transport: StreamTransportMode?
     @State private var bitrate: KfrRdStreamBitrateSetting?
     @State private var isSaving = false
     @State private var transportError: String?
+    @State private var transportNotice: String?
     @State private var bitrateError: String?
     @State private var bitrateNotice: String?
+
+    nonisolated static let reconnectTransportNotice = "已保存传输协议，下次重连生效"
 
     private var capabilities: KfrRdSessionCapabilities {
         rdStats?.capabilities ?? .rustdeskDefault
@@ -71,6 +75,9 @@ struct StreamConnectionQualityPanel: View {
                 }
                 metric("RTT", format(rdStats?.rttMs ?? (isLocalMacLoopback ? 0 : nil), "%.0f ms"))
                 metric("接收帧率", format(receivedFps, "%.0f FPS"))
+                if let decodeLabel = Self.formattedDecodeFps(rdStats?.decodeFps, isLocalMacLoopback: isLocalMacLoopback) {
+                    metric("解码帧率", decodeLabel)
+                }
                 metric("渲染帧率", format(positive(measuredRenderFps), "%.0f FPS"))
                 metric("渲染耗时", format(effectiveRenderMs, "%.2f ms"))
                 metric("目标码率", format(rdStats?.targetBitrateMbps ?? legacyBitrate, "%.1f Mbps"))
@@ -112,6 +119,18 @@ struct StreamConnectionQualityPanel: View {
         return String(format: pattern, value)
     }
 
+    nonisolated static func formattedDecodeFps(_ decodeFps: Int?, isLocalMacLoopback: Bool) -> String? {
+        guard !isLocalMacLoopback, let decodeFps, decodeFps > 0 else { return nil }
+        return "\(decodeFps) FPS"
+    }
+
+    nonisolated static func effectiveTransportSessionHandle(
+        liveTransportSwitch: Bool,
+        sessionHandle: UInt64
+    ) -> UInt64? {
+        liveTransportSwitch ? sessionHandle : nil
+    }
+
     nonisolated static func formatCeiling(_ mbps: UInt32?, reason: String?) -> String {
         guard let mbps else { return "—" }
         let label = switch reason {
@@ -139,16 +158,28 @@ struct StreamConnectionQualityPanel: View {
 
     private func qualityControls(_ handle: UInt64) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            let transportSuffix = capabilities.liveTransportSwitch ? "" : "（重连生效）"
             Picker("传输协议", selection: Binding(get: { transport }, set: { mode in
                 if let mode { changeTransport(mode, handle: handle) }
             })) {
                 if transport == nil { Text("—").tag(nil as StreamTransportMode?) }
                 ForEach(StreamTransportMode.allCases, id: \.self) { mode in
-                    Text(mode.displayName).tag(Optional(mode))
+                    Text("\(mode.displayName)\(transportSuffix)").tag(Optional(mode))
                 }
             }
             .disabled(transport == nil || isSaving)
-            if let transportError { Text(transportError).font(.caption).foregroundStyle(.secondary) }
+            .help(capabilities.liveTransportSwitch ? "调整当前会话传输协议" : "当前引擎修改传输协议将保存并在下次重连后生效")
+            if !capabilities.liveTransportSwitch && transportNotice == nil {
+                Text("当前高刷引擎调整传输协议将在下次重连后生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let transportNotice {
+                Text(transportNotice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let transportError { Text(transportError).font(.caption).foregroundStyle(CcPalette.danger) }
 
             let reconnectSuffix = capabilities.liveBitrateSwitch ? "" : "（重连生效）"
             Picker("目标码率", selection: Binding(get: { bitrate?.bitrateMbps }, set: { value in
@@ -194,6 +225,7 @@ struct StreamConnectionQualityPanel: View {
         transport = nil
         bitrate = nil
         transportError = nil
+        transportNotice = nil
         bitrateError = nil
         bitrateNotice = nil
         do {
@@ -216,14 +248,29 @@ struct StreamConnectionQualityPanel: View {
 
     private func changeTransport(_ mode: StreamTransportMode, handle: UInt64) {
         guard mode != transport, !isSaving else { return }
+        let liveSwitch = capabilities.liveTransportSwitch
         let previous = transport
         transport = mode
         isSaving = true
         transportError = nil
+        transportNotice = nil
         Task {
             defer { isSaving = false }
             do {
-                transport = try await service.setTransportMode(mode, peerId: peerId, sessionHandle: handle).mode
+                // 不支持实时切换传输协议的引擎（如 Moonlight）只持久化偏好，不向当前会话下发实时控制命令。
+                let saved = try await service.setTransportMode(
+                    mode,
+                    peerId: peerId,
+                    sessionHandle: Self.effectiveTransportSessionHandle(
+                        liveTransportSwitch: liveSwitch,
+                        sessionHandle: handle
+                    )
+                ).mode
+                transport = saved
+                onPersistTransportMode?(saved)
+                if !liveSwitch {
+                    transportNotice = Self.reconnectTransportNotice
+                }
             } catch {
                 transport = previous
                 transportError = "无法切换传输协议，已恢复原设置。"

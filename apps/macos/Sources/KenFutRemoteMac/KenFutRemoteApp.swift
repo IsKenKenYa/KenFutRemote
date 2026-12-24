@@ -269,6 +269,11 @@ private struct StreamSessionWindowHost: View {
                 updated.streamPreset = preset
                 updated.targetFps = preset.targetFps
                 store.settings = updated
+            },
+            onPersistTransportMode: { mode in
+                var updated = store.settings
+                updated.transportMode = mode
+                store.settings = updated
             }
         ) {
             store.disconnect(sessionId: session.id)

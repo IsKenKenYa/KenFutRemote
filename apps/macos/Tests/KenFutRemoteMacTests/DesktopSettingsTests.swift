@@ -458,6 +458,7 @@ struct DesktopSettingsTests {
           "engine": "apollo_moonlight",
           "fps": 144,
           "rx_fps": 142,
+          "decode_fps": 140,
           "last_frame_age_ms": 14,
           "last_peer_activity_age_ms": 12,
           "rtt_ms": 5.5,
@@ -471,6 +472,7 @@ struct DesktopSettingsTests {
             "live_display_switch": false,
             "live_privacy_mode": false,
             "live_bitrate_switch": false,
+            "live_transport_switch": false,
             "clipboard": false,
             "sas": false,
             "gamepad": true
@@ -483,10 +485,12 @@ struct DesktopSettingsTests {
         #expect(!moonlight.capabilities.liveDisplaySwitch)
         #expect(!moonlight.capabilities.livePrivacyMode)
         #expect(!moonlight.capabilities.liveBitrateSwitch)
+        #expect(!moonlight.capabilities.liveTransportSwitch)
         #expect(!moonlight.capabilities.clipboard)
         #expect(!moonlight.capabilities.sas)
         #expect(moonlight.capabilities.gamepad)
         #expect(moonlight.rxFps == 142)
+        #expect(moonlight.decodeFps == 140)
         #expect(moonlight.lastFrameAgeMs == 14)
         #expect(moonlight.lastPeerActivityAgeMs == 12)
 
@@ -497,6 +501,7 @@ struct DesktopSettingsTests {
           "engine": "rustdesk",
           "fps": 60,
           "rx_fps": 59.6,
+          "decode_fps": 58.6,
           "last_frame_age_ms": 22.4,
           "rtt_ms": 11,
           "route_tag": "direct",
@@ -509,6 +514,7 @@ struct DesktopSettingsTests {
             "live_display_switch": true,
             "live_privacy_mode": true,
             "live_bitrate_switch": true,
+            "live_transport_switch": true,
             "clipboard": true,
             "sas": true,
             "gamepad": false
@@ -525,13 +531,15 @@ struct DesktopSettingsTests {
         #expect(rustdesk.capabilities.liveDisplaySwitch)
         #expect(rustdesk.capabilities.livePrivacyMode)
         #expect(rustdesk.capabilities.liveBitrateSwitch)
+        #expect(rustdesk.capabilities.liveTransportSwitch)
         #expect(rustdesk.capabilities.clipboard)
         #expect(rustdesk.capabilities.sas)
         #expect(!rustdesk.capabilities.gamepad)
         #expect(rustdesk.rxFps == 60)
+        #expect(rustdesk.decodeFps == 59)
         #expect(rustdesk.lastFrameAgeMs == 22)
 
-        // 旧桥接缺失 capabilities / rx_fps / last_frame_age_ms 时应回落到标准 RustDesk 能力。
+        // 旧桥接缺失 capabilities / rx_fps / decode_fps / last_frame_age_ms 时应回落到标准 RustDesk 能力。
         let legacyJSON = Data("""
         {
           "fps": 60,
@@ -545,7 +553,9 @@ struct DesktopSettingsTests {
         """.utf8)
         let legacy = try JSONDecoder().decode(KfrRdSessionStats.self, from: legacyJSON)
         #expect(legacy.capabilities == .rustdeskDefault)
+        #expect(legacy.capabilities.liveTransportSwitch)
         #expect(legacy.rxFps == nil)
+        #expect(legacy.decodeFps == nil)
         #expect(legacy.lastFrameAgeMs == nil)
         #expect(legacy.lastPeerActivityAgeMs == nil)
 
@@ -565,6 +575,7 @@ struct DesktopSettingsTests {
         let partialCaps = try JSONDecoder().decode(KfrRdSessionStats.self, from: partialCapsJSON)
         #expect(!partialCaps.capabilities.livePrivacyMode)
         #expect(partialCaps.capabilities.liveFpsSwitch)
+        #expect(partialCaps.capabilities.liveTransportSwitch)
         #expect(!partialCaps.capabilities.gamepad)
     }
 
@@ -803,5 +814,187 @@ struct DesktopSettingsTests {
         // 后续帧不重复触发，确保 240 FPS 热路径无冗余唤醒。
         controller.submitPixelBuffer(buffer, decodeMs: 1.0)
         #expect(wokeCount.withLock { $0 } == 1)
+    }
+
+    @Test func streamLivenessGuardNeverTrustsCachedRttOnStaleLink() throws {
+        func decodeStats(_ json: String) throws -> KfrRdSessionStats {
+            try JSONDecoder().decode(KfrRdSessionStats.self, from: Data(json.utf8))
+        }
+
+        // 1. 旧桥接缺失 last_peer_activity_age_ms 时，仅有缓存 rtt_ms > 0（fps=0, bitrate=0）绝不能击穿 5 秒超时保护。
+        var legacyGuard = StreamLivenessGuard()
+        let t0 = ContinuousClock.now
+        _ = legacyGuard.recordFrame(at: t0)
+        let cachedRttOnly = try decodeStats("""
+        {"fps":0,"rtt_ms":18,"route_tag":"direct","codec":"H265","width":1920,"height":1080,"bitrate_kbps":0}
+        """)
+        for sec in 1...5 {
+            let now = t0.advanced(by: .seconds(sec))
+            let recovered = legacyGuard.recordStats(cachedRttOnly, fromLiveQualityEvent: true, at: now)
+            #expect(!recovered)
+            let tick = legacyGuard.evaluate(now: now, isConnected: true, isReconnecting: false, isWindowVisible: true)
+            #expect(tick == .unchanged)
+        }
+        let tStale = t0.advanced(by: .milliseconds(5100))
+        let staleRttRecovered = legacyGuard.recordStats(cachedRttOnly, fromLiveQualityEvent: true, at: tStale)
+        #expect(!staleRttRecovered)
+        let staleTransition = legacyGuard.evaluate(now: tStale, isConnected: true, isReconnecting: false, isWindowVisible: true)
+        #expect(staleTransition == .becameStale)
+        #expect(legacyGuard.isStale)
+
+        // 2. 带有陈旧 last_frame_age_ms (>5000ms) 且有缓存 rtt_ms > 0 同样不得恢复。
+        let staleFrameWithRtt = try decodeStats("""
+        {"fps":0,"rtt_ms":18,"last_frame_age_ms":6400,"route_tag":"direct","codec":"H265","width":1920,"height":1080,"bitrate_kbps":0}
+        """)
+        let staleFrameRecovered = legacyGuard.recordStats(staleFrameWithRtt, fromLiveQualityEvent: true, at: tStale.advanced(by: .seconds(1)))
+        #expect(!staleFrameRecovered)
+        #expect(legacyGuard.isStale)
+
+        // 3. 轮询快照（fromLiveQualityEvent == false）在缺少 age 字段时不得仅凭缓存 fps/bitrate 恢复。
+        let legacyFlowing = try decodeStats("""
+        {"fps":60,"rtt_ms":18,"route_tag":"direct","codec":"H265","width":1920,"height":1080,"bitrate_kbps":12000}
+        """)
+        let polledRecovered = legacyGuard.recordStats(legacyFlowing, fromLiveQualityEvent: false, at: tStale.advanced(by: .seconds(2)))
+        #expect(!polledRecovered)
+        #expect(legacyGuard.isStale)
+
+        // 4. 实时事件（fromLiveQualityEvent == true）出现真实流流量（fps > 0 或 bitrate_kbps > 0）才允许旧桥接回退恢复。
+        let liveFlowRecovered = legacyGuard.recordStats(legacyFlowing, fromLiveQualityEvent: true, at: tStale.advanced(by: .seconds(3)))
+        #expect(liveFlowRecovered)
+        #expect(!legacyGuard.isStale)
+
+        // 5. 新桥接携带 last_peer_activity_age_ms 时严格按年龄反推：陈旧年龄不刷新，新鲜年龄立即恢复。
+        var modernGuard = StreamLivenessGuard()
+        _ = modernGuard.recordFrame(at: t0)
+        let stalePeerAge = try decodeStats("""
+        {"fps":0,"rtt_ms":12,"last_peer_activity_age_ms":5400,"route_tag":"lan","codec":"HEVC","width":2560,"height":1440,"bitrate_kbps":0}
+        """)
+        for sec in 1...5 {
+            let now = t0.advanced(by: .seconds(sec))
+            _ = modernGuard.recordStats(stalePeerAge, fromLiveQualityEvent: true, at: now)
+            _ = modernGuard.evaluate(now: now, isConnected: true, isReconnecting: false, isWindowVisible: true)
+        }
+        let modernStale = modernGuard.evaluate(now: t0.advanced(by: .milliseconds(5100)), isConnected: true, isReconnecting: false, isWindowVisible: true)
+        #expect(modernStale == .becameStale)
+        #expect(modernGuard.isStale)
+
+        let freshPeerAge = try decodeStats("""
+        {"fps":0,"rtt_ms":12,"last_peer_activity_age_ms":180,"route_tag":"lan","codec":"HEVC","width":2560,"height":1440,"bitrate_kbps":0}
+        """)
+        let modernRecovered = modernGuard.recordStats(freshPeerAge, fromLiveQualityEvent: false, at: t0.advanced(by: .seconds(6)))
+        #expect(modernRecovered)
+        #expect(!modernGuard.isStale)
+    }
+
+    @Test func networkDiagnosisReportHonestWssProbeDepths() throws {
+        let payload = Data("""
+        {
+          "api": { "configured": true, "reachable": true, "rtt_ms": 14, "probe_depth": "http_bootstrap", "detail": "https://api.example.test/api/v1/bootstrap" },
+          "stun": { "configured": true, "reachable": true, "rtt_ms": 20, "probe_depth": "stun_binding", "detail": "stun.example.test" },
+          "udp_relay": { "configured": true, "reachable": true, "rtt_ms": 17, "probe_depth": "handshake", "detail": "1.2.3.4:21118" },
+          "ws_relay": { "configured": true, "reachable": true, "rtt_ms": 28, "probe_depth": "tls_websocket", "detail": "wss://relay.example.test/api/v1/relay/ws" }
+        }
+        """.utf8)
+        let okReport = try JSONDecoder().decode(NetworkDiagnosisReport.self, from: payload)
+        #expect(okReport.wsRelay.statusLabel == "握手正常 · 28 ms")
+        #expect(!okReport.wsRelay.isShallowProbeOnly)
+        #expect(!okReport.wsRelay.isRejectedProbe)
+        #expect(okReport.wsRelay.statusTone == .healthy)
+
+        // 未登录收到 HTTP 401（http_auth_required）：如实展示警告态，绝不伪装绿色“握手正常”。
+        let authRequiredPayload = Data("""
+        {
+          "ws_relay": {
+            "configured": true,
+            "reachable": true,
+            "rtt_ms": 23,
+            "probe_depth": "http_auth_required",
+            "detail": "TLS 已连通，请先登录账号后再验证隧道握手（HTTP 401）"
+          },
+          "api": {
+            "configured": true,
+            "reachable": true,
+            "probe_depth": "http_auth_required",
+            "detail": "需要登录"
+          }
+        }
+        """.utf8)
+        let authRequired = try JSONDecoder().decode(NetworkDiagnosisReport.self, from: authRequiredPayload)
+        #expect(authRequired.wsRelay.statusLabel == "TLS 可达（需登录验权） · 23 ms")
+        #expect(authRequired.wsRelay.isShallowProbeOnly)
+        #expect(!authRequired.wsRelay.isRejectedProbe)
+        #expect(authRequired.wsRelay.statusTone == .warning)
+        #expect(authRequired.api.statusLabel == "TLS 可达（需登录验权）")
+        #expect(authRequired.api.statusTone == .warning)
+
+        // 入口拒绝（http_rejected）与握手失败（tls_websocket + reachable=false）一律标红并保留 detail。
+        let rejectedPayload = Data("""
+        {
+          "ws_relay": {
+            "configured": true,
+            "reachable": false,
+            "rtt_ms": null,
+            "probe_depth": "http_rejected",
+            "detail": "中继入口拒绝访问（HTTP 403），可能被反向代理或安全策略拦截"
+          },
+          "udp_relay": {
+            "configured": true,
+            "reachable": false,
+            "rtt_ms": null,
+            "probe_depth": "tls_websocket",
+            "detail": "TLS/WebSocket 握手超时"
+          }
+        }
+        """.utf8)
+        let rejected = try JSONDecoder().decode(NetworkDiagnosisReport.self, from: rejectedPayload)
+        #expect(rejected.wsRelay.statusLabel == "入口拒绝")
+        #expect(rejected.wsRelay.isRejectedProbe)
+        #expect(rejected.wsRelay.statusTone == .error)
+        #expect(rejected.wsRelay.detail.contains("HTTP 403"))
+        #expect(rejected.udpRelay.statusLabel == "握手失败")
+        #expect(rejected.udpRelay.statusTone == .error)
+        #expect(rejected.udpRelay.detail == "TLS/WebSocket 握手超时")
+
+        // 防御性约束：即便出现 http_rejected + reachable=true 也绝不标绿。
+        let defensiveRejected = NetworkDiagnosisReport.ProbeResult(
+            configured: true, reachable: true, rttMs: 10, probeDepth: "http_rejected", detail: "HTTP 403"
+        )
+        #expect(defensiveRejected.statusLabel == "入口拒绝")
+        #expect(defensiveRejected.statusTone == .error)
+    }
+
+    @Test @MainActor func transportSwitchReconnectPolicyDecodeFpsAndSettingsPersistence() throws {
+        // 不支持实时切换传输协议（如 Moonlight）时禁止携带 live sessionHandle，并展示明确重连提示。
+        #expect(StreamConnectionQualityPanel.effectiveTransportSessionHandle(
+            liveTransportSwitch: false, sessionHandle: 77
+        ) == nil)
+        #expect(StreamConnectionQualityPanel.effectiveTransportSessionHandle(
+            liveTransportSwitch: true, sessionHandle: 77
+        ) == 77)
+        #expect(StreamConnectionQualityPanel.reconnectTransportNotice == "已保存传输协议，下次重连生效")
+
+        // 解码帧率仅在远端会话且 decode_fps > 0 时显示。
+        #expect(StreamConnectionQualityPanel.formattedDecodeFps(140, isLocalMacLoopback: false) == "140 FPS")
+        #expect(StreamConnectionQualityPanel.formattedDecodeFps(0, isLocalMacLoopback: false) == nil)
+        #expect(StreamConnectionQualityPanel.formattedDecodeFps(nil, isLocalMacLoopback: false) == nil)
+        #expect(StreamConnectionQualityPanel.formattedDecodeFps(140, isLocalMacLoopback: true) == nil)
+
+        // StreamSettings 兼容缺失 transportMode 的历史持久化 JSON，并可完整往返保存。
+        let legacySettingsData = Data("""
+        {"targetFps":144,"captureResolution":"balanced_logical","streamPreset":"smooth_144","preferredCodec":"auto"}
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(StreamSettings.self, from: legacySettingsData)
+        #expect(decodedLegacy.transportMode == .auto)
+
+        let suite = "KenFutRemote.TransportSettings.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AppStore(defaults: defaults)
+        #expect(store.settings.transportMode == .auto)
+        var updated = store.settings
+        updated.transportMode = .lanDirect
+        store.settings = updated
+        #expect(AppStore(defaults: defaults).settings.transportMode == .lanDirect)
     }
 }

@@ -60,6 +60,7 @@ struct KfrRdSessionCapabilities: Decodable, Equatable, Sendable {
     let liveDisplaySwitch: Bool
     let livePrivacyMode: Bool
     let liveBitrateSwitch: Bool
+    let liveTransportSwitch: Bool
     let clipboard: Bool
     let sas: Bool
     let gamepad: Bool
@@ -69,6 +70,7 @@ struct KfrRdSessionCapabilities: Decodable, Equatable, Sendable {
         liveDisplaySwitch: true,
         livePrivacyMode: true,
         liveBitrateSwitch: true,
+        liveTransportSwitch: true,
         clipboard: true,
         sas: true,
         gamepad: false
@@ -79,6 +81,7 @@ struct KfrRdSessionCapabilities: Decodable, Equatable, Sendable {
         liveDisplaySwitch: false,
         livePrivacyMode: false,
         liveBitrateSwitch: false,
+        liveTransportSwitch: false,
         clipboard: false,
         sas: false,
         gamepad: true
@@ -89,6 +92,7 @@ struct KfrRdSessionCapabilities: Decodable, Equatable, Sendable {
         liveDisplaySwitch: Bool = true,
         livePrivacyMode: Bool = true,
         liveBitrateSwitch: Bool = true,
+        liveTransportSwitch: Bool = true,
         clipboard: Bool = true,
         sas: Bool = true,
         gamepad: Bool = false
@@ -97,6 +101,7 @@ struct KfrRdSessionCapabilities: Decodable, Equatable, Sendable {
         self.liveDisplaySwitch = liveDisplaySwitch
         self.livePrivacyMode = livePrivacyMode
         self.liveBitrateSwitch = liveBitrateSwitch
+        self.liveTransportSwitch = liveTransportSwitch
         self.clipboard = clipboard
         self.sas = sas
         self.gamepad = gamepad
@@ -107,6 +112,7 @@ struct KfrRdSessionCapabilities: Decodable, Equatable, Sendable {
         case liveDisplaySwitch = "live_display_switch"
         case livePrivacyMode = "live_privacy_mode"
         case liveBitrateSwitch = "live_bitrate_switch"
+        case liveTransportSwitch = "live_transport_switch"
         case clipboard, sas, gamepad
     }
 
@@ -116,6 +122,7 @@ struct KfrRdSessionCapabilities: Decodable, Equatable, Sendable {
         liveDisplaySwitch = (try? container.decodeIfPresent(Bool.self, forKey: .liveDisplaySwitch)) ?? true
         livePrivacyMode = (try? container.decodeIfPresent(Bool.self, forKey: .livePrivacyMode)) ?? true
         liveBitrateSwitch = (try? container.decodeIfPresent(Bool.self, forKey: .liveBitrateSwitch)) ?? true
+        liveTransportSwitch = (try? container.decodeIfPresent(Bool.self, forKey: .liveTransportSwitch)) ?? true
         clipboard = (try? container.decodeIfPresent(Bool.self, forKey: .clipboard)) ?? true
         sas = (try? container.decodeIfPresent(Bool.self, forKey: .sas)) ?? true
         gamepad = (try? container.decodeIfPresent(Bool.self, forKey: .gamepad)) ?? false
@@ -140,6 +147,7 @@ struct KfrRdSessionStats: Decodable, Sendable {
     let engine: String?
     let engineFallbackReason: String?
     let rxFps: Int?
+    let decodeFps: Int?
     let lastFrameAgeMs: UInt64?
     let lastPeerActivityAgeMs: UInt64?
     let capabilities: KfrRdSessionCapabilities
@@ -156,7 +164,7 @@ struct KfrRdSessionStats: Decodable, Sendable {
         case displayRefreshHz = "display_refresh_hz"
         case effectiveCeilingMbps = "effective_ceiling_mbps", ceilingReason = "ceiling_reason"
         case engineFallbackReason = "engine_fallback_reason"
-        case rxFps = "rx_fps", lastFrameAgeMs = "last_frame_age_ms"
+        case rxFps = "rx_fps", decodeFps = "decode_fps", lastFrameAgeMs = "last_frame_age_ms"
         case lastPeerActivityAgeMs = "last_peer_activity_age_ms"
     }
 
@@ -184,6 +192,13 @@ struct KfrRdSessionStats: Decodable, Sendable {
             rxFps = Int(floatRx.rounded())
         } else {
             rxFps = nil
+        }
+        if let exactDecode = try? container.decodeIfPresent(Int.self, forKey: .decodeFps) {
+            decodeFps = exactDecode
+        } else if let floatDecode = try? container.decodeIfPresent(Double.self, forKey: .decodeFps) {
+            decodeFps = Int(floatDecode.rounded())
+        } else {
+            decodeFps = nil
         }
         if let exactAge = try? container.decodeIfPresent(UInt64.self, forKey: .lastFrameAgeMs) {
             lastFrameAgeMs = exactAge
@@ -312,6 +327,13 @@ struct NetworkDiagnosisReport: Decodable, Equatable, Sendable {
             detail = (try? container.decodeIfPresent(String.self, forKey: .detail)) ?? ""
         }
 
+        enum StatusTone: Equatable, Sendable {
+            case unconfigured
+            case healthy
+            case warning
+            case error
+        }
+
         var normalizedProbeDepth: String? {
             probeDepth?.lowercased()
         }
@@ -325,21 +347,34 @@ struct NetworkDiagnosisReport: Decodable, Equatable, Sendable {
             }
         }
 
+        var isRejectedProbe: Bool {
+            normalizedProbeDepth == "http_rejected"
+        }
+
         var isShallowProbeOnly: Bool {
             switch normalizedProbeDepth {
-            case "dns_only", "dns", "tcp_only", "tcp":
+            case "dns_only", "dns", "tcp_only", "tcp", "http_auth_required":
                 true
             default:
                 false
             }
         }
 
+        var statusTone: StatusTone {
+            guard configured else { return .unconfigured }
+            if !reachable || isRejectedProbe { return .error }
+            return isShallowProbeOnly ? .warning : .healthy
+        }
+
         var statusLabel: String {
             guard configured else { return "未配置" }
+            if isRejectedProbe { return "入口拒绝" }
             if reachable {
                 let prefix: String = switch normalizedProbeDepth {
                 case "handshake", "udp_handshake", "quic_handshake", "tls_websocket", "wss_handshake", "websocket":
                     "握手正常"
+                case "http_auth_required":
+                    "TLS 可达（需登录验权）"
                 case "dns_only", "dns":
                     "仅域名解析"
                 case "tcp_only", "tcp":

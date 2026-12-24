@@ -284,17 +284,36 @@ public struct StreamSettings: Codable, Sendable, Equatable {
     public var captureResolution: CaptureResolutionPreset
     public var streamPreset: StreamPreset
     public var preferredCodec: PreferredVideoCodec
+    public var transportMode: StreamTransportMode
 
     public init(
         targetFps: Int,
         captureResolution: CaptureResolutionPreset,
         streamPreset: StreamPreset? = nil,
-        preferredCodec: PreferredVideoCodec = .auto
+        preferredCodec: PreferredVideoCodec = .auto,
+        transportMode: StreamTransportMode = .auto
     ) {
         self.targetFps = targetFps
         self.captureResolution = captureResolution
         self.streamPreset = streamPreset ?? StreamPreset.from(targetFps: targetFps)
         self.preferredCodec = preferredCodec
+        self.transportMode = transportMode
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case targetFps, captureResolution, streamPreset, preferredCodec, transportMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let targetFps = try container.decode(Int.self, forKey: .targetFps)
+        let captureResolution = try container.decode(CaptureResolutionPreset.self, forKey: .captureResolution)
+        self.targetFps = targetFps
+        self.captureResolution = captureResolution
+        self.streamPreset = try container.decodeIfPresent(StreamPreset.self, forKey: .streamPreset)
+            ?? StreamPreset.from(targetFps: targetFps)
+        self.preferredCodec = try container.decodeIfPresent(PreferredVideoCodec.self, forKey: .preferredCodec) ?? .auto
+        self.transportMode = try container.decodeIfPresent(StreamTransportMode.self, forKey: .transportMode) ?? .auto
     }
 
     public static let supportedFrameRates: [Int] = [60, 120, 144, 165, 240]
@@ -302,7 +321,8 @@ public struct StreamSettings: Codable, Sendable, Equatable {
         targetFps: 144,
         captureResolution: .balancedLogical,
         streamPreset: .smooth144,
-        preferredCodec: .auto
+        preferredCodec: .auto,
+        transportMode: .auto
     )
 }
 

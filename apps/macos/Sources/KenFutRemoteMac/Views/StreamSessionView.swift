@@ -152,6 +152,27 @@ struct StreamLivenessGuard: Sendable, Equatable {
         return recovered
     }
 
+    /// 基于会话遥测快照刷新对端活性：
+    /// 优先采用桥接上报的 `last_peer_activity_age_ms`；旧桥接缺失该字段时仅依据 `last_frame_age_ms`
+    /// 或实时流流量（`fps > 0 || bitrateKbps > 0`），绝不依据缓存 RTT（`rttMs > 0`）伪造活跃状态。
+    @discardableResult
+    mutating func recordStats(
+        _ stats: KfrRdSessionStats,
+        fromLiveQualityEvent: Bool,
+        at now: ContinuousClock.Instant
+    ) -> Bool {
+        if let peerAgeMs = stats.lastPeerActivityAgeMs {
+            return recordPeerActivity(at: now, ageMs: peerAgeMs)
+        }
+        if let frameAgeMs = stats.lastFrameAgeMs {
+            return recordPeerActivity(at: now, ageMs: frameAgeMs)
+        }
+        if fromLiveQualityEvent && (stats.fps > 0 || stats.bitrateKbps > 0) {
+            return recordPeerActivity(at: now)
+        }
+        return false
+    }
+
     /// 窗口取消最小化或系统从休眠唤醒时刷新计时起点，并解除因挂起导致的瞬时超时保护。
     @discardableResult
     mutating func handleWake(at now: ContinuousClock.Instant) -> Bool {
@@ -240,6 +261,7 @@ struct StreamSessionView: View {
     let rdService: KfrRdService
     let onRemoteResolution: (Int, Int) -> Void
     let onPersistStreamPreset: ((StreamPreset) -> Void)?
+    let onPersistTransportMode: ((StreamTransportMode) -> Void)?
     let onDisconnect: () -> Void
 
     @State private var renderController = StreamRenderController()
@@ -324,6 +346,7 @@ struct StreamSessionView: View {
         rdService: KfrRdService,
         onRemoteResolution: @escaping (Int, Int) -> Void,
         onPersistStreamPreset: ((StreamPreset) -> Void)? = nil,
+        onPersistTransportMode: ((StreamTransportMode) -> Void)? = nil,
         onDisconnect: @escaping () -> Void
     ) {
         self.session = session
@@ -334,6 +357,7 @@ struct StreamSessionView: View {
         self.rdService = rdService
         self.onRemoteResolution = onRemoteResolution
         self.onPersistStreamPreset = onPersistStreamPreset
+        self.onPersistTransportMode = onPersistTransportMode
         self.onDisconnect = onDisconnect
         _activeResolution = State(initialValue: session.settings.captureResolution)
         _activeTargetFps = State(initialValue: session.settings.targetFps)
@@ -729,7 +753,8 @@ struct StreamSessionView: View {
             pixelFormatLabel: pixelFormatLabel,
             service: rdService,
             peerId: session.device.id.contains(":") ? nil : session.device.id,
-            sessionHandle: rdReady ? rdLink?.handle : nil
+            sessionHandle: rdReady ? rdLink?.handle : nil,
+            onPersistTransportMode: onPersistTransportMode
         )
     }
 
@@ -1223,19 +1248,9 @@ struct StreamSessionView: View {
         } else if stats.fps > 0 {
             measuredCaptureFps = stats.fps
         }
-        if rdReady && !isReconnecting {
-            let now = ContinuousClock.now
-            if let peerAgeMs = stats.lastPeerActivityAgeMs {
-                recordLivenessPeerActivity(at: now, ageMs: peerAgeMs)
-            } else if fromLiveQualityEvent {
-                if let frameAgeMs = stats.lastFrameAgeMs, stats.rttMs <= 0 {
-                    recordLivenessPeerActivity(at: now, ageMs: frameAgeMs)
-                } else if stats.rttMs > 0 || stats.fps > 0 || stats.bitrateKbps > 0 {
-                    recordLivenessPeerActivity(at: now)
-                }
-            } else if let frameAgeMs = stats.lastFrameAgeMs {
-                recordLivenessPeerActivity(at: now, ageMs: frameAgeMs)
-            }
+        if rdReady && !isReconnecting,
+           livenessGuard.recordStats(stats, fromLiveQualityEvent: fromLiveQualityEvent, at: .now) {
+            restoreInputFromStaleFrame()
         }
         if previousCaps != stats.capabilities {
             updateClipboardSync()
